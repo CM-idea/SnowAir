@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ClipPin.h"
+#include "../ColorText.h"
 #include "PinMenu.h"
 #include "WinPin.h"                 // 条目「贴图」：把图片贴成一张普通贴图
 #include "../Lang.h"
@@ -86,67 +87,6 @@ namespace {
 		return l.rfind(L"http://", 0) == 0 || l.rfind(L"https://", 0) == 0
 			|| l.rfind(L"ftp://", 0) == 0 || l.rfind(L"file://", 0) == 0;
 	}
-	// 与历史页同一套判定：#RGB/#RRGGBB/#RRGGBBAA 与 rgb(r,g,b)/rgba(r,g,b,a)。
-	// 顺带把颜色解析出来（0xRRGGBB，忽略 alpha）：色值贴屏要拿它画色块、拼 HEX/RGB 两行。
-	bool parseColorValue(const std::wstring& raw, uint32_t* outRgb = nullptr)
-	{
-		const std::wstring s = trimWs(raw);
-		if (s.empty()) return false;
-		auto hexVal = [](wchar_t c) -> int {
-			if (c >= L'0' && c <= L'9') return c - L'0';
-			if (c >= L'a' && c <= L'f') return c - L'a' + 10;
-			if (c >= L'A' && c <= L'F') return c - L'A' + 10;
-			return -1;
-			};
-		if (s[0] == L'#') {
-			const size_t n = s.size() - 1;
-			if (n != 3 && n != 6 && n != 8) return false;
-			for (size_t i = 1; i < s.size(); ++i) if (hexVal(s[i]) < 0) return false;
-			uint32_t rgb = 0;
-			if (n == 3) {
-				// #RGB → 每个分量重复一次（F → FF）
-				rgb = ((uint32_t)(hexVal(s[1]) * 17) << 16)
-					| ((uint32_t)(hexVal(s[2]) * 17) << 8)
-					| (uint32_t)(hexVal(s[3]) * 17);
-			}
-			else {
-				auto two = [&](size_t i) { return (uint32_t)(hexVal(s[i]) * 16 + hexVal(s[i + 1])); };
-				rgb = (two(1) << 16) | (two(3) << 8) | two(5);
-			}
-			if (outRgb) *outRgb = rgb;
-			return true;
-		}
-		std::wstring l = s;
-		for (auto& c : l) c = (wchar_t)towlower(c);
-		if (s.back() != L')') return false;
-		const size_t open = l.find(L'(');
-		if (open == std::wstring::npos) return false;
-		const bool rgba = l.rfind(L"rgba(", 0) == 0;
-		if (!rgba && l.rfind(L"rgb(", 0) != 0) return false;
-		int comp[4]{};
-		int parts = 0;
-		size_t start = open + 1;
-		while (start < s.size() - 1) {
-			const size_t comma = s.find(L',', start);
-			const size_t end = comma == std::wstring::npos ? s.size() - 1 : comma;
-			const std::wstring piece = trimWs(s.substr(start, end - start));
-			wchar_t* tail = nullptr;
-			const long v = wcstol(piece.c_str(), &tail, 10);
-			if (piece.empty() || !tail || *tail != L'\0' || v < 0 || v > 255) return false;
-			if (parts < 4) comp[parts] = (int)v;
-			++parts;
-			if (comma == std::wstring::npos) break;
-			start = comma + 1;
-		}
-		if (parts != (rgba ? 4 : 3)) return false;
-		if (outRgb) *outRgb = ((uint32_t)comp[0] << 16) | ((uint32_t)comp[1] << 8) | (uint32_t)comp[2];
-		return true;
-	}
-	bool isColorText(const std::wstring& raw)
-	{
-		return parseColorValue(raw);
-	}
-
 	// 时长（秒）→ "00:12" / "1:02:33"
 	std::wstring formatDuration(int sec)
 	{
@@ -191,79 +131,6 @@ namespace {
 		const auto pos = fmt.find(L"%1");
 		if (pos != std::wstring::npos) fmt.replace(pos, 2, num);
 		return fmt;
-	}
-
-	std::wstring formatHexColor(uint32_t rgb)
-	{
-		return wfmt(L"#%02X%02X%02X",
-			(int)((rgb >> 16) & 0xFF), (int)((rgb >> 8) & 0xFF), (int)(rgb & 0xFF));
-	}
-	std::wstring formatRgbColor(uint32_t rgb)
-	{
-		return wfmt(L"rgb(%d, %d, %d)",
-			(int)((rgb >> 16) & 0xFF), (int)((rgb >> 8) & 0xFF), (int)(rgb & 0xFF));
-	}
-
-	// 从一段文本里挑出所有色值。逐字符扫描，所以：
-	//   · 一行一个、一行多个（空白 / 逗号 / 分号隔开）都行；
-	//   · 连在一起的（#3B82F6#FF8000）也能拆成两条；
-	//   · 色值夹在别的文字里也认得出来。
-	// 返回 (贴进来时的原始文字, 0xRRGGBB)，顺序按原文。
-	void collectColorValues(const std::wstring& text, std::vector<std::pair<std::wstring, uint32_t>>& out)
-	{
-		out.clear();
-		std::wstring low = text;
-		for (auto& c : low) c = (wchar_t)towlower(c);
-
-		size_t pos = 0;
-		size_t lastEnd = std::wstring::npos;   // 上一个色值结束处：紧跟它的 '#' 也算新起点
-		while (pos < text.size()) {
-			const size_t hp = text.find(L'#', pos);
-			size_t rp = low.find(L"rgb(", pos);
-			const size_t rp2 = low.find(L"rgba(", pos);
-			if (rp2 != std::wstring::npos && (rp == std::wstring::npos || rp2 < rp)) rp = rp2;
-
-			size_t start = std::wstring::npos;
-			bool isRgb = false;
-			if (hp != std::wstring::npos && (rp == std::wstring::npos || hp < rp)) { start = hp; isRgb = false; }
-			else if (rp != std::wstring::npos) { start = rp; isRgb = true; }
-			if (start == std::wstring::npos) break;
-
-			// 起点前必须是边界（避免把 URL 的 #fragment、abc#123def 之类当色值）；
-			// 但紧接着上一个色值的 '#' 例外 —— 那正是 #3B82F6#FF8000 这种拼接
-			const bool boundary = start == 0 || !iswalnum(text[start - 1]) || start == lastEnd;
-			if (!boundary) { pos = start + 1; continue; }
-
-			if (!isRgb) {
-				size_t j = start + 1;
-				while (j < text.size() && iswxdigit(text[j])) ++j;
-				const size_t n = j - start - 1;
-				// #RGB / #RRGGBBAA 按原样，其余取前 6 位当 #RRGGBB
-				const size_t take = (n == 3 || n == 8) ? n : (n >= 6 ? 6 : 0);
-				if (take == 0) { pos = start + 1; continue; }
-				const std::wstring token = text.substr(start, take + 1);
-				uint32_t rgb = 0;
-				if (parseColorValue(token, &rgb)) {
-					out.emplace_back(token, rgb);
-					lastEnd = start + take + 1;
-					pos = lastEnd;
-					continue;
-				}
-				pos = start + 1;
-				continue;
-			}
-			const size_t close = text.find(L')', start);
-			if (close == std::wstring::npos) break;
-			const std::wstring token = text.substr(start, close - start + 1);
-			uint32_t rgb = 0;
-			if (parseColorValue(token, &rgb)) {
-				out.emplace_back(token, rgb);
-				lastEnd = close + 1;
-				pos = lastEnd;
-				continue;
-			}
-			pos = close + 1;
-		}
 	}
 
 	// 最小拖放源：用系统默认光标；Esc 取消，左键松开就落下
@@ -424,7 +291,17 @@ void ClipPin::onCreated()
 	// 纯色值走色块列表：一条色值一行（色块 + HEX / RGB + 悬停复制按钮）；
 	// 文本里有多条色值就生成多行（一行一个，或一行里用留白 / 逗号 / 分号隔开）
 	if (!isFiles_) {
-		collectColorValues(text_, colorValues_);
+		// 整段必须只由色值 + 空白组成才算色值卡（与晾衣架 / 面板 / 历史页共用 ColorText.h）：
+		// 支持多个色值（空白分隔）、带不带 # 的 HEX、rgb()/rgba()（分量可带小数）。
+		colorValues_.clear();
+		std::vector<ColorText::Rgba> parsed;
+		if (ColorText::ParseAll(text_, parsed)) {
+			colorValues_.reserve(parsed.size());
+			for (const auto& c : parsed) {
+				const uint32_t rgb = ColorText::ToRgb(c);
+				colorValues_.emplace_back(ColorText::FormatHex(rgb), rgb);
+			}
+		}
 		isColorCard_ = !colorValues_.empty();
 	}
 
@@ -568,12 +445,12 @@ void ClipPin::onCreated()
 				if (row.colorIndex >= 0 && (size_t)row.colorIndex < colorValues_.size()) {
 					const uint32_t rgb = colorValues_[(size_t)row.colorIndex].second;
 					if (row.hexLabel && row.hexLabel->isPosIn(pos)) {
-						this->copyPlainText(formatHexColor(rgb));
+						this->copyPlainText(ColorText::FormatHex(rgb));
 						this->flashCopiedColor(r, true, false);
 						return;
 					}
 					if (row.rgbLabel && row.rgbLabel->isPosIn(pos)) {
-						this->copyPlainText(formatRgbColor(rgb));
+						this->copyPlainText(ColorText::FormatRgb(rgb));
 						this->flashCopiedColor(r, false, true);
 						return;
 					}
@@ -1043,7 +920,8 @@ ClipPin::Kind ClipPin::contentKind() const
 	if (!isFiles_) {
 		const std::wstring t = trimWs(text_);
 		if (looksLikeLink(t)) return Kind::Link;
-		if (isColorText(t)) return Kind::Color;
+		std::vector<ColorText::Rgba> kindColors;
+		if (ColorText::ParseAll(t, kindColors)) return Kind::Color;
 		return Kind::Text;
 	}
 	bool allDirs = !files_.empty(), allImages = !files_.empty(), allVideos = !files_.empty();
@@ -1432,6 +1310,8 @@ void ClipPin::buildColorRows(Ling::Node* card)
 	rows_.clear();
 	rows_.reserve(colorValues_.size());
 	hoverRow_ = -1;
+	// 整张卡统一按原文格式排序：原文是 rgb()/rgba() 就把 RGB 放上面（与晾衣架一致）
+	const bool rgbFirst = ColorText::IsRgbSource(text_);
 	for (size_t i = 0; i < colorValues_.size(); ) {
 		// 一行两格
 		auto* line = list->makeChild<Ling::Node>();
@@ -1468,8 +1348,7 @@ void ClipPin::buildColorRows(Ling::Node* card)
 
 			// 右：两行 —— 第一行是"复制时那种格式"，第二行是另一种格式。
 			// 所以 rgb(…) 复制的就把 RGB 放上面（点哪行复制哪种格式）
-			const std::wstring& token = colorValues_[i].first;
-			const bool rgbFirst = !token.empty() && (token[0] == L'r' || token[0] == L'R');
+
 
 			auto* info = cell->makeChild<Ling::Node>();
 			info->setWidth(textW);
@@ -1490,14 +1369,14 @@ void ClipPin::buildColorRows(Ling::Node* card)
 			Ling::Label* hexLabel = nullptr;
 			Ling::Label* rgbLabel = nullptr;
 			if (rgbFirst) {
-				top->setText(formatRgbColor(rgb));
-				bottom->setText(formatHexColor(rgb));
+				top->setText(ColorText::FormatRgb(rgb));
+				bottom->setText(ColorText::FormatHex(rgb));
 				rgbLabel = top;
 				hexLabel = bottom;
 			}
 			else {
-				top->setText(formatHexColor(rgb));
-				bottom->setText(formatRgbColor(rgb));
+				top->setText(ColorText::FormatHex(rgb));
+				bottom->setText(ColorText::FormatRgb(rgb));
 				hexLabel = top;
 				rgbLabel = bottom;
 			}

@@ -156,9 +156,9 @@ WinSettingAppearance::WinSettingAppearance(Ling::WinBase* parent) :Ling::Node(pa
         tbDrop();
         });
     // 鼠标挪到叉自己身上时（它有一半在图标外，chip 会先报 onLeave）保持显示
-    tbChipClose->onEnter.add([this](Ling::Button*) { if (tbChipClose) tbChipClose->show(); });
+    tbChipClose->onEnter.add([this](Ling::Button*) { if (tbChipClose) tbChipClose->setVisible(true); });
     tbChipClose->onLeave.add([this](Ling::Button*) { this->tbHideChipClose(); });
-    tbChipClose->hide();
+    tbChipClose->setVisible(false);
 
     auto weakThis = getWeakThis();
     win->onDestroy.add([this, weakThis]() {
@@ -601,24 +601,35 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
     styleRackThemeButtons();
 
     SettingUi::groupLabel(host, Lang::get(L"setting.rackCollectGroup"));
-    auto* collectGrid = SettingUi::grid2(host);
+    /* 这里的顺序就是设置页里的顺序（双栏，每两个一行）：
+       截图自动上绳 / 快速贴屏上绳 / 隐藏信封 / 隐藏篮子 / 显示方式 / 衣架尺寸 / 卡片数量。 */
+    auto* optionGrid = SettingUi::grid2(host);
     auto* s = Setting::get();
-    SettingUi::toggleRow(collectGrid, Lang::get(L"setting.rackAutoCapture"),
+    SettingUi::toggleRow(optionGrid, Lang::get(L"setting.rackAutoCapture"),
         s->getRackFlag(L"rack.auto_capture", true),
         [](bool on) {
             Setting::get()->setRackFlag(L"rack.auto_capture", on);
             PluginHost::instance().onSettingChanged(L"rack.auto_capture");
         }, true);
-    SettingUi::toggleRow(collectGrid, Lang::get(L"setting.rackQuickPinHang"),
+    SettingUi::toggleRow(optionGrid, Lang::get(L"setting.rackQuickPinHang"),
         s->getRackFlag(L"rack.quick_pin_hang", false),
         [](bool on) {
             Setting::get()->setRackFlag(L"rack.quick_pin_hang", on);
         }, true);
-    SettingUi::grid2Cells(collectGrid);
+    SettingUi::toggleRow(optionGrid, Lang::get(L"setting.rackHideEnvelope"),
+        s->getRackFlag(L"rack.hide_envelope", false),
+        [](bool on) {
+            Setting::get()->setRackFlag(L"rack.hide_envelope", on);
+            PluginHost::instance().onSettingChanged(L"rack.hide_envelope");
+        }, true);
+    SettingUi::toggleRow(optionGrid, Lang::get(L"setting.rackHideBasket"),
+        s->getRackFlag(L"rack.hide_basket", false),
+        [](bool on) {
+            Setting::get()->setRackFlag(L"rack.hide_basket", on);
+            PluginHost::instance().onSettingChanged(L"rack.hide_basket");
+        }, true);
 
-    // 收起行为与衣架尺寸：同一行左右两栏，继续沿用常规组的双栏卡片排布。
-    auto* behaviorGrid = SettingUi::grid2(host);
-    behaviorGrid->setMarginTop(SettingTheme::optionGap);
+    // 收起行为与衣架尺寸：接着上面的双栏网格排。
     int displayMode = s->getRackInt(L"rack.display_mode", -1);
     if (displayMode < 0) {
         // 老版本只有「自动收回」开关：true → 悬停展开，false → 常驻显示。
@@ -627,7 +638,7 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
     }
     displayMode = std::clamp(displayMode, 0, 2);
     rackDisplayModeDdl = SettingUi::selectRow(
-        behaviorGrid, Lang::get(L"setting.rackDisplayMode"), L"",
+        optionGrid, Lang::get(L"setting.rackDisplayMode"), L"",
         { Lang::get(L"setting.rackDisplayModeHover"),
           Lang::get(L"setting.rackDisplayModeHotkey"),
           Lang::get(L"setting.rackDisplayModeAlways") },
@@ -640,7 +651,7 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
             st->setRackFlag(L"rack.auto_retract", mode == 0);
             PluginHost::instance().onSettingChanged(L"rack.display_mode");
         }, true);
-    SettingUi::selectRow(behaviorGrid, Lang::get(L"setting.rackSize"),
+    SettingUi::selectRow(optionGrid, Lang::get(L"setting.rackSize"),
         { Lang::get(L"setting.rackSizeSmall"), Lang::get(L"setting.rackSizeMedium"),
           Lang::get(L"setting.rackSizeLarge") },
         std::clamp(s->getRackInt(L"rack.size", 1), 0, 2),
@@ -648,7 +659,7 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
             Setting::get()->setRackInt(L"rack.size", std::clamp(i, 0, 2));
             PluginHost::instance().onSettingChanged(L"rack.size");
         }, true);
-    SettingUi::selectRow(behaviorGrid, Lang::get(L"setting.rackMaxMode"), L"",
+    SettingUi::selectRow(optionGrid, Lang::get(L"setting.rackMaxMode"), L"",
         { Lang::get(L"setting.rackMaxModeAuto"),
           Lang::get(L"setting.rackMaxModeUnlimited") },
         std::clamp(s->getRackInt(L"rack.max_mode", 0), 0, 1),
@@ -656,7 +667,7 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
             Setting::get()->setRackInt(L"rack.max_mode", std::clamp(i, 0, 1));
             PluginHost::instance().onSettingChanged(L"rack.max_mode");
         }, true);
-    SettingUi::grid2Cells(behaviorGrid);
+    SettingUi::grid2Cells(optionGrid);
 }
 
 void WinSettingAppearance::setRackTheme(int theme)
@@ -1478,10 +1489,19 @@ void WinSettingAppearance::tbToggleInitialEditor()
 	if (!tbInitialWrap) return;
 	tbInitialOpen = !tbInitialOpen;
 	if (tbInitialOpen) {
+		// 每次展开都回到"没选任何工具"的初始状态。
+		// 选中态只是"我此刻在编辑哪个工具"的临时 UI 状态，值早就落盘了；
+		// 跨会话保留会让上一条还亮着、卡片还停在它上面，看起来像上次的修改没完成。
+		tbInitialSlot.clear();
 		// 懒构建：第一次展开时才建卡片内容，避免进入设置页就构造一整棵无用子树
 		if (!tbInitialBuilt) {
 			tbInitialBuilt = true;
 			tbBuildInitialEditor(tbInitialWrap);
+		}
+		else {
+			// 已经建过：按清空后的选中态重画工具行和属性卡片（卡片回到占位提示）
+			tbRefreshInitialToolbar();
+			tbRefreshInitialEditor();
 		}
 		// 与「预览效果」互不干扰：两者可同时展开
 		// 展开初始属性时，暂时隐藏「显示区/隐藏区」两张卡片
@@ -1776,6 +1796,32 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	tbInitCursor->setBorderRadius(SettingTheme::radius);
 	tbInitCursor->hide();
 
+	// 水印：这一行前面加一个输入框，用户在这里填「初始水印文字」。
+	// 之后新建水印时，属性栏没输入过内容就用它当默认文字（见 ToolSub::showWatermarkTools）。
+	if (wcscmp(def->designId, L"watermark") == 0) {
+		auto* wi = row->makeChild<Ling::TextBox>();
+		wi->setWidth(220.f);
+		wi->setHeight(30.f);
+		wi->setFlexShrink(1.f);
+		wi->setBorderRadius(SettingTheme::radiusCtl);
+		wi->setBorder(1.f, SettingTheme::input);
+		wi->setBg(SettingTheme::inputBg);
+		wi->setColor(SettingTheme::textPrimary);
+		wi->setPadding(8.f, 0.f, 8.f, 0.f);
+		wi->setFontSize(12.f);
+		wi->setVerticalCenter(true);
+		wi->setScrollBarVisible(false);
+		wi->setSelectionBgColor(0x34C75966u);
+		wi->setPlaceholder(Lang::get(L"setting.tbInitialWmText"));
+		wi->setText(s->getToolDesignStr(ToolKey::Watermark, DesignKey::Text, L""));
+		wi->onTextChanged.add([this](Ling::TextBox*, const std::wstring& t) {
+			// 与属性栏同一个上限：最多 20 个字符
+			const std::wstring v = t.size() > 20 ? t.substr(0, 20) : t;
+			Setting::get()->setToolDesignStr(ToolKey::Watermark, DesignKey::Text, v);
+			this->win->refresh();
+			});
+	}
+
 	// —— 滑动条：不加文案，整组靠右 ——
 	if (!nums.empty()) {
 		auto* numsBox = row->makeChild<Ling::Node>();
@@ -1853,6 +1899,7 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 				});
 		}
 	}
+
 }
 
 namespace {
@@ -2142,13 +2189,13 @@ void WinSettingAppearance::tbShowChipClose(Ling::Button* chip, const std::wstrin
             break;
         }
     }
-    tbChipClose->show();
+    tbChipClose->setVisible(true);
     win->refresh();
 }
 
 void WinSettingAppearance::tbHideChipClose()
 {
-    if (tbChipClose) tbChipClose->hide();
+    if (tbChipClose) tbChipClose->setVisible(false);
 }
 
 // chip 悬停文字

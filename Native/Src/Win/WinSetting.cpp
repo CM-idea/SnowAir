@@ -15,6 +15,8 @@
 #include "WinSetting.h"
 #include "SettingTheme.h"
 #include "SettingWidgets.h"
+#include "WinClipboard.h"
+#include "WinQuickTranslate.h"
 
 // 子页面头文件（集中 include，避免 WinSetting.h 膨胀）
 #include "WinSettingHotkeys.h"
@@ -85,9 +87,12 @@ void WinSetting::init()
 
 void WinSetting::init(int pageIndex)
 {
+	// 设置窗不抢在剪切板浮层下面：先同步收掉可能开着的 Alt+V 浮层
+	WinClipboard::closeIfOpen();
+	// 快捷翻译是独立面板：用户点了「窗口固定」就让它留在设置窗上方，不再强制收起
+	WinQuickTranslate::closeIfOpenUnlessPinned();
 	if (!winSetting || !winSetting->hwnd || !IsWindow(winSetting->hwnd))
-		winSetting.reset(new WinSetting());
-	// 建完窗按当前设置应用一次「历史记录」入口可见性。
+		winSetting.reset(new WinSetting());	// 建完窗按当前设置应用一次「历史记录」入口可见性。
 	// 不能写在构造函数里：那时全局 winSetting 还没赋值，applyHistoryMenuVisibility 会直接返回，
 	// 表现就是「停用历史记录开了，重开设置页那一项又冒出来」
 	applyHistoryMenuVisibility();

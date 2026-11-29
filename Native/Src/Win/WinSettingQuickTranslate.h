@@ -13,8 +13,30 @@ struct DictEntry;
 class WinSettingQuickTranslate : public Ling::Node
 {
 public:
-	WinSettingQuickTranslate(Ling::WinBase* parent);
+	// compact = 浮层模式：隐藏历史侧栏与展开按钮、收紧内边距、缩窄语言下拉与气泡宽度；
+	// 设置页仍用默认（false）保持原样。
+	WinSettingQuickTranslate(Ling::WinBase* parent, bool compact = false);
 	~WinSettingQuickTranslate();
+	// —— 浮层入口（WinQuickTranslate 用）——
+	void focusInput();                              // 激活窗口后把焦点交给输入框
+	void submitText(const std::wstring& text);      // 外部文字（热键取到的选区）直接翻译
+	bool busy() const { return anyBusy(); }
+	// 语言/服务下拉是独立的 WS_POPUP 窗口：浮层判断"点外关闭"时要把它当成面板的一部分
+	HWND optionsPopupHwnd() const;
+	// 浮层模式：历史卡展开/收起时通知宿主（expanded, extraLogical = 卡宽 + 与正文的缝）。
+	// 宿主只在开始/结束时**一次性**调整窗口宽度；动画期间窗口不动，正文卡因此不会抖动/闪烁。
+	std::function<void(bool expanded, float extraLogical)> onHistoryLayout;
+	// 历史卡开合（图标同步）：浮层的展开按钮在标题栏里，图标由宿主按这个状态切换
+	std::function<void(bool open)> onHistoryToggled;
+	void toggleHistoryFromHost() { toggleHistory(); }
+	bool historyOpen() const { return histOpen; }
+	// 历史卡在正文右边（浮层默认）还是左边（右边放不下时）
+	void setHistoryOnRight(bool on);
+	// 浮层正文卡宽度（窗口拖边/拖角缩放时同步；设置页忽略）
+	void setChatWidth(float w);
+	// 浮层模式：右侧正文卡顶部的空槽，宿主把标题栏（LOGO / 固定 / 关闭）塞进来，
+	// 这样标题栏只属于正文卡，左侧历史卡从顶部就是独立的一张卡。
+	Ling::Node* chromeSlot() const { return chromeSlot_; }
 private:
 	// —— 语言选项弹层 ——
 	void showOptionsBox(Ling::Button* anchor, const std::vector<std::wstring>& options,
@@ -66,6 +88,15 @@ private:
 	Session* currentSession();
 	static std::wstring newId();
 private:
+	bool compact_{ false };      // 浮层模式（见公开构造函数注释）
+	float bubbleMaxW_{ 340.f };  // 气泡最大逻辑宽度：设置页 340、浮层 280（360 宽面板）
+	float histW_{ 200.f };       // 历史侧栏展开宽度：设置页 200、浮层 150
+	float histGap_{ 16.f };      // 侧栏与正文之间的缝：设置页 16、浮层 10
+	Ling::Node* chromeSlot_{ nullptr };   // 浮层：正文卡顶部的标题栏槽（设置页为空）
+	Ling::Node* rightCol_{ nullptr };     // 浮层：正文卡（固定宽度 chatW_）
+	float chatW_{ 360.f };                // 浮层正文卡宽度
+	Ling::Node* host_{ nullptr };         // buildTranslateTab 的根（浮层里用于切 Row / RowReverse）
+	bool histOnRight_{ false };           // 历史卡在正文右侧（RowReverse）
 	// 用独立 WS_POPUP 弹层窗口承载：不挂宿主 body，故不会被窗口客户区裁剪。
 	std::unique_ptr<SettingUi::Popup> optionsPopup;
 	// —— 翻译面板 ——

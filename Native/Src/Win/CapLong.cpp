@@ -1,7 +1,9 @@
 #include "pch.h"
 #include <UIAutomationClient.h>
-#include <magnification.h>
-#pragma comment(lib, "Magnification.lib")
+// 「放大镜 API 抓帧」这条支线已整体换成 Windows.Graphics.Capture（见 WgcCapture.h）：
+//  - WGC 通过 COM 激活使用，exe 导入表里不再有任何"可选系统组件"的静态依赖；
+//  - 自身遮罩用 WDA_EXCLUDEFROMCAPTURE 排除（WGC 认它，DXGI 桌面复制不认）。
+#include "WgcCapture.h"
 #pragma comment(lib, "UIAutomationCore.lib")
 #include <timeapi.h>
 #include <dwmapi.h>
@@ -37,11 +39,15 @@ namespace {
 	constexpr double autoMinPulseIntervalMs = 8.0;    // 事件最密 125 次/秒，再快对页面没意义
 	constexpr double autoTargetViewportPerSec = 1.00; // 目标速度：每秒滚过 1 个视口
 	constexpr ULONGLONG autoSpeedSampleMs = 320;      // 稳态下每这么久校准一次速度
-	constexpr ULONGLONG autoQuickSampleMs = 16;       // 起步只用一帧左右的窗口校正，肉眼看不到加速段
+	constexpr ULONGLONG autoQuickSampleMs = 48;       // 起步窗口取 3 帧左右：16ms 只有一帧，测速噪声会把速度带飞
 	constexpr double autoAssumedPxPerUnit = 0.45;     // 给“第一拍”定速用的常见滚轮刻度
 	constexpr ULONGLONG autoInjectionFallbackMs = 420; // 投递无效多久后改用真实输入
 	constexpr ULONGLONG autoBottomStopMs = 900;       // 画面多久没滚动就认为到底
 	constexpr ULONGLONG autoStartGraceMs = 450;       // 起步阶段先给目标应用一点反应时间
+	constexpr ULONGLONG autoCaptureStallMs = 1500;    // 这么久一帧都没抓到 = 采集异常（不是"到底"）
+	constexpr ULONGLONG autoChangeHoldMs = 3000;      // 画面一直在变却估不出位移时，最多再等这么久
+	constexpr double autoMaxWheelUnitsPerSec = 1200;  // 滚轮吞吐硬上限（120 单位 = 一个 notch）
+	constexpr double autoMaxRateStep = 1.5;           // 单窗口最多把速度调到 1.5 倍（原来是 6 倍，会被噪声带成正反馈）
 	constexpr int kTooFastRejects = 3;                // 连续这么多帧“在动但拼不上”就提示滚太快
 	constexpr ULONGLONG kTooFastHintMs = 1600;        // “滚得太快”提示显示多久
 	constexpr int previewRefreshMs = 130;
@@ -87,113 +93,6 @@ namespace {
 		}
 		return h;
 	}
-
-	// —— Magnification API 抓帧 ——
-	// 回调用 memcpy 直接拿 32bpp BGRA 扫描线，不走 BitBlt/GetDIBits，也不会把截图 UI 拍进去。
-	struct MagFrameTarget { std::vector<BYTE> pixels; UINT w{ 0 }, h{ 0 }; bool ready{ false }; };
-	thread_local MagFrameTarget g_magFrame;
-
-	BOOL CALLBACK magScalingCallback(HWND, void* srcData, MAGIMAGEHEADER srcHeader,
-		void*, MAGIMAGEHEADER, RECT, RECT, HRGN)
-	{
-		if (!srcData || srcHeader.width == 0 || srcHeader.height == 0) return FALSE;
-		auto& t = g_magFrame;
-		const size_t rowBytes = (size_t)srcHeader.width * 4;
-		t.pixels.resize(rowBytes * srcHeader.height);
-		const BYTE* src = static_cast<const BYTE*>(srcData);
-		for (UINT r = 0; r < srcHeader.height; ++r)
-			memcpy(t.pixels.data() + (size_t)r * rowBytes,
-				src + (size_t)r * srcHeader.stride, rowBytes);
-		t.w = srcHeader.width;
-		t.h = srcHeader.height;
-		t.ready = true;
-		return TRUE;
-	}
-
-	LRESULT CALLBACK magHostProc(HWND h, UINT m, WPARAM w, LPARAM l)
-	{
-		return DefWindowProcW(h, m, w, l);
-	}
-
-	class MagnifierCapture
-	{
-	public:
-		~MagnifierCapture() { destroy(); }
-
-		bool create(const RECT& sel, std::initializer_list<HWND> exclude)
-		{
-			destroy();
-			if (!MagInitialize()) return false;
-			inited_ = true;
-			const HINSTANCE inst = GetModuleHandleW(nullptr);
-			WNDCLASSEXW wc{ sizeof(wc) };
-			wc.lpfnWndProc = magHostProc;
-			wc.hInstance = inst;
-			wc.lpszClassName = L"SnowAirMagnifierHost";
-			RegisterClassExW(&wc); // 已注册时失败是正常的
-			host_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-				wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
-			if (!host_) return false;
-			SetLayeredWindowAttributes(host_, 0, 0, LWA_ALPHA);
-			const int w = (int)std::max(1L, sel.right - sel.left);
-			const int h = (int)std::max(1L, sel.bottom - sel.top);
-			mag_ = CreateWindowExW(0, WC_MAGNIFIER, L"", WS_CHILD | WS_VISIBLE,
-				0, 0, w, h, host_, nullptr, inst, nullptr);
-			if (!mag_ || !MagSetImageScalingCallback(mag_, magScalingCallback)) return false;
-			ShowWindow(host_, SW_SHOWNOACTIVATE);
-			UpdateWindow(host_);
-			// 截图工具自身窗口（全屏遮罩、工具条）在系统层排除，而不是靠挖洞
-			std::vector<HWND> live;
-			for (HWND hwnd : exclude)
-				if (hwnd && IsWindow(hwnd)) live.push_back(hwnd);
-			filtered_ = live.empty()
-				|| MagSetWindowFilterList(mag_, MW_FILTERMODE_EXCLUDE, (int)live.size(), live.data()) != FALSE;
-			return true;
-		}
-
-		// 排除列表是否真的被系统接受。不能只看 create() 成功：过滤失败时遮罩会被拍进画面。
-		bool hasFilter() const { return filtered_; }
-
-		std::vector<BYTE> capture(const RECT& sel)
-		{
-			if (!mag_) return {};
-			g_magFrame.ready = false;
-			if (!MagSetWindowSource(mag_, sel)) return {};
-			if (!g_magFrame.ready) {
-				// 有界等待，且只派发放大镜自己的消息。原来用 PeekMessageW(nullptr) 泵整个
-				// UI 线程：hollowWin 刚置脏时遮罩重绘/定时器会不断重生消息，在 UI 线程上
-				// 形成无限重入，点“开始滚动”就卡死。等不到就返回空，由调用方降级。
-				MSG msg{};
-				const ULONGLONG deadline = GetTickCount64() + 90;
-				while (!g_magFrame.ready && GetTickCount64() < deadline) {
-					while (!g_magFrame.ready && PeekMessageW(&msg, mag_, 0, 0, PM_REMOVE)) {
-						TranslateMessage(&msg);
-						DispatchMessageW(&msg);
-					}
-					while (!g_magFrame.ready && PeekMessageW(&msg, host_, 0, 0, PM_REMOVE)) {
-						TranslateMessage(&msg);
-						DispatchMessageW(&msg);
-					}
-					if (!g_magFrame.ready) Sleep(5);
-				}
-			}
-			if (!g_magFrame.ready) return {};
-			if ((LONG)g_magFrame.w != sel.right - sel.left || (LONG)g_magFrame.h != sel.bottom - sel.top)
-				return {};
-			return std::move(g_magFrame.pixels);
-		}
-
-		void destroy()
-		{
-			if (mag_) { MagSetImageScalingCallback(mag_, nullptr); mag_ = nullptr; }
-			if (host_) { DestroyWindow(host_); host_ = nullptr; }
-			if (inited_) { MagUninitialize(); inited_ = false; }
-		}
-	private:
-		HWND host_{ nullptr }, mag_{ nullptr };
-		bool inited_{ false };
-		bool filtered_{ false };
-	};
 
 	// 每个应用（按进程名）上一次校准好的投递参数：下次在这个应用上开始滚动时直接用，
 	// 不需要再从“保守速度”慢慢加速——这就是“一开始就是匀速”的做法。
@@ -276,7 +175,7 @@ CapLong::CapLong(WinCap* win) : win(win)
 	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), textBrush.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x000000, 0.68f), bgBrush.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x14 / 255.f, 0x16 / 255.f, 0x1c / 255.f, 1.f), viewportBgBrush.GetAddressOf());
-	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 0.95f), previewFrameBrush.GetAddressOf());
+	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 0.5f), previewFrameBrush.GetAddressOf());
 }
 
 CapLong::~CapLong()
@@ -329,7 +228,11 @@ float CapLong::viewportRatio() const
 void CapLong::paint(ID2D1DeviceContext* ctx)
 {
 	paintImgPreview(ctx);
+	paintTrimHandles(ctx);
+	// 选区里的主预览（当前视口那一段 1:1 画面）。裁剪改动期间被误删过一次，
+	// 表现就是"主窗口没有预览了" —— 它和右侧缩略图是两件事，不能省。
 	paintSelViewport(ctx);
+	paintTrimLineInSel(ctx);
 	// 拖边 / 拖移选区时工具条会被临时收起，右上角的文字提示也一起收起，
 	// 否则它压在选区边上，量尺寸的时候很碍事
 	if (!isCapturing && !isFinish && !toolChromeHidden) paintStartHint(ctx);
@@ -452,6 +355,8 @@ void CapLong::syncPreviewPanToRatio(float ratio)
 
 void CapLong::updatePreviewLayout()
 {
+	// 先按裁剪范围夹滚动位置（放在函数开头，后面所有按 pan 算的几何都用夹好的值）
+	clampPreviewPanToTrim();
 	previewViewRect = {};
 	previewFullH = 0.f;
 	previewViewH = 0.f;
@@ -525,6 +430,7 @@ void CapLong::paintImgPreview(ID2D1DeviceContext* ctx)
 {
 	if (!imgPreview || !tool) return;
 	updatePreviewLayout();
+	clampPreviewPanToTrim();
 	if (previewViewH <= 0.f) return;
 	const auto sz = imgPreview->GetPixelSize();
 	const float rr = std::min(10.f * win->dpi,
@@ -578,12 +484,327 @@ void CapLong::paintPreviewViewFrame(ID2D1DeviceContext* ctx)
 	// 所以线框圆角要同步减掉这份内缩；否则线框顶到预览上/下沿时，四角比裁切弧更靠外而被削掉。
 	const float inset = stroke * 0.5f;
 	const float boxR = std::min(std::max(0.f, rr - inset), std::min(boxW, boxH) * 0.5f);
+	// 编辑态（裁剪）才降到 50%：那时它只是"当前视口在哪"的参考框；
+	// 平时（滚动/暂停/结束）还是实一点的 95%，别让定位框变得看不清。
+	previewFrameBrush->SetColor(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f,
+		isEditMode() ? 0.5f : 0.95f));
 	ctx->DrawRoundedRectangle(
 		D2D1::RoundedRect(
 			D2D1::RectF(left + inset, cy0 + inset, right - inset, cy1 - inset),
 			boxR, boxR),
 		previewFrameBrush.Get(), stroke);
 	ctx->PopLayer();
+}
+
+// —— 编辑态：预览图上下两条手柄，做二次裁剪 ——
+// 长截图容易过长（页面末尾一大段空白、或者把无关内容也接进来），这里让用户在
+// 编辑态直接拖两条边把首尾去掉，导出的就是裁完的长度。
+namespace { constexpr int kTrimMinKeep = 40; }   // 至少保留的源像素高度
+
+float CapLong::previewImgScale() const
+{
+	if (!imgPreview || resultH <= 0) return 0.f;
+	return (float)imgPreview->GetPixelSize().height / (float)resultH;
+}
+
+// 裁剪只是"标记 + 置灰"，不是立刻丢弃：右侧预览仍按整张长图滚动，
+// 这样用户拖多了还能拖回来二次调整；真正裁掉发生在导出时（exportPixels）。
+void CapLong::clampPreviewPanToTrim()
+{
+}
+
+// 同上：不限制视口位置。裁剪边界只是标记，整张长图仍然全部可看、可拖回去改。
+void CapLong::clampInspectToTrim()
+{
+}
+
+int CapLong::hitTrimHandle(POINT p) const
+{
+	if (!isEditMode() || !imgPreview || previewViewH <= 0.f || resultH <= imgH) return -1;
+	if (p.x < previewViewRect.left || p.x > previewViewRect.right) return -1;
+	if (p.y < previewViewRect.top || p.y > previewViewRect.bottom) return -1;
+	const float scale = previewImgScale();
+	if (!(scale > 0.f)) return -1;
+	const float band = std::max(6.f, 8.f * win->dpi);
+	auto pin = [this](float y) {
+		return std::clamp(y, previewViewRect.top + 2.f * win->dpi, previewViewRect.bottom - 2.f * win->dpi);
+	};
+	const float yTop = pin(previewViewRect.top + (float)trimTop_ * scale - previewPanY);
+	const float yBot = pin(previewViewRect.top + (float)(resultH - trimBottom_) * scale - previewPanY);
+	if (std::fabs((float)p.y - yTop) <= band) return 0;
+	if (std::fabs((float)p.y - yBot) <= band) return 1;
+	return -1;
+}
+
+void CapLong::dragTrimTo(int handle, float clientY)
+{
+	const float scale = previewImgScale();
+	if (!(scale > 0.f)) return;
+	const int total = resultH;
+	const float imgY = (clientY - previewViewRect.top + previewPanY) / scale;
+	if (handle == 0) {
+		const int maxTrim = std::max(0, total - trimBottom_ - kTrimMinKeep);
+		trimTop_ = std::clamp((int)std::lround(imgY), 0, maxTrim);
+	}
+	else {
+		const int lo = trimTop_ + kTrimMinKeep;
+		const int bot = std::clamp((int)std::lround(imgY), std::min(lo, total), total);
+		trimBottom_ = total - bot;
+	}
+	// 主预览跟到手柄位置：正在裁的那条边放到视口中间，上下都留一截上下文，
+	// 这样松手前能看清到底切在哪一行。
+	{
+		const int visH = std::min(imgH, total);
+		const int maxTop = std::max(1, total - visH);
+		const int bound = (handle == 0) ? trimTop_ : (total - trimBottom_);
+		// 这里**不调 syncPreviewPanToRatio**：拖动时滚动右侧预览会让人以为"拖上边下面也在动"
+		int top = std::clamp(bound - visH / 2, 0, maxTop);
+		inspectRatio = (float)top / (float)maxTop;
+		previewFollowTop = false;
+		previewFollowBottom = false;
+		clampInspectToTrim();
+		if (showSelViewport()) ensureSelPreviewBmp();   // 主预览换成这一段
+	}
+	win->refresh();
+}
+
+void CapLong::paintTrimHandles(ID2D1DeviceContext* ctx)
+{
+	if (!isEditMode() || !imgPreview || previewViewH <= 0.f || resultH <= imgH) return;
+	const float scale = previewImgScale();
+	if (!(scale > 0.f)) return;
+	auto d2d = Ling::D2D::get();
+	if (!trimDimBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.55f), trimDimBrush_.GetAddressOf());
+	if (!trimGripBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 1.f), trimGripBrush_.GetAddressOf());
+	if (!trimDimBrush_ || !trimGripBrush_) return;
+
+	const float left = previewViewRect.left;
+	const float right = previewViewRect.right;
+	const float top = previewViewRect.top;
+	const float bottom = previewViewRect.bottom;
+	auto pinY = [&](float y) { return std::clamp(y, top + 2.f * win->dpi, bottom - 2.f * win->dpi); };
+	const float yTop = pinY(top + (float)trimTop_ * scale - previewPanY);
+	const float yBot = pinY(top + (float)(resultH - trimBottom_) * scale - previewPanY);
+
+	const float rr = std::min(10.f * win->dpi, std::min(right - left, bottom - top) * 0.5f);
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+	d2d->d2dFactory->CreateRoundedRectangleGeometry(
+		D2D1::RoundedRect(previewViewRect, rr, rr), clipGeo.GetAddressOf());
+	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
+
+	const D2D1_RECT_F dimTop{ left, top, right, std::clamp(yTop, top, bottom) };
+	const D2D1_RECT_F dimBot{ left, std::clamp(yBot, top, bottom), right, bottom };
+	if (dimTop.bottom > dimTop.top) ctx->FillRectangle(dimTop, trimDimBrush_.Get());
+	if (dimBot.bottom > dimBot.top) ctx->FillRectangle(dimBot, trimDimBrush_.Get());
+
+	const float stroke = std::max(2.f, 2.f * win->dpi);
+	const float cy = (left + right) * 0.5f;
+	for (float y : { yTop, yBot }) {
+		if (y < top - 1.f || y > bottom + 1.f) continue;
+		const float yy = std::clamp(y, top + stroke * 0.5f, bottom - stroke * 0.5f);
+		ctx->DrawLine(D2D1::Point2F(left, yy), D2D1::Point2F(right, yy), trimGripBrush_.Get(), stroke);
+		// 中间的把手做成圆角胶囊（不是方块）
+		const float pillW = 28.f * win->dpi;
+		const float pillH = 10.f * win->dpi;
+		const D2D1_RECT_F pill{ cy - pillW * 0.5f, yy - pillH * 0.5f, cy + pillW * 0.5f, yy + pillH * 0.5f };
+		ctx->FillRoundedRectangle(D2D1::RoundedRect(pill, pillH * 0.5f, pillH * 0.5f), trimGripBrush_.Get());
+	}
+	ctx->PopLayer();
+}
+
+// 拖裁剪手柄时，在选区里画一条紫线，指向当前这条裁剪边落在长图上的哪一行。
+// 配合 dragTrimTo 里把主预览跟到该位置，就成了"边拖边看清切在哪"。
+// 主窗口里的裁剪线：只在缩略图拖过之后（trimArmed_）才出现，且要求当前没选标注工具
+int CapLong::hitTrimLineInSel(POINT p) const
+{
+	if (!win->cutMask) return -1;
+	if (win && !win->getCurToolId().empty()) return -1;   // 选了标注工具就不抢鼠标
+	if (trimTop_ <= 0 && trimBottom_ <= 0) return -1;
+	float scaleX = 1.f; int mapY = 0, mapH = 0;
+	if (!getSelViewMapping(scaleX, mapY, mapH)) return -1;
+	const auto& sel = win->cutMask->maskRect;
+	const float scaleY = (sel.bottom - sel.top) / (float)std::max(1, mapH);
+	if (p.x < sel.left - 4.f || p.x > sel.right + 4.f) return -1;
+	const float band = std::max(5.f, 6.f * win->dpi);
+	auto nearRow = [&](int row) {
+		const float y = sel.top + (float)(row - mapY) * scaleY;
+		if (y < sel.top - 2.f || y > sel.bottom + 2.f) return false;
+		return std::fabs((float)p.y - y) <= band;
+	};
+	if (trimTop_ > 0 && nearRow(trimTop_)) return 0;
+	if (trimBottom_ > 0 && nearRow(resultH - trimBottom_)) return 1;
+	return -1;
+}
+
+bool CapLong::beginTrimLineDrag(POINT clientPos)
+{
+	const int h = hitTrimLineInSel(clientPos);
+	if (h < 0) return false;
+	trimDrag_ = h;
+	trimDragInSel_ = true;
+	if (GetCapture() != win->hwnd) SetCapture(win->hwnd);
+	win->refresh();
+	return true;
+}
+
+// 主窗口里拖动裁剪线：主预览是 1:1 像素，所以行号直接由鼠标 y 反推，跟手最准
+void CapLong::dragTrimToInSel(int handle, float clientY)
+{
+	if (!win->cutMask) return;
+	const auto& sel = win->cutMask->maskRect;
+	const int total = resultH;
+	if (total <= 0) return;
+	float scaleX = 1.f; int mapY = 0, mapH = 0;
+	if (!getSelViewMapping(scaleX, mapY, mapH)) return;
+	const float scaleY = (sel.bottom - sel.top) / (float)std::max(1, mapH);
+	const int imgY = mapY + (int)std::lround((clientY - sel.top) / std::max(0.0001f, scaleY));
+	if (handle == 0) {
+		const int maxTrim = std::max(0, total - trimBottom_ - kTrimMinKeep);
+		trimTop_ = std::clamp(imgY, 0, maxTrim);
+		trimArmed_ = true;
+	}
+	else {
+		const int lo = trimTop_ + kTrimMinKeep;
+		const int bot = std::clamp(imgY, std::min(lo, total), total);
+		trimBottom_ = total - bot;
+		trimArmed_ = true;
+	}
+	win->refresh();
+}
+
+// 拖主窗口裁剪线时的放大镜：跟随光标，放大当前位置上下几行，看清到底切在哪
+void CapLong::paintTrimMagnifier(ID2D1DeviceContext* ctx)
+{
+	if (trimDrag_ < 0 || !trimDragInSel_ || !fullPreviewBmp || !win->cutMask) return;
+	if (fullPreviewW <= 0 || fullPreviewSrcH <= 0) return;
+	POINT cur{};
+	GetCursorPos(&cur);
+	ScreenToClient(win->hwnd, &cur);
+	const auto& sel = win->cutMask->maskRect;
+	const int row = (trimDrag_ == 0) ? trimTop_ : (resultH - trimBottom_);
+	const float srcCy = (float)(row - fullPreviewSrcY);
+	if (srcCy < 0.f || srcCy > (float)fullPreviewSrcH) return;
+
+	// 外观对齐截图里那个放大镜：深色外壳 + 圆角 + 投影，画面内缩（pad），
+	// 正方形；中心一条绿线标出裁剪位置，不带任何文字。
+	const float dpiL = win->dpi > 0.f ? win->dpi : 1.f;
+	const float total = 136.f * dpiL;
+	const float pad = 4.f * dpiL;
+	const float content = total - pad * 2.f;
+	const float radius = 6.f * dpiL;
+	const float innerRadius = std::max(1.f, radius - pad);
+	const float zoom = (std::max)(1.2f, 4.f);
+	const float halfSrc = content / (2.f * zoom);
+
+	D2D1_RECT_F src{
+		(float)cur.x - sel.left - halfSrc,
+		srcCy - halfSrc,
+		(float)cur.x - sel.left + halfSrc,
+		srcCy + halfSrc
+	};
+	src.left = std::clamp(src.left, 0.f, std::max(0.f, (float)fullPreviewW - 2.f));
+	src.right = std::clamp(src.right, src.left + 2.f, (float)fullPreviewW);
+	src.top = std::clamp(src.top, 0.f, std::max(0.f, (float)fullPreviewSrcH - 2.f));
+	src.bottom = std::clamp(src.bottom, src.top + 2.f, (float)fullPreviewSrcH);
+
+	float x0 = (float)cur.x - total - 18.f * dpiL;
+	float y0 = (float)cur.y - total - 18.f * dpiL;
+	if (x0 < sel.left) x0 = (float)cur.x + 18.f * dpiL;
+	if (y0 < sel.top) y0 = (float)cur.y + 18.f * dpiL;
+
+	auto d2d = Ling::D2D::get();
+	if (!trimShellBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.11f, 0.12f, 0.96f), trimShellBrush_.GetAddressOf());
+	if (!trimShadowBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.35f), trimShadowBrush_.GetAddressOf());
+	if (!trimLineBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 1.f), trimLineBrush_.GetAddressOf());
+	if (!trimShellBrush_ || !trimLineBrush_) return;
+
+	// 投影 + 外壳（与正常放大镜同一套观感）
+	ctx->FillRoundedRectangle(
+		D2D1::RoundedRect(D2D1::RectF(x0, y0 + dpiL, x0 + total, y0 + total + dpiL), radius, radius),
+		trimShadowBrush_.Get());
+	const D2D1_RECT_F shell{ x0, y0, x0 + total, y0 + total };
+	ctx->FillRoundedRectangle(D2D1::RoundedRect(shell, radius, radius), trimShellBrush_.Get());
+
+	// 画面区：内缩 pad，四角与外壳同心
+	const D2D1_RECT_F contentRect{ x0 + pad, y0 + pad, x0 + pad + content, y0 + pad + content };
+	D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(0.f, 0.f, content, content), innerRadius, innerRadius);
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> geom;
+	Microsoft::WRL::ComPtr<ID2D1Layer> layer;
+	if (d2d->d2dFactory
+		&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(rr, geom.GetAddressOf()))
+		&& SUCCEEDED(ctx->CreateLayer(nullptr, layer.GetAddressOf()))) {
+		D2D1_LAYER_PARAMETERS1 lp{};
+		lp.contentBounds = D2D1::InfiniteRect();
+		lp.geometricMask = geom.Get();
+		lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+		lp.maskTransform = D2D1::Matrix3x2F::Translation(contentRect.left, contentRect.top);
+		lp.opacity = 1.f;
+		lp.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
+		ctx->PushLayer(lp, layer.Get());
+	}
+	else {
+		ctx->PushAxisAlignedClip(contentRect, D2D1_ANTIALIAS_MODE_ALIASED);
+	}
+	ctx->DrawBitmap(fullPreviewBmp.Get(), contentRect, 1.f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src);
+	// 正中绿线 = 裁剪位置
+	const float cy = contentRect.top + (srcCy - src.top) / std::max(1.f, (src.bottom - src.top)) * content;
+	ctx->DrawLine(D2D1::Point2F(contentRect.left, cy), D2D1::Point2F(contentRect.right, cy),
+		trimLineBrush_.Get(), std::max(1.5f, 1.5f * dpiL));
+	ctx->PopLayer();
+}
+
+void CapLong::paintTrimLineInSel(ID2D1DeviceContext* ctx)
+{
+	// 只由"有没有裁剪"这个事实决定，不看 trimDrag_/trimArmed_/编辑态这些临时状态：
+	// 裁剪存在就该一直看得见，否则松手、滚一下、切一下工具就"线没了、灰也没了"。
+	if (!win->cutMask || resultH <= 0 || imgH <= 0) return;
+	if (trimTop_ <= 0 && trimBottom_ <= 0) return;
+	float scaleX = 1.f; int mapY = 0, mapH = 0;
+	if (!getSelViewMapping(scaleX, mapY, mapH)) return;
+	const auto& sel = win->cutMask->maskRect;
+	const float scaleY = (sel.bottom - sel.top) / (float)std::max(1, mapH);
+	const int total = resultH;
+
+	auto d2d = Ling::D2D::get();
+	// D2D1::ColorF(uint) 的参数是 0xRRGGBB（不是 RRGGBBAA）
+	if (!trimLineBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 1.f), trimLineBrush_.GetAddressOf());
+	if (!trimDimBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.55f), trimDimBrush_.GetAddressOf());
+	if (!trimLineBrush_ || !trimDimBrush_) return;
+
+	Microsoft::WRL::ComPtr<ID2D1RectangleGeometry> clipGeo;
+	d2d->d2dFactory->CreateRectangleGeometry(sel, clipGeo.GetAddressOf());
+	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
+
+	// 两个边界各算各的：谁的线不在视野里就只跳过那条线，置灰照画（按选区边界夹紧）。
+	const float yTop = sel.top + (float)(trimTop_ - mapY) * scaleY;
+	const float yBot = sel.top + (float)((total - trimBottom_) - mapY) * scaleY;
+	if (trimTop_ > 0) {
+		const float cut = std::clamp(yTop, sel.top, sel.bottom);
+		if (cut > sel.top) ctx->FillRectangle(D2D1::RectF(sel.left, sel.top, sel.right, cut), trimDimBrush_.Get());
+	}
+	if (trimBottom_ > 0) {
+		const float cut = std::clamp(yBot, sel.top, sel.bottom);
+		if (cut < sel.bottom) ctx->FillRectangle(D2D1::RectF(sel.left, cut, sel.right, sel.bottom), trimDimBrush_.Get());
+	}
+
+	const float stroke = std::max(2.f, 2.f * win->dpi);
+	// 主窗口用虚线：它只是"标记到哪一行"，虚一点不挡内容
+	if (!trimDashStyle_ && d2d->d2dFactory) {
+		d2d->d2dFactory->CreateStrokeStyle(
+			D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+				D2D1_LINE_JOIN_MITER, 10.f, D2D1_DASH_STYLE_DASH, 0.f),
+			nullptr, 0, trimDashStyle_.GetAddressOf());
+	}
+	auto drawLineAt = [&](float y) {
+		if (y < sel.top - 1.f || y > sel.bottom + 1.f) return;
+		ctx->DrawLine(D2D1::Point2F(sel.left, y), D2D1::Point2F(sel.right, y),
+			trimLineBrush_.Get(), stroke, trimDashStyle_.Get());
+	};
+	if (trimTop_ > 0) drawLineAt(yTop);
+	if (trimBottom_ > 0) drawLineAt(yBot);
+
+	ctx->PopLayer();
+	paintTrimMagnifier(ctx);
 }
 
 void CapLong::paintSelViewport(ID2D1DeviceContext* ctx)
@@ -691,7 +912,7 @@ void CapLong::endLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F
 	ctx->PopLayer();
 }
 
-bool CapLong::exportPixels(std::vector<BYTE>& out)
+bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH)
 {
 	if (!isCapturing && !isFinish) return false;
 	flushTail();
@@ -699,7 +920,20 @@ bool CapLong::exportPixels(std::vector<BYTE>& out)
 	if (!stitcher.ready() || stitcher.height() <= 0) return false;
 	resultH = stitcher.height();
 	if (resultH <= 0 || imgW <= 0) return false;
-	return win->composeAnnotOnImage(stitcher.data(), imgW, resultH, out);
+	std::vector<BYTE> full;
+	if (!win->composeAnnotOnImage(stitcher.data(), imgW, resultH, full)) return false;
+	// 编辑态裁掉的首尾在这里生效：复制 / 存文件 / 贴图都走本函数，所以裁剪只需做一处
+	const int y0 = std::clamp(trimTop_, 0, std::max(0, resultH - 1));
+	const int y1 = std::clamp(resultH - trimBottom_, y0 + 1, resultH);
+	const int h = y1 - y0;
+	// 导出高度回传给调用方：裁剪生效时它 ≠ resultH，落盘 / 剪贴板 / 贴图都得用它，
+	// 否则按画布高读裁剪后的缓冲区就是越界读，编出来的文件也会是坏的。
+	if (outH) *outH = h;
+	if (h <= 0 || h == resultH) { out = std::move(full); return true; }
+	const size_t rowBytes = (size_t)imgW * 4;
+	out.resize(rowBytes * (size_t)h);
+	memcpy(out.data(), full.data() + (size_t)y0 * rowBytes, out.size());
+	return true;
 }
 
 bool CapLong::hitPreview(POINT clientPos) const
@@ -750,6 +984,7 @@ void CapLong::nudgeInspectByDelta(float dyPx)
 	dyPx *= 0.28f;
 	const float oneScreen = std::max(1.f, previewFullH * ((float)std::max(1, imgH) / (float)std::max(1, resultH)));
 	setInspectRatio(inspectRatio + dyPx / (oneScreen * 2.2f), true);
+	clampInspectToTrim();
 }
 
 void CapLong::scrubInspectAtClientY(float clientY)
@@ -782,6 +1017,7 @@ void CapLong::scrubInspectAtClientY(float clientY)
 	previewFollowBottom = (ratio >= 0.999f);
 	previewFollowTop = (ratio <= 0.001f);
 	inspectRatio = ratio;
+	clampInspectToTrim();
 	if (showSelViewport()) ensureSelPreviewBmp();
 	win->refresh();
 }
@@ -905,9 +1141,9 @@ void CapLong::syncPierceWithPreviewHot()
 {
 	if (!isCapturing || isPaused || isFinish) return;
 	// 悬停/拖右侧预览时要在选区画大图，必须暂时取消挖洞。
-	// 只有抓帧线程确实走放大镜（窗口已加入窗口过滤列表）时才能安全恢复：
+	// 只有抓帧线程确实走 WGC、且遮罩已被 WDA_EXCLUDEFROMCAPTURE 排除出画面时才能安全恢复：
 	// 这时遮罩不会进入抓帧；否则会拍到遮罩，只能保持挖洞。
-	if (!manualMagActive) {
+	if (!cleanCaptureActive) {
 		win->hollowWin();
 		raiseTool();
 		return;
@@ -927,6 +1163,10 @@ void CapLong::setCursor()
 	POINT cur{};
 	GetCursorPos(&cur);
 	ScreenToClient(win->hwnd, &cur);
+	if (hitTrimLineInSel(cur) >= 0) {
+		SetCursor(LoadCursor(nullptr, IDC_SIZENS));
+		return;
+	}
 	if (previewHot || previewPanning || selViewportPanning
 		|| (isEditMode() && resultH > imgH && hitSelViewport(cur))) {
 		SetCursor(LoadCursor(nullptr, IDC_SIZENS));
@@ -965,9 +1205,21 @@ void CapLong::onDown(POINT pos, bool isRight)
 {
 	if (isRight) return;
 	updatePreviewLayout();
+	// 编辑态先判裁剪手柄：它压在预览窗里，必须先于拖动预览被认出来
+	if (const int h = hitTrimHandle(pos); h >= 0) {
+		trimDrag_ = h;
+		trimArmed_ = true;      // 在缩略图上拖过一次，主窗口才开始保留裁剪线
+		trimDragInSel_ = false;
+		ensureSelPreviewBmp();  // 主窗口的放大镜要用它
+		if (GetCapture() != win->hwnd) SetCapture(win->hwnd);
+		return;
+	}
+	// 主窗口里直接抓裁剪线（要求：有裁剪、且当前没选标注工具）
+	if (beginTrimLineDrag(pos)) return;
 	if (hitPreview(pos) && resultH > imgH) {
 		// 按下就进入临时暂停：onMove 的 hot 分支可能还没跑到（取决于进入方式）
-		if (isCapturing && !isPaused && !isFinish) {
+		// 编辑态（裁剪）不算：裁剪只是选范围，不应该暂停采集，松手也不该停在暂停态
+		if (isCapturing && !isPaused && !isFinish && !isEditMode()) {
 			previewHot = true;
 			enterPreviewHold();
 		}
@@ -989,6 +1241,28 @@ void CapLong::onDown(POINT pos, bool isRight)
 
 void CapLong::onMove(POINT pos)
 {
+	// 唯一的拖拽收尾判据：左键是否还按着。抬起消息可能被别的窗口截走 / 捕获丢失，
+	// 只靠 WM_LBUTTONUP 收尾会残留成"松手后还跟着鼠标走"（预览框、裁剪线都是这个成因）。
+	if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+		bool changed = false;
+		if (trimDrag_ >= 0) { trimDrag_ = -1; trimDragInSel_ = false; changed = true; }
+		if (previewPanning) { previewPanning = false; stopPreviewDragPanTimer(); changed = true; }
+		if (selViewportPanning) { selViewportPanning = false; changed = true; }
+		if (changed) {
+			if (GetCapture() == win->hwnd) ReleaseCapture();
+			win->refresh();
+		}
+	}
+	if (trimDrag_ >= 0) {
+		if (trimDragInSel_) {
+			dragTrimToInSel(trimDrag_, (float)pos.y);
+		}
+		else {
+			updatePreviewLayout();
+			dragTrimTo(trimDrag_, (float)pos.y);
+		}
+		return;
+	}
 	if (selViewportPanning) {
 		const float dy = (float)(pos.y - selPanLast.y);
 		selPanLast = pos;
@@ -1004,8 +1278,9 @@ void CapLong::onMove(POINT pos)
 	updatePreviewLayout();
 	const bool hot = hitPreview(pos);
 	if (hot != previewHot) {
-		if (hot && isCapturing && !isPaused && !isFinish) {
+		if (hot && isCapturing && !isPaused && !isFinish && !isEditMode()) {
 			// 悬停预览窗 = 临时暂停并进入预览：停滚动、停抓帧，选区里显示大图
+			// 编辑态（裁剪）不算：裁剪不该暂停
 			previewHot = true;
 			enterPreviewHold();
 			return;
@@ -1037,6 +1312,13 @@ void CapLong::onMove(POINT pos)
 
 void CapLong::onUp(POINT pos)
 {
+	if (trimDrag_ >= 0) {
+		trimDrag_ = -1;
+		trimDragInSel_ = false;
+		if (GetCapture() == win->hwnd) ReleaseCapture();
+		win->refresh();
+		return;
+	}
 	if (selViewportPanning) {
 		selViewportPanning = false;
 		win->refresh();
@@ -1112,11 +1394,27 @@ bool CapLong::onWheel(POINT pos, float space)
 
 void CapLong::toggleCapture()
 {
-	if (isFinish) return;
+	// 已经结束（到底 / 太长 / 被误判）：再点就是「重新开始」。
+	// 原来这里直接 return，按钮变成死键，用户只能看出来个长截图图标却点不动。
+	if (isFinish) { restartCapture(); return; }
 	if (!isCapturing) { startCapture(); return; }
 	// 手动滚动中点按钮：把滚动交给自动（无缝接上）；自动中则是暂停/继续。
 	if (manualMode) { switchToAuto(); return; }
 	setPaused(!isPaused);
+}
+
+// 「已结束」状态下的重新开始：把结束标记放掉，再走一遍正常启动流程。
+// 采集线程 / 定时器 / UIA 在 stopCap() 里已经收干净，这里只负责把界面状态复位。
+void CapLong::restartCapture()
+{
+	if (!isFinish) return;
+	if (!win || !win->cutMask || !win->cutMask->hasRect()) return;
+	isFinish = false;
+	stoppedAtEnd = false;
+	hitMaxHeight = false;
+	bottomHoldMs = 0;
+	layoutTextEnd.Reset();   // 结束提示不再画
+	startCaptureMode(manualMode);
 }
 
 void CapLong::startCapture()
@@ -1270,8 +1568,10 @@ LRESULT CALLBACK CapLong::mouseHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
 	if (code == HC_ACTION && g_mouseHookOwner) {
 		const MSLLHOOKSTRUCT* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-		// 只旁听真实输入：程序自己注入的滚轮带标记，不能当成用户操作
-		if (info && (info->flags & LLMHF_INJECTED) == 0 && info->dwExtraInfo != syntheticWheelMark) {
+		// 只排除本软件自己注入的滚轮（自动滚动、手动转发都带 syntheticWheelMark）。
+		// 第三方注入的滚轮（鼠标驱动平滑滚动、远程桌面、虚拟机等）也算用户滚动：
+		// 这些环境下页面会滚，但 LLMHF_INJECTED 会让手动模式永远进不去。
+		if (info && info->dwExtraInfo != syntheticWheelMark) {
 			if (wParam == WM_MOUSEWHEEL)
 				g_mouseHookOwner->noteUserWheel(info->pt, GET_WHEEL_DELTA_WPARAM(info->mouseData));
 			else if (wParam == WM_MBUTTONDOWN)
@@ -1284,6 +1584,8 @@ LRESULT CALLBACK CapLong::mouseHookProc(int code, WPARAM wParam, LPARAM lParam)
 void CapLong::noteUserWheel(POINT screenPt, int wheelDelta)
 {
 	if (!isCapturing || isFinish) return;
+	// 编辑态（裁剪/标注）滚轮只用于翻预览，绝不能切到手动滚动
+	if (isEditMode()) return;
 	if (manualMode) {
 		// 手动滚动时顺手累计“用户滚了多少滚轮单位”：配合画布实际位移就能算出
 		// 这个应用的滚轮刻度，切回自动时直接按正确速度滑，不需要再试探。
@@ -1296,7 +1598,7 @@ void CapLong::noteUserWheel(POINT screenPt, int wheelDelta)
 
 void CapLong::requestManualTakeover(POINT screenPt)
 {
-	if (takeoverPending) return;
+	if (takeoverPending || isEditMode()) return;
 	POINT client = screenPt;
 	ScreenToClient(win->hwnd, &client);
 	const auto& r = win->cutMask->maskRect;
@@ -1344,11 +1646,17 @@ void CapLong::startAutoScroll()
 	autoPulseAccum = 0.0;
 	autoPulseMs = 0;
 	movedPx = 0;
+	acceptedFrames = 0;
+	unmatchedMotion = 0;
 	uiaPxCarry = 0.0;
 	autoStartMs = GetTickCount64();
 	speedSampleMs = autoStartMs;
 	autoUseInjection = false;
 	lastMotionMs = autoStartMs;
+	// 采集心跳从"现在"起算：起步阶段既没抓到帧也没变化是正常的
+	lastFrameMs = autoStartMs;
+	lastChangeMs = autoStartMs;
+	bottomHoldMs = 0;
 	// 滚轮回退路径的起步值：先按“常见应用的滚轮刻度”直接算到目标速度，
 	// 不在低速上试探；这个应用之前校准过的话，直接用上次收敛好的参数。
 	// （能按位置滚动的容器根本走不到这里，它们的速度由位置精确给定。）
@@ -1488,15 +1796,40 @@ void CapLong::autoPulseTick()
 		return;
 	}
 	const ULONGLONG sinceMotion = now - lastMotionMs.load();
+	const ULONGLONG sinceChange = now - lastChangeMs.load();
+	const ULONGLONG sinceFrame = now - lastFrameMs.load();
 	double dt = (now - autoPulseMs) / 1000.0;
 	autoPulseMs = now;
 	dt = std::clamp(dt, 0.002, 0.05);
 
-	// 到底：画面不再滚动（两种驱动共用这一个判据）
-	if (now - autoStartMs > autoStartGraceMs && sinceMotion > autoBottomStopMs) {
-		stoppedAtEnd = true;
-		stopCap();
-		return;
+	// 结束判定必须区分三种情况，不能一律当成"到底"（原来只看"位移估计没在动"，
+	// 一旦滚太快、位移估不出来，就会立刻被误判成已经到底）：
+	//   1) 这么久连一帧都抓不到 → 采集异常；
+	//   2) 画面既没有位移、内容也没有任何变化 → 真的到底；
+	//   3) 画面还在变、只是估不出位移（滚太快 / 页面有动画）→ 不判到底，
+	//      最多等 autoChangeHoldMs，之后按"截图已停止"收尾。
+	if (now - autoStartMs > autoStartGraceMs) {
+		if (sinceFrame > autoCaptureStallMs) {
+			stoppedAtEnd = false;
+			stopCap();
+			return;
+		}
+		if (sinceMotion > autoBottomStopMs) {
+			if (sinceChange > autoBottomStopMs) {
+				stoppedAtEnd = true;
+				stopCap();
+				return;
+			}
+			if (bottomHoldMs == 0) bottomHoldMs = now;
+			if (now - bottomHoldMs > autoChangeHoldMs) {
+				stoppedAtEnd = false;
+				stopCap();
+				return;
+			}
+		}
+		else {
+			bottomHoldMs = 0;
+		}
 	}
 
 	// —— 位置驱动：每拍把位置推进 speed×dt 像素 ——
@@ -1523,28 +1856,53 @@ void CapLong::autoPulseTick()
 
 	// —— 滚轮事件流（容器不支持按位置滚动时）——
 	// 速度闭环。窗口长度必须用真实经过的时间：给窗口设下限会让短窗口里测出的速度偏低，
-	// 控制器就会误判“太慢”而在下一拍成倍加速——这正是起步出现加速段的来源。
-	// 另外把“每次投递量 / 事件间隔”按比例直接改到位，不做逐轮逼近。
+	// 控制器就会误判"太慢"而在下一拍成倍加速——这正是起步出现加速段的来源。
+	//
+	// 但"实测速度"必须来自**可信**的窗口：只有「成功落子」的位移才算数；
+	// 一旦出现「画面在动却拼不上」的帧，说明滚太快（位移超出可拼接范围），
+	// 这一窗口的实测值就不可信 —— 既不能据此加速，反而要降速。
+	// 原来这里允许单窗口 ×6，噪声一大就变成"越滚越快"的正反馈，最后快到自己都拼不上。
 	const ULONGLONG windowMs = autoQuickSamples > 0 ? autoQuickSampleMs : autoSpeedSampleMs;
 	if (now - speedSampleMs >= windowMs) {
 		const ULONGLONG elapsedMs = now - speedSampleMs;
 		speedSampleMs = now;
 		const int moved = movedPx.exchange(0);
-		if (moved > 8) {
-			const double secs = std::max(0.005, (double)elapsedMs / 1000.0);
-			const double target = std::max(60.0, (double)imgH * autoTargetViewportPerSec);
+		const int accepted = acceptedFrames.exchange(0);
+		const int unmatched = unmatchedMotion.exchange(0);
+		if (autoQuickSamples > 0) --autoQuickSamples;
+
+		const double secs = std::max(0.005, (double)elapsedMs / 1000.0);
+		const double target = std::max(60.0, (double)imgH * autoTargetViewportPerSec);
+
+		if (unmatched >= 2) {
+			// 连续多帧「画面在动却拼不上」= 多半滚太快。小幅降速并给出"滚得太快"提示，
+			// 这一窗口绝不加速、也不写缓存。（单帧偶发拒绝是正常的，不算。）
+			autoUnitsPerPulse = std::clamp(autoUnitsPerPulse * 0.8, 1.0, 64.0);
+			autoPulseIntervalMs = std::clamp(autoPulseIntervalMs / 0.8,
+				autoMinPulseIntervalMs, 80.0);
+			tooFastUntilMs = GetTickCount64() + kTooFastHintMs;
+		}
+		else if (accepted > 0 && moved > 8) {
 			const double actual = (double)moved / secs;
-			// 比例直接用“目标/实测”，一轮就到位，不做逐轮逼近
-			const double factor = std::clamp(target / std::max(1.0, actual), 0.35, 6.0);
-			if (autoQuickSamples > 0) --autoQuickSamples;
-			// 吞吐 = 每次投递量 / 事件间隔。先把 factor 全部压到“每次投递量”上，
+			// 单窗口只做小幅修正（原来允许 ×6，测量噪声会被放大成"越滚越快"的正反馈）
+			const double factor = std::clamp(target / std::max(1.0, actual),
+				1.0 / autoMaxRateStep, autoMaxRateStep);
+			// 吞吐 = 每次投递量 / 事件间隔。先把 factor 全部压到"每次投递量"上，
 			// 只有它已经到 1 或 64（压不动）时，剩下的部分交给事件间隔。
 			const double a = std::clamp(factor, 1.0 / autoUnitsPerPulse, 64.0 / autoUnitsPerPulse);
 			autoUnitsPerPulse = std::clamp(autoUnitsPerPulse * a, 1.0, 64.0);
 			const double b = a / factor; // 间隔需要乘的倍数（等价于把剩余差额补上）
 			autoPulseIntervalMs = std::clamp(autoPulseIntervalMs * b, autoMinPulseIntervalMs, 80.0);
-			// 记住这个应用的刻度，下次一开始就是匀速
-			if (!rateKey_.empty()) {
+
+			// 吞吐硬上限：别让"快"自我强化（64 单位 / 8ms ≈ 8000 单位/秒，是正常值的几十倍）
+			const double unitsPerSec = autoUnitsPerPulse * 1000.0 / autoPulseIntervalMs;
+			if (unitsPerSec > autoMaxWheelUnitsPerSec) {
+				autoUnitsPerPulse = std::max(1.0, autoUnitsPerPulse * (autoMaxWheelUnitsPerSec / unitsPerSec));
+			}
+
+			// 只有"窗口干净、而且已经贴着目标速度"时才记住刻度。
+			// 加速过程中的中间值不落盘：否则一次误加速会把下次开局也带飞。
+			if (!rateKey_.empty() && factor > 0.85 && factor < 1.2 && moved >= target * 0.7) {
 				std::lock_guard<std::mutex> lock(g_scrollRateMutex);
 				g_scrollRates[rateKey_] = ScrollRate{ autoUnitsPerPulse, autoPulseIntervalMs };
 			}
@@ -1653,18 +2011,15 @@ void CapLong::startCaptureMode(bool manual)
 	if (HWND target = scrollTarget()) rateKey_ = processNameOf(target);
 	manualUnits = 0;
 	manualScaleMs = GetTickCount64();
-	// 手动滚轮进入时，挖洞 / 排除捕获的合成还没落定，桌面复制可能把“挖洞前”的缓存帧
-	// 交回来，首帧就把选框边缘拼进长图；自动滚动从工具条按钮进入，中间多一轮合成
-	// 所以没暴露。首帧先把遮罩窗藏一拍再抓，抓完立刻恢复。
-	const bool hideForFirst = manual && win->hwnd && IsWindowVisible(win->hwnd);
-	if (hideForFirst) ShowWindow(win->hwnd, SW_HIDE);
+	// 手动滚轮进入时，挖洞 / 排除捕获的合成还没落定，桌面复制可能把"挖洞前"的缓存帧
+	// 交回来，首帧就把选框边缘拼进长图。以前的做法是把整个遮罩窗藏一拍再显示
+	// （ShowWindow SW_HIDE）—— 那就是手动开始滚动时"屏幕闪一下"的来源。
+	// 不藏窗口：先等一轮合成、清掉缓存，首帧再丢弃一帧（见 firstStep），
+	// 拿到的一定是合成之后的画面，界面上不会闪。
+	(void)manual;
 	DwmFlush();
-	if (hideForFirst) ScreenCapture::dropCachedFrames();
+	ScreenCapture::dropCachedFrames();
 	firstStep();
-	if (hideForFirst) {
-		ShowWindow(win->hwnd, SW_SHOWNOACTIVATE);
-		raiseTool();
-	}
 	if (isFinish) {
 		syncToolBtn();
 		win->refresh();
@@ -1689,6 +2044,11 @@ void CapLong::resetStitchState()
 	viewportTop = 0;
 	stoppedAtEnd = false;
 	hitMaxHeight = false;
+	trimTop_ = 0;
+	trimBottom_ = 0;
+	trimDrag_ = -1;
+	trimArmed_ = false;
+	trimDragInSel_ = false;
 	lastPreviewMs = 0;
 	lastFullPreviewMs = 0;
 	std::lock_guard<std::mutex> fl(frameMutex);
@@ -1715,7 +2075,11 @@ void CapLong::firstStep()
 		maxHeight = std::min(maxLongHeight, std::max(imgH * 2, rowsByMem));
 	}
 	capPipeline = -1;
-	auto first = captureFrame();
+	// 首帧必须是「挖洞 / 排除捕获」落定之后的画面：手动和自动入口都要等。
+	// 以前只在手动进入时丢一帧，并假设自动进入（点长截图按钮）天然多一轮合成 ——
+	// Win10 上这个假设不成立，首帧拿到的是挖洞前/缓存帧，之后每一帧都对不上它，
+	// 长图永远长不高，表现就是「长截图退化成一张普通截图，悬停右侧预览才恢复」。
+	auto first = settledFirstFrame();
 	if (first.size() < (size_t)imgW * imgH * 4) {
 		// 首帧都拿不到（受保护内容/采集接口异常）：直接收尾，避免进入空转的采集状态
 		stoppedAtEnd = false;
@@ -1752,23 +2116,35 @@ std::vector<BYTE> CapLong::captureFrame()
 	if (imgW <= 0 || imgH <= 0) return {};
 	const size_t need = (size_t)imgW * imgH * 4;
 	const RECT sel{ capStartPos.x, capStartPos.y, capStartPos.x + imgW, capStartPos.y + imgH };
-	auto tryMag = [&]() -> std::vector<BYTE> {
-		MagnifierCapture mag;
-		if (!mag.create(sel, { win->hwnd, tool ? tool->hwnd : nullptr }) || !mag.hasFilter()) return {};
-		auto d = mag.capture(sel);
-		mag.destroy();
-		return d;
+	// WGC 这条管线能把自己的遮罩排除出画面，是「抓长图时悬停看大图」的前提。
+	// 它只作兜底；首帧可能要等会话真正出帧，超时给宽一点。
+	// 注意：WGC 的帧池是跨线程的，必须在 MTA 线程里建；这里可能在 UI 线程（STA）被调用，
+	// 所以临时开一个 MTA 线程跑完就收 —— 走到这条的只有首帧探测和中途降级，开销可接受。
+	auto tryWgc = [&]() -> std::vector<BYTE> {
+		std::vector<BYTE> out;
+		std::thread th([&]() {
+			WgcCapture::initApartment();
+			{
+				WgcCapture wc;
+				if (wc.create(sel, { win->hwnd, tool ? tool->hwnd : nullptr }))
+					out = wc.capture(sel, 600);
+				wc.destroy();
+			}
+			WgcCapture::uninitApartment();
+			});
+		th.join();
+		return out;
 	};
 	auto fetch = [&](int pipeline) -> std::vector<BYTE> {
 		switch (pipeline) {
-		case 0: return tryMag();
+		case 0: return tryWgc();
 		case 1: return ScreenCapture::capture(capStartPos.x, capStartPos.y, imgW, imgH);
 		default: return Util::captureScreen(capStartPos.x, capStartPos.y, imgW, imgH);
 		}
 	};
 	if (capPipeline < 0) {
-		// 首帧用来确定本次会话用的采集管线：DXGI（HDR 友好）→ GDI → 放大镜。
-		// 放大镜只作补充；尺寸不足或产出近黑帧就继续换下一条，避免首帧全黑被当成底图。
+		// 首帧用来确定本次会话用的采集管线：DXGI（HDR 友好）→ GDI → WGC。
+		// WGC 只作补充；尺寸不足或产出近黑帧就继续换下一条，避免首帧全黑被当成底图。
 		for (int pipeline : { 1, 2, 0 }) {
 			auto d = fetch(pipeline);
 			if (d.size() >= need && !frameLooksBlank(d, need)) {
@@ -1778,7 +2154,7 @@ std::vector<BYTE> CapLong::captureFrame()
 		}
 		return {};
 	}
-	// 放大镜管线由 grabLoop 持有的实例负责；走到这里说明它刚刚失败，不再重建重试。
+	// WGC 管线由 grabLoop 持有的实例负责；走到这里说明它刚刚失败，不再重建重试。
 	auto d = (capPipeline == 0) ? std::vector<BYTE>{} : fetch(capPipeline);
 	if (d.size() >= need) return d;
 	// 已选管线中途失败：按同样优先级降级。宁可混一条不同色彩的帧，也不能整帧空白。
@@ -1788,6 +2164,32 @@ std::vector<BYTE> CapLong::captureFrame()
 		if (fallback.size() >= need) { capPipeline = pipeline; return fallback; }
 	}
 	return {};
+}
+
+// 取「合成已落定」的首帧当底图。挖洞（SetWindowRgn）/ WDA 排除捕获要等 DWM 提交一轮，
+// 桌面复制或 WGC 帧池里可能还是上一种画面（带着遮罩）的缓存帧；拿它当底图，后面每一帧
+// 都对不上，长图就永远长不高 —— 表现正是「长截图退化成一张普通截图」。
+// 这里要求连续两帧完全一致才认，最多等 6 帧；画面一直在动（视频/动画）就退回最后一帧，
+// 交给拼接容差处理。两种入口（点按钮的自动 / 滚轮的手动）都走这里，不再依赖悬停预览。
+std::vector<BYTE> CapLong::settledFirstFrame()
+{
+	if (imgW <= 0 || imgH <= 0) return {};
+	const size_t need = (size_t)imgW * imgH * 4;
+	ScreenCapture::dropCachedFrames();
+	std::vector<BYTE> last;
+	uint64_t lastHash = 0;
+	for (int attempt = 0; attempt < 6; ++attempt) {
+		auto frame = captureFrame();
+		if (frame.size() >= need) {
+			if (frame.size() > need) frame.resize(need);
+			const uint64_t h = frameSignature(frame);
+			if (!last.empty() && h == lastHash) return frame;
+			lastHash = h;
+			last = std::move(frame);
+		}
+		Sleep(6);
+	}
+	return last;
 }
 
 void CapLong::publishFrame(std::vector<BYTE>&& data)
@@ -1826,7 +2228,7 @@ void CapLong::stopGrabThread()
 {
 	grabRunning = false;
 	if (grabThread.joinable()) grabThread.join();
-	manualMagActive = false;
+	cleanCaptureActive = false;
 	if (timerResRaised) {
 		timeEndPeriod(1);
 		timerResRaised = false;
@@ -1838,24 +2240,31 @@ void CapLong::stopGrabThread()
 
 void CapLong::grabLoop(const RECT& sel)
 {
-	MagnifierCapture mag;
-	const bool magOk = capPipeline == 0
-		&& mag.create(sel, { win->hwnd, tool ? tool->hwnd : nullptr }) && mag.hasFilter();
-	manualMagActive = magOk;
+	// 抓帧线程没初始化过 COM；WGC 的帧池是跨线程的，这里切成 MTA 才能用
+	WgcCapture::initApartment();
+
+	WgcCapture wc;
+	const bool cleanOk = capPipeline == 0
+		&& wc.create(sel, { win->hwnd, tool ? tool->hwnd : nullptr });
+	// 只有自身窗口确实被排除出画面时，才敢把遮罩恢复成非挖洞状态（悬停看大图）
+	cleanCaptureActive = cleanOk && wc.ownWindowsExcluded();
 	const size_t need = (size_t)imgW * imgH * 4;
 	uint64_t lastHash = 0;
 	bool haveLast = false;
 	int idle = 0;
 	while (grabRunning.load(std::memory_order_relaxed)) {
-		std::vector<BYTE> data = magOk ? mag.capture(sel) : captureFrame();
-		// 放大镜只是补充路径：这一帧失败就立刻回到 captureFrame 的 DXGI/GDI 降级链。
-		if (magOk && data.size() < need) data = captureFrame();
+		std::vector<BYTE> data = cleanOk ? wc.capture(sel) : captureFrame();
+		// WGC 只是补充路径：这一帧失败就立刻回到 captureFrame 的 DXGI/GDI 降级链。
+		if (cleanOk && data.size() < need) data = captureFrame();
 		if (data.size() >= need) {
 			if (data.size() > need) data.resize(need);
+			// 采集心跳：这一帧抓到了（哪怕画面没变）。"到底"判定要区分"抓不到帧"和"画面不动"。
+			lastFrameMs = GetTickCount64();
 			const uint64_t h = frameSignature(data);
 			if (!haveLast || h != lastHash) {
 				haveLast = true;
 				lastHash = h;
+				lastChangeMs = lastFrameMs.load();   // 画面内容真的变了
 				publishFrame(std::move(data));
 				idle = 0;
 			}
@@ -1865,8 +2274,9 @@ void CapLong::grabLoop(const RECT& sel)
 		}
 		Sleep(idle > 20 ? captureLoopIdleMs : captureLoopBusyMs);
 	}
-	manualMagActive = false;
-	mag.destroy();
+	cleanCaptureActive = false;
+	wc.destroy();
+	WgcCapture::uninitApartment();
 }
 
 void CapLong::startStitchThread()
@@ -1906,8 +2316,15 @@ void CapLong::stitchLoop()
 			if (r.tooLong) hitMaxHeight = true;
 		}
 		if (r.sawMotion) lastMotionMs = GetTickCount64();
-		// 测速用：画布实际滚过的像素（落点位移），供自动滚动的速度闭环使用
-		if (r.accepted) movedPx += std::abs(r.shift);
+		// 测速用：只把「成功落子」的位移算作可信速度；「在动却拼不上」单独计数，
+		// 一多就说明滚太快（位移超出可拼接范围），这一窗口的实测值不能拿来加速。
+		if (r.accepted) {
+			movedPx += std::abs(r.shift);
+			++acceptedFrames;
+		}
+		else if (r.sawMotion) {
+			++unmatchedMotion;
+		}
 		// 连续几帧“画面在动、却拼不上”＝滚得太快了（位移超过可拼接范围），提示一下
 		if (r.accepted) {
 			fastRejects = 0;
@@ -2329,24 +2746,26 @@ void CapLong::makeStopText()
 void CapLong::copyToClipboard()
 {
 	std::vector<BYTE> pixels;
-	if (!exportPixels(pixels)) return;
+	int outH = resultH;   // 可能被编辑态裁剪改小：落盘 / 剪贴板 / 历史都必须用导出后的真实高度
+	if (!exportPixels(pixels, &outH)) return;
 	// 与区域截图收工一致：按「截图完成执行」四档决定存不存文件、剪贴板放位图还是文件
 	auto* st = Setting::get();
 	if (!st) return;
 	const int action = st->getCaptureFinishAction();
 	const std::wstring saved = (action != 3)
-		? Util::saveCompletedCapture(pixels, imgW, resultH, win ? win->focusAppName() : L"")
+		? Util::saveCompletedCapture(pixels, imgW, outH, win ? win->focusAppName() : L"")
 		: std::wstring{};
 	if (!saved.empty() && action == 1) Util::addFileToClipboard(saved);
 	else if (!saved.empty() && action == 2) Util::addFileToClipboardCut(saved);
-	else Util::saveToClipboard(imgW, resultH, pixels.data());
-	if (!saved.empty()) st->addHistoryFile(saved, imgW, resultH, L"long", &pixels);
+	else Util::saveToClipboard(imgW, outH, pixels.data());
+	if (!saved.empty()) st->addHistoryFile(saved, imgW, outH, L"long", &pixels);
 }
 
 bool CapLong::saveToFile()
 {
 	std::vector<BYTE> pixels;
-	if (!exportPixels(pixels)) return false;
+	int outH = resultH;
+	if (!exportPixels(pixels, &outH)) return false;
 	auto* st = Setting::get();
 	if (!st) return false;
 	// 与截图/贴图的手动保存一致：默认名取「手动保存文件名格式」的末段，起始目录 = 桌面
@@ -2356,15 +2775,16 @@ bool CapLong::saveToFile()
 	auto path = Util::getImageSaveFilePath(win->hwnd,
 		Util::extensionFromSaveFormat(st->getSaveFormat()), defName, Util::desktopDir().wstring());
 	if (path.empty()) return false;
-	if (!Util::saveToFile(path, imgW, resultH, pixels.data())) return false;
-	st->addHistoryFile(path, imgW, resultH, L"long", &pixels);
+	if (!Util::saveToFile(path, imgW, outH, pixels.data())) return false;
+	st->addHistoryFile(path, imgW, outH, L"long", &pixels);
 	return true;
 }
 
 void CapLong::pin()
 {
 	std::vector<BYTE> pixels;
-	if (!exportPixels(pixels)) return;
+	int outH = resultH;
+	if (!exportPixels(pixels, &outH)) return;
 	if (!win->cutMask) return;
 	// 与普通截图「贴图」一致：落在选区所在的那块屏，而不是固定主屏
 	const auto& r = win->cutMask->maskRect;
@@ -2379,6 +2799,6 @@ void CapLong::pin()
 	const int screenW = workArea.right - workArea.left;
 	const int screenH = workArea.bottom - workArea.top;
 	const int posX = imgW >= screenW ? workArea.left : workArea.left + (screenW - imgW) / 2;
-	const int posY = resultH >= screenH ? workArea.top : workArea.top + (screenH - resultH) / 2;
-	WinPin::initFromData(posX, posY, imgW, resultH, pixels);
+	const int posY = outH >= screenH ? workArea.top : workArea.top + (screenH - outH) / 2;
+	WinPin::initFromData(posX, posY, imgW, outH, pixels);
 }

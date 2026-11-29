@@ -2,6 +2,7 @@
 #include <include/Ling.h>
 #include <filesystem>
 #include <functional>
+#include <atomic>
 #include <winrt/Windows.Data.Json.h>
 using namespace winrt::Windows::Data::Json;
 
@@ -86,6 +87,11 @@ public:
 	int getOcrResultMode();
 	void setOcrResultMode(int v);
 
+	// 前台窗口里拖选的文字（UIA TextPattern，不碰剪贴板）。
+	// hasTextPattern 回传前台元素是否提供 TextPattern：false 表示"这个程序读不到"，
+	// 与"提供了 Pattern 但当前没选中"是两回事（后者不该再模拟 Ctrl+C）。
+	std::wstring getForegroundSelectedText(bool* hasTextPattern = nullptr);
+
 	std::wstring getTranslateProvider();
 	void setTranslateProvider(const std::wstring& v);
 	std::wstring getTranslateSourceLang();
@@ -162,6 +168,12 @@ public:
 	// 悬停预览：历史记录 / 剪切板卡片停悬时弹出预览（默认关闭）
 	bool getHoverPreview();
 	void setHoverPreview(bool on);
+	// 剪切板浮层「窗口固定」：持久保存，下次呼出仍是固定的（默认不固定）
+	bool getClipboardPinned();
+	void setClipboardPinned(bool on);
+	// 快捷翻译浮层「窗口固定」：与剪切板同一套语义，独立记忆
+	bool getQuickTranslatePinned();
+	void setQuickTranslatePinned(bool on);
 	// Rack plugin config lives under features.rack.<key>.
 	bool getRackFlag(const wchar_t* key, bool def);
 	void setRackFlag(const wchar_t* key, bool on);
@@ -409,6 +421,15 @@ public:
 	// 复制历史里的剪切板条目：把该条挪到最前面（更新时间），不生成重复条目。返回是否真的挪动了
 	bool touchClipboardItem(const std::wstring& id);
 	void clearClipboardHistory();
+	// —— 剪切板独立存储（local.fow）——
+	// 打开后剪切板条目整体搬进 dataPath\local.fow（仅本机 + 当前账户可读），
+	// local.json 里不再保留 clipboard 节；关掉则搬回 local.json。
+	// 默认关闭；切换失败时原数据不变，error 里是日志原因。
+	bool getClipboardEncrypt();
+	bool setClipboardEncrypt(bool on, std::wstring* error = nullptr);
+	std::filesystem::path getClipboardStorePath();
+	// local.fow 存在但读不出来（换机 / 换账户 / 文件被改过）
+	bool clipboardStoreUnreadable() const { return clipboardUnreadable_.load(); }
 	// 本软件自己往剪切板写入内容后调用：记住当前序列号，监听端不再把这次写入记成新条目
 	void markOwnClipboardWrite();
 	// 剪切板历史变化通知：设置页停在「剪切板」页时据此即时刷新列表
@@ -432,6 +453,22 @@ private:
 	void normalizeConfigSections();
 	void purgeNonUserConfig();
 	bool writeClipboardItemsToFile(const std::vector<ClipboardItem>& items);
+	// —— 剪切板独立存储：local.fow 与 local.json 两条落盘路径 ——
+	bool writeClipboardToLocalJson(const std::vector<ClipboardItem>& items);
+	bool writeClipboardToFow(const std::vector<ClipboardItem>& items, std::wstring& error);
+	bool loadClipboardFromFow(std::vector<ClipboardItem>& out, std::wstring& error);
+	// 把 local.json 里的 clipboard 节删掉（迁移的最后一步；失败可下次重试）
+	bool stripClipboardFromLocalJson();
+	// 开关的实现：toFow=true 搬进 local.fow，false 搬回 local.json
+	bool moveClipboardStore(bool toFow, std::wstring& error);
+	void invalidateClipboardCache();
+	// .fow 读取缓存：历史页一次刷新会读 2–3 次，而 DPAPI 30 KB 约 3–4 ms。
+	// 用「文件修改时间 + 大小」做键；本进程写盘后直接刷新。
+	std::atomic<bool> clipboardUnreadable_{ false };
+	bool clipboardCacheValid_{ false };
+	unsigned long long clipboardCacheStamp_{ 0 };
+	std::vector<ClipboardItem> clipboardCacheItems_;
+	bool localJsonClipboardStripped_{ false };
 	JsonObject loadHistoryStore();
 	bool saveHistoryStore(const JsonObject& store);
 	// 把 BGRA 缩到 ≤512 px 写进 ThumbCache\<id>.png（失败静默）

@@ -14,6 +14,7 @@
 #include <oleacc.h>
 #include <UIAutomationClient.h>
 #include "Setting.h"
+#include "Security/FowStore.h"
 #include "Ocr/PluginPaths.h"
 #include "BlacklistMatch.h"
 #include "ConfigMerge.h"
@@ -23,6 +24,8 @@
 #include "Win/WinCap.h"
 #include "Win/WinPin.h"
 #include "Win/ClipPin.h"
+#include "Win/WinClipboard.h"
+#include "Win/WinQuickTranslate.h"
 #include "Win/HotkeyHook.h"
 #include "Win/WinSetting.h"
 #include "Win/WinImageEdit.h"
@@ -37,8 +40,7 @@
 namespace {
     std::unique_ptr<Setting> setting;
     // 全局热键表：id（配置键 = 设置页那一行）→ msgId（RegisterHotKey 的 id，也是 onHotKey 收到的值）。
-    // 只有**真正绑定了动作**的行才在此处；设置页里其余几行（show_cursor / quick_translate /
-    //   open_clipboard）目前没有对应实现，不注册 —— 否则会出现"按键被消费但没有任何效果"。
+    // 只有**真正绑定了动作**的行才在此处。
     struct HotkeyEntry { const wchar_t* id; UINT msgId; };
     const HotkeyEntry kHotkeys[] = {
         { L"capture",                100 },
@@ -56,6 +58,8 @@ namespace {
         { L"rack_quick_hang",        111 },
         { L"rack_toggle",            112 },
         { L"make_collage",           113 },
+        { L"open_clipboard",         115 },
+        { L"quick_translate",        116 },
     };
     bool isGlobalHotkeyId(const std::wstring& id)
     {
@@ -68,6 +72,9 @@ namespace {
         if (type == L"capture") return L"F1";
         if (type == L"record") return L"F2";
         if (type == L"fullscreen_canvas") return L"F3";
+        if (type == L"open_clipboard") return L"Alt+V";
+        // 快捷翻译浮层：与 Alt+V（剪切板）同一族，C = capture/translate（用户指定）
+        if (type == L"quick_translate") return L"Alt+C";
         return L"";
     }
     constexpr UINT_PTR kHotkeyRetryTimerId{ 0x5A18 };
@@ -571,7 +578,7 @@ namespace {
         return ok;
     }
 
-    // CF_BITMAP（.NET / 部分 Office 程序）→ BGRA
+    // CF_BITMAP（.NET / 部分办公软件）→ BGRA
     bool hbitmapToBgra(HBITMAP hbm, int& outW, int& outH, std::vector<BYTE>& out)
     {
         if (!hbm) return false;
@@ -751,7 +758,7 @@ namespace {
     // OLE 在 UI 线程执行，复用 Ling 已初始化的 STA。
     // 来源窗口身份要在「通知到达的那一刻」就取好：拖延 300ms 再问 GetClipboardOwner，
     // 窗口可能已销毁/前台已切换，黑名单就会认错来源。前台窗口和剪贴板所有者都收：
-    // 前台是复制动作发生的地方，所有者则在后台窗口写剪贴板（浏览器/Office）时补位。
+    // 前台是复制动作发生的地方，所有者则在后台窗口写剪贴板（浏览器 / 办公软件）时补位。
     struct ClipboardSource {
         std::vector<Util::WindowIdentity> windows;
     };
@@ -884,6 +891,18 @@ void Setting::init()
     // 将旧版本分散在 config.json、clipboard.json、history.json、state.json 中的本机数据
     // 迁移到 local.json。此后本机数据只写入 local.json，用户设置只写入 config.json。
     setting->migrateLocalDataToFile();
+    // 独立存储开关开着、但 local.fow 还不存在（刚打开 / 上次迁移失败 / 换机后拿回配置）：
+    // 启动时补一次迁移。放在缓存目录迁移之前，后面读剪切板就直接走 .fow。
+    {
+        std::error_code ec;
+        if (setting->getClipboardEncrypt()
+            && !std::filesystem::exists(setting->getClipboardStorePath(), ec))
+        {
+            std::wstring error;
+            if (!setting->moveClipboardStore(true, error))
+                OutputDebugStringW((L"[SnowAir] clipboard encrypt migration failed: " + error + L"\n").c_str());
+        }
+    }
     // 缩略图/封面与剪贴板图片集中到 %LocalAppData%\SnowAir\Cache；旧目录搬走并改写索引里的路径。
     // 必须在 pruneOrphanThumbCache 之前做，否则旧目录还按旧路径找不到文件会被当孤儿清掉。
     setting->migrateCacheDirs();
@@ -999,8 +1018,8 @@ std::wstring Setting::getShortcutKey(const std::wstring& type)
 }
 
 // 「全局热键」页的恢复默认：清空整个 shortcutKey 对象。
-// 清空后 getShortcutKey 会逐条回落到内置默认表（capture=F1 / record=F2 / fullscreen_canvas=F3，
-// 其余默认不绑）。保留空对象而不是删掉这个键 —— setShortcutKey 取它时不做"缺键"兜底。
+// 清空后 getShortcutKey 会逐条回落到内置默认表（capture=F1 / record=F2 / fullscreen_canvas=F3 /
+// open_clipboard=Alt+V / quick_translate=Alt+C，其余默认不绑）。保留空对象而不是删掉这个键 —— setShortcutKey 取它时不做"缺键"兜底。
 void Setting::restoreShortcutKeyDefaults()
 {
     configObj.SetNamedValue(L"shortcutKey", JsonObject{});
@@ -1547,8 +1566,27 @@ void Setting::migrateCacheDirs()
         changed = true;
     };
 
-    // 剪贴板条目：filePath 与 files[]
-    if (data.HasKey(L"clipboard") && data.GetNamedValue(L"clipboard").ValueType() == JsonValueType::Object) {
+    // 剪贴板条目：filePath 与 files[]。开关打开时剪贴板在 local.fow 里，
+    // 必须走统一的读写入口；不能改 data —— 后面的 saveLocalData(data) 会用这份旧快照覆盖。
+    if (getClipboardEncrypt()) {
+        auto clipItems = getClipboardItems();
+        bool clipChanged = false;
+        auto remapOne = [&](std::wstring& p) {
+            if (p.empty()) return;
+            std::wstring key = p;
+            for (auto& c : key) c = (wchar_t)towlower(c);
+            auto hit = moved.find(key);
+            if (hit == moved.end()) return;
+            p = hit->second;
+            clipChanged = true;
+        };
+        for (auto& it : clipItems) {
+            remapOne(it.filePath);
+            for (auto& f : it.files) remapOne(f);
+        }
+        if (clipChanged) writeClipboardItems(clipItems);
+    }
+    else if (data.HasKey(L"clipboard") && data.GetNamedValue(L"clipboard").ValueType() == JsonValueType::Object) {
         auto store = data.GetNamedObject(L"clipboard");
         if (store.HasKey(L"items") && store.GetNamedValue(L"items").ValueType() == JsonValueType::Array) {
             auto arr = store.GetNamedArray(L"items");
@@ -2166,6 +2204,12 @@ void Setting::setToolLastInt(const std::wstring& toolId, const std::wstring& key
 // 悬停预览：历史记录 / 剪切板卡片停悬时弹出大图或文字卡（默认关闭）
 bool Setting::getHoverPreview() { return featBool(L"hoverPreview", false); }
 void Setting::setHoverPreview(bool on) { setFeatBool(L"hoverPreview", on); }
+// 剪切板浮层「窗口固定」：用户按下来就一直记着，下次呼出还是固定状态
+bool Setting::getClipboardPinned() { return featBool(L"clipboardPinned", false); }
+void Setting::setClipboardPinned(bool on) { setFeatBool(L"clipboardPinned", on); }
+// 快捷翻译浮层「窗口固定」：与剪切板同一套语义，独立记忆
+bool Setting::getQuickTranslatePinned() { return featBool(L"quickTranslatePinned", false); }
+void Setting::setQuickTranslatePinned(bool on) { setFeatBool(L"quickTranslatePinned", on); }
 bool Setting::getRackFlag(const wchar_t* key, bool def) { return featBool(key, def); }
 void Setting::setRackFlag(const wchar_t* key, bool on) { setFeatBool(key, on); }
 int Setting::getRackInt(const wchar_t* key, int def) { return featInt(key, def); }
@@ -2449,6 +2493,22 @@ void Setting::setAppTheme(int v) { setFeatInt(L"appTheme", v); }
 //   2) 失败的那些攒起来，整体装一个低级键盘钩子兜底 —— 钩子先于常规热键与加速键取得按键，
 //      命中后消费该事件，效果上等同于该组合由本进程持有；
 //   3) 同时起一个低频重试，等其他进程释放该组合后再切回 RegisterHotKey（并摘掉钩子）。
+namespace {
+    // 组合键里是否带 Win；带 Win 的返回它的主键 vk（没有主键时返回 0）
+    UINT chordWinMainKey(const std::wstring& chord)
+    {
+        std::wstring lower = chord;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        bool hasWin = false;
+        UINT key = 0;
+        for (auto& part : Ling::Util::splitStr(lower, L'+')) {
+            if (part == L"win" || part == L"lwin" || part == L"rwin") hasWin = true;
+            else if (!part.empty()) key = Ling::Util::strToKey(part);
+        }
+        return hasWin ? key : 0;
+    }
+}
+
 void Setting::applyHotkeys()
 {
     auto* lingApp = Ling::App::get();
@@ -2459,16 +2519,21 @@ void Setting::applyHotkeys()
     for (const auto& hk : kHotkeys) lingApp->unRegHotKey(hk.msgId);
 
     std::vector<HotkeyHook::Binding> fallback;
+    std::vector<UINT> winHotkeyKeys;
     for (const auto& hk : kHotkeys) {
         const std::wstring chord = getShortcutKey(hk.id);
         if (chord.empty()) continue;   // 用户清空过这一行 = 不绑
-        if (lingApp->regHotKey(chord, hk.msgId)) continue;
+        // 带 Win 的组合整条交给钩子：RegisterHotKey 吞不掉 Win 键本身（松手会弹开始菜单），
+        // 只吞抬起又会留下"Win 一直按着"的残留状态。钩子里按延迟 Win 的方式处理（见 HotkeyHook）。
+        if (const UINT wk = chordWinMainKey(chord)) winHotkeyKeys.push_back(wk);
+        else if (lingApp->regHotKey(chord, hk.msgId)) continue;
         const std::wstring id{ hk.id };
         fallback.push_back({ chord, [id]() {
             if (auto* self = get()) self->runHotkeyAction(id);
         } });
     }
     HotkeyHook::setBindings(std::move(fallback));
+    HotkeyHook::setWinDeferred(!winHotkeyKeys.empty());
     if (HotkeyHook::installed()) startHotkeyRetry();
     else stopHotkeyRetry();
 }
@@ -2659,17 +2724,26 @@ namespace {
         return out;
     }
 
-    // 前台窗口里拖选的文字：UIA TextPattern 的当前选区（不改动剪贴板）
-    std::wstring foregroundSelectedText()
+    // 前台窗口里拖选的文字：UIA TextPattern 的当前选区（不改动剪贴板）。
+    // hasTextPattern 用来区分「没选中」和「这个程序不提供 UIA 选区」：前者不该再补 Ctrl+C，
+    // 否则编辑器会把当前整行复制进来（快捷翻译浮层的选区兜底依赖这一点）。
+    struct ForegroundSelection
     {
+        bool hasTextPattern{ false };
+        std::wstring text;
+    };
+
+    ForegroundSelection probeForegroundSelection()
+    {
+        ForegroundSelection out;
         HWND fg = GetForegroundWindow();
-        if (!fg) return {};
+        if (!fg) return out;
         DWORD pid = 0;
         GetWindowThreadProcessId(fg, &pid);
-        if (pid == 0 || pid == GetCurrentProcessId()) return {};   // 自己的窗口不算
+        if (pid == 0 || pid == GetCurrentProcessId()) return out;   // 自己的窗口不算
         Microsoft::WRL::ComPtr<IUIAutomation> automation;
         if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(automation.GetAddressOf()))) || !automation) return {};
+            IID_PPV_ARGS(automation.GetAddressOf()))) || !automation) return out;
         // 个别程序的 UIA 提供者响应很慢：为跨进程调用设置上限，避免阻塞热键回调
         Microsoft::WRL::ComPtr<IUIAutomation2> automation2;
         if (SUCCEEDED(automation.As(&automation2)) && automation2) {
@@ -2678,11 +2752,12 @@ namespace {
         }
 
         // 从某个元素上读 TextPattern 选区；不支持就返回空
-        auto selectionOf = [](IUIAutomationElement* element) -> std::wstring {
+        auto selectionOf = [&out](IUIAutomationElement* element) -> std::wstring {
             if (!element) return {};
             Microsoft::WRL::ComPtr<IUnknown> patternUnknown;
             if (FAILED(element->GetCurrentPattern(UIA_TextPatternId,
                 patternUnknown.GetAddressOf())) || !patternUnknown) return {};
+            out.hasTextPattern = true;   // 拿得到 Pattern：之后的空选区就是"真没选"
             Microsoft::WRL::ComPtr<IUIAutomationTextPattern> pattern;
             if (FAILED(patternUnknown.As(&pattern)) || !pattern) return {};
             Microsoft::WRL::ComPtr<IUIAutomationTextRangeArray> ranges;
@@ -2718,7 +2793,13 @@ namespace {
         }
         while (!text.empty() && iswspace(text.front())) text.erase(text.begin());
         while (!text.empty() && iswspace(text.back())) text.pop_back();
-        return text;
+        out.text = std::move(text);
+        return out;
+    }
+
+    std::wstring foregroundSelectedText()
+    {
+        return probeForegroundSelection().text;
     }
 
     // 当前剪贴板内容（只读，不写历史索引）
@@ -2817,9 +2898,24 @@ namespace {
     }
 }
 
+// 前台窗口里拖选的文字（UIA TextPattern，不碰剪贴板）。
+// hasTextPattern 回传前台元素是否支持 TextPattern：false = 读不到，而不是"没选区"。
+std::wstring Setting::getForegroundSelectedText(bool* hasTextPattern)
+{
+    const auto probe = probeForegroundSelection();
+    if (hasTextPattern) *hasTextPattern = probe.hasTextPattern;
+    return probe.text;
+}
+
 // 一条全局热键要执行的动作。id 取自 kHotkeys。
 void Setting::runHotkeyAction(const std::wstring& id)
 {
+    // 除「打开剪切板」本身外，任何动作都先收起剪切板浮层：
+    // 否则截图 / 录屏会把浮层一起拍进去，设置窗也会被浮层压住。
+    // 但用户点了「窗口固定」时，剪切板是独立面板：其它热键照常执行，不关它。
+    if (id != L"open_clipboard") WinClipboard::closeIfOpenUnlessPinned();
+    // 快捷翻译浮层同理：别的动作触发时先收掉，固定时不收。
+    if (id != L"quick_translate") WinQuickTranslate::closeIfOpenUnlessPinned();
     // 会话开着时，这条热键的键位若是会话里的「系统按键」，先交给会话执行。
     // 例：截图热键 F1 + 系统按键「贴图」F1 —— 第二次 F1 应该贴图；否则热键被 RegisterHotKey
     // 吃掉，窗口收不到按键，init() 又因为会话已开直接返回，表现就是"设了没用"。
@@ -2837,6 +2933,8 @@ void Setting::runHotkeyAction(const std::wstring& id)
     if (id == L"fullscreen_canvas") { WinCap::beginDemoCanvas(); return; }
     if (id == L"record") { WinCap::beginRecordPick(); return; }
     if (id == L"show_main") { WinSetting::toggle(); return; }
+    if (id == L"open_clipboard") { WinClipboard::toggle(); return; }
+    if (id == L"quick_translate") { WinQuickTranslate::toggle(); return; }
     if (id == L"make_collage") { WinImageEdit::init(); return; }
     if (id == L"quick_pin") { quickPinFromContext(); return; }
     if (id == L"rack_quick_hang") { PluginHost::instance().quickHang(); return; }
@@ -3904,6 +4002,10 @@ void Setting::pruneExpiredHistory()
 
 void Setting::pruneOrphanThumbCache()
 {
+    // 剪切板数据读不出来时 getClipboardItems() 返回空，会把所有剪贴板缩略图/预览当孤儿删掉；
+    // 这份数据可能以后还能救（换回原账户/原机器），先不清理。
+    if (clipboardStoreUnreadable()) return;
+
     auto dir = getHistoryThumbDir();
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return;
@@ -4077,7 +4179,7 @@ namespace {
             }
             if (it.type == L"files") {
                 if (it.files.empty()) continue;
-                // 文件条目只保存路径，不复制内容：源文件全部不存在时（例如微信临时文件被清理），
+                // 文件条目只保存路径，不复制内容：源文件全部不存在时（例如聊天软件临时文件被清理），
                 // 与图片条目一致，不再显示这条失效记录；文件恢复后会自动重新出现。
                 bool anyExists = false;
                 for (const auto& f : it.files) {
@@ -4135,8 +4237,83 @@ std::filesystem::path Setting::getIconCacheDir()
     return dir;
 }
 
+namespace {
+    // local.fow 的「修改时间 + 大小」戳：判断读取缓存是否还新鲜。
+    // 返回 0 = 取不到（文件不存在 / 没权限），此时不走缓存。
+    unsigned long long fowFreshStamp(const std::filesystem::path& file)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) return 0;
+        const unsigned long long ticks =
+            (static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32)
+            | fad.ftLastWriteTime.dwLowDateTime;
+        const unsigned long long size =
+            (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        return (ticks * 1315423911ull) ^ size;
+    }
+
+    void sortClipboardItems(std::vector<Setting::ClipboardItem>& items)
+    {
+        std::sort(items.begin(), items.end(),
+            [](const Setting::ClipboardItem& a, const Setting::ClipboardItem& b) {
+                return a.createdAt > b.createdAt;
+            });
+    }
+}
+
 std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
 {
+    const auto fow = getClipboardStorePath();
+    std::error_code ec;
+    if (std::filesystem::exists(fow, ec))
+    {
+        const unsigned long long stamp = fowFreshStamp(fow);
+        {
+            std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+            if (clipboardCacheValid_ && stamp != 0 && clipboardCacheStamp_ == stamp)
+            {
+                clipboardUnreadable_.store(false);
+                return clipboardCacheItems_;
+            }
+        }
+
+        // 读取 + 解析 + 逐条 exists 都在锁外做：图片路径可能在 OneDrive / 网络盘，
+        // 不能在持有 localDataMutex 时做文件 IO（会挡住剪切板写入）。
+        std::wstring error;
+        std::vector<ClipboardItem> items;
+        if (loadClipboardFromFow(items, error))
+        {
+            sortClipboardItems(items);
+            const unsigned long long after = fowFreshStamp(fow);
+            {
+                std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+                // 读的过程中文件又变了：本次结果照常返回，但不写进缓存
+                if (after == stamp && stamp != 0)
+                {
+                    clipboardCacheItems_ = items;
+                    clipboardCacheStamp_ = stamp;
+                    clipboardCacheValid_ = true;
+                }
+                clipboardUnreadable_.store(false);
+            }
+            return items;
+        }
+
+        OutputDebugStringW((L"[SnowAir] local.fow unreadable: " + error + L"\n").c_str());
+        {
+            std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+            clipboardCacheValid_ = false;
+            clipboardCacheStamp_ = 0;
+            clipboardCacheItems_.clear();
+        }
+        clipboardUnreadable_.store(true);
+        return {};
+    }
+
+    // 没有 local.fow：旧格式，剪切板节还在 local.json 里
+    invalidateClipboardCache();
+    clipboardUnreadable_.store(false);
+
     std::vector<ClipboardItem> out;
     auto data = loadLocalData();
     if (!data.HasKey(L"clipboard") || data.GetNamedValue(L"clipboard").ValueType() != JsonValueType::Object)
@@ -4145,9 +4322,7 @@ std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
     if (!store.HasKey(L"items") || store.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
         return out;
     out = clipboardItemsFromArray(store.GetNamedArray(L"items"));
-    std::sort(out.begin(), out.end(), [](const ClipboardItem& a, const ClipboardItem& b) {
-        return a.createdAt > b.createdAt;
-    });
+    sortClipboardItems(out);
     return out;
 }
 
@@ -4172,30 +4347,62 @@ void Setting::setClipboardTags(const std::wstring& id, const std::vector<std::ws
     }
 }
 
-// 写回索引：新条目在前（不做条数截断，历史由用户手动清理）
-bool Setting::writeClipboardItemsToFile(const std::vector<ClipboardItem>& items)
-{
-    JsonArray arr;
-    for (const auto& it : items) {
-        JsonObject o;
-        o.SetNamedValue(L"id", JsonValue::CreateStringValue(it.id));
-        o.SetNamedValue(L"type", JsonValue::CreateStringValue(it.type));
-        o.SetNamedValue(L"text", JsonValue::CreateStringValue(it.text));
-        o.SetNamedValue(L"filePath", JsonValue::CreateStringValue(it.filePath));
-        o.SetNamedValue(L"width", JsonValue::CreateNumberValue((double)it.width));
-        o.SetNamedValue(L"height", JsonValue::CreateNumberValue((double)it.height));
-        o.SetNamedValue(L"createdAt", JsonValue::CreateNumberValue((double)it.createdAt));
-        o.SetNamedValue(L"hash", JsonValue::CreateNumberValue((double)it.hash));
-        JsonArray ts;
-        for (const auto& t : it.tags) ts.Append(JsonValue::CreateStringValue(t));
-        o.SetNamedValue(L"tags", ts);
-        JsonArray fs;
-        for (const auto& f : it.files) fs.Append(JsonValue::CreateStringValue(f));
-        o.SetNamedValue(L"files", fs);
-        arr.Append(o);
+namespace {
+    // 剪切板条目 → JSON：local.json 的 clipboard 节与 local.fow 的载荷共用同一份结构。
+    JsonArray clipboardItemsToJsonArray(const std::vector<Setting::ClipboardItem>& items)
+    {
+        JsonArray arr;
+        for (const auto& it : items) {
+            JsonObject o;
+            o.SetNamedValue(L"id", JsonValue::CreateStringValue(it.id));
+            o.SetNamedValue(L"type", JsonValue::CreateStringValue(it.type));
+            o.SetNamedValue(L"text", JsonValue::CreateStringValue(it.text));
+            o.SetNamedValue(L"filePath", JsonValue::CreateStringValue(it.filePath));
+            o.SetNamedValue(L"width", JsonValue::CreateNumberValue((double)it.width));
+            o.SetNamedValue(L"height", JsonValue::CreateNumberValue((double)it.height));
+            o.SetNamedValue(L"createdAt", JsonValue::CreateNumberValue((double)it.createdAt));
+            o.SetNamedValue(L"hash", JsonValue::CreateNumberValue((double)it.hash));
+            JsonArray ts;
+            for (const auto& t : it.tags) ts.Append(JsonValue::CreateStringValue(t));
+            o.SetNamedValue(L"tags", ts);
+            JsonArray fs;
+            for (const auto& f : it.files) fs.Append(JsonValue::CreateStringValue(f));
+            o.SetNamedValue(L"files", fs);
+            arr.Append(o);
+        }
+        return arr;
     }
+}
+
+std::filesystem::path Setting::getClipboardStorePath()
+{
+    auto file = dataPath;
+    file.append(L"local.fow");
+    return file;
+}
+
+bool Setting::getClipboardEncrypt()
+{
+    // 以文件是否存在为准：即使配置开关丢了、写盘失败，只要 local.fow 在，就仍按 .fow 读写，
+    // 不会悄悄覆盖回 local.json。
+    std::error_code ec;
+    if (std::filesystem::exists(getClipboardStorePath(), ec)) return true;
+    return featBool(L"clipboardEncrypt", false);
+}
+
+void Setting::invalidateClipboardCache()
+{
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    clipboardCacheValid_ = false;
+    clipboardCacheStamp_ = 0;
+    clipboardCacheItems_.clear();
+}
+
+// 旧路径：剪切板节写在 local.json 里（未开启独立存储时）
+bool Setting::writeClipboardToLocalJson(const std::vector<ClipboardItem>& items)
+{
     JsonObject clipboard;
-    clipboard.SetNamedValue(L"items", arr);
+    clipboard.SetNamedValue(L"items", clipboardItemsToJsonArray(items));
 
     // 本地数据集中在一个文件：剪贴板、历史与状态分别修改各自节点，读-改-写必须串行，
     // 避免并发写入互相覆盖。
@@ -4203,6 +4410,221 @@ bool Setting::writeClipboardItemsToFile(const std::vector<ClipboardItem>& items)
     auto data = loadLocalData();
     data.SetNamedValue(L"clipboard", clipboard);
     return saveLocalData(data);
+}
+
+// 独立存储路径：整个剪切板节写进 local.fow
+bool Setting::writeClipboardToFow(const std::vector<ClipboardItem>& items, std::wstring& error)
+{
+    JsonObject store;
+    store.SetNamedValue(L"items", clipboardItemsToJsonArray(items));
+    const std::wstring payload{ store.Stringify() };
+    const auto file = getClipboardStorePath();
+    if (!FowStore::save(file, payload, error)) return false;
+
+    // 写盘成功：顺手把读取缓存换成这份数据（同一份文件一次刷新会被读 2–3 次）
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    std::vector<ClipboardItem> sorted = items;
+    sortClipboardItems(sorted);
+    clipboardCacheItems_ = std::move(sorted);
+    clipboardCacheStamp_ = fowFreshStamp(file);
+    clipboardCacheValid_ = clipboardCacheStamp_ != 0;
+    clipboardUnreadable_.store(false);
+    return true;
+}
+
+bool Setting::loadClipboardFromFow(std::vector<ClipboardItem>& out, std::wstring& error)
+{
+    std::wstring payload;
+    const auto status = FowStore::load(getClipboardStorePath(), payload, error);
+    if (status != FowStore::Status::Ok) return false;
+
+    JsonObject obj{ nullptr };
+    if (!JsonObject::TryParse(payload, obj))
+    {
+        error = L"payload is not valid JSON";
+        return false;
+    }
+    if (!obj.HasKey(L"items") || obj.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
+    {
+        error = L"payload has no items array";
+        return false;
+    }
+    out = clipboardItemsFromArray(obj.GetNamedArray(L"items"));
+    return true;
+}
+
+// 把 local.json 里的 clipboard 节删掉（迁移的最后一步；失败可以下次再试）
+bool Setting::stripClipboardFromLocalJson()
+{
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    auto data = loadLocalData();
+    if (!data.HasKey(L"clipboard")) return true;
+    data.Remove(L"clipboard");
+    return saveLocalData(data);
+}
+
+bool Setting::moveClipboardStore(bool toFow, std::wstring& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    const auto fow = getClipboardStorePath();
+    std::error_code ec;
+    const bool hasFow = std::filesystem::exists(fow, ec);
+
+    if (toFow)
+    {
+        if (hasFow)
+        {
+            // 先确认这份文件能读出来：读不出时绝不能清 local.json 里的副本，
+            // 否则等于把"也许还能在原来那台机器上救回来"的数据删了。
+            std::vector<ClipboardItem> existing;
+            std::wstring decryptError;
+            if (!loadClipboardFromFow(existing, decryptError))
+            {
+                error = L"local.fow unreadable: " + decryptError;
+                clipboardUnreadable_.store(true);
+                return false;
+            }
+            // 已经搬进 local.fow：只需要把 local.json 里的残留清掉
+            if (!stripClipboardFromLocalJson())
+            {
+                error = L"cannot strip clipboard from local.json";
+                return false;
+            }
+            localJsonClipboardStripped_ = true;
+            setFeatBool(L"clipboardEncrypt", true);
+            return true;
+        }
+
+        std::vector<ClipboardItem> items = getClipboardItems();   // 此时只能来自 local.json
+        if (!writeClipboardToFow(items, error)) return false;
+
+        // 回读校验：确认这份文件确实能读、条目数一致，再删本地副本。
+        // 顺序不能反——先删副本再发现文件坏了，历史就真没了。
+        std::vector<ClipboardItem> verify;
+        std::wstring verifyError;
+        if (!loadClipboardFromFow(verify, verifyError) || verify.size() != items.size())
+        {
+            error = L"verify local.fow failed: " + verifyError;
+            std::error_code removeEc;
+            std::filesystem::remove(fow, removeEc);
+            invalidateClipboardCache();
+            return false;
+        }
+        if (!stripClipboardFromLocalJson())
+        {
+            // 文件已经可用，只是 local.json 里的副本没删掉：报失败让用户重试，
+            // 下次启动/下次写入还会继续尝试清理。
+            error = L"cannot strip clipboard from local.json";
+            return false;
+        }
+        localJsonClipboardStripped_ = true;
+
+        // 已经搬进 local.fow，旧版本的这些副本不再需要
+        std::error_code legacyEc;
+        std::filesystem::remove(dataPath / L"clipboard.json", legacyEc);
+        if (auto features = getFeaturesObjectOrNull(configObj))
+        {
+            if (features.HasKey(L"clipboard"))
+            {
+                features.Remove(L"clipboard");
+                save();
+            }
+        }
+
+        setFeatBool(L"clipboardEncrypt", true);
+        return true;
+    }
+
+    // 关掉独立存储：把 .fow 读出来写回 local.json，再删 local.fow
+    if (!hasFow)
+    {
+        setFeatBool(L"clipboardEncrypt", false);
+        return true;
+    }
+
+    std::vector<ClipboardItem> items;
+    std::wstring decryptError;
+    if (!loadClipboardFromFow(items, decryptError))
+    {
+        // 读不出就什么都不动：既不改开关，也不删文件，否则等于丢历史
+        error = L"cannot decrypt local.fow: " + decryptError;
+        return false;
+    }
+    if (!writeClipboardToLocalJson(items))
+    {
+        error = L"write local.json failed";
+        return false;
+    }
+    std::error_code removeEc;
+    std::filesystem::remove(fow, removeEc);
+    if (std::filesystem::exists(fow, removeEc))
+    {
+        // 副本已写回、local.fow 没删掉：读取仍以 .fow 为准，等于开关没关；报失败让用户重试
+        error = L"remove local.fow failed";
+        return false;
+    }
+    invalidateClipboardCache();
+    clipboardUnreadable_.store(false);
+    setFeatBool(L"clipboardEncrypt", false);
+    return true;
+}
+
+bool Setting::setClipboardEncrypt(bool on, std::wstring* error)
+{
+    std::wstring localError;
+    const bool changed = moveClipboardStore(on, localError);
+    if (!changed)
+    {
+        if (error) *error = localError;
+        OutputDebugStringW((L"[SnowAir] setClipboardEncrypt failed: " + localError + L"\n").c_str());
+        return false;
+    }
+    if (error) error->clear();
+    if (clipboardChanged) clipboardChanged();
+    return true;
+}
+
+// 写回索引：新条目在前（不做条数截断，历史由用户手动清理）
+bool Setting::writeClipboardItemsToFile(const std::vector<ClipboardItem>& items)
+{
+    if (!getClipboardEncrypt()) return writeClipboardToLocalJson(items);
+
+    if (clipboardUnreadable_.load())
+    {
+        // 读不出就只读：绝不覆盖 .fow，否则等于替用户清空历史
+        OutputDebugStringW(L"[SnowAir] local.fow is unreadable; refuse to overwrite\n");
+        return false;
+    }
+
+    // 也可能是本会话还没读过（第一次写就发生在读之前）：先探一下，确认能解开再写，
+    // 免得把"从别的机器拷来的数据"直接覆盖掉。
+    {
+        std::error_code probeEc;
+        if (std::filesystem::exists(getClipboardStorePath(), probeEc) && !clipboardCacheValid_)
+        {
+            std::vector<ClipboardItem> probe;
+            std::wstring probeError;
+            if (!loadClipboardFromFow(probe, probeError))
+            {
+                clipboardUnreadable_.store(true);
+                OutputDebugStringW((L"[SnowAir] local.fow unreadable, refuse to overwrite: "
+                    + probeError + L"\n").c_str());
+                return false;
+            }
+        }
+    }
+
+    std::wstring error;
+    if (!writeClipboardToFow(items, error))
+    {
+        OutputDebugStringW((L"[SnowAir] write local.fow failed: " + error + L"\n").c_str());
+        return false;
+    }
+
+    // 迁移可能上次只做了一半：local.json 里若还留着旧 clipboard 节，顺手清掉（成功一次就不再查）
+    if (!localJsonClipboardStripped_ && stripClipboardFromLocalJson())
+        localJsonClipboardStripped_ = true;
+    return true;
 }
 
 void Setting::writeClipboardItems(std::vector<ClipboardItem>& items)
@@ -4517,6 +4939,13 @@ void Setting::clearClipboardHistory()
                 if (isCachePath(f)) std::filesystem::remove(f, ec);
             }
         }
+    }
+    // 读不出时也允许用户「清空并重建」：删掉 .fow，稍后写入一份空历史。
+    if (clipboardUnreadable_.load()) {
+        std::error_code removeEc;
+        std::filesystem::remove(getClipboardStorePath(), removeEc);
+        invalidateClipboardCache();
+        clipboardUnreadable_.store(false);
     }
     std::vector<ClipboardItem> empty;
     writeClipboardItems(empty);

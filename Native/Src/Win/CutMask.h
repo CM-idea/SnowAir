@@ -55,6 +55,9 @@ public:
 	void startDragMove(POINT pos);
 	// 调整中：按 startAdjust 记下的方向改选区
 	void adjust(POINT pos);
+	// 拖拽中微调：把位移直接施加到「拖拽起点矩形」上，等价于把这次拖动又推了一点，
+	// 下一次鼠标移动从新位置继续，不会弹回原位。整块拖动=平移，捏边/角=只改那条边。
+	bool nudgeDuringDrag(float dx, float dy);
 	// 抬手结束调整（清 adjusting 状态，阴影等可恢复）
 	void endAdjust();
 	// 宽高都大于 0 才算真的框出了东西
@@ -89,6 +92,14 @@ public:
 	void paintBorderOverlay(ID2D1DeviceContext* ctx);
 	// 信息栏控件
 	InfoHit hitInfoControl(POINT pos) const;
+	// 信息栏里的「W×H px」：点数字直接改尺寸（回车应用 / ESC 取消 / Tab 换另一项）
+	bool hitSizeNumber(POINT pos) const;
+	bool beginNumberEdit(POINT pos);
+	bool numberEditKey(UINT vk);    // true = 这次按键已被输入框吃掉
+	bool numberEditChar(UINT ch);   // true = 这个字符已被输入框吃掉
+	bool editingNumber() const { return numField_ != NumField::None; }
+	void commitNumberEdit();
+	void cancelNumberEdit();
 	bool onInfoDown(POINT pos);
 	bool onInfoMove(POINT pos);
 	void onInfoUp();
@@ -225,6 +236,17 @@ private:
 	int lastSelShadowW_{ 10 };
 	uint32_t selShadowColor_{ 0x00000040u }; // RRGGBBAA，默认黑 25%
 	InfoHit infoDrag_{ InfoHit::None };
+	// 信息栏尺寸数字编辑态
+	enum class NumField { None, X, Y, Width, Height };
+	int numFieldValue(NumField f) const;
+	void cycleNumField();
+	NumField numField_{ NumField::None };
+	std::wstring numBuf_;
+	bool numFresh_{ false };          // 刚进入编辑：第一次输入替换原数字
+	D2D1_RECT_F posXEditRect_{};      // 「X:」的数字区域（客户区坐标，paint 时算）
+	D2D1_RECT_F posYEditRect_{};      // 「Y:」的数字区域
+	D2D1_RECT_F sizeWEditRect_{};     // 「宽」的数字区域
+	D2D1_RECT_F sizeHEditRect_{};     // 「高」的数字区域
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushHandleFill;
 	// 查找元素：逻辑目标 + 指数追赶（避免 Out 缓动反复重开导致发冲）
 	D2D1_RECT_F hoverTarget_{};

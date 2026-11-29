@@ -30,7 +30,7 @@
 //   ③ 版本号 + Lite beta 胶囊（高 22 / 字号 11.5 / 间距 9）
 //   ④ 口号 13.5px 实色
 //   ⑤ 按钮组 margin-top:auto → 顶到卡片底部；按钮高 36 / 圆角 8 / 间距 10
-//   ⑥ 分隔线 + 导入配置 / 导出配置 / 打开配置目录 + © 城迷 · Liuyiran · 更新日志
+//   ⑥ 分隔线 + 导入配置 / 导出配置 / 打开配置目录 + © 城迷 · Liuyiran · 更新日志 + 用户交流（右下角）
 // 页面高度恒等于卡片高度（WinSetting::loadPage 里直接挂 cardNode），
 // 这样 ⑤ 的 auto 边距才有可分配空间，底部信息才会贴卡片底。
 // 配图压字的实现：图片行高只占 176-39，图本身 176 向下溢出；再 bringToFront 提到标题之上。
@@ -48,18 +48,17 @@ constexpr float kArtTopClip{ 14.f };
 // 每个 +1 = 标题上移 1px（压得更深）。
 constexpr float kArtOverlap{ 62.f };
 
-// 彩蛋气泡：左边二维码 88×88，右边两段文字（标题 + 说明、标题 + 群号）。
-// 文本列宽/块高按内容实测（见 showEggTip），四周留白由 HoverTip 统一按 12 算，四边才一致。
-constexpr float kEggQr{ 88.f };
-constexpr float kEggGap{ 12.f };       // 二维码与文字的间距
-constexpr float kEggTextWMax{ 240.f }; // 文本列宽兜底（实测失败时用）
-constexpr const wchar_t* kEggDesc{ L"欢迎加入频道反馈问题和建议。" };
-// 行高按字号估：13px 标题 ≈ 18，12px 正文 ≈ 16（只用来定气泡高度）
-constexpr float kEggTitleH{ 18.f };
-constexpr float kEggNumberH{ 16.f };
-constexpr float kEggTitleGap{ 2.f };    // 标题与它下面那行
-constexpr float kEggSectionGap{ 14.f };  // 两段之间
-constexpr float kEggBodySize{ 12.f };   // 正文（说明句 / 群号）字号
+// 用户交流气泡：左边二维码 88×88，右边两段文字（标题 + 说明、标题 + 群号）。
+// 文本列宽/块高按内容实测（见 showCommunityTip），四周留白由 HoverTip 统一按 12 算。
+constexpr float kCommunityQr{ 88.f };
+constexpr float kCommunityGap{ 12.f };       // 二维码与文字的间距
+constexpr float kCommunityTextWMax{ 240.f }; // 文本列宽兜底（实测失败时用）
+constexpr const wchar_t* kCommunityDesc{ L"欢迎加入频道反馈问题和建议。" };
+constexpr float kCommunityTitleH{ 18.f };
+constexpr float kCommunityNumberH{ 16.f };
+constexpr float kCommunityTitleGap{ 2.f };   // 标题与它下面那行
+constexpr float kCommunitySectionGap{ 14.f }; // 两段之间
+constexpr float kCommunityBodySize{ 12.f };  // 正文（说明句 / 群号）字号
 
 // 内嵌的图片是 RCDATA，而 Ling::Image 只认文件路径（内部会整块读进内存再解码）。
 // 所以先落到 %TEMP%，加载完立刻删掉 —— 不在用户配置目录里留垃圾。
@@ -321,17 +320,17 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	setWidthPercent(100.f);
 	YGNodeStyleSetMinWidth(node, 0.f);
 
-	// 彩蛋的进度计时器：悬停时每 tick 点亮一个字符，点满才弹气泡
+	// 彩蛋：悬停逐字点亮，完成后显示气泡
 	if (win) {
-		eggTimerTok_ = win->onTimer.add([this](UINT id) {
-			if (id != kEggProgressTimerId) return;
-			if (eggLit_ < (int)authorChars_.size()) {
-				authorChars_[(size_t)eggLit_]->setColor(SettingTheme::textPrimary);
-				++eggLit_;
+		authorQuoteTimerTok_ = win->onTimer.add([this](UINT id) {
+			if (id != kAuthorQuoteTimerId) return;
+			if (authorQuoteLit_ < (int)authorChars_.size()) {
+				authorChars_[(size_t)authorQuoteLit_]->setColor(SettingTheme::textPrimary);
+				++authorQuoteLit_;
 			}
-			if (eggLit_ < (int)authorChars_.size()) return;
-			win->killTimer(kEggProgressTimerId);
-			if (cursorOverAuthor()) this->showEggTipNow();
+			if (authorQuoteLit_ < (int)authorChars_.size()) return;
+			win->killTimer(kAuthorQuoteTimerId);
+			if (cursorOverAuthor()) showAuthorQuoteNow();
 		});
 	}
 
@@ -558,7 +557,7 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	crRow->setAlignItems(Ling::Align::Center);
 	crRow->setMarginTop(10.f);
 
-	// 「© 城迷 · 」是普通文字：彩蛋只在停在 Liuyiran 上时触发
+	// 「© 城迷 · 」是普通文字；Liuyiran 是彩蛋入口（悬停逐字点亮，完成后显示气泡）
 	auto* copyright = crRow->makeChild<Ling::Label>();
 	copyright->setText(L"© 城迷 · ");
 	copyright->setFontSize(11.5f);
@@ -572,8 +571,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	author->setFlexDirection(Ling::FlexDirection::Row);
 	author->setAlignItems(Ling::Align::Center);
 
-	// 彩蛋：Liuyiran 拆成逐个字符，悬停时像进度条一样从左到右点亮，
-	// 点满才弹出二维码气泡（直接弹出就不像彩蛋了）
 	authorChars_.clear();
 	for (const wchar_t* p = L"Liuyiran"; *p; ++p) {
 		auto* ch = author->makeChild<Ling::Label>();
@@ -584,8 +581,8 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		authorChars_.push_back(ch);
 	}
 	authorBtn_ = author;
-	author->onEnter.add([this](Ling::Button*) { this->startEggProgress(); });
-	author->onLeave.add([this](Ling::Button*) { this->stopEggProgress(); });
+	author->onEnter.add([this](Ling::Button*) { startAuthorQuoteProgress(); });
+	author->onLeave.add([this](Ling::Button*) { stopAuthorQuoteProgress(); });
 
 	auto* dot = crRow->makeChild<Ling::Label>();
 	dot->setText(L"·");
@@ -631,6 +628,31 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 			nullptr, nullptr, SW_SHOWNORMAL);
 	});
 
+	// 内容右下角：用户交流（悬停弹出二维码气泡）
+	auto* crSpacer = crRow->makeChild<Ling::Node>();
+	crSpacer->setFlexGrow(1.f);
+
+	communityBtn_ = crRow->makeChild<Ling::Button>();
+	communityBtn_->setText(L"");
+	communityBtn_->setBg(0);
+	communityBtn_->setBorder(0.f, 0);
+	communityBtn_->setHoverBg(0);
+	communityBtn_->setPadding(0.f, 0.f, 0.f, 0.f);
+	communityBtn_->setFlexDirection(Ling::FlexDirection::Row);
+	communityBtn_->setAlignItems(Ling::Align::Center);
+	auto* communityLabel = communityBtn_->makeChild<Ling::Label>();
+	communityLabel->setText(Lang::get(L"about.community"));
+	communityLabel->setFontSize(11.5f);
+	communityLabel->setColor(SettingTheme::textTertiary);
+	communityBtn_->onEnter.add([this, communityLabel](Ling::Button* b) {
+		communityLabel->setColor(SettingTheme::textPrimary);
+		showCommunityTip(b);
+	});
+	communityBtn_->onLeave.add([this, communityLabel](Ling::Button* b) {
+		communityLabel->setColor(SettingTheme::textTertiary);
+		if (communityTip_) communityTip_->hideFor(b);
+	});
+
 	// ⑦ 配图：最后创建 → z 序最上层（后加的子节点叠在前面的上面），因此压住标题而不是被压。
 	//    位置（居中 + 顶到 -14px）在 layout() 里算，绝对定位不占排版空间。
 	artHost_ = makeChild<Ling::Node>();
@@ -654,52 +676,78 @@ WinSettingAbout::~WinSettingAbout()
 	// 页面会被「切页」销毁：把挂在宿主窗口上的进度计时器和订阅一起撤掉，
 	// 否则定时器回调会打到已经释放的 this 上（切到别的页就崩）
 	if (win) {
-		win->killTimer(kEggProgressTimerId);
-		if (eggTimerTok_.value) win->onTimer.remove(eggTimerTok_);
+		win->killTimer(kAuthorQuoteTimerId);
+		if (authorQuoteTimerTok_.value) win->onTimer.remove(authorQuoteTimerTok_);
 	}
 	if (rackChangedTok_.value) Update::onRackUpdateChanged().remove(rackChangedTok_);
 }
 
-// 彩蛋的第一步：悬停时把 Liuyiran 当进度条，从第一个字符开始逐个点亮。
-// 点满（kEggLitStepMs × 字数）才弹气泡；中途移走就整行复位、气泡也不弹。
-void WinSettingAbout::startEggProgress()
+// 彩蛋：悬停逐字点亮，完成后显示气泡
+void WinSettingAbout::startAuthorQuoteProgress()
 {
 	if (!win) return;
-	resetEggChars();
-	win->setTimer(kEggLitStepMs, kEggProgressTimerId);
+	resetAuthorQuoteChars();
+	win->setTimer(kAuthorQuoteLitStepMs, kAuthorQuoteTimerId);
 }
 
-// 整行熄灭：只在气泡不显示时才做（气泡还在时文字要保持点亮，不能先熄）
-void WinSettingAbout::resetEggChars()
+void WinSettingAbout::resetAuthorQuoteChars()
 {
-	eggLit_ = 0;
+	authorQuoteLit_ = 0;
 	for (auto* ch : authorChars_) ch->setColor(SettingTheme::textTertiary);
 }
 
-void WinSettingAbout::showEggTipNow()
+void WinSettingAbout::showAuthorQuoteNow()
 {
 	if (!authorBtn_ || !win) return;
-	if (!eggTip_) {
-		eggTip_ = std::make_unique<SettingUi::HoverTip>(win);
-		// 气泡不管从哪条路收掉，都把进度条熄灭
-		eggTip_->onHidden = [this]() { resetEggChars(); };
+	if (!authorQuoteTip_) {
+		authorQuoteTip_ = std::make_unique<SettingUi::HoverTip>(win);
+		authorQuoteTip_->onHidden = [this]() { resetAuthorQuoteChars(); };
 	}
-	// 文本列宽按说明句实测、块高按文字实测（说明句是两行），气泡就紧贴内容，不留空白
-	float textW = kEggTextWMax, textH = 0.f;
-	if (auto lay = Ling::D2D::makeTextLayout(kEggDesc, kEggBodySize * win->dpi)) {
+	authorQuoteTip_->showFor(authorBtn_, Lang::get(L"about.authorQuote"));
+}
+
+void WinSettingAbout::stopAuthorQuoteProgress()
+{
+	if (win) win->killTimer(kAuthorQuoteTimerId);
+	if (authorQuoteTip_ && authorQuoteTip_->isShown()) {
+		if (authorBtn_) authorQuoteTip_->hideFor(authorBtn_);
+		return;
+	}
+	resetAuthorQuoteChars();
+	if (authorQuoteTip_ && authorBtn_) authorQuoteTip_->hideFor(authorBtn_);
+}
+
+bool WinSettingAbout::cursorOverAuthor() const
+{
+	if (!win || !win->hwnd || !authorBtn_) return false;
+	POINT cur{};
+	if (!GetCursorPos(&cur)) return false;
+	ScreenToClient(win->hwnd, &cur);
+	return authorBtn_->isPosIn(cur);
+}
+
+// 用户交流：二维码 + 群名 + 群号（去掉原来的说明句 / 扫码标题）
+void WinSettingAbout::showCommunityTip(Ling::Button* btn)
+{
+	if (!btn || !win) return;
+	if (!communityTip_) communityTip_ = std::make_unique<SettingUi::HoverTip>(win);
+
+	const std::wstring group = L"用户交流群";
+	// 文本列宽按说明句实测、块高按文字实测（说明句是两行），气泡紧贴内容
+	float textW = kCommunityTextWMax, textH = 0.f;
+	if (auto lay = Ling::D2D::makeTextLayout(kCommunityDesc, kCommunityBodySize * win->dpi)) {
 		DWRITE_TEXT_METRICS m{};
 		if (SUCCEEDED(lay->GetMetrics(&m))) {
 			textW = std::ceil(m.width / win->dpi) + 1.f;
 			textH = m.height / win->dpi;
 		}
 	}
-	// 块高 = 标题 + 2 + 说明 + 8 + 群名 + 2 + 群号；和二维码取大者
-	const float blockH = kEggTitleH + kEggTitleGap + textH + kEggSectionGap
-		+ kEggTitleH + kEggTitleGap + kEggNumberH;
-	const float contentH = std::max(kEggQr, blockH);
-	eggTip_->showCustom(authorBtn_, kEggQr + kEggGap + textW, contentH, [this, textW](Ling::Node* content) {
-		// 气泡配色跟着主题反着来（HoverTip 的 tipBg/tipFg）：深色主题给浅底 + 黑码，
-		// 浅色主题给深底 + 白码，两种主题下二维码都清晰
+	// 块高 = 标题 + 2 + 说明 + 14 + 群名 + 2 + 群号；和二维码取大者
+	const float blockH = kCommunityTitleH + kCommunityTitleGap + textH + kCommunitySectionGap
+		+ kCommunityTitleH + kCommunityTitleGap + kCommunityNumberH;
+	const float contentH = (std::max)(kCommunityQr, blockH);
+	communityTip_->showCustom(btn, kCommunityQr + kCommunityGap + textW, contentH, [this, group](Ling::Node* content) {
+		// 气泡配色跟着主题反着来：深色主题给浅底 + 黑码，浅色主题给深底 + 白码
 		const bool dark = SettingTheme::isDark();
 		const uint32_t textMain = dark ? 0x262626FFu : 0xFFFFFFFFu;
 		const uint32_t textSub = dark ? 0x6A6A6AFFu : 0xB5B5B5FFu;
@@ -709,20 +757,18 @@ void WinSettingAbout::showEggTipNow()
 		row->setAlignItems(Ling::Align::FlexStart);   // 文字列与二维码顶部对齐
 
 		auto* qr = row->makeChild<Ling::ImageBox>();
-		qr->setSize(kEggQr, kEggQr);
+		qr->setSize(kCommunityQr, kCommunityQr);
 		qr->setFlexShrink(0.f);
 		if (const auto path = writeResToTemp(dark ? L"qrcode_black" : L"qrcode_white",
 			dark ? L"SnowAir-qrcode-black.png" : L"SnowAir-qrcode-white.png"); !path.empty()) {
-			qr->loadImg(path, kEggQr * win->dpi, kEggQr * win->dpi);
+			qr->loadImg(path, kCommunityQr * win->dpi, kCommunityQr * win->dpi);
 			std::error_code ec;
 			std::filesystem::remove(path, ec);
 		}
 
 		auto* col = row->makeChild<Ling::Node>();
-		// 不给固定宽度：让文字自己撑开，行宽由内容决定，气泡里多出来的几像素会被
-		// content 的水平居中均分到左右两侧，不会出现"右边比左边宽"
 		col->setFlexShrink(0.f);
-		col->setMarginLeft(kEggGap);
+		col->setMarginLeft(kCommunityGap);
 		col->setFlexDirection(Ling::FlexDirection::Column);
 		col->setJustifyContent(Ling::Justify::Center);
 
@@ -735,67 +781,41 @@ void WinSettingAbout::showEggTipNow()
 		title->setFlexShrink(0.f);
 
 		auto* desc = col->makeChild<Ling::Label>();
-		desc->setText(kEggDesc);
-		desc->setFontSize(kEggBodySize);
+		desc->setText(kCommunityDesc);
+		desc->setFontSize(kCommunityBodySize);
 		desc->setColor(textSub);
-		desc->setMarginTop(kEggTitleGap);
+		desc->setMarginTop(kCommunityTitleGap);
 
-		// 群名也是标题（与上面同字号同字重），只是隔开一小段
-		auto* group = col->makeChild<Ling::Label>();
-		group->setText(L"用户交流群");
-		group->setFontSize(13.f);
-		group->setFontWeight(600);
-		group->setColor(textMain);
-		group->setMarginTop(kEggSectionGap);
-		group->setFlexShrink(0.f);
+		auto* groupTitle = col->makeChild<Ling::Label>();
+		groupTitle->setText(group);
+		groupTitle->setFontSize(13.f);
+		groupTitle->setFontWeight(600);
+		groupTitle->setColor(textMain);
+		groupTitle->setMarginTop(kCommunitySectionGap);
+		groupTitle->setFlexShrink(0.f);
 
-		// 群号可点：跳到频道 / 群的加入页。字号与颜色跟说明文字一致，只靠手型光标提示可点
 		auto* number = col->makeChild<Ling::Button>();
 		number->setBg(0);
 		number->setBorder(0.f, 0);
 		number->setHoverBg(0);
 		number->setPadding(0.f, 0.f, 0.f, 0.f);
-		number->setMarginTop(kEggTitleGap);   // 群名也是标题：标题跟它下面一行同样只隔 2
+		number->setMarginTop(kCommunityTitleGap);
 		number->setFlexDirection(Ling::FlexDirection::Row);
 		number->setAlignItems(Ling::Align::Center);
-		number->setJustifyContent(Ling::Justify::Start);   // 与上面两行左对齐（按钮默认居中）
+		number->setJustifyContent(Ling::Justify::Start);
 
 		auto* numberText = number->makeChild<Ling::Label>();
 		numberText->setText(L"191023631");
-		numberText->setFontSize(kEggBodySize);
+		numberText->setFontSize(kCommunityBodySize);
 		numberText->setColor(textSub);
-		// 悬停变主题绿（= SettingTheme::brand），离开复原
 		number->onEnter.add([numberText](Ling::Button*) { numberText->setColor(SettingTheme::brand); });
 		number->onLeave.add([numberText, textSub](Ling::Button*) { numberText->setColor(textSub); });
 		number->onClick.add([this](Ling::Button*) {
-			// 点群号：气泡此刻正处于"光标在气泡上"的状态，必须无条件收，否则会压在新开的页面前
-			if (eggTip_) eggTip_->hideTip();
+			// 点群号：气泡此刻在光标下，必须无条件收，否则会压在新开的页面前
+			if (communityTip_) communityTip_->hideTip();
 			ShellExecuteW(nullptr, L"open", L"https://qm.qq.com/q/XtZoOTO1KU", nullptr, nullptr, SW_SHOWNORMAL);
-			});
 		});
-}
-
-void WinSettingAbout::stopEggProgress()
-{
-	if (win) win->killTimer(kEggProgressTimerId);
-	// 气泡还在显示（进度已点满、光标正往气泡上挪）：文字保持点亮，不能先熄；
-	// 气泡真正收掉时由 onHidden 回调复位
-	if (eggTip_ && eggTip_->isShown()) {
-		if (authorBtn_) eggTip_->hideFor(authorBtn_);
-		return;
-	}
-	resetEggChars();
-	// 悬停离开走 hideFor：光标已经在气泡上就不收，让人能移进去点群号
-	if (eggTip_ && authorBtn_) eggTip_->hideFor(authorBtn_);
-}
-
-bool WinSettingAbout::cursorOverAuthor() const
-{
-	if (!win || !win->hwnd || !authorBtn_) return false;
-	POINT cur{};
-	if (!GetCursorPos(&cur)) return false;
-	ScreenToClient(win->hwnd, &cur);
-	return authorBtn_->isPosIn(cur);
+	});
 }
 
 void WinSettingAbout::layout()

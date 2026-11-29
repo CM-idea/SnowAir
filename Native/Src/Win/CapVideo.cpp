@@ -356,6 +356,29 @@ bool CapVideo::hasHevcEncoder()
     return available;
 }
 
+// 本机有没有 HEVC **解码器**。自动模式只在「能编 + 能播」时才优先 HEVC：
+// Win11 LTSC / 精简系统 / 没装「HEVC 视频扩展」的机器没有解码器，文件本身是好的，
+// 播放器解不出来才变成绿屏 + 花屏，所以缺解码器就退回 H.264。
+bool CapVideo::hasHevcDecoder()
+{
+    static const bool available = []() {
+        const bool started = SUCCEEDED(MFStartup(MF_VERSION));
+        bool found = false;
+        MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, MFVideoFormat_HEVC };
+        IMFActivate** acts = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+                &inInfo, nullptr, &acts, &count))) {
+            found = count > 0;
+            for (UINT32 i = 0; i < count; ++i) if (acts[i]) acts[i]->Release();
+            CoTaskMemFree(acts);
+        }
+        if (started) MFShutdown();
+        return found;
+    }();
+    return available;
+}
+
 bool CapVideo::canSwitchToMonitor(const RECT& mon) const
 {
     if (gifParam || !mp4Param) return true;   // 动图走 GDI / 还没开录：不设限
@@ -465,12 +488,22 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     // 麦克风：设置为「关闭」时，无视工具条上的麦克风开关
     const bool mic = useMic && st->getRecordMic() != 1;
     VideoMp4::setAudio(mp4Param.get(), useSpeaker, mic);
-    // 编码器偏好：0 自动（HEVC 优先、失败退 H.264）/ 1 仅 H.264 / 2 仅 H.265
+    // 编码器偏好：0 自动（本机既能编也能播 H.265 时优先 H.265，否则 H.264）/ 1 仅 H.264 / 2 仅 H.265
     std::vector<GUID> codecs;
     switch (st->getVideoEncoder()) {
     case 1: codecs = { MFVideoFormat_H264 }; break;
     case 2: codecs = { MFVideoFormat_HEVC }; break;
-    default: codecs = { MFVideoFormat_HEVC, MFVideoFormat_H264 }; break;
+    // 自动：优先体积小的 HEVC，但只在「本机既能编、也能播」时才用。
+    // 只查解码器不够：没有 HEVC 编码器的机器连录都录不出来（v0.1.14 的老问题）；
+    // 只查编码器也不够：Win11 LTSC / 精简系统 / 没装「HEVC 视频扩展」的机器解不出来，
+    // 录完自己打开就是绿屏花屏。两个都满足才用 HEVC，否则直接 H.264。
+    // 注意：这只保证本机可播；文件发给没装 HEVC 解码器的机器仍可能绿屏，
+    // 所以 H.265 始终保留手动选项，自动模式下 HEVC 编码失败也会退回 H.264。
+    default:
+        codecs = (hasHevcEncoder() && hasHevcDecoder())
+            ? std::vector<GUID>{ MFVideoFormat_HEVC, MFVideoFormat_H264 }
+            : std::vector<GUID>{ MFVideoFormat_H264 };
+        break;
     }
     // 文案在这里先取出来按值带进线程：langObj 是 WinRT 对象，不往采集线程里带
     auto errTitle = Lang::get(L"about.sysTip");

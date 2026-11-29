@@ -373,10 +373,18 @@ WinCap::WinCap() : AnnotHost()
     onMouseDown.add([this](POINT pos, bool isRight) { this->onDown(pos, isRight); });
     onMouseMove.add([this](POINT pos) { this->onMove(pos); });
     onMouseUp.add([this](POINT pos, bool isRight) { this->onUp(pos, isRight); });
-    onKeyDown.add([this](UINT key) { this->onKey(key); });
+    onKeyDown.add([this](UINT key) {
+        // 信息栏尺寸数字正在输入：按键（数字、退格、回车、ESC、Tab）都先给它
+        if (cutMask && cutMask->numberEditKey(key)) return;
+        this->onKey(key);
+        });
     // 修饰键抬起 = 解除「切换色值」的去抖闩（它绑成纯修饰键时按住会重复发 keydown）
     onKeyUp.add([this](UINT key) { if (this->modToggleHeld_ == key) this->modToggleHeld_ = 0; });
-    onChar.add([this](UINT ch) { annotChar(ch); });
+    onChar.add([this](UINT ch) {
+        // 尺寸数字输入中：数字字符进输入框，别再当标注文字
+        if (cutMask && cutMask->numberEditChar(ch)) return;
+        annotChar(ch);
+        });
     onTimer.add([this](UINT id) {
 		// 框选定格后的自动扫码去抖到期：真的扫一遍（后台线程，不占 UI）
 		if (id == codeScanTimerId) {
@@ -2538,6 +2546,11 @@ BOOL WinCap::setCursor()
 		return TRUE;
 	}
 	if (stage == CapStage::Adjust && cutMask) {
+		// 尺寸数字可点：光标给工字型，告诉用户这里能直接改
+		if (!isPress && cutMask->hitSizeNumber(pos)) {
+			SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+			return TRUE;
+		}
 		if (!isPress && cutMask->hitInfoControl(pos) != InfoHit::None) {
 			SetCursor(LoadCursor(nullptr, IDC_HAND));
 			return TRUE;
@@ -3170,6 +3183,15 @@ void WinCap::onKey(UINT key)
         refresh();
         return;
     }
+    // —— 键盘归属：鼠标按在选区上时，键盘属于选区 ——
+    // 这是唯一判据：微调（WASD / 方向键）在这里吃掉，其余键一律不参与命令表
+    // （只有 Esc 例外：它仍是"退出截图"的唯一通道）。
+    // 以前是按"是否真的开始了拖拽"判断，工具选中/面板开着时按下不起拖拽就漏判，
+    // 所以会出现"按住选框按 W 反而触发识别文字"。
+    if (selectionOwnsKeyboard()) {
+        if (handleSelectionAdjustKey(key)) return;
+        if (key != VK_ESCAPE) return;
+    }
     // 方向键：挪选区 / 挪光标（没有对应的命令，所以不走命令表）
     if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT) {
         const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
@@ -3215,8 +3237,11 @@ void WinCap::onKey(UINT key)
         return;
     }
     // 选中标注时：Ctrl+C / Ctrl+V 复制粘贴标注本身（应用内缓冲，不写系统剪贴板，
-    // 因此不会进剪贴板历史）。没有选中、或缓冲是空的，照旧走下面的命令表
+    // 因此不会进剪贴板历史）。没有选中、或缓冲是空的，照旧走下面的命令表。
+    // 文字工具例外：Ctrl+V 只在"已经点出输入框、正在编辑"时才粘文字（那一步在
+    // AnnotHost::annotKey 里处理）；没进输入框就什么都不做，不往画布上直接贴东西。
     if (annotLive && (GetKeyState(VK_CONTROL) & 0x8000) && (key == 'C' || key == 'V')) {
+        if (key == 'V' && getCurToolId() == L"text") return;
         if (key == 'C' ? copySelectedShapes() : pasteShapes()) return;
     }
     // 「系统按键」：按当前界面查命令表，命中即执行并吃掉。关闭/完成/复制/存为文件/撤销/重做/
@@ -3224,6 +3249,60 @@ void WinCap::onKey(UINT key)
     if (commandKey(key)) return;
     // 表外的键（Ctrl+Z/Y 兜底、Delete/Backspace 删标注、Esc 取消选中）归标注层
     if (annotLive) annotKey(key);
+}
+
+// 键盘归属：按下点落在选区上（内部或边框）→ 键盘属于选区。
+// 判据不看 maskDragging：有工具选中、识别面板开着时按下不会起拖拽，
+// 但用户的意图仍然是"在调这个选区"，这时键盘照样该归它。
+bool WinCap::selectionOwnsKeyboard() const
+{
+	if (!isPress || !pressOnSelection_) return false;
+	if (demoMode || annotMouseDown) return false;   // 拖标注时键盘归标注
+	if (!cutMask || !cutMask->hasRect()) return false;
+	return true;
+}
+
+// 真正动选区：正在拖拽就改拖拽基准（下一次鼠标移动不会弹回），没在拖拽就直接平移。
+// 只负责"动"，归属判定由调用方决定（键盘/滚轮各自的持有条件不同）。
+bool WinCap::nudgeSelectionNow(int dx, int dy)
+{
+	if (dx == 0 && dy == 0) return false;
+	if (!cutMask || !cutMask->hasRect()) return false;
+	if (maskMoveLocked() || toolOcr) return false;
+	bool moved = cutMask->nudgeDuringDrag((float)dx, (float)dy);
+	if (!moved) moved = cutMask->translateBy((float)dx, (float)dy);
+	if (!moved) return false;
+	// 与方向键微调同一套收尾：先把栏跟着摆好再 refresh
+	if (annotLive) syncViewportFilters();
+	if (annotLive) layoutTools();
+	else if (videoCanAdjust() && capVideo) capVideo->layoutTool();
+	else if (toolCap) layoutTool(toolCap.get());
+	syncQrcodePanel();
+	syncOcrPanel();
+	refresh();
+	return true;
+}
+
+// 键盘/按住状态下的微调：必须先满足"键盘归选区"
+bool WinCap::nudgeSelectionWhilePressed(int dx, int dy)
+{
+	if (!selectionOwnsKeyboard()) return false;
+	return nudgeSelectionNow(dx, dy);
+}
+
+// 选区持有键盘时的按键表：WASD / 方向键 = 微调。返回 true = 已消费。
+bool WinCap::handleSelectionAdjustKey(UINT key)
+{
+	int dx = 0, dy = 0;
+	switch (key) {
+	case VK_LEFT:  case 'A': dx = -1; break;
+	case VK_RIGHT: case 'D': dx = 1; break;
+	case VK_UP:    case 'W': dy = -1; break;
+	case VK_DOWN:  case 'S': dy = 1; break;
+	default: return false;
+	}
+	const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+	return nudgeSelectionWhilePressed(dx * step, dy * step);
 }
 
 bool WinCap::nudgeSelectionByArrow(int dx, int dy)
@@ -3334,6 +3413,27 @@ void WinCap::onWheel(POINT pos, float space)
 	}
 	// 鼠标停在属性栏的序号输入框上（未在编辑）：滚轮直接加减序号
 	if (toolSub && toolSub->wheelNumberAt(dir)) return;
+	// 滚轮微调：作用在"这次抓住的控件"上。
+	// 滚轮只有一个标量，所以按抓住的边决定它走哪个轴：
+	//   左/右边只吃 x、上/下边只吃 y、角两边都动、按住整体时上下挪。
+	// 条件用"键盘归属"（按下点落在选区上）而不是 maskDragging —— Adjust 阶段有几条
+	// 按下分支是直接 startAdjust 的，不会置 maskDragging，用它会漏掉捏边的情况。
+	if (selectionOwnsKeyboard() && cutMask) {
+		const MaskHit hit = cutMask->adjustingHit();
+		if (hit != MaskHit::None) {
+			const int d = (dir > 0) ? -1 : 1;   // 滚轮向上 = 往上/往左收
+			int dx = 0, dy = 0;
+			switch (hit) {
+			case MaskHit::Left: case MaskHit::Right: dx = d; break;
+			case MaskHit::Top: case MaskHit::Bottom: dy = d; break;
+			case MaskHit::TopLeft: case MaskHit::BottomLeft:
+			case MaskHit::TopRight: case MaskHit::BottomRight: dx = d; dy = d; break;
+			case MaskHit::Inside: dy = d; break;
+			default: break;
+			}
+			if ((dx != 0 || dy != 0) && nudgeSelectionNow(dx, dy)) return;
+		}
+	}
 	// 刚画完还没二次选中的标注：只让多边形、星形、气泡、爆裂跟随滚轮改属性
 	auto liveWheelShape = [](ShapeBase* s) {
 		if (auto* r = dynamic_cast<ShapeRect*>(s))
@@ -3453,9 +3553,19 @@ LRESULT WinCap::onHitTest(const POINT pos)
 
 void WinCap::onDown(POINT pos, bool isRight)
 {
+    // 记录"这一下按在了选区上（内部或边框）"：键盘归属只看它。
+    // 不能用 maskDragging —— 有工具选中 / 识别面板开着时按下不会起拖拽，
+    // 但用户意图仍然是"在调这个选区"，漏判就会出现"按住选框按 W 却触发识别文字"。
+    pressOnSelection_ = !isRight && !demoMode && cutMask && cutMask->hasRect()
+        && cutMask->hitTest(pos) != MaskHit::None;
     // 序号输入框常态编辑中：点画布结束编辑。左键不吞（继续原操作），右键只收编辑
     if (toolSub && toolSub->numberEditActive()) {
         toolSub->endNumberEdit();
+        if (isRight) return;
+    }
+    // 信息栏尺寸数字输入中：点到别处先按"确认"，别让输入框一直挂着
+    if (cutMask && cutMask->editingNumber() && !cutMask->hitSizeNumber(pos)) {
+        cutMask->commitNumberEdit();
         if (isRight) return;
     }
     // 按下即结束"查找元素"：作废在途查询，免得悬停高亮的结果回来再改矩形、和下面的拖框打架。
@@ -3501,6 +3611,8 @@ void WinCap::onDown(POINT pos, bool isRight)
 			capLong->onDown(pos, false);
 			return;
 		}
+		// 裁剪线优先：它画在选区里，但按下不能被标注层吃掉（否则主窗口拖不动线）
+		if (capLong->beginTrimLineDrag(pos)) return;
 		if (annotLive && capLong->isEditMode()) {
 			if (cutMask && cutMask->hasRect()) {
 				const auto& r = cutMask->maskRect;
@@ -3703,6 +3815,7 @@ void WinCap::onMove(POINT pos)
         }
         capLong->onMove(pos);
         if (capLong->isPreviewPanning() || capLong->isSelViewportPanning()
+			|| capLong->isTrimming()
 			|| capLong->hitPreview(pos)) {
             setCursor();
             return;
@@ -3790,6 +3903,7 @@ void WinCap::onMove(POINT pos)
 
 void WinCap::onUp(POINT pos, bool isRight)
 {
+    pressOnSelection_ = false;   // 松手即交还键盘归属
     // 白板：结束背景拖拽
     if (demoMode && demoBoard_.dragging) {
         demoBoardUpdateResize(pos);                 // 补最后一次移动，保证落点精确
@@ -3823,6 +3937,24 @@ void WinCap::onUp(POINT pos, bool isRight)
         return;
     }
     if (stage == CapStage::Long && capLong) {
+        // 谁抓住的鼠标，抬起就交给谁：裁剪手柄是 CapLong 自己抓的，
+        // 必须在这里先收尾 —— 否则会被下面「编辑态标注抬起」截走，
+        // 表现就是松手不落点、线继续跟着鼠标走。
+        if (capLong->isTrimming()) {
+            capLong->onUp(pos);
+            return;
+        }
+        // 同理：预览拖动 / 选区视口拖动也是 CapLong 抓的，抬起先交回给它，
+        // 不然编辑态（annotLive）会把抬起截走，拖拽状态残留 = 松手后还跟着鼠标。
+        if (capLong->isPreviewPanning()) {
+            capLong->onUp(pos);
+            return;
+        }
+        if (capLong->isSelViewportPanning()) {
+            capLong->onUp(pos);
+            ReleaseCapture();
+            return;
+        }
         // 未开始滚动：结束选区拖边 / 移动
         if (maskDragging) {
             maskDragging = false;
@@ -4935,6 +5067,9 @@ void WinCap::startPin(const std::wstring& /*toolId*/)
 
 void WinCap::layoutTools()
 {
+	// 所有会改工具栏可见状态/面板状态的路径最后都会走到这里：
+	// 按钮选中态在这一处统一从状态推导，点按钮和按快捷键就不会再分叉。
+	if (toolCap) toolCap->syncActionStates();
 	if (stage == CapStage::Video && capVideo) {
 		capVideo->layoutTool();
 	}
@@ -5377,9 +5512,12 @@ void WinCap::startOcr()
 	// 若当前开的是「翻译」面板则不收起，直接切到文字识别。
 	if (toolOcr && !toolOcr->translateMode()) {
 		clearOcrPanel();
+		if (toolCap) { toolCap->cancelSelect(); toolCap->syncActionStates(); }
 		return;
 	}
 	startOcrInternal(false);
+	// 与点按钮一致：开面板时释放当前绘图工具的选中态（属性栏也一起收）
+	if (toolCap) { toolCap->cancelSelect(); toolCap->syncActionStates(); }
 }
 
 void WinCap::startTranslate()
@@ -5387,9 +5525,11 @@ void WinCap::startTranslate()
 	// 与识别按钮一致：再点一次 = 收起翻译面板；当前开的是识别面板则直接切到翻译。
 	if (toolOcr && toolOcr->translateMode()) {
 		clearOcrPanel();
+		if (toolCap) { toolCap->cancelSelect(); toolCap->syncActionStates(); }
 		return;
 	}
 	startOcrInternal(true);
+	if (toolCap) { toolCap->cancelSelect(); toolCap->syncActionStates(); }
 }
 
 bool WinCap::isTranslatePanel() const { return toolOcr && toolOcr->translateMode(); }

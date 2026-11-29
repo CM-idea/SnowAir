@@ -52,6 +52,8 @@ public:
 	// 「编码模式」选「仅 H.265」而这里为 false 时录制必然失败：设置页据此标注该项，
 	// 采集侧据此给出明确原因，而不是笼统的「录屏失败」。
 	static bool hasHevcEncoder();
+	// 本机有没有 HEVC 解码器：决定自动模式要不要首选 HEVC（没解码器 = 录出来本地放不了）
+	static bool hasHevcDecoder();
 	// 选区能不能被挪到这块屏上继续录：同适配器、且采集侧没在它上面换失败过。
 	// 动图那条走 GDI 抓屏，覆盖整块虚拟桌面，不受显卡分组限制。
 	bool canSwitchToMonitor(const RECT& mon) const;

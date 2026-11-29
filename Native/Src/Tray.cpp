@@ -8,6 +8,8 @@
 #include "Win/WinCap.h"
 #include "Win/WinSetting.h"
 #include "Win/WinImageEdit.h"
+#include "Win/WinClipboard.h"
+#include "Win/WinQuickTranslate.h"
 #include "Setting.h"
 #include "Win/SettingTheme.h"
 #include "Win/MenuTheme.h"
@@ -266,6 +268,16 @@ private:
 
 	void runTrayCommand(UINT cmd)
 	{
+		// 托盘动作会建截图窗口 / 抓屏：先把可能开着的剪切板浮层同步收掉，
+		// 否则它会先被截进画面。
+		WinClipboard::closeIfOpen();
+		// 快捷翻译浮层：抓屏类动作必须收（否则会被截进画面）；打开设置 / 历史 / 目录时，
+		// 用户固定过的面板保留 —— 固定就是"别乱收"。
+		if (cmd == kCmdSettings || cmd == kCmdHistory || cmd == kCmdOpenDir) {
+			WinQuickTranslate::closeIfOpenUnlessPinned();
+		} else {
+			WinQuickTranslate::closeIfOpen();
+		}
 		switch (cmd) {
 		case kCmdCapture:            WinCap::init(); break;
 		case kCmdCaptureFullscreen:  if (auto* app = App::get()) app->captureFullScreenSilent(); break;

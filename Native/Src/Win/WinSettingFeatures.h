@@ -31,6 +31,8 @@ private:
 	// 预览层是一块盖在设置页上的透明 Canvas：高亮圆、跟随线条、单击波纹/光标放大
 	// 都在这里按录制时的同一套几何绘制。悬停轨迹行看轨迹，单击单击效果行看点击反馈。
 	void initPreviewOverlay();
+	// 高亮圆：一个真正的视觉节点（圆角色块），只改 visual.Offset —— 不画 canvas、不重排、不重绘
+	void updatePreviewDot(const POINT& pos, bool on);
 	void updatePreviewOnMouseMove(const POINT& pos);
 	void updatePreviewOnMouseDown(const POINT& pos);
 	// 轨迹/波纹的取色：只有一个共享色号，两行各放一个色块，改一处两处同步
@@ -56,7 +58,13 @@ private:
 	Ling::Node* clickPreviewArea_{ nullptr };
 	Ling::Button* trailSwatch_{ nullptr };   // 高亮/线条用色：选中时显示
 	Ling::Button* clickSwatch_{ nullptr };   // 单色波纹用色：选中时显示；光标放大不显示
-	Ling::Canvas* previewCanvas_{ nullptr };   // 挂在 win->body 上，窗口坐标
+	Ling::Canvas* previewCanvas_{ nullptr };   // 挂在 win->body 上，窗口坐标（只画线条/波纹这类真动画）
+	// 高亮圆：直接用 Composition 形状画（不进 Yoga 树、不占 surface）
+	winrt::Windows::UI::Composition::ShapeVisual previewDotVisual_{ nullptr };
+	winrt::Windows::UI::Composition::CompositionEllipseGeometry previewDotGeo_{ nullptr };
+	winrt::Windows::UI::Composition::CompositionSpriteShape previewDotShape_{ nullptr };
+	winrt::Windows::UI::Composition::CompositionColorBrush previewDotBrush_{ nullptr };
+	UINT32 previewDotColor_{ 0 };              // 已应用的圆颜色（变了才重建笔刷）
 	struct PreviewClickFx { POINT pt; ULONGLONG t; };
 	LaserStroke::Trail previewTrail_;              // 物理像素（窗口客户区）
 	std::vector<PreviewClickFx> previewClicks_;

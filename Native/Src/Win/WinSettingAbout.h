@@ -31,16 +31,16 @@ private:
 	void renderCheckResult();
 	// 两组检查都结束时收尾（只执行一次）
 	void finishCheck();
-	// 彩蛋：悬停「Liuyiran」时逐个字符点亮（进度条），点满后才浮出二维码气泡
-	void startEggProgress();
-	void stopEggProgress();
-	void resetEggChars();
-	void showEggTipNow();
-	// 光标是否还停在作者行上（进度点满时复检，防止鼠标已经离开还弹）
+	// 用户交流：悬停底部「用户交流」时弹出二维码气泡
+	void showCommunityTip(Ling::Button* btn);
+	// 彩蛋：悬停逐字点亮，完成后显示气泡
+	void startAuthorQuoteProgress();
+	void stopAuthorQuoteProgress();
+	void resetAuthorQuoteChars();
+	void showAuthorQuoteNow();
 	bool cursorOverAuthor() const;
-	// 每个字符点亮一步，8 个字符 ≈ 0.8 秒
-	static constexpr UINT kEggProgressTimerId{ 0x5110 };
-	static constexpr UINT kEggLitStepMs{ 100 };
+	static constexpr UINT kAuthorQuoteTimerId{ 0x5110 };
+	static constexpr UINT kAuthorQuoteLitStepMs{ 100 };
 private:
 	Ling::Button* checkBtn_{ nullptr };
 	Ling::Label*  checkLabel_{ nullptr };   // 按钮文字（检查中 / 立即更新）
@@ -51,10 +51,12 @@ private:
 	Ling::Label*  statusText_{ nullptr };
 	Ling::Label*  statusTime_{ nullptr };
 	Ling::Node*   artHost_{ nullptr };   // 顶部配图（绝对定位，最后创建 → 压在最上层）
-	std::unique_ptr<SettingUi::HoverTip> eggTip_;   // 彩蛋气泡：复用设置页的功能提示气泡外壳
-	Ling::Button* authorBtn_{ nullptr }; // 作者行（悬停它才出气泡）
-	std::vector<Ling::Label*> authorChars_;   // Liuyiran 的每个字符（悬停时逐个点亮）
-	int eggLit_{ 0 };                         // 已点亮的字符数
+	std::unique_ptr<SettingUi::HoverTip> communityTip_;   // 用户交流二维码气泡
+	std::unique_ptr<SettingUi::HoverTip> authorQuoteTip_;    // 彩蛋气泡
+	Ling::Button* communityBtn_{ nullptr };               // 底部右侧「用户交流」
+	Ling::Button* authorBtn_{ nullptr };                  // 作者行（悬停逐字点亮）
+	std::vector<Ling::Label*> authorChars_;               // Liuyiran 的每个字符
+	int authorQuoteLit_{ 0 };                                // 已点亮的字符数
 	int checkSeq_{ 0 };                 // 每次点「检查更新」+1；过期请求的结果直接丢弃
 	bool checking_{ false };
 	bool appChecked_{ false };
@@ -68,5 +70,5 @@ private:
 	bool actionIsDownload_{ false };
 	bool checkHovered_{ false };
 	winrt::event_token rackChangedTok_{};
-	winrt::event_token eggTimerTok_{};   // 宿主窗口 onTimer 的订阅（析构时必须撤）
+	winrt::event_token authorQuoteTimerTok_{};   // 彩蛋逐字点亮定时器
 };

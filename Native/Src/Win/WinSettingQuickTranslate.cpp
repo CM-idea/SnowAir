@@ -1,6 +1,7 @@
 #include "pch.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <thread>
 #include "../Lang.h"
@@ -130,7 +131,9 @@ namespace {
 	}
 }
 
-WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent) : Ling::Node(parent)
+WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent, bool compact)
+	: Ling::Node(parent), compact_(compact), bubbleMaxW_(compact ? 280.f : kBubbleMaxW),
+	  histW_(compact ? 180.f : kHistW), histGap_(compact ? 10.f : kGapSidebar)
 {
 	auto host = makeChild<Ling::Node>();
 	host->setFlexGrow(1.f);
@@ -153,6 +156,11 @@ WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent) : Ling
 	// 先收起来又被 onClick 展开（连点两次看起来像没反应）
 	mouseDownTok = win->onMouseDown.add([this, weakThis = getWeakThis()](POINT pos, bool isRight) {
 		if (!weakThis.lock() || isRight) return;
+		// 浮层窗口边缘留给"拖边缩放"，不要在这里按空白点击收起历史侧栏
+		const float edgeBand = 6.f * win->dpi;
+		if (pos.x < edgeBand || pos.x > w - edgeBand || pos.y < edgeBand || pos.y > h - edgeBand) return;
+		// 浮层的标题栏在正文卡顶部（chromeSlot）里：点它（拖动 / 固定 / 关闭）不该把历史侧栏收起来
+		if (chromeSlot_ && chromeSlot_->isPosIn(pos)) return;
 		if (!visual.IsVisible() || !histOpen || histAnimRunning) return;
 		if (historyShell && historyShell->isPosIn(pos)) return;
 		if (histToggleBtn && histToggleBtn->isPosIn(pos)) return;
@@ -218,6 +226,24 @@ WinSettingQuickTranslate::~WinSettingQuickTranslate()
 	// 释放过，这里补上缺的那条 —— 否则在这一页翻过一次离线之后，模型会一直常驻到退出。
 	// release() 内部加锁，后台还在翻的那一段会先跑完，不会被抽掉。
 	BergamotEngine::release();
+}
+
+// —— 浮层入口 ——
+// 激活窗口（去掉 WS_EX_NOACTIVATE）由 WinQuickTranslate 负责；这里只把键盘焦点落到输入框。
+void WinSettingQuickTranslate::focusInput()
+{
+	if (input) input->focus();
+}
+
+// 热键取到的选区文字走这里：与用户手动回车完全同一条路径（用户气泡 + 译文气泡 + 历史）。
+void WinSettingQuickTranslate::submitText(const std::wstring& text)
+{
+	doTranslate(text);
+}
+
+HWND WinSettingQuickTranslate::optionsPopupHwnd() const
+{
+	return optionsPopup ? optionsPopup->hwnd : nullptr;
 }
 
 // ============ 语言选项弹层 ============
@@ -292,11 +318,22 @@ void WinSettingQuickTranslate::hideOptionsBox()
 
 void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 {
-	// 页面底铺画布色：左右两块直接占满内容区，中间留 16px 的缝
-	if (p->parent) p->parent->setBg(SettingTheme::canvas);
+	host_ = p;
+	// 页面底铺画布色：左右两块直接占满内容区，中间留 16px 的缝。
+	// 浮层模式下页面本身透明，底色由浮层窗口那层圆角卡片提供。
+	if (p->parent && !compact_) p->parent->setBg(SettingTheme::canvas);
 	p->setFlexDirection(Ling::FlexDirection::Row);
 	p->setAlignItems(Ling::Align::Stretch);
 	p->setBg(0);
+
+	// 浮层：占位放在**外侧**（历史卡与窗口边缘之间），历史卡永远贴着正文卡生长。
+	// 配合 Row / RowReverse：右侧布局 = 正文 | 历史 | 占位，左侧布局 = 占位 | 历史 | 正文，
+	// 于是右侧是「从左往右推开」、左侧是「从右往左推开」，靠正文的那条边始终不动。
+	if (compact_) {
+		auto* histSpacer = p->makeChild<Ling::Node>();
+		histSpacer->setFlexGrow(1.f);
+		histSpacer->setFlexShrink(1.f);
+	}
 
 	// —— 历史侧栏（宽度动画，内容被圆角剪裁） ——
 	historyShell = p->makeChild<Ling::Node>();
@@ -306,8 +343,10 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	// histInner(宽200) 的内容会把侧栏高度收缩到内容高，导致灰色底/圆角底部与
 	// 输入框底边不对齐（侧栏"不够高"）。heightPercent 100 依赖 host 的可确定高度。
 	historyShell->setHeightPercent(100.f);
-	historyShell->setBorderRadius(SettingTheme::contentCardRadius);
+	historyShell->setBorderRadius(compact_ ? 12.f : SettingTheme::contentCardRadius);
 	historyShell->setBg(SettingTheme::card);
+	// 浮层里正文与侧栏同底，靠描边把侧栏分出来（设置页是卡片浮在画布上，不需要描边）
+	if (compact_) historyShell->setBorder(1.f, SettingTheme::border);
 	// 折叠宽度为 0 时 margin 也必须为 0，否则会残留 16px 间距使主面板整体左移。
 	// margin 由 animateHistory 随宽度同步。
 	historyShell->setMarginRight(0.f);
@@ -317,10 +356,10 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	historyShell->hide();
 
 	histInner = historyShell->makeChild<Ling::Node>();
-	histInner->setWidth(kHistW);   // 展开宽度（Yoga 的 width 含内边距）
+	histInner->setWidth(histW_);   // 展开宽度（Yoga 的 width 含内边距）
 	histInner->setHeightPercent(100.f);
 	histInner->setFlexDirection(Ling::FlexDirection::Column);
-	histInner->setPadding(20.f);
+	histInner->setPadding(compact_ ? 12.f : 20.f);
 
 	auto titleRow = histInner->makeChild<Ling::Node>();
 	titleRow->setFlexDirection(Ling::FlexDirection::Row);
@@ -380,20 +419,46 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	histScroll = histInner->makeChild<Ling::ScrollerBox>();
 	histScroll->setFlexGrow(1.f);
 	histScroll->setWidthPercent(100.f);
-	histScroll->setScrollBarVisible(false);   // 历史侧栏也不显示滚动条
+	// 浮层：会话多的时候显示细滚动条，方便知道下面还有内容；设置页保持原来的无条
+	histScroll->setScrollBarVisible(compact_);
 	histList = histScroll->makeChild<Ling::Node>();
 	histList->setFlexDirection(Ling::FlexDirection::Column);
 	histList->setWidthPercent(100.f);
+	// 给右侧滚动条让出 6px，避免压住行尾的删除按钮
+	if (compact_) histList->setPaddingRight(6.f);
 
 	// —— 主面板 ——
-	auto panel = p->makeChild<Ling::Node>();
+	// 浮层：正文卡与历史卡各自一张卡，卡片顶部留一个 chromeSlot，
+	// 宿主把标题栏塞进去，这样标题栏只属于正文卡。
+	Ling::Node* panelParent = p;
+	if (compact_)
+	{
+		auto* rightCol = p->makeChild<Ling::Node>();
+		rightCol_ = rightCol;
+		rightCol->setWidth(chatW_);
+		rightCol->setFlexShrink(0.f);
+		rightCol->setFlexDirection(Ling::FlexDirection::Column);
+		rightCol->setBg(SettingTheme::card);
+		rightCol->setBorder(1.f, SettingTheme::border);
+		rightCol->setBorderRadius(12.f);
+		YGNodeStyleSetMinHeight(rightCol->node, 0.f);
+		YGNodeSetMinContentHeight(rightCol->node, 0.f);
+		chromeSlot_ = rightCol->makeChild<Ling::Node>();
+		chromeSlot_->setWidthPercent(100.f);
+		chromeSlot_->setFlexShrink(0.f);
+		panelParent = rightCol;
+	}
+
+	auto panel = panelParent->makeChild<Ling::Node>();
 	panel->setFlexGrow(1.f);
 	panel->setFlexShrink(1.f);        // 允许收缩：侧栏展开且窗口变窄时面板压缩，不被剪裁
 	panel->setFlexDirection(Ling::FlexDirection::Column);
-	// 主面板也是一张卡：与左侧历史卡同色、同圆角，靠页面底色与 16px 的缝分开
-	panel->setBg(SettingTheme::card);
-	panel->setBorderRadius(SettingTheme::contentCardRadius);
-	panel->setPadding(20.f);
+	if (compact_) panel->setWidthPercent(100.f);
+	// 主面板也是一张卡：与左侧历史卡同色、同圆角，靠页面底色与 16px 的缝分开。
+	// 浮层模式：卡片底与圆角交给 rightCol，面板本身透明，只负责 12px 内边距。
+	panel->setBg(compact_ ? 0 : SettingTheme::card);
+	panel->setBorderRadius(compact_ ? 0.f : SettingTheme::contentCardRadius);
+	panel->setPadding(compact_ ? 12.f : 20.f);
 	// 解除 panel 的 auto-min(min-height:auto) 与 min-content 下限：否则窗口变矮时
 	// panel 被内容高度锁死无法收缩，底部输入区会被挤出可视区。
 	YGNodeStyleSetMinHeight(panel->node, 0.f);
@@ -407,28 +472,40 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	topBar->setHeight(36.f);
 	topBar->setAlignItems(Ling::Align::Center);
 
-	// 展开/折叠按钮：跟着主面板一起移动，始终在下拉框左边
-	histToggleBtn = topBar->makeChild<Ling::Button>();
-	histToggleBtn->setText(Icon::Expand);      // 初始侧栏收起 → 显示「展开」
-	histToggleBtn->setWidth(kToggleBox);
-	histToggleBtn->setHeight(kToggleBox);
-	histToggleBtn->setFontFamily(Icon::Family);
-	histToggleBtn->setFontSize(Icon::SizeSm);
-	histToggleBtn->setBorderRadius(SettingTheme::radiusSm);
-	histToggleBtn->setColor(SettingTheme::textMuted);
-	// 图标本身不变色：悬停只换背景
-	histToggleBtn->setHoverColor(SettingTheme::textMuted);
-	histToggleBtn->setHoverBg(SettingTheme::accent);
-	histToggleBtn->onClick.add([this](Ling::Button*) { toggleHistory(); });
+	// 展开/折叠按钮：设置页放在语言下拉左边；浮层把它挪到标题栏「窗口固定」左边，
+	// 这里就不再创建（宿主自己在标题栏建一个，调 toggleHistoryFromHost()）。
+	if (!compact_) {
+		histToggleBtn = topBar->makeChild<Ling::Button>();
+		histToggleBtn->setText(Icon::Expand);      // 初始侧栏收起 → 显示「展开」
+		histToggleBtn->setWidth(kToggleBox);
+		histToggleBtn->setHeight(kToggleBox);
+		histToggleBtn->setFontFamily(Icon::Family);
+		histToggleBtn->setFontSize(Icon::SizeSm);
+		histToggleBtn->setBorderRadius(SettingTheme::radiusSm);
+		histToggleBtn->setColor(SettingTheme::textMuted);
+		// 图标本身不变色：悬停只换背景
+		histToggleBtn->setHoverColor(SettingTheme::textMuted);
+		histToggleBtn->setHoverBg(SettingTheme::accent);
+		histToggleBtn->onClick.add([this](Ling::Button*) { toggleHistory(); });
+	}
 
 	DdlParts srcDdl = makeDdl(topBar);
 	srcLangBtn = srcDdl.btn;
 	srcLangVal = srcDdl.value;
 	srcLangBtn->setHeight(36.f);
-	srcLangBtn->setWidth(kLangDdlW);
+	if (compact_) {
+		// 浮层：语言切换保持默认宽度，不随窗口扩宽（窗口变宽时右侧留白）
+		srcLangBtn->setWidth(146.f);
+		srcLangBtn->setFlexGrow(0.f);
+		srcLangBtn->setFlexShrink(1.f);
+		YGNodeStyleSetMinWidth(srcLangBtn->node, 0.f);
+	}
+	else {
+		srcLangBtn->setWidth(kLangDdlW);
+		srcLangBtn->setFlexShrink(1.f);   // 允许收缩：窄窗时压缩到可用宽度，不被剪裁
+	}
 	srcLangBtn->setPadding(10.f, 0, 10.f, 0);
-	srcLangBtn->setFlexShrink(1.f);   // 允许收缩：窄窗时压缩到可用宽度，不被剪裁
-	srcLangBtn->setMarginLeft(8.f);
+	srcLangBtn->setMarginLeft(compact_ ? 0.f : 8.f);
 	srcLangBtn->setMarginRight(4.f);
 	srcLangBtn->setBorderRadius(SettingTheme::radiusSm);
 	srcLangBtn->setHoverBg(SettingTheme::popupSelBg);   // 与其它下拉触发框一致
@@ -462,9 +539,17 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	tgtLangBtn = tgtDdl.btn;
 	tgtLangVal = tgtDdl.value;
 	tgtLangBtn->setHeight(36.f);
-	tgtLangBtn->setWidth(kLangDdlW);
+	if (compact_) {
+		tgtLangBtn->setWidth(146.f);
+		tgtLangBtn->setFlexGrow(0.f);
+		tgtLangBtn->setFlexShrink(1.f);
+		YGNodeStyleSetMinWidth(tgtLangBtn->node, 0.f);
+	}
+	else {
+		tgtLangBtn->setWidth(kLangDdlW);
+		tgtLangBtn->setFlexShrink(1.f);   // 允许收缩：窄窗时压缩到可用宽度，不被剪裁
+	}
 	tgtLangBtn->setPadding(10.f, 0, 10.f, 0);
-	tgtLangBtn->setFlexShrink(1.f);   // 允许收缩：窄窗时压缩到可用宽度，不被剪裁
 	tgtLangBtn->setMarginLeft(4.f);
 	tgtLangBtn->setBorderRadius(SettingTheme::radiusSm);
 	tgtLangBtn->setHoverBg(SettingTheme::popupSelBg);   // 与其它下拉触发框一致
@@ -475,6 +560,10 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 
 	auto spacer = topBar->makeChild<Ling::Node>();
 	spacer->setFlexGrow(1.f);
+	if (!compact_) {
+		// 页面右上角的「?」：说明输入、全局热键、历史卡与固定窗口的用法
+		SettingUi::helpTipButton(topBar, Lang::get(L"quick.help"));
+	}
 
 	// 消息容器（相对定位，用于空态居中提示语覆盖）
 	auto msgWrap = panel->makeChild<Ling::Node>();
@@ -492,11 +581,13 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	msgScroll = msgWrap->makeChild<Ling::ScrollerBox>();
 	msgScroll->setFlexGrow(1.f);
 	msgScroll->setWidthPercent(100.f);
-	msgScroll->setScrollBarVisible(false);   // 消息区不显示滚动条（滚轮仍可滚）
+	// 浮层：译文长的时候显示细滚动条；设置页保持无条（滚轮仍可滚）
+	msgScroll->setScrollBarVisible(compact_);
 	msgList = msgScroll->makeChild<Ling::Node>();
 	msgList->setFlexDirection(Ling::FlexDirection::Column);
 	msgList->setWidthPercent(100.f);
-	msgList->setPadding(0.f, 12.f, 0.f, 12.f);
+	// 浮层给右侧滚动条让出 6px
+	msgList->setPadding(0.f, 12.f, compact_ ? 6.f : 0.f, 12.f);
 
 	// 空态居中提示语
 	welcomeWrap = msgWrap->makeChild<Ling::Node>();
@@ -732,7 +823,13 @@ void WinSettingQuickTranslate::showLangBox(Ling::Button* btn, bool target)
 	int curIdx = 0;
 	for (int i = 0; i < (int)ids.size(); i++)
 		if (_wcsicmp(ids[i].c_str(), cur.c_str()) == 0) curIdx = i;
-	showOptionsBox(btn, labs, curIdx, kLangDdlW, [this, target, ids](int i) {
+	// 浮层的语言下拉是 flexGrow 的（占满整行），弹层宽度取按钮实际宽度对齐
+	float boxW = kLangDdlW;
+	if (compact_) {
+		boxW = (btn && win && win->dpi > 0.f) ? btn->w / win->dpi : 146.f;
+		if (boxW < 100.f) boxW = 146.f;
+	}
+	showOptionsBox(btn, labs, curIdx, boxW, [this, target, ids](int i) {
 		if (i < 0 || i >= (int)ids.size()) return;
 		auto* st = Setting::get();
 		if (target) {
@@ -855,7 +952,7 @@ Ling::Node* WinSettingQuickTranslate::appendBubble(const std::wstring& role, con
 		buildResultContent(bubble, block, text);
 	}
 	else {
-		makeSelectableText(bubble, wrapText(text, kBubbleMaxW), 13.f,
+		makeSelectableText(bubble, wrapText(text, bubbleMaxW_), 13.f,
 			role == L"user" ? SettingTheme::primaryForeground : SettingTheme::textPrimary);
 	}
 	// 译文气泡带复制按钮；「翻译中…」的占位气泡等结果回来再挂（见 updateBubble）
@@ -886,7 +983,7 @@ void WinSettingQuickTranslate::updateBubble(Ling::Node* bubble, const std::wstri
 		buildResultContent(bubble, block, text);
 	}
 	else {
-		makeSelectableText(bubble, wrapText(text, kBubbleMaxW), 13.f,
+		makeSelectableText(bubble, wrapText(text, bubbleMaxW_), 13.f,
 			SettingTheme::textPrimary);
 	}
 	appendCopyButton(bubble, text);
@@ -958,7 +1055,7 @@ void WinSettingQuickTranslate::buildResultContent(Ling::Node* bubble, Ling::Node
 	if (!bubble) return;
 	const float dpi = win->dpi;
 	const float fs = 13.f;
-	const float maxLineW = (kBubbleMaxW - 16.f) * dpi;   // 气泡左右内边距各 8
+	const float maxLineW = (bubbleMaxW_ - 16.f) * dpi;   // 气泡左右内边距各 8
 
 	// 归一化换行（自行折行，故把 \r\n 视作空格）
 	std::wstring plain;
@@ -1271,11 +1368,17 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 void WinSettingQuickTranslate::toggleHistory()
 {
 	histOpen = !histOpen;
+	// 浮层：标题栏里的展开按钮跟着换图标
+	if (onHistoryToggled) onHistoryToggled(histOpen);
 	// 展开/折叠图标随侧栏状态切换：收起 →「展开」，展开 →「折叠」
 	if (histToggleBtn)
 		histToggleBtn->setText(histOpen ? Icon::Collapse : Icon::Expand);
+	// 展开时先让宿主把窗口宽度预留好（一次性），动画期间不再动窗口
+	if (histOpen) {
+		if (onHistoryLayout) onHistoryLayout(true, histW_ + histGap_);
+		historyShell->show();
+	}
 	// 展开时先重新参与布局（折叠态已被 hide() 移出布局树），否则动画第一帧仍按 0 宽计算
-	if (histOpen) historyShell->show();
 	if (!histAnimRunning) {
 		win->setTimer(16, kAnimTimerId);
 		histAnimRunning = true;
@@ -1286,8 +1389,8 @@ void WinSettingQuickTranslate::animateHistory()
 {
 	const float step = 28.f;
 	histAnimW += histOpen ? step : -step;
-	if (histAnimW >= kHistW) {
-		histAnimW = kHistW;
+	if (histAnimW >= histW_) {
+		histAnimW = histW_;
 		win->killTimer(kAnimTimerId);
 		histAnimRunning = false;
 	}
@@ -1298,11 +1401,43 @@ void WinSettingQuickTranslate::animateHistory()
 		// 完全折叠：从布局树移除（display:none），否则宽度为 0 的 historyShell 仍会以
 		// alignItems:Stretch 撑高 flex 行。
 		historyShell->hide();
+		// 动画结束才让宿主把窗口收回 360，正文位置不变
+		if (onHistoryLayout) onHistoryLayout(false, 0.f);
 	}
 	historyShell->setWidth(histAnimW);
-	// 两卡之间的缝随展开动画同步变宽（折叠 0、展开 16）
-	historyShell->setMarginRight(kGapSidebar * histAnimW / kHistW);
+	// 两卡之间的缝随展开动画同步变宽（设置页）；浮层里缝恒定 10px，靠正文的那条边不动
+	const float gap = compact_ ? histGap_ : histGap_ * histAnimW / histW_;
+	historyShell->setMarginRight(histOnRight_ ? 0.f : gap);
+	historyShell->setMarginLeft(histOnRight_ ? gap : 0.f);
 	win->refresh();
+}
+
+// 历史卡换到正文右侧：把页面根从 Row 切到 RowReverse。
+// 子节点顺序仍是「历史卡 → 占位 → 正文卡」，反向排列后正文卡回到左边、历史卡到右边，
+// 中间那个 flexGrow 占位继续吃掉窗口多出来的宽度。
+void WinSettingQuickTranslate::setHistoryOnRight(bool on)
+{
+	if (histOnRight_ == on) return;
+	histOnRight_ = on;
+	if (host_) host_->setFlexDirection(on ? Ling::FlexDirection::RowReverse : Ling::FlexDirection::Row);
+	if (historyShell) {
+		const float gap = compact_ ? histGap_ : histGap_ * histAnimW / histW_;
+		historyShell->setMarginRight(on ? 0.f : gap);
+		historyShell->setMarginLeft(on ? gap : 0.f);
+	}
+	if (win) win->refresh();
+}
+
+// 浮层正文卡宽度：窗口拖边/拖角缩放时由宿主同步过来。
+// 历史卡宽 180、缝 10 不变，窗口多/少出来的宽度全部给正文卡。
+void WinSettingQuickTranslate::setChatWidth(float w)
+{
+	if (!compact_ || !rightCol_) return;
+	w = (std::max)(240.f, w);
+	if (std::abs(w - chatW_) < 0.5f) return;
+	chatW_ = w;
+	rightCol_->setWidth(w);
+	if (win) win->refresh();
 }
 
 void WinSettingQuickTranslate::refreshHistoryList()
@@ -1330,14 +1465,14 @@ void WinSettingQuickTranslate::refreshHistoryList()
 		// 标题/时间：整行可点（切换会话），不做自己的悬停底色
 		auto* item = row->makeChild<Ling::Button>();
 		const std::wstring label = empty ? Lang::get(L"quick.untitled") : s.title;
-		item->setText(fmtStamp(s.ts) + L"  " + fitTitle(label, 9));
+		item->setText(fmtStamp(s.ts) + L"  " + fitTitle(label, compact_ ? 5 : 9));
 		item->setFlexGrow(1.f);
 		item->setFlexShrink(1.f);
 		item->setHeightPercent(100.f);
 		item->setFlexDirection(Ling::FlexDirection::Row);
 		item->setJustifyContent(Ling::Justify::Start);
 		item->setAlignItems(Ling::Align::Center);
-		item->setPadding(8.f, 0, 8.f, 0);
+		item->setPadding(compact_ ? 6.f : 8.f, 0, compact_ ? 6.f : 8.f, 0);
 		item->setBorderRadius(SettingTheme::radiusSm);
 		item->setColor(sel ? SettingTheme::textPrimary : SettingTheme::textSecondary);
 		item->setHoverBg(0);   // 条目本身不做悬停底色
@@ -1357,7 +1492,7 @@ void WinSettingQuickTranslate::refreshHistoryList()
 		del->setFontSize(Icon::DropSize);   // 较行内图标小一档
 		del->setWidth(20.f);
 		del->setHeight(20.f);
-		del->setMarginRight(6.f);   // 与上下留白一致：行高 32、按钮 20，上下各 6
+		del->setMarginRight(compact_ ? 4.f : 6.f);   // 与上下留白一致：行高 32、按钮 20，上下各 6
 		del->setColor(SettingTheme::textMuted);
 		del->setHoverBg(0);   // 悬停不加底色，仅图标变红
 		del->setHoverColor(SettingTheme::destructive);
@@ -1505,8 +1640,9 @@ void WinSettingQuickTranslate::loadSessions()
 			}
 		}
 	}
-	// 每次打开快捷翻译：按设置决定是否从空白会话开始；关闭时沿用上次会话
-	if (Setting::get()->getQuickTranslateNewSession() || sessions.empty()) {
+	// 每次打开快捷翻译：按设置决定是否从空白会话开始；关闭时沿用上次会话。
+	// 浮层模式每次呼出都必须是空白会话 —— 热键是"随手翻一句"，不该先看到上次的内容。
+	if (compact_ || Setting::get()->getQuickTranslateNewSession() || sessions.empty()) {
 		startNewSession();
 	}
 	else {

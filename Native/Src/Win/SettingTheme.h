@@ -195,6 +195,25 @@ inline uint32_t ringColor         { zinc950 };
 inline bool g_dark{ false };
 inline bool isDark() { return g_dark; }
 
+// —— 弹窗按钮（剪切板标签/分类弹窗与晾衣架插件同一套配色）——
+// 取消：卡片底色，悬停用这一档灰；主按钮：primary，悬停每个通道 +0.09（与晾衣架一致）。
+inline uint32_t dialogCancelHoverColor()
+{
+	return isDark() ? 0x4A4A4AFFu : 0xD4D4D4FFu;
+}
+inline uint32_t lightenColor(uint32_t color, float amount)
+{
+	const int delta = static_cast<int>(amount * 255.f + (amount >= 0.f ? 0.5f : -0.5f));
+	auto clampChannel = [](int value)
+	{
+		return value < 0 ? 0 : (value > 255 ? 255 : value);
+	};
+	const uint32_t r = static_cast<uint32_t>(clampChannel(static_cast<int>((color >> 24) & 0xFF) + delta));
+	const uint32_t g = static_cast<uint32_t>(clampChannel(static_cast<int>((color >> 16) & 0xFF) + delta));
+	const uint32_t b = static_cast<uint32_t>(clampChannel(static_cast<int>((color >> 8) & 0xFF) + delta));
+	return (r << 24) | (g << 16) | (b << 8) | (color & 0xFFu);
+}
+
 // 系统是否为浅色（AppsUseLightTheme != 0）
 inline bool sysIsLight()
 {

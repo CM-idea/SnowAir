@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <set>
 #include <shlobj.h>
+#include "../ColorText.h"
 #include "../Lang.h"
 #include "../Setting.h"
 #include "../History.h"
@@ -15,6 +16,7 @@
 #include "WinSettingHistory.h"
 #include "SettingTheme.h"
 #include "SettingWidgets.h"
+#include "ShotPreview.h"
 #include "WinPin.h"
 #include "ClipPin.h"
 
@@ -33,9 +35,10 @@ namespace {
 class ShotPreviewWindow : public Ling::WinBase
 {
 public:
-	explicit ShotPreviewWindow(float ownerDpi)
+	explicit ShotPreviewWindow(float ownerDpi, float gapLogical = 8.f)
 	{
 		dpi = ownerDpi > 0.f ? ownerDpi : 1.f;
+		gapLogical_ = gapLogical;
 	}
 	~ShotPreviewWindow()
 	{
@@ -48,18 +51,37 @@ public:
 		if (path.empty() || imgW <= 0 || imgH <= 0) return;
 		MONITORINFO mi{};
 		if (!workAreaAt(cellScreen, mi)) return;
-		// 1:1 显示（1 图片像素 = 1 物理像素）；长图允许超出屏幕，只在摆放时把左上角夹进工作区
-		const int pxW = imgW;
-		const int pxH = imgH;
+		// 1:1 显示（1 图片像素 = 1 物理像素）；长图允许超出屏幕，只在摆放时把左上角夹进工作区。
+		// 宽度放不下时按比例缩小到「选定的那一侧」；所有预览固定同一侧、同一间距，
+		// 不会因为图片宽窄而翻到另一边。
+		int sideSpace = 0;
+		preferRight(cellScreen, mi, sideSpace);
+		int pxW = imgW;
+		int pxH = imgH;
+		if (sideSpace > 0 && pxW > sideSpace)
+		{
+			const float scale = static_cast<float>(sideSpace) / static_cast<float>(pxW);
+			pxW = (std::max)(1, (int)std::lround(imgW * scale));
+			pxH = (std::max)(1, (int)std::lround(imgH * scale));
+		}
+		// 窗口尺寸必须和 Image::loadImg 真正解出来的位图逐像素相等：
+		// loadImg 用的是 scale = min(maxW/srcW, maxH/srcH) 再 (UINT)(src*scale+0.5f)，
+		// 而上面按 lround 算出的 pxW/pxH 两条边各自取整，宽高比可能差 1px；
+		// 位图比窗口小哪怕 1px，ImageBox 都会把它居中，锚点那一侧就多出一条透明边 ——
+		// 视觉上正是「图片预览离面板忽远忽近、和文字不一样」。这里按同一套取整把窗口
+		// 收紧到位图尺寸，透明边恒为 0，间距才恒等于 gapLogical * dpi。
+		decodedSize(imgW, imgH, pxW, pxH, pxW, pxH);
 		if (!ensureWindow(pxW, pxH)) return;
 		applyImageChrome();
 		setSize((float)pxW / dpi, (float)pxH / dpi);
 		if (img_ && text_ && filesBox_) { text_->hide(); filesBox_->hide(); img_->show(); }
-		if (img_ && path_ != path) {
+		if (img_ && (path_ != path || loadedW_ != pxW || loadedH_ != pxH)) {
 			img_->loadImg(path, (float)pxW, (float)pxH);
 			path_ = path;
+			loadedW_ = pxW;
+			loadedH_ = pxH;
 		}
-		place(pxW, pxH, cellScreen, mi);
+		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
 	}
@@ -79,9 +101,17 @@ public:
 		auto* d2d = Ling::D2D::get();
 		const float areaWLogical = (float)(mi.rcWork.right - mi.rcWork.left) / dpi;
 		const float areaHLogical = (float)(mi.rcWork.bottom - mi.rcWork.top) / dpi;
-		// 常规折行宽 / 放宽后的绝对上限，两者都不能超出工作区
-		const float wrapW = (std::max)(kMinWidth, (std::min)(kWrapWidth, areaWLogical - 32.f));
-		const float hardW = (std::max)(wrapW, (std::min)(kMaxWidth, areaWLogical - 32.f));
+		// 文字气泡也受「选定那一侧」的宽度限制：和图片固定同一边、同一间距，不再左右横跳。
+		int sideSpace = 0;
+		preferRight(cellScreen, mi, sideSpace);
+		const float sideWLogical = sideSpace > 0 ? (float)sideSpace / dpi : 1e6f;
+		// 常规折行宽 / 放宽后的绝对上限，两者都不能超出工作区或选定侧的可用宽度。
+		// 这里不能再像以前那样给 sideWLogical 预留 8px：气泡是从锚点（面板边）向外摆的，
+		// 宽度只受「选定侧可用宽度」约束，多减 8 只会让左侧摆放时锚点间距变成 24+8。
+		const float wrapW = (std::max)(kMinWidth,
+			(std::min)({ kWrapWidth, areaWLogical - 32.f, sideWLogical }));
+		const float hardW = (std::max)(wrapW,
+			(std::min)({ kMaxWidth, areaWLogical - 32.f, sideWLogical }));
 		// 高度上限只有工作区：以前固定 650，长文被截断又滚不到（预览窗对鼠标透明，滚轮落在
 		// 下面的网格上），等于后面几行永远看不见。
 		const float maxHLogical = (std::max)(100.f, areaHLogical - 16.f);
@@ -153,7 +183,7 @@ public:
 			layout();
 		}
 		pxW = (int)std::lround(wLogical * dpi);
-		place(pxW, pxH, cellScreen, mi);
+		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
 	}
@@ -164,7 +194,10 @@ public:
 		if (files.empty()) return;
 		MONITORINFO mi{};
 		if (!workAreaAt(cellScreen, mi)) return;
-		constexpr float kWidth = 350.f;
+		int sideSpace = 0;
+		preferRight(cellScreen, mi, sideSpace);
+		const float sideWLogical = sideSpace > 0 ? (float)sideSpace / dpi : 1e6f;
+		const float kWidth = std::clamp(350.f, 160.f, (std::max)(160.f, sideWLogical));
 		constexpr float kPadY = 8.f;
 		const bool single = files.size() == 1;
 		// 单条：图标 + 名字 / 来源两行（约 46 高）；多条：每行 26 + 4 间距（最后一行也有 4 间距）
@@ -181,7 +214,7 @@ public:
 		applyFiles(files);
 		setSize(kWidth, hLogical);
 		if (img_ && text_ && filesBox_) { img_->hide(); text_->hide(); filesBox_->show(); }
-		place(pxW, pxH, cellScreen, mi);
+		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
 	}
@@ -245,7 +278,12 @@ private:
 		card_->setBg(0);
 		card_->setBorder(0.f, 0);
 		card_->setBorderRadius(0.f);
-		card_->setPadding(0.f);
+		// 必须用「四边」重载清零，不能写 setPadding(0.f)：
+		// Yoga 里 Edge::All 只是「该边没单独设过」时的兜底值，而 applyTextChrome 已经按边
+		// 设过 12/8，之后再写 All=0 不会覆盖那四个具体边 —— 图片于是被 12/8 的内边距缩一圈，
+		// 再被 ImageBox 居中，锚点那侧就多出一条透明带。带子的宽度随图片宽高比变化，
+		// 看起来正是「文字预览贴着面板 24，图片预览却忽远忽近」。
+		card_->setPadding(0.f, 0.f, 0.f, 0.f);
 	}
 
 	// 文字：铺文字气泡底色
@@ -366,6 +404,23 @@ private:
 		return GetMonitorInfoW(MonitorFromRect(&cellScreen, MONITOR_DEFAULTTONEAREST), &mi) != FALSE;
 	}
 
+	// 预览与锚点（卡片 / 面板）的间距：只有这一个口径 —— 逻辑像素 × 当前窗口 DPI。
+	// 图片 / 文字 / 文件、左摆 / 右摆全部走它，谁都不许再单独加偏移。
+	int gapPx() const { return (int)std::lround(gapLogical_ * dpi); }
+
+	// 与 Ling::Image::loadImg 完全一致地算「解码后的位图尺寸」：scale 同时受宽高约束，
+	// 小于 1 才缩，dst = (UINT)(src * scale + 0.5f)。窗口按这个尺寸摆，位图自动铺满整窗，
+	// 不会因为 1px 的取整差被 ImageBox 居中而露出透明边。
+	static void decodedSize(int srcW, int srcH, int maxW, int maxH, int& outW, int& outH)
+	{
+		float scale = 1.f;
+		if (maxW > 0 && maxH > 0 && srcW > 0 && srcH > 0)
+			scale = (std::min)(maxW / (float)srcW, maxH / (float)srcH);
+		if (scale > 1.f) scale = 1.f;
+		outW = (std::max)(1, (int)(srcW * scale + 0.5f));
+		outH = (std::max)(1, (int)(srcH * scale + 0.5f));
+	}
+
 	// 必须「不激活」地显示：激活会抢走设置窗焦点，触发 onBlur / onFocus（重扫重建网格），看起来就是闪
 	void showNoActivate()
 	{
@@ -380,16 +435,36 @@ private:
 		return hwnd != nullptr;
 	}
 
-	void place(int pxW, int pxH, const RECT& cellScreen, const MONITORINFO& mi)
+	// 预览固定放在「空间更大」的一侧，所有类型（图片 / 文字 / 文件）共用这一侧：
+	// 不再按「先试右边、放不下再翻左边」临场翻转 —— 那会让宽图跑到左边、文字留在右边，
+	// 看起来就是不同图片的间距忽大忽小。sideSpace 是选定那一侧可用的像素宽度。
+	bool preferRight(const RECT& cellScreen, const MONITORINFO& mi, int& sideSpace) const
 	{
-		// 卡片右侧；放不下翻到左侧；纵向与卡片居中对齐，最后夹进工作区
-		const int gap = (int)std::lround(8 * dpi);
-		int x = cellScreen.right + gap;
-		if (x + pxW > mi.rcWork.right) x = cellScreen.left - gap - pxW;
-		const int maxX = (std::max)((int)mi.rcWork.left, (int)mi.rcWork.right - pxW);
-		const int maxY = (std::max)((int)mi.rcWork.top, (int)mi.rcWork.bottom - pxH);
+		const int gap = gapPx();
+		const int rightSpace = mi.rcWork.right - (cellScreen.right + gap);
+		const int leftSpace = (cellScreen.left - gap) - mi.rcWork.left;
+		const bool useRight = rightSpace >= leftSpace;
+		sideSpace = (std::max)(0, useRight ? rightSpace : leftSpace);
+		return useRight;
+	}
+
+	void place(const RECT& cellScreen, const MONITORINFO& mi)
+	{
+		// 固定在同一侧，间距恒为 gapPx()；纵向与卡片居中，最后夹进工作区。
+		// 横向一律用「窗口真实的物理宽高」w/h 算，而不是调用方传进来的 pxW/pxH：
+		// setSize 是逻辑值乘 dpi 再截断，两者可能差 1px，左侧摆放就会多出 1px 间距。
+		const int gap = gapPx();
+		int sideSpace = 0;
+		const bool useRight = preferRight(cellScreen, mi, sideSpace);
+		const int winW = (int)w;
+		const int winH = (int)h;
+		int x = useRight ? cellScreen.right + gap : cellScreen.left - gap - winW;
+		const int maxX = (std::max)((int)mi.rcWork.left, (int)mi.rcWork.right - winW);
+		const int maxY = (std::max)((int)mi.rcWork.top, (int)mi.rcWork.bottom - winH);
+		// 夹取只是兜底：showImage / showText / showFiles 已经把尺寸收到选定侧的可用空间内，
+		// 正常情况下这里不会改动 x，锚点间距因此恒等于 gapPx()。
 		x = std::clamp(x, (int)mi.rcWork.left, maxX);
-		int y = (cellScreen.top + cellScreen.bottom) / 2 - pxH / 2;
+		int y = (cellScreen.top + cellScreen.bottom) / 2 - winH / 2;
 		y = std::clamp(y, (int)mi.rcWork.top, maxY);
 		setPosition(x, y);
 	}
@@ -399,7 +474,40 @@ private:
 	Ling::TextBox* text_{ nullptr };
 	Ling::Node* filesBox_{ nullptr };
 	std::wstring path_;
+	int loadedW_{ 0 };
+	int loadedH_{ 0 };
+	float gapLogical_{ 8.f };
 };
+
+// 对外接口：给剪切板面板复用同一个预览窗实现，行为与历史记录页完全一致。
+struct ShotPreview::Impl
+{
+	Impl(float dpi, float gapLogical) : window(std::make_unique<ShotPreviewWindow>(dpi, gapLogical)) {}
+	std::unique_ptr<ShotPreviewWindow> window;
+};
+
+ShotPreview::ShotPreview(float dpi, float gapLogical) : impl_(std::make_unique<Impl>(dpi, gapLogical)) {}
+ShotPreview::~ShotPreview() = default;
+
+void ShotPreview::showImage(const std::wstring& path, int imgW, int imgH, const RECT& cellScreen)
+{
+	if (impl_ && impl_->window) impl_->window->showImage(path, imgW, imgH, cellScreen);
+}
+
+void ShotPreview::showText(const std::wstring& text, const RECT& cellScreen)
+{
+	if (impl_ && impl_->window) impl_->window->showText(text, cellScreen);
+}
+
+void ShotPreview::showFiles(const std::vector<std::wstring>& files, const RECT& cellScreen)
+{
+	if (impl_ && impl_->window) impl_->window->showFiles(files, cellScreen);
+}
+
+void ShotPreview::hideNow()
+{
+	if (impl_ && impl_->window) impl_->window->hideNow();
+}
 
 namespace {
 	// 网格布局常量（3 列、每批 3 行 = 9 个）
@@ -791,63 +899,10 @@ namespace {
 		return l.rfind(L"http://", 0) == 0 || l.rfind(L"https://", 0) == 0
 			|| l.rfind(L"ftp://", 0) == 0 || l.rfind(L"file://", 0) == 0;
 	}
-	bool hexNibble(wchar_t c, int& v)
-	{
-		if (c >= L'0' && c <= L'9') { v = c - L'0'; return true; }
-		if (c >= L'a' && c <= L'f') { v = c - L'a' + 10; return true; }
-		if (c >= L'A' && c <= L'F') { v = c - L'A' + 10; return true; }
-		return false;
-	}
-	// 解析常见色值：#RGB / #RRGGBB / #RRGGBBAA / rgb(r,g,b) / rgba(r,g,b,a)
+	// 色值判定与面板 / 贴屏 / 晾衣架共用一套（Src/ColorText.h）：带不带 # 的 HEX、rgb()/rgba()
 	bool parseColorText(const std::wstring& raw, uint32_t& rgb)
 	{
-		const std::wstring s = trimCopy(raw);
-		if (s.empty()) return false;
-		if (s[0] == L'#') {
-			const size_t n = s.size() - 1;
-			if (n == 3 || n == 6 || n == 8) {
-				std::vector<int> d(n);
-				for (size_t i = 0; i < n; ++i)
-					if (!hexNibble(s[i + 1], d[i])) return false;
-				int r = 0, g = 0, b = 0;
-				if (n == 3) {
-					r = d[0] * 17; g = d[1] * 17; b = d[2] * 17;
-				}
-				else {
-					r = d[0] * 16 + d[1];
-					g = d[2] * 16 + d[3];
-					b = d[4] * 16 + d[5];
-				}
-				rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-				return true;
-			}
-			return false;
-		}
-		std::wstring l = s;
-		for (auto& c : l) c = (wchar_t)towlower(c);
-		const bool isRgb = l.rfind(L"rgb(", 0) == 0;
-		const bool isRgba = l.rfind(L"rgba(", 0) == 0;
-		if (!isRgb && !isRgba) return false;
-		if (s.back() != L')') return false;
-		const size_t open = s.find(L'(');
-		std::wstring inside = s.substr(open + 1, s.size() - open - 2);
-		std::vector<int> parts;
-		size_t start = 0;
-		while (start <= inside.size()) {
-			const size_t comma = inside.find(L',', start);
-			const std::wstring piece = trimCopy(inside.substr(start,
-				comma == std::wstring::npos ? std::wstring::npos : comma - start));
-			if (piece.empty()) break;
-			wchar_t* end = nullptr;
-			const long v = wcstol(piece.c_str(), &end, 10);
-			if (!end || *end != L'\0' || v < 0 || v > 255) return false;
-			parts.push_back((int)v);
-			if (comma == std::wstring::npos) break;
-			start = comma + 1;
-		}
-		if ((isRgb && parts.size() != 3) || (isRgba && parts.size() != 4)) return false;
-		rgb = ((uint32_t)parts[0] << 16) | ((uint32_t)parts[1] << 8) | (uint32_t)parts[2];
-		return true;
+		return ColorText::ParseToken(raw, &rgb);
 	}
 	ClipTextKind clipTextKind(const std::wstring& text, uint32_t* rgb = nullptr)
 	{
@@ -2824,6 +2879,9 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 				: (sourceTab == 3 ? L"setting.noOtherHistory"
 					: (sourceTab == 4 ? L"setting.noPinHistory"
 						: (sourceTab == 5 ? L"setting.noClipboardHistory" : L"setting.noHistory"))));
+		// 剪切板数据读不出来（换机/换账户）时，空页面要说明原因，而不是"暂无历史"
+		if ((sourceTab == 0 || sourceTab == 5) && Setting::get()->clipboardStoreUnreadable())
+			emptyKey = L"setting.clipboardEncryptUnreadable";
 		emptyLabel->setText(Lang::get(emptyKey));
 		empty ? emptyLabel->show() : emptyLabel->hide();
 	}
@@ -3025,7 +3083,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		}
 		else if (clipFiles) {
 			if (clipImageKind) {
-				// 只记录文件路径、不复制内容：源文件可能已被删除或移动（例如微信临时文件）。
+				// 只记录文件路径、不复制内容：源文件可能已被删除或移动（例如聊天软件临时文件）。
 				// 选第一个仍存在的图片作为缩略图；都不存在时留空，回退到下面的文件名显示。
 				for (const auto& f : it.files) {
 					std::error_code ec;
@@ -3287,11 +3345,11 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			copyBtn = mkIconBtn(thumbHost, Icon::Copy, 70.f, false, copyAction);
 		}
 		// 其余按钮默认收起，停悬到这张缩略图上才浮出
-		pinBtn->hide(); delBtn->hide();
-		if (openBtn) openBtn->hide();
+		pinBtn->setVisible(false); delBtn->setVisible(false);   // 只切可见性：绝对定位浮层不参与排版
+		if (openBtn) openBtn->setVisible(false);
 		std::vector<Ling::Button*> btnList{ pinBtn, delBtn };
 		if (openBtn) btnList.push_back(openBtn);
-		if (!clip) { copyBtn->hide(); btnList.push_back(copyBtn); }
+		if (!clip) { copyBtn->setVisible(false); btnList.push_back(copyBtn); }
 		CellSlot slot;
 		slot.thumb = thumbHost;
 		slot.btns = std::move(btnList);
@@ -3486,8 +3544,7 @@ void WinSettingHistory::updateHover(POINT pos)
 		const bool inside = !blocked && c.thumb->isPosIn(pos);
 		for (auto* b : c.btns) {
 			if (!b) continue;
-			if (inside) b->show();
-			else b->hide();
+			b->setVisible(inside);      // 纯可见性开关：不写 display、不触发整窗重排
 		}
 		if (!blocked && c.imgScroll && c.imgScroll->isPosInContent(pos)
 			&& c.imgScroll->getMaxScrollY() > 0.f)

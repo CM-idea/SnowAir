@@ -1822,6 +1822,8 @@ bool CutMask::infoTipAnchor(InfoHit hit, float& screenX, float& screenY) const
 
 bool CutMask::onInfoDown(POINT pos)
 {
+	// 点尺寸数字：直接进入输入态（回车应用 / ESC 取消）
+	if (beginNumberEdit(pos)) return true;
 	const auto hit = hitInfoControl(pos);
 	if (hit == InfoHit::None) return false;
 	infoDrag_ = (hit == InfoHit::RadiusSlider) ? hit : InfoHit::None;
@@ -1834,6 +1836,147 @@ bool CutMask::onInfoDown(POINT pos)
 	default: break;
 	}
 	return true;
+}
+
+// —— 信息栏尺寸数字：点一下就能改 ——
+bool CutMask::hitSizeNumber(POINT pos) const
+{
+	// 注意：编辑中也要按真实矩形判定 —— 否则外部用「点别处就提交」的逻辑永远判不出来
+	const float x = (float)pos.x, y = (float)pos.y;
+	return ptIn(posXEditRect_, x, y) || ptIn(posYEditRect_, x, y)
+		|| ptIn(sizeWEditRect_, x, y) || ptIn(sizeHEditRect_, x, y);
+}
+
+// 当前字段对应的数值（信息栏显示什么就取什么）
+int CutMask::numFieldValue(NumField f) const
+{
+	switch (f) {
+	case NumField::X: return (int)std::lround(maskRect.left);
+	case NumField::Y: return (int)std::lround(maskRect.top);
+	case NumField::Width: return (int)std::lround(maskRect.right - maskRect.left);
+	case NumField::Height: return (int)std::lround(maskRect.bottom - maskRect.top);
+	default: return 0;
+	}
+}
+
+// Tab：X → Y → 宽 → 高 → X
+void CutMask::cycleNumField()
+{
+	static const NumField order[] = { NumField::X, NumField::Y, NumField::Width, NumField::Height };
+	int i = 0;
+	for (int k = 0; k < 4; ++k) if (order[k] == numField_) { i = k; break; }
+	numField_ = order[(i + 1) % 4];
+	numBuf_ = std::to_wstring(numFieldValue(numField_));
+	numFresh_ = true;
+	win->refresh();
+}
+
+bool CutMask::beginNumberEdit(POINT pos)
+{
+	if (hideLabel || !hasRect()) return false;
+	const float x = (float)pos.x, y = (float)pos.y;
+	NumField f = NumField::None;
+	if (ptIn(posXEditRect_, x, y)) f = NumField::X;
+	else if (ptIn(posYEditRect_, x, y)) f = NumField::Y;
+	else if (ptIn(sizeWEditRect_, x, y)) f = NumField::Width;
+	else if (ptIn(sizeHEditRect_, x, y)) f = NumField::Height;
+	if (f == NumField::None) return false;
+	numField_ = f;
+	numBuf_ = std::to_wstring(numFieldValue(f));
+	numFresh_ = true;   // 第一个数字键直接替换原值
+	win->refresh();
+	return true;
+}
+
+bool CutMask::numberEditKey(UINT vk)
+{
+	if (numField_ == NumField::None) return false;
+	switch (vk) {
+	case VK_RETURN: commitNumberEdit(); return true;
+	case VK_ESCAPE: cancelNumberEdit(); return true;
+	case VK_TAB: {
+		// 在「X / Y / 宽 / 高」之间轮换，带着当前值过去
+		cycleNumField();
+		return true;
+	}
+	case VK_BACK:
+		if (!numBuf_.empty()) numBuf_.pop_back();
+		numFresh_ = false;
+		win->refresh();
+		return true;
+	default:
+		// 编辑态把所有按键都吃掉：数字本身由 WM_CHAR 送进来，其余键不该再触发工具快捷键
+		return true;
+	}
+}
+
+bool CutMask::numberEditChar(UINT ch)
+{
+	if (numField_ == NumField::None) return false;
+	if (ch >= L'0' && ch <= L'9') {
+		if (numFresh_) { numBuf_.clear(); numFresh_ = false; }
+		if (numBuf_.size() < 5) numBuf_.push_back((wchar_t)ch);
+		win->refresh();
+	}
+	return true;
+}
+
+void CutMask::cancelNumberEdit()
+{
+	if (numField_ == NumField::None) return;
+	numField_ = NumField::None;
+	numBuf_.clear();
+	numFresh_ = false;
+	win->refresh();
+}
+
+void CutMask::commitNumberEdit()
+{
+	if (numField_ == NumField::None) return;
+	const NumField f = numField_;
+	const int v = _wtoi(numBuf_.c_str());
+	numField_ = NumField::None;
+	numBuf_.clear();
+	numFresh_ = false;
+	if (v <= 0) { win->refresh(); return; }
+
+	// 信息栏显示的就是物理像素，用户输入也按物理像素算
+	// 坐标（X/Y）= 整体平移，宽高 = 左上角锚点不动往右下长
+	if (f == NumField::X || f == NumField::Y) {
+		if (f == NumField::X) {
+			const float w = maskRect.right - maskRect.left;
+			const float left = std::clamp((float)v, 0.f, std::max(0.f, (float)win->w - w));
+			maskRect.left = left;
+			maskRect.right = left + w;
+		}
+		else {
+			const float h = maskRect.bottom - maskRect.top;
+			const float top = std::clamp((float)v, 0.f, std::max(0.f, (float)win->h - h));
+			maskRect.top = top;
+			maskRect.bottom = top + h;
+		}
+	}
+	else {
+		const float maxW = std::max(1.f, (float)win->w - maskRect.left);
+		const float maxH = std::max(1.f, (float)win->h - maskRect.top);
+		float w = maskRect.right - maskRect.left;
+		float h = maskRect.bottom - maskRect.top;
+		if (f == NumField::Width) w = std::clamp((float)v, 1.f, maxW);
+		else                      h = std::clamp((float)v, 1.f, maxH);
+
+		// 锁定比例时另一条边等比跟着变
+		if (lockRatio_ > 0.f) {
+			if (f == NumField::Width) h = std::clamp(w * lockRatio_, 1.f, maxH);
+			else                      w = std::clamp(h / lockRatio_, 1.f, maxW);
+		}
+		maskRect.right = maskRect.left + w;
+		maskRect.bottom = maskRect.top + h;
+	}
+
+	makeLayout();
+	refreshLabel();
+	if (onRectMoved) onRectMoved();
+	win->refresh();
 }
 
 bool CutMask::onInfoMove(POINT pos)
@@ -2092,9 +2235,36 @@ void CutMask::startDragMove(POINT pos)
 	adjustStartRect = maskRect;
 }
 
-void CutMask::adjust(POINT pos)
+// 拖拽中微调。拖拽结果 = adjustStartRect + (指针 - adjustPressPos)：
+// 所以把位移直接加到「起点矩形」上，就等于把这次拖动又往前推了一点，
+// 下一次鼠标移动会从新位置继续 —— 不会把选区弹回原位。
+bool CutMask::nudgeDuringDrag(float dx, float dy)
 {
-	if (adjustHit == MaskHit::None) return;
+	if (adjustHit == MaskHit::None) return false;
+	if (dx == 0.f && dy == 0.f) return false;
+	switch (adjustHit) {
+	case MaskHit::Inside:
+		adjustStartRect.left += dx;  adjustStartRect.right += dx;
+		adjustStartRect.top += dy;   adjustStartRect.bottom += dy;
+		break;
+	case MaskHit::Left:   adjustStartRect.left += dx; break;
+	case MaskHit::Right:  adjustStartRect.right += dx; break;
+	case MaskHit::Top:    adjustStartRect.top += dy; break;
+	case MaskHit::Bottom: adjustStartRect.bottom += dy; break;
+	case MaskHit::TopLeft:     adjustStartRect.left += dx;  adjustStartRect.top += dy; break;
+	case MaskHit::TopRight:    adjustStartRect.right += dx; adjustStartRect.top += dy; break;
+	case MaskHit::BottomRight: adjustStartRect.right += dx; adjustStartRect.bottom += dy; break;
+	case MaskHit::BottomLeft:  adjustStartRect.left += dx;  adjustStartRect.bottom += dy; break;
+	default: return false;
+	}
+	// 捏边/角时还没拖出阈值就改不了尺寸：微调算"已经在拖"
+	if (adjustHit != MaskHit::Inside) adjustDragging = true;
+	adjust(adjustPressPos);   // 走原来的夹紧 / 最小尺寸 / 比例锁逻辑
+	return true;
+}
+
+void CutMask::adjust(POINT pos)
+{	if (adjustHit == MaskHit::None) return;
 	const float px = (float)pos.x, py = (float)pos.y;
 	const float dx = px - (float)adjustPressPos.x;
 	const float dy = py - (float)adjustPressPos.y;
@@ -2538,6 +2708,69 @@ void CutMask::paintLabel(ID2D1DeviceContext* ctx)
 	const float sizeY = layoutRect.top + (barH - sm.height) * 0.5f;
 	ctx->DrawTextLayout({ layoutRect.left + padX, posY }, layoutPos.Get(), brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
 	ctx->DrawTextLayout({ sizeTextX_, sizeY }, layoutSize.Get(), brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+
+	// 信息栏里四个可点的数字区域：X / Y（"X:%d  Y:%d"）与宽 / 高（"%d×%d px"）。
+	// 用文字布局自己的命中测试切分，比按字数估宽度准。
+	auto textX = [](IDWriteTextLayout* lay, UINT32 i, FLOAT& outX) -> bool {
+		if (!lay) return false;
+		FLOAT y = 0.f;
+		DWRITE_HIT_TEST_METRICS m{};
+		return SUCCEEDED(lay->HitTestTextPosition(i, FALSE, &outX, &y, &m));
+	};
+	{
+		const std::wstring sx = std::to_wstring((int)std::lround(maskRect.left));
+		const std::wstring sy = std::to_wstring((int)std::lround(maskRect.top));
+		const std::wstring sw = std::to_wstring((int)std::lround(maskRect.right - maskRect.left));
+		const UINT32 idxX = 2;                                   // "X:" 之后
+		const UINT32 idxY = idxX + (UINT32)sx.size() + 4;         // "  Y:" 之后
+		const UINT32 idxMul = (UINT32)sw.size();                  // 宽的数字个数 = '×' 的下标
+
+		FLOAT x0 = 0.f, x1 = 0.f, y0 = 0.f;
+		if (textX(layoutPos.Get(), idxX, x0)
+			&& textX(layoutPos.Get(), idxX + (UINT32)sx.size(), x1)
+			&& textX(layoutPos.Get(), idxY, y0)) {
+			const float ox = layoutRect.left + padX;
+			posXEditRect_ = D2D1::RectF(ox + x0, posY, ox + x1, posY + pm.height);
+			posYEditRect_ = D2D1::RectF(ox + y0, posY, ox + pm.width, posY + pm.height);
+		}
+
+		FLOAT mx = 0.f, hx = 0.f;
+		if (textX(layoutSize.Get(), idxMul, mx) && textX(layoutSize.Get(), idxMul + 1, hx)) {
+			sizeWEditRect_ = D2D1::RectF(sizeTextX_, sizeY, sizeTextX_ + mx, sizeY + sm.height);
+			sizeHEditRect_ = D2D1::RectF(sizeTextX_ + hx, sizeY, sizeTextX_ + sm.width, sizeY + sm.height);
+		}
+	}
+
+	// 编辑态：把当前字段擦掉，改画输入缓冲 + 光标
+	if (numField_ != NumField::None) {
+		D2D1_RECT_F r{};
+		float textY = sizeY;
+		bool isPos = false;
+		switch (numField_) {
+		case NumField::X: r = posXEditRect_; textY = posY; isPos = true; break;
+		case NumField::Y: r = posYEditRect_; textY = posY; isPos = true; break;
+		case NumField::Width: r = sizeWEditRect_; break;
+		case NumField::Height: r = sizeHEditRect_; break;
+		default: break;
+		}
+		(void)isPos;
+		if (r.right > r.left) {
+			ctx->FillRectangle(D2D1::RectF(r.left - 2.f, r.top, r.right + 2.f, r.bottom), brushInfoBg.Get());
+			auto d2d = Ling::D2D::get();
+			float caretX = r.left;
+			if (d2d && !numBuf_.empty()) {
+				auto lay = d2d->makeTextLayout(numBuf_, ToolbarTheme::infoFontSize * selectionDpi());
+				if (lay) {
+					ctx->DrawTextLayout({ r.left, textY }, lay.Get(), brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+					DWRITE_TEXT_METRICS nm{};
+					lay->GetMetrics(&nm);
+					caretX = r.left + std::min(nm.width, r.right - r.left);
+				}
+			}
+			brushIcon->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.9f));
+			ctx->FillRectangle(D2D1::RectF(caretX + 1.f, r.top + 1.f, caretX + 2.f, r.bottom - 1.f), brushIcon.Get());
+		}
+	}
 	if (splitterRect.right > splitterRect.left) {
 		brushIcon->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.28f));
 		ctx->FillRectangle(splitterRect, brushIcon.Get());

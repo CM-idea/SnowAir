@@ -282,6 +282,14 @@ private:
 	void setToolChromeHidden(bool hidden);
 	bool nudgeSelectionByOutsideWheel(POINT pos, int dir);
 	bool nudgeSelectionByArrow(int dx, int dy);
+	// 按住选框拖动（isPress + maskDragging）时的微调：WASD / 方向键 / 滚轮都走它
+	// 键盘归属：鼠标正按在选区上时，键盘属于选区（微调 + 不参与命令表）。
+	// 判据只看按下点是否落在选区，不看是否真的开始了拖拽 —— 有工具选中/面板开着时
+	// 按下不会起拖拽，但用户意图仍然是在动这个选区。
+	bool selectionOwnsKeyboard() const;
+	bool nudgeSelectionNow(int dx, int dy);
+	bool nudgeSelectionWhilePressed(int dx, int dy);
+	bool handleSelectionAdjustKey(UINT key);
 	bool sizePreviewOrigin(float& cx, float& cy, float& halfSpan) const override;
 	// 荧光笔混合的 backdrop：长图预览底图与标注坐标不是 1:1，暂不做混合
 	bool annotBlendBackdropAvailable() const override;
@@ -520,6 +528,7 @@ private:
 	bool annotLive{ false };
 	// 标注中拖选区边/角（与落笔分离，视窗可调）
 	bool maskDragging{ false };
+	bool pressOnSelection_{ false };   // 本次按下是否落在选区（内部/边框），见 selectionOwnsKeyboard
 	COLORREF pixColor_{ 0 };
 	bool pixColorRgb_{ false };   // 色值显示口径：false = #RRGGBB（默认），true = rgb(r, g, b)
 	// 「切换色值」绑成纯修饰键时，按住会随系统自动重复：记下已处理过的那个键，松开前不再切

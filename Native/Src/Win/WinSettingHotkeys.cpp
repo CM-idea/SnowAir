@@ -92,17 +92,11 @@ namespace {
         return Ling::Util::strToKey(lowerKey) != 0;
     }
 
-    // 暂缓启用的全局热键：设置页保留这一行但**置灰不可点**，
-    // 免得出现"能录入、能保存、按下去却不生效"的迷惑行为。
-    bool isPendingHotkey(const std::wstring& id)
-    {
-        return id == L"quick_translate" || id == L"open_clipboard";
-    }
-
     // 每一项的「?」说明（目前快速贴屏、图片编辑 Beta 需要；其余行不给问号）
     std::wstring hotkeyHelpTipOf(const std::wstring& id)
     {
         if (id == L"quick_pin") return Lang::get(L"shortcut.quickPinTip");
+        if (id == L"quick_translate") return Lang::get(L"shortcut.quickTranslateTip");
         if (id == L"make_collage") return Lang::get(L"shortcut.imageEditBetaTip");
         return std::wstring{};
     }
@@ -171,7 +165,7 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
             { L"capture_repeat",        Lang::get(L"shortcut.capture_repeat") },
             { L"capture_focused_window",Lang::get(L"shortcut.capture_focused_window") },
         }},
-        // 1 剪切板组 2 项（紧跟在截图下面）：「快速贴屏」已转正，「打开剪切板」暂缓
+        // 1 剪切板组 2 项（紧跟在截图下面）：「快速贴屏」「打开剪切板」都已实现
         {Lang::get(L"setting.hotkeyGrpClipboard"),{
             { L"quick_pin",             Lang::get(L"shortcut.quick_pin") },
             { L"open_clipboard",        Lang::get(L"shortcut.open_clipboard") },
@@ -289,14 +283,6 @@ void WinSettingHotkeys::buildGroup(const std::wstring& grpTitle,
         // 行高改过之后，右侧内边距要跟着重算：与按钮的上下留白 (50-32)/2 取齐
         r.row->setPadding(SettingTheme::sp4, 0,
                           (SettingTheme::hotkeyRowH - SettingTheme::ctrlH) * 0.5f, 0);
-
-        // 暂缓实现的项：整行置灰，值框显示「功能开发中」且不响应点击、也不参与录制。
-        // 值框用只读展示框：它不是可点的东西，Button 悬停会给手型是误导
-        if (isPendingHotkey(it.first)) {
-            SettingUi::staticBox(r.ctrlBox, Lang::get(L"cap.comingSoon"), 160.f);
-            if (r.label) r.label->setColor(SettingTheme::textMuted);
-            continue;
-        }
 
         auto* btn = r.ctrlBox->makeChild<Ling::Button>();
         btn->setId(it.first);

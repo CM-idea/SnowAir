@@ -1,0 +1,378 @@
+#pragma once
+#include <include/Ling.h>
+#include <d2d1_1.h>
+#include <dwrite_3.h>
+#include <wincodec.h>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "../Setting.h"
+
+// 剪切板浮层（默认全局热键 Alt+V）。
+//
+// 定位：像晾衣架的信封气泡一样，是一个独立的置顶小窗；但**不抢焦点** ——
+//   · 窗口带 WS_EX_NOACTIVATE，呼出时前台仍是原来的程序，光标也不会离开；
+//   · 键盘输入靠浮层期间挂的 WH_KEYBOARD_LL 接管（Esc / ↑↓ / Enter / 直接输入搜索）；
+//   · 点搜索框才临时激活窗口（为了中文输入法），关闭/复制后把焦点还给原来的窗口；
+//   · **关面板只有三种途径**：标题栏 ×（或 Esc）、点面板外的空白处、再按一次 Alt+V。
+//     点卡片正文 = 把这条内容直接贴进前台窗口的输入栏（先写剪贴板再补 Ctrl+V），
+//     右上角的复制·置顶·删除 / Enter 也都只做事，不会把面板收掉；
+//     以前点卡片就等于「复制并关闭」，误点一下面板就没了；
+//   · 标题栏「窗口固定」后连「点外」也不收（失焦也不收），直到点关闭、Esc 或再按 Alt+V。
+//
+// 外观：与晾衣架信封气泡同一套视觉 —— 标题栏 + 搜索框 + 分类设置（漏斗图标）+ 分类胶囊 + 卡片列表
+//   （卡片：顶部时间 / 右上悬停操作 / 正文预览 / 图片缩略图 / 文件信息 / 底部类型与标签）。
+class ClipTipWindow;   // 悬停提示气泡：独立置顶小窗，可以画到面板外面
+class ClipTagWindow;   // 标签编辑弹窗：独立置顶小窗，贴合在面板里（见 ClipTagWindow.h）
+class ShotPreview;     // 停悬预览大图 / 文字（与历史记录页共用，见 ShotPreview.h）
+
+class WinClipboard : public Ling::WinBase
+{
+private:
+	struct Entry;
+
+public:
+	~WinClipboard();
+
+	// 全局热键入口：已打开就关掉，否则以鼠标为中心展开
+	static void toggle();
+	static void closeIfOpen();
+	static void closeIfOpenUnlessPinned();
+	static bool isOpen();
+
+private:
+	WinClipboard();
+
+	void onCreated() override;
+	void layout() override;
+
+	// —— 窗口生命周期 ——
+	void OpenPanel();
+	void ShowAtCursor();
+	void RequestClose(bool restoreFocus);
+	void StartFadeIn();
+	void StartFadeOut(bool restoreFocus);
+	void DoClose(bool restoreFocus);
+	void ActivateForInput(bool focusInput = true);
+	void RestorePreviousFocus();
+	void InstallHooks();
+	void UninstallHooks();
+
+	// —— 数据 ——
+	void ReloadItems();
+	void RebuildShown();
+	void RemeasureRowHeights();
+	bool MatchesFilter(const Entry& item) const;
+	bool MatchesQuery(const Entry& item) const;
+	bool CopyItem(const Entry& item);
+	bool PinItem(const Entry& item);
+	bool CopyShown(int shownIndex);
+	void PasteShown(int shownIndex);
+	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
+	float ColorLineFlashFactor() const;   // 色值行文字变绿的强度 0..1
+	int ColorLineAt(POINT pos) const;
+	void PasteSelected();
+	void DeleteShown(int shownIndex);
+	int MeasurePreviewLines(const std::wstring& text, float* outHeight = nullptr);
+	float CardHeightLogical(const Entry& item, float textContentH) const;
+	float ContentHeightLogical() const;
+	int RowAt(POINT pos) const;
+	int ChipAt(POINT pos) const;
+	void EnsureChipVisible(int chip);   // 点中被裁掉的导航胶囊：自动横向滚动让它完整露出
+	int ActionAt(POINT pos, int row) const;
+	D2D1_RECT_F TagPlusRectForShown(int shownIndex) const;
+	D2D1_RECT_F RowRectForShown(int shownIndex) const;
+	// 停悬预览（大图 / 文字 / 文件）：和设置页历史记录的停悬预览同一套窗口
+	void UpdateHoverPreview();
+	void HideHoverPreview();
+
+	// —— 分类设置（漏斗图标）——
+	void BuildCategories();
+	void LoadCategoryPrefs();
+	void SaveCategoryPrefs();
+	void SyncCustomCategories();
+	void ToggleCategorySettings();
+	void ToggleTagFilter();
+	void SetFilterOpen(bool open);
+	void SetSettingsOpen(bool open);
+	void ReloadTagFilterData();                     // 重新收集筛选胶囊（名称 + 条数）
+	int TagFilterRowAt(POINT pos) const;
+	D2D1_RECT_F TagFilterCloseRect(const D2D1_RECT_F& chip) const;   // 悬停时右上角的删除小 ×
+	int TagFilterCloseAt(POINT pos) const;          // 命中删除小 × 的胶囊下标
+	void DeleteTagEverywhere(const std::wstring& name);   // 从所有条目（及自定义分类）里删掉标签
+	void ToggleCategoryHidden(int index);
+	void CreateCategory(const std::wstring& name);
+	void DeleteCategory(int index);
+	// 删除分类：空分类直接删；分类下还有条目时先弹确认
+	int CountCategoryItems(int index) const;
+	void BeginDeleteCategory(int index);
+	void CancelDeleteCategory();
+	void BeginCreateCategory();
+	void FinishCreateCategory(bool save);
+	int ManagerChipAt(POINT pos) const;
+	bool IsAddCategoryAt(POINT pos) const;
+	bool ManagerDeleteAt(int index, POINT pos) const;
+	void MoveCategory(int from, int dropIndex, bool dropAfter, bool dropHidden);
+	void ClearManagerDrag();
+	void ShowManagerGhost(int categoryIndex, POINT pos);
+	void MoveManagerGhost(POINT pos);
+	void HideManagerGhost();
+
+	// —— 卡片标签 / 标签输入 ——
+	// 标签编辑器是面板里的一层独立小窗（ClipTagWindow），不再被面板客户区裁掉；
+	// 「新建分类 / 重命名分类」仍然是小号的输入模态，留在面板内。
+	void OpenTagEditor(int shownIndex);
+	void CloseTagEditor(bool save, bool restoreFocus = true);
+	bool TagEditorOpen() const;
+	void OpenCategoryModal();
+	void CloseModal(bool save);
+	void SaveModal();
+	void LayoutModal();
+	int ModalButtonAt(POINT pos) const;
+	int TagAt(POINT pos) const;
+	// 旧标签菜单（保留实现，当前由标签编辑窗替代）
+	void OpenTagMenu(int shownIndex);
+	void CloseTagMenu();
+	int TagMenuRowAt(POINT pos) const;
+	void ToggleItemTag(int shownIndex, const std::wstring& categoryName);
+
+	// —— 交互 ——
+	void SetQuery(const std::wstring& query);
+	void MoveSelection(int delta);
+	void EnsureSelectionVisible();
+	void ScrollBy(float delta);
+	void UpdateHover(POINT pos);
+	void UpdateTip(POINT pos);
+	void ShowTip(const std::wstring& text, const D2D1_RECT_F& anchorInClient);
+	void HideTip();
+	// 当前悬停目标对应的提示文案 / 锚点；没有则返回 false
+	bool currentTip(std::wstring& text, D2D1_RECT_F& anchor) const;
+	void HandleWheel(POINT pos, float space);   // 滚轮统一入口（钩子 + 窗口事件都走它）
+	float FlashAlpha() const;   // 绿描边当前的透明度（缓入缓出）
+	void SyncSearchText();
+	bool HandleCapturedKey(UINT vk, bool down, bool repeat);
+	bool IsImeComposing() const;
+	void TogglePin();
+
+	// —— 绘制 ——
+	bool EnsureFormats();
+	void PaintPanel();
+	void DrawTextInRect(ID2D1DeviceContext* ctx, const std::wstring& text,
+		IDWriteTextFormat* format, const D2D1_RECT_F& rect, ID2D1Brush* brush,
+		DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT paraAlign, bool wrap,
+		float lineSpacing = 0.f, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL);
+	float MeasureTextWidth(const std::wstring& text, IDWriteTextFormat* format);
+	void DrawIconGlyph(ID2D1DeviceContext* ctx, const wchar_t* glyph,
+		const D2D1_RECT_F& rect, ID2D1Brush* brush, float size);
+	ID2D1Bitmap* ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path, int& outW, int& outH);
+
+	static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
+
+private:
+	unsigned long long uid_{ 0 };
+	Ling::Canvas* canvas_{ nullptr };
+	Ling::TextBox* search_{ nullptr };
+	Ling::Node* managerGhost_{ nullptr };
+	Ling::Label* managerGhostLabel_{ nullptr };
+	float managerGhostW_{ 0.f };
+
+	enum class ModalKind { None, Category };
+	ModalKind modalKind_{ ModalKind::None };
+	Ling::TextBox* modalEdit_{ nullptr };
+	D2D1_RECT_F modalCardRect_{};
+	D2D1_RECT_F modalFieldRect_{};
+	D2D1_RECT_F modalCancelRect_{};
+	// 「新建分类 / 重命名」小弹窗：标题 + 一行输入框 + 取消/确定
+	D2D1_RECT_F modalTitleRect_{};
+	D2D1_RECT_F modalEditRect_{};
+	D2D1_RECT_F modalSaveRect_{};
+	int hoverModalButton_{ 0 };
+
+	std::vector<int> shown_;
+	std::vector<float> rowHeights_;   // 逻辑像素
+	std::vector<float> rowTops_;      // 逻辑像素
+	std::vector<float> rowTextH_;     // 文本条目正文实测高度（逻辑像素，已夹到 3 行），与 shown_ 对齐
+
+	struct Entry
+	{
+		Setting::HistoryItem item;
+		std::wstring kind;        // screenshot / text / image / files
+		std::wstring typeTag;     // 截图 / 文字 / 图片 / 文件
+		std::wstring imagePath;   // 图片/截图缩略图
+		std::vector<std::wstring> tags;
+		bool clipboard{ false };  // true: 标签/删除走 getClipboard*；false: 走 getHistory*
+		// 纯色值条目：卡片按「贴屏」的色值卡样式画（色块 + HEX/RGB 两行）
+		bool isColor{ false };
+		uint32_t colorRgb{ 0 };
+		bool colorRgbFirst{ false };   // 原文是 rgb(...) 就把 RGB 放上面
+	};
+	std::vector<Entry> items_;
+
+	struct Category
+	{
+		std::wstring name;
+		int builtin{ -1 };   // 0 全部 / 1 截图 / 2 文字 / 3 图片 / 4 文件 / -1 自定义标签
+		bool hidden{ false };
+	};
+	std::vector<Category> categories_;
+	std::vector<std::wstring> customCategories_;
+	std::wstring newCategoryName_;
+
+	int filter_{ 0 };                 // categories_ 下标
+	std::wstring query_;
+	bool syncingSearch_{ false };
+	float scrollY_{ 0.f };            // 物理像素
+	int sel_{ -1 };
+	int hover_{ -1 };
+	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发
+	bool fadeIn_{ true };             // 当前这段动画是淡入还是淡出
+	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
+	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
+	int copiedShown_{ -1 };           // 刚复制过的行（绿描边，1.2s 后清掉）
+	int hoverAction_{ 0 };            // 0 无 / 1 复制 / 2 置顶 / 3 删除
+	int hoverChip_{ -1 };
+	// 分类胶囊横向滚动（「全部」固定不动，其余可滚）
+	float chipScroll_{ 0.f };
+	float chipScrollMax_{ 0.f };
+	D2D1_RECT_F chipsRowRect_{};
+	D2D1_RECT_F filterCardRect_{};
+	int managerLastClick_{ -1 };
+	int renameCategory_{ -1 };
+	ULONGLONG managerLastClickAt_{ 0 };
+	float managerScroll_{ 0.f };   // 分类设置上卡：胶囊区纵向滚动
+	float managerContentH_{ 0.f };
+	float managerScrollHidden_{ 0.f };   // 下卡（隐藏分类）纵向滚动
+	float managerContentHHidden_{ 0.f };      // 筛选视图的卡片（和分类设置卡片同一套几何）
+	bool chipDragActive_{ false };
+	bool chipDragMoved_{ false };
+	POINT chipDragStart_{};
+	float chipDragScroll_{ 0.f };
+	int hoverManagerChip_{ -1 };
+	int hoverTagPlus_{ -1 };
+	int hoverTagChip_{ -1 };           // 悬停的标签胶囊（rowTagRects_ 下标，-1 无）
+	int hoverColorLine_{ -1 };         // 悬停的色值行（colorLineRects_ 下标，-1 无）
+	bool hoverAddCategory_{ false };
+	int hoverManagerDelete_{ -1 };
+	// 删除分类确认（分类下还有条目时才出现）
+	int categoryDeleteIndex_{ -1 };
+	D2D1_RECT_F categoryDeleteCardRect_{};
+	D2D1_RECT_F categoryDeleteCancelRect_{};
+	D2D1_RECT_F categoryDeleteOkRect_{};
+	int hoverCategoryDeleteButton_{ 0 };   // 0 无 / 1 取消 / 2 删除
+	int managerDrag_{ -1 };
+	bool managerDragging_{ false };
+	POINT managerDragStart_{};
+	int managerDrop_{ -1 };
+	bool managerDropAfter_{ false };
+	bool managerDropHidden_{ false };
+	bool hoverPin_{ false };
+	bool hoverClose_{ false };
+	bool hoverFilterButton_{ false };
+	bool hoverTagFilter_{ false };
+	bool hoverSearch_{ false };
+	bool settingsOpen_{ false };
+	bool creatingCategory_{ false };
+	bool tagMenuOpen_{ false };
+	int tagMenuShown_{ -1 };
+	int tagMenuRow_{ -1 };
+	bool pinned_{ false };
+	bool closeQueued_{ false };
+	bool activated_{ false };
+	HWND prevForeground_{ nullptr };
+	bool consumedKey_[256]{};
+
+	// 命中区（物理像素，绘制时更新）
+	D2D1_RECT_F searchRect_{};
+	D2D1_RECT_F filterButtonRect_{};     // 筛选（漏斗）：自定义标签 + 数量
+	D2D1_RECT_F settingsButtonRect_{};   // 插件集成图标：分类设置
+	bool tagFilterOpen_{ false };
+	std::wstring tagFilterTag_;   // 当前生效的标签筛选（空 = 不筛）
+	std::vector<D2D1_RECT_F> tagFilterRects_;
+	std::vector<std::wstring> tagFilterNames_;
+	std::vector<int> tagFilterCounts_;
+	std::vector<int> tagFilterIndices_;      // 与 tagFilterRects_ 对齐：可见胶囊对应的标签下标
+	float tagFilterScrollV_{ 0.f };          // 筛选卡片纵向滚动
+	float tagFilterContentH_{ 0.f };
+	D2D1_RECT_F tagFilterPanelRect_{};
+	int hoverTagFilterRow_{ -1 };
+	int tagFilterScroll_{ 0 };             // 下拉列表滚动（按行）
+	int tagFilterRowCount_{ 0 };          // 可见行数
+	// 筛选胶囊的删除确认（点悬停小 × 后出现）
+	std::wstring tagDeleteName_;
+	D2D1_RECT_F tagDeleteCardRect_{};
+	D2D1_RECT_F tagDeleteCancelRect_{};
+	D2D1_RECT_F tagDeleteOkRect_{};
+	int hoverTagDeleteButton_{ 0 };       // 0 无 / 1 取消 / 2 删除
+	D2D1_RECT_F pinButtonRect_{};
+	D2D1_RECT_F closeButtonRect_{};
+	D2D1_RECT_F visibleCardRect_{};
+	D2D1_RECT_F hiddenCardRect_{};
+	D2D1_RECT_F addCategoryRect_{};
+	D2D1_RECT_F tagMenuRect_{};
+	D2D1_RECT_F listRect_{};
+	std::vector<D2D1_RECT_F> chipRects_;
+	std::vector<int> chipIndices_;
+	std::vector<D2D1_RECT_F> managerChipRects_;
+	std::vector<int> managerChipIndices_;
+	std::vector<D2D1_RECT_F> tagMenuRects_;
+	std::vector<D2D1_RECT_F> rowRects_;
+	std::vector<int> rowRectIndex_;
+	std::vector<D2D1_RECT_F> rowTagRects_;
+	std::vector<int> rowTagOwners_;
+	std::vector<std::wstring> rowTagTexts_;   // 与 rowTagRects_ 对齐：悬停提示用
+	// 色值卡里的两行（HEX / RGB）：点哪行就输出哪一行的格式
+	std::vector<D2D1_RECT_F> colorLineRects_;
+	std::vector<std::wstring> colorLineTexts_;
+	std::vector<int> colorLineOwners_;
+
+	// 悬停提示气泡（独立窗口，不受面板边界裁剪）
+	std::unique_ptr<ClipTipWindow> tip_;
+	// 停悬预览（大图 / 文字 / 文件；独立窗口，和设置页历史记录共用实现）
+	std::unique_ptr<ShotPreview> hoverPreview_;
+	int hoverPreviewShown_{ -1 };
+	// 标签编辑弹窗（独立窗口，限制在面板范围内，标签再多也不会被面板裁掉）
+	std::unique_ptr<ClipTagWindow> tagEditor_;
+	std::wstring tipText_;
+	D2D1_RECT_F tipAnchor_{};
+	// 点击标题栏 / 卡片按钮后，这条提示先收起；光标离开该目标或换到别的提示前不再弹，
+	// 与快捷翻译浮层同一套交互（600ms 静默期避开点击引发的布局刷新）
+	std::wstring tipSuppressText_;
+	ULONGLONG tipSuppressUntil_{ 0 };
+	ULONGLONG flashStart_{ 0 };      // 绿描边开始的时间（GetTickCount64）
+	int colorFlashLine_{ -1 };       // 刚点过的色值行（colorLineRects_ 下标，-1 无）
+	ULONGLONG colorFlashStart_{ 0 }; // 色值行文字开始变绿的时间
+
+	std::vector<D2D1_RECT_F> rowPlusRects_;
+	D2D1_RECT_F actionRects_[3]{};
+	// 滚动条（轨道用于命中，滑块用于绘制/拖拽）
+	D2D1_RECT_F scrollTrackRect_{};
+	D2D1_RECT_F scrollThumbRect_{};
+	bool scrollDragging_{ false };
+	float scrollDragGrab_{ 0.f };
+	bool titleDragging_{ false };
+	POINT titleDragStart_{};
+	int titleDragWinX_{ 0 };
+	int titleDragWinY_{ 0 };
+
+	struct ThumbEntry
+	{
+		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+		int width{ 0 };
+		int height{ 0 };
+	};
+	std::unordered_map<std::wstring, ThumbEntry> thumbs_;
+
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> bodyFormat_;
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> metaFormat_;
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> chipFormat_;
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> tagFormat_;
+	IDWriteTextFormat* iconFormat_{ nullptr };
+	float formatScale_{ 0.f };
+
+	static HHOOK keyHook_;
+	static HHOOK mouseHook_;
+	static WinClipboard* hookOwner_;
+};

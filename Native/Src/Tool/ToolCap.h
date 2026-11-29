@@ -55,6 +55,10 @@ public:
 	// 让「识别 / 翻译」两个按钮的选中态与当前浮层（识别 or 翻译 or 无）保持一致。
 	// 浮层被 WinCap 收起（改选区等）时也要由宿主调一次，不能只靠点按钮那条路径。
 	void syncOcrTranslateButtons();
+	// 动作型按钮（识别 / 翻译 / 显示光标 / 鼠标穿透）的选中态统一从宿主状态推导。
+	// 点按钮、按系统按键、面板被自动收起，全部走这一处 ——
+	// 以前选中态是在点击处理器里手动设的，快捷键触发只跑了动作，按钮就不亮。
+	void syncActionStates();
 	std::wstring resolveToolId(const std::wstring& slotId) const;
 	// 内置的停悬气泡候选（未经初始属性裁剪）：设置页「初始属性」编辑气泡内容时用
 	static const std::vector<ToolPickItem>* getBuiltinSubTools(const std::wstring& slotId);

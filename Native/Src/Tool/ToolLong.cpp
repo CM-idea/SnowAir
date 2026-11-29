@@ -144,15 +144,16 @@ void ToolLong::applyLongBtnStyle()
 	const uint32_t c = on ? Icon::ColorActive : Icon::ColorNormal;
 	btnLong->setColor(c);
 	btnLong->setHoverColor(c);
-	btnLong->setText(finished ? Icon::LongShot : (on ? Icon::ScrollPause : Icon::ScrollStart));
+	// 结束（到底 / 太长）后图标仍按"开始/暂停"显示：这颗按钮的语义始终是"开始/暂停滚动"，
+	// 换成工具图标会让人以为它变成了另一个工具。
+	btnLong->setText(on ? Icon::ScrollPause : Icon::ScrollStart);
 }
 
 void ToolLong::bindLongTip()
 {
 	if (!tip || !btnLong) return;
 	std::wstring key = L"long.start";
-	if (finished) key = L"cap.long";
-	else if (autoActive && capturing && !paused) key = L"long.pause";
+	if (autoActive && capturing && !paused) key = L"long.pause";
 	tip->bind(btnLong, Lang::get(key));
 }
 

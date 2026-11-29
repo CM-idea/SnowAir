@@ -1,4 +1,4 @@
-﻿#define APSTUDIO_READONLY_SYMBOLS
+#define APSTUDIO_READONLY_SYMBOLS
 #include "winres.h"
 #undef APSTUDIO_READONLY_SYMBOLS
 // 源文件按 UTF-8 保存；告知 rc 编译器以 UTF-8 解析其后的窄字符串，
@@ -9,6 +9,8 @@
 icon.ttf RCDATA "SnowAirIcons.ttf"
 // 语言文件内嵌为资源；MSBuild 不把 RCDATA 的数据文件当作输入依赖，
 // 所以改动 lang.*.json 后需要让本 .rc 重新编译才能生效。
+// 2026-11-30：外观设置-晾衣架新增「隐藏信封 / 隐藏置物篮」，改这一行强制 rc 重编译。
+// LANG_BUILD_STAMP 2026-11-30.6
 zh-CN RCDATA "lang.zh-CN.json"
 en-US RCDATA "lang.en-US.json"
 // 关于页顶部配图（520×176 展示位）。源图放在仓库根目录 images/About.png，
@@ -23,8 +25,8 @@ qrcode_black RCDATA "QRCodeBlack.png"
 qrcode_white RCDATA "QRCodeWhite.png"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,27,0
-PRODUCTVERSION 0,1,27,0
+FILEVERSION 0,1,28,0
+PRODUCTVERSION 0,1,28,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -41,12 +43,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "CM-idea"
             VALUE "FileDescription", "SnowAir 轻雪"
-            VALUE "FileVersion", "0.1.27.0"
+            VALUE "FileVersion", "0.1.28.0"
             VALUE "InternalName", "SnowAir.exe"
             VALUE "LegalCopyright", "Copyright (C) CM-idea"
             VALUE "OriginalFilename", "SnowAir.exe"
             VALUE "ProductName", "SnowAir 轻雪"
-            VALUE "ProductVersion", "0.1.27.0"
+            VALUE "ProductVersion", "0.1.28.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -605,6 +605,21 @@ void ToolCap::syncOcrTranslateButtons()
 	}
 }
 
+// 动作型按钮的选中态：只看宿主状态，不看是谁触发进来的。
+// 这样点按钮 / 按快捷键 / 面板被自动收起，三种路径的结果必然一致。
+void ToolCap::syncActionStates()
+{
+	syncOcrTranslateButtons();
+	if (!winCap) return;
+	const bool pierce = winCap->mouseTransparent();
+	const bool cursorOn = winCap->showCursorEnabled();
+	for (auto* b : btns) {
+		if (!b) continue;
+		if (b->id == L"show-cursor") { if (cursorOn) applySelectedStyle(b); else applyNormalStyle(b); }
+		else if (b->id == L"mouse-through") { if (pierce) applySelectedStyle(b); else applyNormalStyle(b); }
+	}
+}
+
 void ToolCap::selectAnnotTool(const std::wstring& id)
 {
 	// 标注与「识别 / 翻译」浮层可以并存：切标注工具时**不**收掉识别面板，

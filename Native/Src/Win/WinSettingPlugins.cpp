@@ -399,6 +399,7 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	auto* actions = top->makeChild<Ling::Node>();
 	actions->setFlexDirection(Ling::FlexDirection::Column);
 	actions->setWidth(36.f);
+	actions->setHeight(36.f);     // 固定占位：按钮显隐不再改卡片高度（否则鼠标进出卡片时下方整体跳动）
 	actions->setFlexShrink(0.f);
 	actions->setAlignItems(Ling::Align::FlexEnd);
 
@@ -420,7 +421,7 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.dlBtn->setFlexDirection(Ling::FlexDirection::Row);
 	ui.dlBtn->setJustifyContent(Ling::Justify::Center);
 	ui.dlBtn->setAlignItems(Ling::Align::Center);
-	ui.dlBtn->hide();                       // 非常驻：鼠标停在卡片上才显示
+	ui.dlBtn->setVisible(false);                       // 非常驻：鼠标停在卡片上才显示
 
 	// 删除按钮（同款方形图标，默认隐藏）：已安装 + 鼠标停在卡片上时显示，
 	// 出现在下载按钮同一位置（下载按钮此时已隐藏）
@@ -440,7 +441,7 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.delBtn->setFlexDirection(Ling::FlexDirection::Row);
 	ui.delBtn->setJustifyContent(Ling::Justify::Center);
 	ui.delBtn->setAlignItems(Ling::Align::Center);
-	ui.delBtn->hide();
+	ui.delBtn->setVisible(false);
 
 	// 徽章行（默认隐藏）：由 refreshStatus 按安装情况填充绿色徽章
 	ui.badgeRow = ui.card->makeChild<Ling::Node>();
@@ -570,9 +571,9 @@ void WinSettingPlugins::refreshStatus()
 		cards[CardGh].offer = true;      // 果核看图始终提供（外链）
 		for (auto& c : cards) {
 			// 下载中按钮常驻显示进度，不在这里隐藏
-			if (!c.offer && c.dlBtn && !c.busy) c.dlBtn->hide();
+			if (!c.offer && c.dlBtn && !c.busy) c.dlBtn->setVisible(false);
 			// 未安装就没有删除项可显示
-			if (!c.installed && c.delBtn) c.delBtn->hide();
+			if (!c.installed && c.delBtn) c.delBtn->setVisible(false);
 		}
 	}
 
@@ -866,15 +867,15 @@ void WinSettingPlugins::updateHover(POINT pos)
 	for (auto& c : cards) {
 		if (!c.card) continue;
 		if (c.busy) {
-			if (c.dlBtn) c.dlBtn->show();
-			if (c.delBtn) c.delBtn->hide();
+			if (c.dlBtn) c.dlBtn->setVisible(true);
+			if (c.delBtn) c.delBtn->setVisible(false);
 			continue;
 		}
 		const bool inside = c.card->isPosIn(pos);
 		const bool showDel = inside && c.installed && c.delBtn != nullptr;
 		const bool showDl = inside && !c.installed && c.offer && c.dlBtn != nullptr;
-		if (c.dlBtn) { if (showDl) c.dlBtn->show(); else c.dlBtn->hide(); }
-		if (c.delBtn) { if (showDel) c.delBtn->show(); else c.delBtn->hide(); }
+		if (c.dlBtn) { if (showDl) c.dlBtn->setVisible(true); else c.dlBtn->setVisible(false); }
+		if (c.delBtn) { if (showDel) c.delBtn->setVisible(true); else c.delBtn->setVisible(false); }
 	}
 }
 
@@ -883,50 +884,76 @@ void WinSettingPlugins::startOcrDownload()
 	if (cards.size() < 3) return;
 	if (migrating) return;            // 目录迁移中：别往即将被清掉的旧目录里写组件
 	if (cards[CardOcr].busy) return;   // 下载中再点不重开（按钮此时显示进度）
+
+	// 本次要更新的档位：当前选中的，外加**另一个已装过的档位**。
+	// 两档都装过却只更新一处时，另一档会继续显示"可更新"，用户会以为没更成功；
+	// 所以一次点击把所有已装档位一起更到最新。
+	std::vector<OcrPackVariant> queue;
+	const OcrPackVariant sel = OcrPack::clampVariant(ocrVariantIdx);
+	queue.push_back(sel);
+	for (int i = 0; i < OcrPack::kCount; ++i) {
+		const OcrPackVariant v = OcrPack::clampVariant(i);
+		if (v == sel) continue;
+		auto& mm = OcrModelManager::instance();
+		auto& rm = OcrRuntimeManager::instance();
+		// isInstalled 在有新版本时返回 false，所以"装过但过期"要连 hasOutdated 一起看
+		if (mm.isInstalled(v) || mm.hasOutdated(v) || rm.isInstalled(v) || rm.hasOutdated(v))
+			queue.push_back(v);
+	}
+
 	CardSlot& c = cards[CardOcr];
 	c.busy = true;
 	c.offer = false;
-	if (c.delBtn) c.delBtn->hide();
-	if (c.dlBtn) c.dlBtn->show();          // 下载中按钮常驻显示进度
+	if (c.delBtn) c.delBtn->setVisible(false);
+	if (c.dlBtn) c.dlBtn->setVisible(true);          // 下载中按钮常驻显示进度
 	if (ocrBadgeRow) ocrBadgeRow->hide();
 	setCardProgress(c, 0.f);
 	startDots(ocrProgress, Lang::get(L"setting.plugDownloading"));
 
 	auto weak = getWeakThis();
-	const OcrPackVariant ocrVariant = OcrPack::clampVariant(ocrVariantIdx);
-	// 两段式（串行）：运行时 0~50% → 模型 50~100%（并行时进度会互相覆盖，进度条没意义）
-	OcrRuntimeManager::instance().download(ocrVariant,
-		[this, weak](float p) {
-			onUi([this, weak, p]() {
-				if (!weak.lock() || cards.size() < 3) return;
-				setCardProgress(cards[CardOcr], 0.5f * p);
-			});
-		},
-		[this, weak, ocrVariant](bool ok, std::wstring err) {
-			onUi([this, weak, ok, err, ocrVariant]() {
-				if (!weak.lock() || cards.size() < 3) return;
-				if (!ok) { finishDownload(CardOcr, err); return; }
-				setCardProgress(cards[CardOcr], 0.5f);
-				OcrModelManager::instance().download(ocrVariant,
-					[this, weak](float p) {
-						onUi([this, weak, p]() {
-							if (!weak.lock() || cards.size() < 3) return;
-							setCardProgress(cards[CardOcr], 0.5f + 0.5f * p);
+	const float slots = (float)std::max<size_t>(1, queue.size());
+	// 逐个档位串行：每个档位内部仍是"运行时 0~50% → 模型 50~100%"，
+	// 整体进度按档位数均分，避免并行时进度条互相覆盖。
+	auto next = std::make_shared<std::function<void(size_t)>>();
+	*next = [this, weak, queue, slots, next](size_t idx) {
+		if (!weak.lock() || cards.size() < 3) return;
+		if (idx >= queue.size()) {
+			// 装好离线文字识别：默认识别模型切到 PP-OCRv6（组件被删时运行时会自动回落系统 OCR）
+			if (auto* s = Setting::get()) s->setOcrEngine(0);
+			finishDownload(CardOcr, {});
+			return;
+		}
+		const OcrPackVariant v = queue[idx];
+		OcrRuntimeManager::instance().download(v,
+			[this, weak, idx, slots](float p) {
+				onUi([this, weak, idx, slots, p]() {
+					if (!weak.lock() || cards.size() < 3) return;
+					setCardProgress(cards[CardOcr], ((float)idx + 0.5f * p) / slots);
+				});
+			},
+			[this, weak, idx, slots, next, v](bool ok, std::wstring err) {
+				onUi([this, weak, ok, err, idx, slots, next, v]() {
+					if (!weak.lock() || cards.size() < 3) return;
+					if (!ok) { finishDownload(CardOcr, err); return; }
+					setCardProgress(cards[CardOcr], ((float)idx + 0.5f) / slots);
+					OcrModelManager::instance().download(v,
+						[this, weak, idx, slots](float p) {
+							onUi([this, weak, idx, slots, p]() {
+								if (!weak.lock() || cards.size() < 3) return;
+								setCardProgress(cards[CardOcr], ((float)idx + 0.5f + 0.5f * p) / slots);
+							});
+						},
+						[this, weak, idx, next](bool ok2, std::wstring err2) {
+							onUi([this, weak, ok2, err2, idx, next]() {
+								if (!weak.lock()) return;
+								if (!ok2) { finishDownload(CardOcr, err2); return; }
+								(*next)(idx + 1);   // 下一档
+							});
 						});
-					},
-					[this, weak](bool ok2, std::wstring err2) {
-						onUi([this, weak, ok2, err2]() {
-							if (!weak.lock()) return;
-							// 第一次装好离线文字识别：默认识别模型切到 PP-OCRv6。
-							// 以后若组件被删掉，运行时会自动回落到系统 OCR，不需要再改配置。
-							if (ok2) {
-								Setting::get()->setOcrEngine(0);
-							}
-							finishDownload(CardOcr, ok2 ? std::wstring{} : err2);
-						});
-					});
+				});
 			});
-		});
+	};
+	(*next)(0);
 }
 
 void WinSettingPlugins::startTrDownload()
@@ -937,8 +964,8 @@ void WinSettingPlugins::startTrDownload()
 	CardSlot& c = cards[CardTr];
 	c.busy = true;
 	c.offer = false;
-	if (c.delBtn) c.delBtn->hide();
-	if (c.dlBtn) c.dlBtn->show();
+	if (c.delBtn) c.delBtn->setVisible(false);
+	if (c.dlBtn) c.dlBtn->setVisible(true);
 	if (trBadgeRow) trBadgeRow->hide();
 	setCardProgress(c, 0.f);
 	// 进度行带语言包名（正在下载「英语」...）
@@ -1021,7 +1048,7 @@ void WinSettingPlugins::finishDownload(int idx, const std::wstring& err)
 		c.dlBtn->setFontFamily(Icon::Family);
 		c.dlBtn->setFontSize(18.f);
 		c.dlBtn->setText(Icon::Download);
-		c.dlBtn->hide();
+		c.dlBtn->setVisible(false);
 	}
 	Ling::Label* lab = (idx == CardOcr) ? ocrProgress
 		: (idx == CardTr) ? trProgress
@@ -1045,8 +1072,8 @@ void WinSettingPlugins::startRackDownload()
 	if (c.busy) return;
 	c.busy = true;
 	c.offer = false;
-	if (c.delBtn) c.delBtn->hide();
-	if (c.dlBtn) c.dlBtn->show();
+	if (c.delBtn) c.delBtn->setVisible(false);
+	if (c.dlBtn) c.dlBtn->setVisible(true);
 	if (rackBadgeRow) rackBadgeRow->hide();
 	setCardProgress(c, 0.f);
 	const std::wstring title = Lang::get(L"setting.plugRackTitle");

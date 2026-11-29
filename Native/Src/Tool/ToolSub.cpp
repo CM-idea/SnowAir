@@ -1210,6 +1210,13 @@ void ToolSub::showWatermarkTools()
 
 	if (watermarkText.size() > wmMaxChars)
 		watermarkText.resize(wmMaxChars);
+	// 初始属性里的「水印文字」：本次会话还没输入过文字时用它作默认内容
+	if (watermarkText.empty()) {
+		if (auto* st = Setting::get()) {
+			const std::wstring dt = st->getToolDesignStr(ToolKey::Watermark, DesignKey::Text, L"");
+			if (!dt.empty()) watermarkText = dt.size() > wmMaxChars ? dt.substr(0, wmMaxChars) : dt;
+		}
+	}
 	const float wmInputW = measureWmW(watermarkText);
 	initSize(1, true, true, wmInputW + marginH * 2.f);
 

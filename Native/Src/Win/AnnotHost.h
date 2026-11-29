@@ -38,6 +38,8 @@ public:
 	void endTextEdit();
 	void annotChar(UINT ch);
 	// 把输入法组字窗贴到插入符、候选框摆到插入符下方（见 .cpp 注释）
+	// 文字编辑中：把系统剪贴板里的文本粘进正在编辑的文字
+	void pasteTextFromClipboard();
 	void positionImeWindow();
 	void onToolStyleChanged();
 	virtual void onToolChanged() {}

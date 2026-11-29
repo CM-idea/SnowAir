@@ -368,6 +368,8 @@ WinSettingFeatures::~WinSettingFeatures()
 		if (win->body) win->body->removeChild(previewCanvas_);
 		previewCanvas_ = nullptr;
 	}
+	// 高亮圆挂在 previewCanvas_ 的视觉树上，随页面子树一起销毁，
+	// 这里只需要松掉引用（跨树 Remove 在窗口正在销毁时可能抛异常，直接把进程带走）。
 }
 
 // 预览层：盖在设置页最上面的透明 Canvas。几何与 WinCap 里的录制绘制保持一致，
@@ -376,11 +378,55 @@ void WinSettingFeatures::initPreviewOverlay()
 {
 	if (!win || !win->body || previewCanvas_) return;
 	previewCanvas_ = win->body->makeChild<Ling::Canvas>();
+	// 这块 canvas 每帧都在重画（线条跟随 / 波纹动画），必须双缓冲原子换出：
+	// 单缓冲会被合成器采到「擦干净→重画」的中间态，整块预览区闪一下。
+	previewCanvas_->enableSwapChain();
 	previewCanvas_->setPositionType(Ling::Position::Absolute);
 	previewCanvas_->setPosition(Ling::Edge::Left, 0.f);
 	previewCanvas_->setPosition(Ling::Edge::Top, 0.f);
 	previewCanvas_->setPosition(Ling::Edge::Right, 0.f);
 	previewCanvas_->setPosition(Ling::Edge::Bottom, 0.f);
+
+	// 高亮圆：直接用 Composition 的椭圆形状画。
+	// 它不进 Yoga 树（不会因为重排被冲回原点）、没有绘制表面（不需要重绘、也不可能被采到中间态），
+	// 跟着光标走的时候只改一个 Offset。
+	previewDotVisual_ = win->compositor.CreateShapeVisual();
+	previewDotGeo_ = win->compositor.CreateEllipseGeometry();
+	previewDotShape_ = win->compositor.CreateSpriteShape(previewDotGeo_);
+	previewDotBrush_ = win->compositor.CreateColorBrush(Ling::Color(0).getUIColor());
+	previewDotShape_.FillBrush(previewDotBrush_);
+	previewDotVisual_.Shapes().Append(previewDotShape_);
+	previewDotVisual_.IsVisible(false);
+	// 挂在本页**自己的** Canvas 视觉树上，而不是窗口 body：
+	// 页面销毁时 Ling 会把整棵子树一起收掉，不需要在析构里跨树 Remove
+	// （以前挂 body，析构时 Remove 有概率抛 hresult_error → 未捕获 → 进程退出）。
+	if (previewCanvas_ && previewCanvas_->visual)
+		previewCanvas_->visual.Children().InsertAtTop(previewDotVisual_);
+	else
+		win->body->visual.Children().InsertAtTop(previewDotVisual_);
+}
+
+// 高亮圆的位置/显隐：纯视觉属性，不触发排版、不重绘任何 surface
+void WinSettingFeatures::updatePreviewDot(const POINT& pos, bool on)
+{
+	if (!previewDotVisual_) return;
+	auto* s = Setting::get();
+	if (!on || !s) { previewDotVisual_.IsVisible(false); return; }
+	const UINT32 rgba = s->getMouseHighlightColor();
+	const BYTE a = (BYTE)(MouseFx::highlightAlpha * 255.f + 0.5f);
+	if (rgba != previewDotColor_) {
+		previewDotBrush_.Color(Ling::Color((rgba & 0xFFFFFF00u) | a).getUIColor());
+		previewDotColor_ = rgba;
+	}
+	const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+	float ox = 0.f, oy = 0.f;
+	Util::cursorBodyOffset(ox, oy);
+	const float r = MouseFx::highlightRadius * d;
+	previewDotVisual_.Size({ r * 2.f, r * 2.f });
+	previewDotGeo_.Center({ r, r });
+	previewDotGeo_.Radius({ r, r });
+	previewDotVisual_.Offset({ (float)pos.x + ox - r, (float)pos.y + oy - r, 0.f });
+	previewDotVisual_.IsVisible(true);
 }
 
 // 悬停轨迹行：
@@ -401,6 +447,7 @@ void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 			cursorInCard = trailPreviewArea_ && trailPreviewArea_->isPosIn(cur);
 		}
 		if (!cursorInCard) MagLens::get().hide();
+		updatePreviewDot(pos, false);
 		previewHoverOn_ = false;
 		previewTrail_ = {};
 		previewClicks_.clear();
@@ -412,6 +459,7 @@ void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 	if (!s || tabIndex != 1) {
 		const bool wasActive = previewHoverOn_ || !previewTrail_.points.empty()
 			|| !previewClicks_.empty();
+		updatePreviewDot(pos, false);
 		previewHoverOn_ = false;
 		previewTrail_ = {};
 		MagLens::get().hide();
@@ -436,6 +484,7 @@ void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 		// 设置页预览：镜头盖在下拉菜单/悬停气泡上面
 		MagLens::get().raiseTop();
 		MagLens::get().showAt(p, win ? win->dpi : 1.f);
+		updatePreviewDot(pos, false);
 		previewHoverOn_ = false;
 		previewTrail_ = {};
 		paintPreview();
@@ -443,10 +492,13 @@ void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 	}
 	MagLens::get().hide();
 
-	if (inArea && trailMode != Setting::kMouseTrailNone) {
+	// 高亮提醒：只挪那个圆角色块（纯视觉属性，不重排、不重绘）
+	updatePreviewDot(pos, inArea && trailMode == Setting::kMouseTrailHighlight);
+
+	if (inArea && trailMode == Setting::kMouseTrailLine) {
 		previewHoverOn_ = true;
 		previewHoverPt_ = pos;
-		if (trailMode == Setting::kMouseTrailLine) {
+		{
 			// 与录制时同一套渐隐画笔：点带时间戳，笔宽随点龄收细；
 			// 寿命取一半，预览里看到的长度也和录制一致。
 			previewTrail_.width = 5.f * (win && win->dpi > 0.f ? win->dpi : 1.f);
@@ -694,16 +746,9 @@ void WinSettingFeatures::paintPreview()
 	}
 
 	// 悬停预览：高亮圆 / 跟随线条
+	// 高亮圆由 previewDot_ 这个视觉节点画（移动不重绘），这里只处理需要逐帧重画的轨迹/波纹
 	const int trailMode = s->getMouseTrailEffect();
-	if (trailMode == Setting::kMouseTrailHighlight && previewHoverOn_) {
-		float ox = 0.f, oy = 0.f;
-		Util::cursorBodyOffset(ox, oy);
-		const float r = MouseFx::highlightRadius * d;   // 与录制/屏幕一致（直径 50）
-		brush->SetOpacity(MouseFx::highlightAlpha);    // 与录制/屏幕一致
-		ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F((float)previewHoverPt_.x + ox,
-			(float)previewHoverPt_.y + oy), r, r), brush);
-	}
-	else if (trailMode == Setting::kMouseTrailLine) {
+	if (trailMode == Setting::kMouseTrailLine) {
 		const int64_t nowMs = (int64_t)GetTickCount64();
 		if (LaserStroke::visible(previewTrail_, nowMs)) {
 			brush->SetOpacity(0.5f);   // 与录制时一致：半透明
@@ -763,6 +808,7 @@ void WinSettingFeatures::showTab(int index)
 	// 切页时收起上一个 Tab 的预览（尤其线条/波纹还没走完的动画）
 	MagLens::get().hide();
 	restorePreviewCursor();
+	if (previewDotVisual_) previewDotVisual_.IsVisible(false);
 	previewHoverOn_ = false;
 	previewHoverPt_ = POINT{ -1, -1 };
 	previewTrail_ = {};
@@ -1024,10 +1070,15 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		{ Lang::get(L"setting.fnRecMicDefault"), Lang::get(L"setting.fnRecMicOff") }, s->getRecordMic(),
 		[](int i, const std::wstring&) { Setting::get()->setRecordMic(i); }, true);
 	{
-		// 本机缺少 H.265 编码器时标记该选项：选中后录制必然失败，避免用户自行试错
+		// H.265 按本机能力补「不可用 / 无法播放」；自动会落到哪个格式不写在选项上
 		std::vector<std::wstring> encOpts{
 			Lang::get(L"setting.fnRecEncoderAuto"), L"H.264", L"H.265" };
-		if (!CapVideo::hasHevcEncoder()) encOpts[2] += Lang::get(L"setting.fnRecHevcUnavailable");
+		const bool hevcEncoder = CapVideo::hasHevcEncoder();
+		const bool hevcDecoder = CapVideo::hasHevcDecoder();
+		if (!hevcEncoder) encOpts[2] += Lang::get(L"setting.fnRecHevcUnavailable");
+		// 能编不等于能播：没有 HEVC 解码器的系统（Win11 LTSC / 精简版）录出来在本机是绿屏花屏，
+		// 在选格式的地方直接标出来，不让用户自己踩。
+		else if (!hevcDecoder) encOpts[2] += Lang::get(L"setting.fnRecHevcNoDecoder");
 		SettingUi::selectRow(g, Lang::get(L"setting.fnRecEncoder"), encOpts, s->getVideoEncoder(),
 			[](int i, const std::wstring&) { Setting::get()->setVideoEncoder(i); }, true);
 	}
@@ -1398,13 +1449,40 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		[](bool on) { Setting::get()->setPauseHotkeysFullscreen(on); }, {},
 		L"setting.pauseHotkeysFullscreenTip");
 
-	// 第四行：左「工具栏对齐」下拉（右列留空，保持半栏）
+	// 第四行：左「剪切板」独立存储开关，右「工具栏对齐」下拉（本页最后一行，两列都占满）
 	auto* row2 = halfRow(p);
 	row2->setMarginTop(SettingTheme::optionGap);
 	{
+		// 左列：剪切板独立存储
+		auto r = SettingUi::optionRow(halfCol(row2, false), Lang::get(L"setting.clipboardEncrypt"), L"", true,
+			SettingUi::kToggleH, Lang::get(L"setting.clipboardEncryptTip"));
+		r.row->setMarginBottom(0.f);
+		auto* sw = r.ctrlBox->makeChild<Ling::Button>();
+		SettingUi::styleToggle(sw, Setting::get()->getClipboardEncrypt());
+		sw->onClick.add([this, sw](Ling::Button*) {
+			auto* s = Setting::get();
+			const bool next = !s->getClipboardEncrypt();
+			const std::wstring message = Lang::get(next
+				? L"setting.clipboardEncryptOnConfirm"
+				: L"setting.clipboardEncryptOffConfirm");
+			SettingUi::ConfirmDialog::ask(this->win, message, [this, sw, s, next](bool ok) {
+				if (!ok) return;
+				std::wstring error;
+				if (!s->setClipboardEncrypt(next, &error)) {
+					SettingUi::ConfirmDialog::ask(this->win,
+						Lang::get(L"setting.clipboardEncryptFailed"), [](bool) {}, L"", L"", true);
+					return;
+				}
+				SettingUi::styleToggle(sw, s->getClipboardEncrypt());
+				this->syncRestoreState();
+			});
+		});
+	}
+	{
+		// 右列：工具栏对齐
 		const std::vector<std::wstring> labels{
 			Lang::get(L"setting.alignLeft"), Lang::get(L"setting.alignRight"), Lang::get(L"setting.alignCenter") };
-		auto r = SettingUi::optionRow(halfCol(row2, false), Lang::get(L"setting.toolbarAlign"), L"", true,
+		auto r = SettingUi::optionRow(halfCol(row2, true), Lang::get(L"setting.toolbarAlign"), L"", true,
 			SettingTheme::ctrlH, Lang::get(L"setting.toolbarAlignTip"));
 		r.row->setMarginBottom(0.f);
 		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels,

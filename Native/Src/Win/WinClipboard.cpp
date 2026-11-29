@@ -1,0 +1,4941 @@
+#include "pch.h"
+#include "WinClipboard.h"
+#include "ClipTagWindow.h"
+#include "ShotPreview.h"
+#include "ClipPin.h"
+#include "WinPin.h"
+#include "../Lang.h"
+#include "../Util.h"
+#include "../Tool/DpiUtil.h"
+#include "../Tool/IconCodes.h"
+#include "../ColorText.h"
+#include "../Tool/ToolbarChrome.h"
+#include "SettingTheme.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <imm.h>
+#include <set>
+
+namespace { std::wstring CategoryKey(const std::wstring& name, int builtin); void SendCtrlV(); }
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+
+{
+	std::unique_ptr<WinClipboard> gClip;
+	unsigned long long gClipUid{ 0 };
+	bool gQuitHooked{ false };
+
+
+	// 面板尺寸与间距（逻辑像素，绘制时统一 × dpi）。
+	constexpr float kPanelW{ 360.f };
+	constexpr float kPanelH{ 520.f };
+	constexpr float kPad{ 10.f };
+	constexpr float kTitleH{ 40.f };
+	constexpr float kSearchTop{ kTitleH + 8.f };
+	constexpr float kTitleButton{ 26.f };
+	constexpr float kTitleButtonGap{ 6.f };
+	constexpr float kSearchH{ 32.f };
+	constexpr float kSearchGap{ 10.f };
+	constexpr float kFilterW{ 32.f };
+	constexpr float kFilterGap{ 8.f };
+	constexpr float kChipH{ 26.f };
+	constexpr float kChipGap{ 5.f };
+	constexpr float kListGap{ 10.f };
+	constexpr float kCardGap{ 6.f };
+	constexpr float kCardPadX{ 10.f };
+	constexpr float kCardRadius{ 8.f };
+	constexpr float kCardHeaderTop{ 10.f };
+	constexpr float kCardHeaderH{ 20.f };
+	// 正文上下留白：日期那一行有 20px 的按钮高度、日期字本身只有 11px，标签行又是带底色的胶囊，
+	// 所以画面上看着等距的是 2 / 12（正文盒到上方日期盒 2、到下方胶囊 12）。
+	constexpr float kCardHeaderGap{ 2.f };    // 日期行 → 正文
+	constexpr float kCardTagGap{ 12.f };      // 正文 → 标签行
+	// 正文行距固定 18px（DWRITE_LINE_SPACING_METHOD_UNIFORM）：微软雅黑自然行距 17.2，
+	// 但遇到 ☑ / emoji 这类回退字形会被撑到 17.4+，同一张卡片里行距就会一宽一窄。
+	constexpr float kCardLineSpacing{ 18.f };
+	constexpr float kCardTagH{ 16.f };
+	constexpr float kCardBottomPad{ 10.f };
+	// 卡高 = 顶部 10 + 日期 20 + 正文上留白 + 正文实测高 + 正文下留白 + 标签 16 + 底部 10
+	constexpr float kCardBaseH{ kCardHeaderTop + kCardHeaderH + kCardHeaderGap
+		+ kCardTagGap + kCardTagH + kCardBottomPad };   // 70（与信封气泡一致）
+	constexpr float kFilesContentH{ 44.f };   // 与贴屏的文件行同高（36 图标槽 + 上下各 4）
+	constexpr float kColorContentH{ 44.f };   // 色值卡：色块 + HEX/RGB 两行，同贴屏色值行
+	constexpr int kCardMaxLines{ 3 };
+	constexpr float kPanelRadius{ 12.f };
+	constexpr float kThumbW{ 240.f };      // 卡片里图片预览的最大宽/高（逻辑像素）
+	constexpr float kThumbH{ 200.f };
+	constexpr float kThumbRadius{ 5.f };   // 卡片里图片预览的小圆角
+	constexpr float kActionSize{ 20.f };
+	constexpr float kActionGap{ 4.f };
+	constexpr int kQueryCap{ 128 };
+	constexpr int kPreviewCap{ 320 };
+	// 停悬预览与面板之间的间距：24 逻辑像素，实际物理间距 = 24 × DPI。
+	// 图片 / 文字 / 文件共用同一个值、同一侧摆放（见 WinClipboard::UpdateHoverPreview +
+	// ShotPreviewWindow 的 gapPx()）；任何类型都不许单独加偏移。
+	constexpr float kHoverPreviewGap{ 24.f };
+	// 「刚复制过」的卡片高亮时长与定时器 id（点卡片/复制按钮不再收起面板，
+	// 用一圈绿色描边告诉用户这次复制生效了）。
+	constexpr UINT kCopiedTimerId{ 7 };
+	constexpr UINT kCopiedFlashMs{ 300 };    // 绿描边总时长：快速一闪就收
+	// 绿描边的缓入缓出：50ms 渐显 + 保持 + 100ms 渐隐，用 16ms 的节拍器重绘
+	constexpr UINT kFlashTickId{ 10 };
+	constexpr UINT kFlashTickMs{ 16 };
+	constexpr double kFlashInMs{ 50.0 };
+	constexpr double kFlashOutMs{ 100.0 };
+	// 点卡片后延迟一点再发 Ctrl+V：SetForegroundWindow 是异步的，立刻发可能打到面板自己。
+	constexpr UINT kPasteTimerId{ 8 };
+	constexpr UINT kPasteDelayMs{ 80 };
+	// 浮层淡入淡出：根 Visual 的 Opacity 只分 2 步走完（8ms/步，WM_TIMER 实际约 15.6ms 一拍），
+	// 一进一出都在 30ms 量级：快到基本察觉不到等待，只是避免硬切那一下闪。
+	constexpr UINT kFadeTimerId{ 9 };
+	constexpr UINT kFadeStepMs{ 8 };
+	constexpr int kFadeSteps{ 2 };
+
+	float ChipTopLogical() { return kSearchTop + kSearchH + kSearchGap; }
+	float ListTopLogical() { return ChipTopLogical() + kChipH + kListGap; }
+
+	uint32_t CardBgColor()
+	{
+		return SettingTheme::isDark() ? 0x1E1E1EFFu : 0xF6F5F5FFu;
+	}
+	uint32_t SearchBgColor()
+	{
+		return SettingTheme::isDark() ? 0x1A1A1AFFu : 0xF5F4F4FFu;
+	}
+	uint32_t ChipSelectedColor()
+	{
+		return SettingTheme::isDark() ? 0x424242FFu : 0xE5E5E5FFu;
+	}
+	uint32_t ChipHoverColor()
+	{
+		return SettingTheme::isDark() ? 0x2E2E2EFFu : 0xEDECECFFu;
+	}
+	uint32_t TagBgColor()
+	{
+		return SettingTheme::isDark() ? 0x333333FFu : 0xE9E7E7FFu;
+	}
+
+	std::wstring Lower(std::wstring text)
+	{
+		for (auto& ch : text) ch = static_cast<wchar_t>(towlower(ch));
+		return text;
+	}
+
+	std::wstring PreviewText(const std::wstring& text)
+	{
+		std::wstring out;
+		out.reserve(std::min<size_t>(text.size(), kPreviewCap));
+		for (wchar_t ch : text)
+		{
+			if (out.size() >= static_cast<size_t>(kPreviewCap)) break;
+			if (ch == L'\r') continue;
+			if (ch == L'\n' || ch == L'\t') ch = L' ';
+			out.push_back(ch);
+		}
+		return out;
+	}
+
+	// 给前台窗口补一次 Ctrl+V：点卡片 = 直接把这条内容贴进对方输入栏（不是只放剪贴板）。
+	// 合成出来的按键会被本面板的 WH_KEYBOARD_LL 看到，但带 Ctrl 的组合键一律放行（见 HandleCapturedKey）。
+	void SendCtrlV()
+	{
+		INPUT inputs[4]{};
+		inputs[0].type = INPUT_KEYBOARD;
+		inputs[0].ki.wVk = VK_CONTROL;
+		inputs[1].type = INPUT_KEYBOARD;
+		inputs[1].ki.wVk = 'V';
+		inputs[2].type = INPUT_KEYBOARD;
+		inputs[2].ki.wVk = 'V';
+		inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+		inputs[3].type = INPUT_KEYBOARD;
+		inputs[3].ki.wVk = VK_CONTROL;
+		inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+		SendInput(4, inputs, sizeof(INPUT));
+	}
+
+	std::wstring FormatWhen(long long ms)
+	{
+		if (ms <= 0) return L"";
+		const time_t tt = static_cast<time_t>(ms / 1000);
+		struct tm local{};
+		localtime_s(&local, &tt);
+		const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		const time_t nowTt = static_cast<time_t>(nowMs / 1000);
+		struct tm now{};
+		localtime_s(&now, &nowTt);
+
+		wchar_t buf[64]{};
+		if (local.tm_year == now.tm_year && local.tm_yday == now.tm_yday)
+			wcsftime(buf, 64, L"%H:%M", &local);
+		else if (local.tm_year == now.tm_year)
+			wcsftime(buf, 64, L"%m-%d %H:%M", &local);
+		else
+			wcsftime(buf, 64, L"%Y-%m-%d", &local);
+		return buf;
+	}
+
+	std::wstring FileNameOf(const wchar_t* path)
+	{
+		if (!path || !*path) return L"";
+		return std::filesystem::path(path).filename().wstring();
+	}
+
+	std::wstring ParentNameOf(const wchar_t* path)
+	{
+		if (!path || !*path) return L"";
+		auto parent = std::filesystem::path(path).parent_path();
+		std::wstring name = parent.filename().wstring();
+		return name.empty() ? parent.wstring() : name;
+	}
+
+	std::wstring FmtOne(const wchar_t* key, const std::wstring& value)
+	{
+		std::wstring fmt = Lang::get(key);
+		const auto pos = fmt.find(L"%1");
+		if (pos != std::wstring::npos) fmt.replace(pos, 2, value);
+		return fmt;
+	}
+
+	// 历史条目的来源 → 卡片类型标签。文案与历史记录页的 sourceLabel 完全一致：
+	// 截图 / 长截图 / 屏幕录制 / 贴图 / 截取全屏 / 焦点窗口 / 自动保存。
+	std::wstring SourceTypeTag(const std::wstring& src)
+	{
+		if (src == L"fullscreen") return Lang::get(L"setting.srcFullscreen");
+		if (src == L"focused") return Lang::get(L"setting.srcFocused");
+		if (src == L"long") return Lang::get(L"setting.srcLong");
+		if (src == L"record") return Lang::get(L"setting.srcRecord");
+		if (src == L"autosave") return Lang::get(L"setting.srcAutoSave");
+		if (src == L"pin") return Lang::get(L"setting.historyTabPin");
+		if (src == L"clipboard") return Lang::get(L"setting.historyTabClipboard");
+		return Lang::get(L"setting.srcCapture");
+	}
+
+	bool PtInRectF(const D2D1_RECT_F& r, POINT p)
+	{
+		return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+	}
+
+	ComPtr<IWICImagingFactory> WicFactory()
+	{
+		static ComPtr<IWICImagingFactory> factory;
+		if (!factory)
+		{
+			if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+				IID_PPV_ARGS(factory.GetAddressOf()))))
+				factory.Reset();
+		}
+		return factory;
+	}
+
+	bool IsModifierOnly(UINT vk)
+	{
+		switch (vk)
+		{
+		case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+		case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+		case VK_MENU: case VK_LMENU: case VK_RMENU:
+		case VK_LWIN: case VK_RWIN:
+		case VK_CAPITAL:
+			return true;
+		default:
+			return false;
+		}
+	}
+}
+// 悬停提示气泡：独立置顶小窗（不抢焦点、鼠标穿透），外壳与设置页「?」提示同一套
+// （ToolbarChrome::paintPropBubble）。做成独立窗口，提示才不会被 360×520 的面板边界裁掉。
+class ClipTipWindow : public Ling::WinBase
+{
+public:
+	explicit ClipTipWindow(float ownerDpi)
+	{
+		dpi = ownerDpi > 0.f ? ownerDpi : 1.f;
+		createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+			WS_POPUP);
+	}
+	~ClipTipWindow()
+	{
+		// WinBase 析构不销毁 HWND：不关就留一个幽灵窗
+		if (hwnd) { close(); hwnd = nullptr; }
+	}
+
+	void showTip(const std::wstring& text, const RECT& anchor)
+	{
+		if (!hwnd || !label_) return;
+		const float d = dpi > 0.f ? dpi : 1.f;
+		constexpr float padX = 12.f;
+		constexpr float padY = 8.f;
+		constexpr float maxW = 300.f;
+		constexpr float gap = 4.f;
+		const float caret = ToolbarTheme::caretSize;
+
+		float textW = 1.f;
+		float textH = SettingTheme::fontSm;
+		if (auto natural = Ling::D2D::makeTextLayout(text, SettingTheme::fontSm * d))
+		{
+			DWRITE_TEXT_METRICS m{};
+			if (SUCCEEDED(natural->GetMetrics(&m)))
+				textW = (std::min)(maxW, (std::max)(1.f, m.width / d));
+		}
+		if (auto wrapped = Ling::D2D::makeTextLayout(text, SettingTheme::fontSm * d, maxW * d, 4000.f))
+		{
+			DWRITE_TEXT_METRICS m{};
+			if (SUCCEEDED(wrapped->GetMetrics(&m)))
+				textH = (std::max)(1.f, m.height / d);
+		}
+		const float boxW = std::ceil(textW + padX * 2.f);
+		const float boxH = std::ceil(textH + padY * 2.f + caret);
+
+		MONITORINFO mi{ sizeof(MONITORINFO) };
+		const HMONITOR mon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+		if (mon) GetMonitorInfoW(mon, &mi);
+		// 默认往上弹（标题栏按钮的气泡正好落在面板外面，不挡搜索框）；
+		// 上方放不下再翻到下方，两边都放不下时选空间大的一侧。
+		const float need = (gap + boxH) * d;
+		const float spaceAbove = anchor.top - (float)mi.rcWork.top;
+		const float spaceBelow = (float)mi.rcWork.bottom - anchor.bottom;
+		const bool above = (spaceAbove >= need) || (spaceBelow < need && spaceAbove > spaceBelow);
+		const bool below = !above;
+		float x = (anchor.left + anchor.right) * 0.5f - boxW * d * 0.5f;
+		const float minX = (float)mi.rcWork.left + 4.f;
+		const float maxX = (float)mi.rcWork.right - 4.f - boxW * d;
+		if (maxX > minX) x = std::clamp(x, minX, maxX);
+		const float y = below ? (anchor.bottom + gap * d) : (anchor.top - gap * d - boxH * d);
+
+		label_->setText(text);
+		tipDown_ = !below;   // 气泡在下方 → 尖端朝上（tipDown=false）
+		if (content_)
+			content_->setPadding(padX, below ? padY + caret : padY, padX, below ? padY : padY + caret);
+		setSize(boxW, boxH);
+		setPosition((int)std::lround(x), (int)std::lround(y));
+		layout();
+		ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	}
+
+	void hideTip()
+	{
+		if (hwnd) ShowWindow(hwnd, SW_HIDE);
+	}
+
+protected:
+	void onCreated() override
+	{
+		const uint32_t bg = SettingTheme::isDark() ? 0xE5E5E5FFu : 0x262626FFu;
+		const uint32_t fg = SettingTheme::isDark() ? 0x262626FFu : 0xFFFFFFFFu;
+		if (auto* d2d = Ling::D2D::get())
+		{
+			if (d2d->deviceContext)
+				d2d->deviceContext->CreateSolidColorBrush(
+					Ling::Color(bg).getD2DColor(), brushBg_.GetAddressOf());
+		}
+		body->setBg(0);
+		canvas_ = body->makeChild<Ling::Canvas>();
+		canvas_->setPositionType(Ling::Position::Absolute);
+		canvas_->setSizePercent(100.f, 100.f);
+		content_ = body->makeChild<Ling::Node>();
+		content_->setPositionType(Ling::Position::Absolute);
+		content_->setPosition(Ling::Edge::Left, 0.f);
+		content_->setPosition(Ling::Edge::Right, 0.f);
+		content_->setFlexDirection(Ling::FlexDirection::Column);
+		content_->setAlignItems(Ling::Align::Center);
+		content_->setJustifyContent(Ling::Justify::Center);
+		content_->setPadding(12.f, 8.f, 12.f, 8.f);
+		label_ = content_->makeChild<Ling::Label>();
+		label_->setWidthPercent(100.f);
+		label_->setFontSize(SettingTheme::fontSm);
+		label_->setColor(Ling::Color(fg));
+	}
+
+	void layout() override
+	{
+		Ling::WinBase::layout();
+		if (!canvas_ || !brushBg_) return;
+		auto ctx = canvas_->startPaint();
+		if (!ctx) return;
+		ctx->Clear(0);
+		ToolbarChrome::paintPropBubble(ctx, w, h, dpi, brushBg_.Get(), w * 0.5f, tipDown_, 0.f);
+		canvas_->finishPaint();
+	}
+
+private:
+	Ling::Canvas* canvas_{ nullptr };
+	Ling::Node* content_{ nullptr };
+	Ling::Label* label_{ nullptr };
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushBg_;
+	bool tipDown_{ false };
+};
+
+
+HHOOK WinClipboard::keyHook_{ nullptr };
+HHOOK WinClipboard::mouseHook_{ nullptr };
+WinClipboard* WinClipboard::hookOwner_{ nullptr };
+
+// ========================================================================
+//  生命周期
+// ========================================================================
+
+WinClipboard::WinClipboard() : Ling::WinBase()
+{
+	uid_ = ++gClipUid;
+	title = L"SnowAir 剪切板";
+	POINT pt{};
+	GetCursorPos(&pt);
+	dpi = DpiUtil::dpiForPoint(pt);
+	if (dpi <= 0.f) dpi = 1.f;
+	SettingTheme::apply(Setting::get() ? Setting::get()->getAppTheme() : 0);
+	// hwnd 还不存在：这里只把物理尺寸记下来，CreateWindowEx 直接用
+	setSize(kPanelW, kPanelH);
+	createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
+	disableWinAnimation();
+	disableBorderRadius();
+}
+
+WinClipboard::~WinClipboard()
+{
+	if (hoverPreview_) hoverPreview_.reset();
+	if (tip_) tip_.reset();
+	UninstallHooks();
+	if (hwnd && IsWindow(hwnd))
+	{
+		DestroyWindow(hwnd);
+		hwnd = nullptr;
+	}
+}
+
+void WinClipboard::onCreated()
+{
+	body->setBg(0);
+
+	canvas_ = body->makeChild<Ling::Canvas>();
+	canvas_->setPositionType(Ling::Position::Absolute);
+	canvas_->setSizePercent(100.f, 100.f);
+
+	// 键盘派发先于 TextBox 订阅：
+	//   · 输入法正在组字时 Enter 让给输入法（上屏），面板不动；
+	//   · 分类设置打开时 Esc/Enter 退回列表；
+	//   · 其余情况 Enter = 复制选中项并关闭。
+	onKeyDown.add([this](UINT vk)
+	{
+		// 删除分类确认：Esc 取消、Enter 确认
+		if (categoryDeleteIndex_ >= 0)
+		{
+			if (vk == VK_ESCAPE) CancelDeleteCategory();
+			else if (vk == VK_RETURN)
+			{
+				const int index = categoryDeleteIndex_;
+				CancelDeleteCategory();
+				DeleteCategory(index);
+			}
+			return;
+		}
+		if (modalKind_ != ModalKind::None)
+		{
+			if (IsImeComposing()) return;
+			if (vk == VK_RETURN) SaveModal();
+			else if (vk == VK_ESCAPE) CloseModal(false);
+			return;
+		}
+		if (creatingCategory_)
+		{
+			if (IsImeComposing()) return;   // 输入法组字时 Enter/Esc 先给输入法
+			if (vk == VK_RETURN) FinishCreateCategory(true);
+			else if (vk == VK_ESCAPE) FinishCreateCategory(false);
+			return;   // 其余按键交给搜索框（此时它就是分类名输入框）
+		}
+		if (tagMenuOpen_)
+		{
+			if (vk == VK_ESCAPE) CloseTagMenu();
+			return;
+		}
+		if (settingsOpen_)
+		{
+			if (vk == VK_ESCAPE || vk == VK_RETURN) ToggleCategorySettings();
+			return;
+		}
+		if (vk == VK_RETURN)
+		{
+			if (IsImeComposing()) return;
+			PasteSelected();
+			return;
+		}
+		if (vk == VK_ESCAPE)
+		{
+			// 输入法正在组字时，Esc 先取消组字，不要在这一下就把面板关掉。
+			if (!IsImeComposing()) RequestClose(true);
+		}
+	});
+
+	search_ = body->makeChild<Ling::TextBox>();
+	search_->setPositionType(Ling::Position::Absolute);
+	search_->setPosition(Ling::Edge::Left, kPad);
+	search_->setPosition(Ling::Edge::Top, kSearchTop);
+	search_->setSize(kPanelW - kPad * 2.f - kFilterW * 2.f - kFilterGap * 2.f, kSearchH);
+	search_->setBg(SearchBgColor());
+	search_->setBorderRadius(8.f);
+	search_->setFontSize(13.f);
+	search_->setColor(SettingTheme::foreground);
+	search_->setCaretColor(SettingTheme::foreground);
+	search_->setPlaceholderColor(SettingTheme::mutedForeground);
+	search_->setPlaceholder(Lang::get(L"clip.searchPlaceholder"));
+	search_->setSingleLine(true);
+	search_->setVerticalCenter(true);
+	// 占位文字的左边距要和「分类设置」页里 Canvas 补画的那份对齐（那里是 +10px），
+	// 否则两种状态下同一句「搜索剪切板…」会左右跳 4px（TextBox 默认内边距是 6）
+	search_->setPadding(10.f, 0.f, 10.f, 0.f);
+
+	// 分类拖拽 ghost：和设置页外观拖拽一样用独立 Ling 节点，
+	// 鼠标移动只改这个节点的位置，不重绘整张 Canvas，避免卡顿。
+	managerGhost_ = body->makeChild<Ling::Node>();
+	managerGhost_->setPositionType(Ling::Position::Absolute);
+	managerGhost_->setSize(120.f, 34.f);
+	managerGhost_->setBg(SettingTheme::secondary);
+	managerGhost_->setBorder(1.f, SettingTheme::accentGreen);
+	managerGhost_->setBorderRadius(8.f);
+	managerGhost_->setFlexDirection(Ling::FlexDirection::Row);
+	managerGhost_->setAlignItems(Ling::Align::Center);
+	managerGhost_->setJustifyContent(Ling::Justify::Center);
+	managerGhost_->hide();
+	managerGhostLabel_ = managerGhost_->makeChild<Ling::Label>();
+	managerGhostLabel_->setFontSize(12.f);
+	managerGhostLabel_->setColor(SettingTheme::foreground);
+	managerGhostLabel_->setFlexGrow(1.f);
+	managerGhostLabel_->setHeightPercent(100.f);
+	managerGhostLabel_->setAlignItems(Ling::Align::Center);
+	managerGhostLabel_->setJustifyContent(Ling::Justify::Center);
+
+	// 标签/新建分类的输入框：和搜索框一样用 Ling TextBox，打开模态时再显示/聚焦
+	modalEdit_ = body->makeChild<Ling::TextBox>();
+	modalEdit_->setPositionType(Ling::Position::Absolute);
+	modalEdit_->setBg(SearchBgColor());
+	modalEdit_->setBorderRadius(8.f);
+	modalEdit_->setFontSize(13.f);
+	modalEdit_->setColor(SettingTheme::foreground);
+	modalEdit_->setCaretColor(SettingTheme::foreground);
+	modalEdit_->setPlaceholderColor(SettingTheme::mutedForeground);
+	modalEdit_->setSingleLine(true);
+	modalEdit_->setVerticalCenter(true);
+	// 内联输入框只有 20px 高：上下内边距必须为 0，否则 13px 文字会被上下裁切
+	modalEdit_->setPadding(4.f, 0.f, 6.f, 0.f);
+	modalEdit_->hide();
+
+	search_->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text)
+	{
+		if (syncingSearch_) return;
+		if (modalKind_ != ModalKind::None)
+		{
+			// 弹窗输入串到搜索框的兜底：直接丢掉，并把搜索框恢复成原查询
+			syncingSearch_ = true;
+			search_->setText(query_);
+			syncingSearch_ = false;
+			return;
+		}
+		if (creatingCategory_)
+		{
+			newCategoryName_ = text;
+			return;
+		}
+		SetQuery(text);
+	});
+
+	// 点搜索框才临时激活窗口（中文输入法需要真实焦点）；其余区域一律不抢焦点。
+	onMouseDown.add([this](POINT pos, bool right)
+	{
+		// 与快捷翻译浮层统一：点击任何按钮都先收起气泡；被点的那条提示
+		// 在光标离开该目标 / 换到别的提示前不再弹，避开点击+布局刷新造成的闪烁。
+		{
+			std::wstring tipText;
+			D2D1_RECT_F tipAnchor{};
+			if (currentTip(tipText, tipAnchor)) tipSuppressText_ = tipText;
+			tipSuppressUntil_ = GetTickCount64() + 600;
+			HideTip();
+		}
+		if (closeQueued_) return;
+		// 删除分类确认开着：只认「取消 / 删除」，点卡片外或面板其它地方都算取消
+		if (categoryDeleteIndex_ >= 0)
+		{
+			if (PtInRectF(categoryDeleteOkRect_, pos))
+			{
+				const int index = categoryDeleteIndex_;
+				CancelDeleteCategory();
+				DeleteCategory(index);
+				return;
+			}
+			if (PtInRectF(categoryDeleteCancelRect_, pos)
+				|| !PtInRectF(categoryDeleteCardRect_, pos))
+			{
+				CancelDeleteCategory();
+				return;
+			}
+			return;
+		}
+		// 标签编辑窗开着：点面板任意位置 = 收掉弹窗；这次点击不再触发复制 / 删除 / 拖窗口
+		if (TagEditorOpen())
+		{
+			CloseTagEditor(false);
+			return;
+		}
+		if (modalKind_ != ModalKind::None)
+		{
+			const int button = ModalButtonAt(pos);
+			if (button == 1) { CloseModal(false); return; }
+			if (button == 2) { SaveModal(); return; }
+			if (PtInRectF(modalEditRect_, pos) || PtInRectF(modalFieldRect_, pos))
+			{
+				if (modalEdit_) modalEdit_->focus();
+				return;
+			}
+			if (!PtInRectF(modalCardRect_, pos)) CloseModal(false);
+			return;
+		}
+		// 标题栏按钮最先命中（分类设置页里也要能用）
+		if (PtInRectF(pinButtonRect_, pos))
+		{
+			TogglePin();
+			return;
+		}
+		if (PtInRectF(closeButtonRect_, pos))
+		{
+			RequestClose(true);
+			return;
+		}
+		if (!right && pos.y < kTitleH * dpi)
+		{
+			// 标题栏空白：拖动窗口（不关闭）
+			titleDragging_ = true;
+			GetCursorPos(&titleDragStart_);
+			titleDragWinX_ = x;
+			titleDragWinY_ = y;
+			SetCapture(hwnd);
+			return;
+		}
+		if (right)
+		{
+			// 右键也不收面板：关闭只走标题栏 ×、Esc、点面板外、再按一次 Alt+V
+			return;
+		}
+		// 输入分类名时，点搜索框之外先结束输入，再继续处理这次点击
+		if (creatingCategory_ && !PtInRectF(searchRect_, pos)) FinishCreateCategory(false);
+		// 标签菜单打开时只认菜单行，点其它地方只收菜单
+		if (tagMenuOpen_)
+		{
+			const int row = TagMenuRowAt(pos);
+			if (row >= 0 && row < static_cast<int>(customCategories_.size()))
+				ToggleItemTag(tagMenuShown_, customCategories_[static_cast<size_t>(row)]);
+			tagMenuOpen_ = false;
+			tagMenuRow_ = -1;
+			refresh();
+			return;
+		}
+		if (settingsOpen_)
+		{
+			// 分类设置页：胶囊拖拽移动/排序；自定义分类右上角 x 删除；漏斗再点退出。
+			const int chip = ManagerChipAt(pos);
+			if (chip >= 0)
+			{
+				if (ManagerDeleteAt(chip, pos))
+				{
+					// 空分类直接删；分类下还有条目时先弹确认
+					managerLastClick_ = -1;
+					if (CountCategoryItems(chip) > 0) BeginDeleteCategory(chip);
+					else DeleteCategory(chip);
+					return;
+				}
+				// 双击自定义分类 = 重命名（和晾衣架一致）
+				const ULONGLONG now = GetTickCount64();
+				if (chip > 0 && categories_[static_cast<size_t>(chip)].builtin < 0)
+				{
+					if (managerLastClick_ == chip && now - managerLastClickAt_ < 450)
+					{
+						managerLastClick_ = -1;
+						renameCategory_ = chip; OpenCategoryModal();
+						return;
+					}
+					managerLastClick_ = chip;
+					managerLastClickAt_ = now;
+				}
+				managerDrag_ = chip;
+				managerDragging_ = false;
+				managerDragStart_ = pos;
+				SetCapture(hwnd);
+				return;
+			}
+			if (PtInRectF(settingsButtonRect_, pos))
+			{
+				ToggleCategorySettings();
+				return;
+			}
+			if (PtInRectF(filterButtonRect_, pos))
+			{
+				ToggleTagFilter();   // 内部会先关掉分类设置，实现互斥切换
+				return;
+			}
+			if (IsAddCategoryAt(pos))
+			{
+				OpenCategoryModal();
+				return;
+			}
+			return;
+		}
+		if (PtInRectF(searchRect_, pos))
+		{
+			ActivateForInput();
+			return;
+		}
+		if (PtInRectF(settingsButtonRect_, pos))
+		{
+			ToggleCategorySettings();
+			return;
+		}
+		if (PtInRectF(filterButtonRect_, pos))
+		{
+			ToggleTagFilter();
+			return;
+		}
+		if (tagFilterOpen_)
+		{
+			// 删除确认：只认「取消 / 删除」两个按钮，点卡片其它地方也算取消
+			if (!tagDeleteName_.empty())
+			{
+				if (PtInRectF(tagDeleteOkRect_, pos))
+				{
+					DeleteTagEverywhere(tagDeleteName_);
+					return;
+				}
+				if (PtInRectF(tagDeleteCancelRect_, pos))
+				{
+					tagDeleteName_.clear();
+					hoverTagDeleteButton_ = 0;
+					refresh();
+					return;
+				}
+				if (!PtInRectF(tagFilterPanelRect_, pos))
+				{
+					tagFilterOpen_ = false;
+					tagFilterPanelRect_ = D2D1_RECT_F{};
+					tagFilterRects_.clear();
+				}
+				tagDeleteName_.clear();
+				hoverTagDeleteButton_ = 0;
+				refresh();
+				return;
+			}
+			// 胶囊右上角的小 ×：先弹删除确认，别误触成「筛选」
+			const int closeRow = TagFilterCloseAt(pos);
+			if (closeRow >= 0 && closeRow < static_cast<int>(tagFilterIndices_.size()))
+			{
+				const int tagIndex = tagFilterIndices_[static_cast<size_t>(closeRow)];
+				if (tagIndex >= 0 && tagIndex < static_cast<int>(tagFilterNames_.size()))
+				{
+					tagDeleteName_ = tagFilterNames_[static_cast<size_t>(tagIndex)];
+					hoverTagDeleteButton_ = 0;
+					refresh();
+					return;
+				}
+			}
+			const int row = TagFilterRowAt(pos);
+			const int index = (row >= 0 && row < static_cast<int>(tagFilterIndices_.size()))
+				? tagFilterIndices_[static_cast<size_t>(row)] : -1;
+			if (index >= 0 && index < static_cast<int>(tagFilterNames_.size()))
+			{
+				const std::wstring name = tagFilterNames_[static_cast<size_t>(index)];
+				// 筛选 != 搜索：只按标签筛条目，搜索框内容一点都不动
+				tagFilterTag_ = (tagFilterTag_ == name) ? std::wstring{} : name;
+				tagFilterOpen_ = false;
+				hoverTagFilterRow_ = -1;
+				RebuildShown();
+				refresh();
+				return;
+			}
+			if (!PtInRectF(tagFilterPanelRect_, pos))
+			{
+				tagFilterOpen_ = false;
+				refresh();
+			}
+			return;   // 点在卡片里但没点胶囊：吞掉
+		}
+		// 分类行：可拖拽横向滚动；没拖动就是点选
+		if (chipScrollMax_ > 0.f && PtInRectF(chipsRowRect_, pos))
+		{
+			chipDragActive_ = true;
+			chipDragMoved_ = false;
+			chipDragStart_ = pos;
+			chipDragScroll_ = chipScroll_;
+			SetCapture(hwnd);
+			return;
+		}
+		const int chip = ChipAt(pos);
+		if (chip >= 0)
+		{
+			// 点导航胶囊 = 显示该分类下的全部内容：清掉标签临时筛选
+			tagFilterTag_.clear();
+			filter_ = chip;
+			EnsureChipVisible(chip);
+			{
+				RebuildShown();
+				scrollY_ = 0.f;
+				refresh();
+			}
+			return;
+		}
+		const int action = ActionAt(pos, hover_);
+		if (action == 1)
+		{
+			CopyShown(hover_);
+			return;
+		}
+		if (action == 2)
+		{
+			// 置顶（复制成贴屏）也不收面板：面板只在用户明确关闭时消失。
+			if (hover_ >= 0 && hover_ < static_cast<int>(shown_.size()))
+				PinItem(items_[static_cast<size_t>(shown_[static_cast<size_t>(hover_)])]);
+			return;
+		}
+		if (action == 3)
+		{
+			DeleteShown(hover_);
+			return;
+		}
+		if (hover_ >= 0)
+		{
+			const D2D1_RECT_F plus = TagPlusRectForShown(hover_);
+			if (plus.right > plus.left && PtInRectF(plus, pos))
+			{
+				OpenTagEditor(hover_);
+				return;
+			}
+			const int tagOwner = TagAt(pos);
+			if (tagOwner >= 0)
+			{
+				OpenTagEditor(tagOwner);
+				return;
+			}
+		}
+		// 色值卡的两行：点 HEX 行输出 HEX、点 RGB 行输出 RGB
+		{
+			const int line = ColorLineAt(pos);
+			if (line >= 0 && static_cast<size_t>(line) < colorLineTexts_.size())
+			{
+				const int owner = (static_cast<size_t>(line) < colorLineOwners_.size())
+					? colorLineOwners_[static_cast<size_t>(line)] : -1;
+				PasteText(colorLineTexts_[static_cast<size_t>(line)], owner, line);
+				return;
+			}
+		}
+
+		// 滚动条：滑块拖动 / 轨道翻页（不关闭面板）
+		const bool overTrack = scrollTrackRect_.right > scrollTrackRect_.left
+			&& PtInRectF(scrollTrackRect_, pos);
+		if (overTrack && pos.y >= scrollThumbRect_.top && pos.y < scrollThumbRect_.bottom)
+		{
+			scrollDragging_ = true;
+			scrollDragGrab_ = pos.y - scrollThumbRect_.top;
+			SetCapture(hwnd);
+			return;
+		}
+		if (overTrack)
+		{
+			const float viewport = listRect_.bottom - listRect_.top;
+			ScrollBy(pos.y < scrollThumbRect_.top ? -viewport * 0.9f : viewport * 0.9f);
+			return;
+		}
+		const int row = RowAt(pos);
+		if (row >= 0)
+		{
+			PasteShown(row);
+			return;
+		}
+		// 面板内的空白区域不响应点击；关闭面板请点标题栏 ×、点面板外空白、按 Esc 或再按一次 Alt+V。
+	});
+
+	onMouseMove.add([this](POINT pos)
+	{
+		// 拖动 / 弹窗 / 分类设置等状态：停悬预览一律收起
+		if (TagEditorOpen() || titleDragging_ || modalKind_ != ModalKind::None
+			|| scrollDragging_ || managerDrag_ >= 0 || chipDragActive_)
+			HideHoverPreview();
+		if (chipDragActive_)
+		{
+			const float dx = static_cast<float>(pos.x - chipDragStart_.x);
+			if (!chipDragMoved_ && std::abs(dx) > 4.f * dpi) chipDragMoved_ = true;
+			if (chipDragMoved_)
+			{
+				chipScroll_ = std::clamp(chipDragScroll_ - dx, 0.f, chipScrollMax_);
+				SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+				refresh();
+				return;
+			}
+		}
+		if (pos.x == INT_MAX && pos.y == INT_MAX)
+		{
+			HideTip();
+			HideHoverPreview();
+			if (hover_ >= 0 || hoverAction_ != 0 || hoverChip_ >= 0 || hoverSearch_
+				|| hoverFilterButton_ || hoverTagFilter_ || hoverManagerChip_ >= 0 || hoverAddCategory_
+				|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverPin_ || hoverClose_
+				|| tagMenuRow_ >= 0 || hoverModalButton_ != 0)
+			{
+				hover_ = -1;
+				hoverAction_ = 0;
+				hoverChip_ = -1;
+				hoverFilterButton_ = false;
+				hoverManagerChip_ = -1;
+				hoverManagerDelete_ = -1;
+				hoverAddCategory_ = false;
+				hoverModalButton_ = 0;
+				hoverTagPlus_ = -1;
+				hoverTagChip_ = -1;
+				hoverColorLine_ = -1;
+				hoverPin_ = false;
+				hoverClose_ = false;
+				tagMenuRow_ = -1;
+				hoverSearch_ = false;
+				refresh();
+			}
+			return;
+		}
+		if (TagEditorOpen()) return;   // 标签编辑窗开着：面板只是背景，不跟悬停
+		if (titleDragging_)
+		{
+			POINT now{};
+			GetCursorPos(&now);
+			setPosition(titleDragWinX_ + now.x - titleDragStart_.x,
+				titleDragWinY_ + now.y - titleDragStart_.y);
+			return;
+		}
+		if (modalKind_ != ModalKind::None)
+		{
+			const int button = ModalButtonAt(pos);
+			if (button != hoverModalButton_)
+			{
+				hoverModalButton_ = button;
+				refresh();
+			}
+			return;
+		}
+		if (scrollDragging_)
+		{
+			const float viewport = listRect_.bottom - listRect_.top;
+			const float total = ContentHeightLogical() * dpi;
+			const float maxScroll = (std::max)(0.f, total - viewport);
+			const float thumbH = scrollThumbRect_.bottom - scrollThumbRect_.top;
+			const float usable = viewport - thumbH;
+			if (usable > 0.f && maxScroll > 0.f)
+			{
+				const float thumbTop = std::clamp(pos.y - scrollDragGrab_,
+					listRect_.top, listRect_.top + usable);
+				scrollY_ = (thumbTop - listRect_.top) / usable * maxScroll;
+				refresh();
+			}
+			return;
+		}
+		if (managerDrag_ >= 0)
+		{
+			const int dx = pos.x - managerDragStart_.x;
+			const int dy = pos.y - managerDragStart_.y;
+			if (!managerDragging_ && dx * dx + dy * dy > 16)
+			{
+				managerDragging_ = true;
+				ShowManagerGhost(managerDrag_, pos);
+			}
+			if (managerDragging_)
+			{
+				MoveManagerGhost(pos);
+				const bool hidden = PtInRectF(hiddenCardRect_, pos)
+					|| pos.y >= hiddenCardRect_.top;
+				int best = -1;
+				float bestDist = 1e30f;
+				bool after = false;
+				for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+				{
+					const int index = managerChipIndices_[k];
+					if (index == managerDrag_) continue;
+					if (index < 0 || index >= static_cast<int>(categories_.size())) continue;
+					if (categories_[static_cast<size_t>(index)].hidden != hidden) continue;
+					const auto& r = managerChipRects_[k];
+					const float cx = (r.left + r.right) * 0.5f;
+					const float cy = (r.top + r.bottom) * 0.5f;
+					const float d = (pos.x - cx) * (pos.x - cx) + (pos.y - cy) * (pos.y - cy);
+					if (d < bestDist)
+					{
+						bestDist = d;
+						best = index;
+						after = pos.x > cx;
+					}
+				}
+				if (best != managerDrop_ || after != managerDropAfter_
+					|| hidden != managerDropHidden_)
+				{
+					managerDrop_ = best;
+					managerDropAfter_ = after;
+					managerDropHidden_ = hidden;
+					refresh();
+				}
+			}
+			return;
+		}
+		UpdateHover(pos);
+	UpdateTip(pos);
+	UpdateHoverPreview();
+	});
+
+	onMouseUp.add([this](POINT, bool)
+	{
+		if (chipDragActive_)
+		{
+			const bool moved = chipDragMoved_;
+			const POINT start = chipDragStart_;
+			chipDragActive_ = false;
+			chipDragMoved_ = false;
+			ReleaseCapture();
+			if (!moved)
+			{
+				const int chip = ChipAt(start);
+				if (chip >= 0)
+				{
+					// 和普通点击同一条规则：点导航 = 该分类全部内容，清掉标签临时筛选
+					tagFilterTag_.clear();
+					filter_ = chip;
+					EnsureChipVisible(chip);
+					RebuildShown();
+					scrollY_ = 0.f;
+				}
+			}
+			refresh();
+			return;
+		}
+		if (managerDrag_ >= 0)
+		{
+			if (managerDragging_) MoveCategory(managerDrag_, managerDrop_, managerDropAfter_,
+				managerDropHidden_);
+			ClearManagerDrag();
+			ReleaseCapture();
+			refresh();
+			return;
+		}
+		if (scrollDragging_)
+		{
+			scrollDragging_ = false;
+			ReleaseCapture();
+		}
+		if (titleDragging_)
+		{
+			titleDragging_ = false;
+			ReleaseCapture();
+		}
+	});
+
+	onCaptureLost.add([this]()
+	{
+		chipDragActive_ = false;
+		chipDragMoved_ = false;
+		scrollDragging_ = false;
+		titleDragging_ = false;
+		ClearManagerDrag();
+	});
+
+	onMouseWheel.add([this](POINT pos, float space)
+	{
+		HandleWheel(pos, space);
+	});
+
+	// 光标：只有可点的控件/按钮给手型，卡片本体用普通箭头
+	onCursor.add([this](bool* handled)
+	{
+		if (TagEditorOpen()) return;   // 标签编辑窗叠在面板上，面板本体不参与悬停
+		if (hoverSearch_ && !settingsOpen_) return;   // 搜索框自己会给 I 形光标
+		if (hoverModalButton_ != 0) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); *handled = true; return; }
+		if (hoverChip_ >= 0 || hoverAction_ != 0
+			|| hoverFilterButton_ || hoverTagFilter_ || hoverManagerChip_ >= 0 || hoverAddCategory_
+			|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverTagChip_ >= 0
+			|| hoverColorLine_ >= 0 || hoverTagDeleteButton_ != 0
+			|| hoverCategoryDeleteButton_ != 0
+			|| tagMenuRow_ >= 0 || hoverPin_ || hoverClose_)
+		{
+			SetCursor(LoadCursorW(nullptr, IDC_HAND));
+			*handled = true;
+		}
+	});
+
+	// 失焦：没固定就收面板。
+	// 标签编辑窗会主动抢焦点（输入法需要），那一刻面板失焦不能把自己收掉。
+	onBlur.add([this]()
+	{
+		if (TagEditorOpen()) return;
+		if (!pinned_ && !closeQueued_) RequestClose(false);
+	});
+	// 定时器：复制闪绿 / 色值行闪绿 / Ctrl+V 补发 / 淡入淡出
+	onTimer.add([this](UINT id)
+	{
+		if (id == kCopiedTimerId)
+		{
+			killTimer(kCopiedTimerId);
+			if (copiedShown_ < 0) return;
+			copiedShown_ = -1;
+			refresh();
+			return;
+		}
+		if (id == kFlashTickId)
+		{
+			if (!hwnd) { killTimer(kFlashTickId); return; }
+			if (colorFlashLine_ >= 0 && GetTickCount64() - colorFlashStart_ >= kCopiedFlashMs)
+				colorFlashLine_ = -1;
+			if (copiedShown_ < 0 && colorFlashLine_ < 0)
+			{
+				killTimer(kFlashTickId);
+				return;
+			}
+			refresh();
+			return;
+		}
+		if (id == kPasteTimerId)
+		{
+			killTimer(kPasteTimerId);
+			if (!pastePending_) return;
+			if (GetForegroundWindow() == hwnd)
+			{
+				setTimer(kPasteDelayMs * 3, kPasteTimerId);
+				return;
+			}
+			pastePending_ = false;
+			SendCtrlV();
+			return;
+		}
+		if (id == kFadeTimerId)
+		{
+			killTimer(kFadeTimerId);
+			const float step = 1.f / static_cast<float>(kFadeSteps);
+			if (fadeIn_)
+			{
+				fadeValue_ = (std::min)(1.f, fadeValue_ + step);
+				if (body && body->visual) body->visual.Opacity(fadeValue_);
+				if (fadeValue_ < 1.f) setTimer(kFadeStepMs, kFadeTimerId);
+				return;
+			}
+			fadeValue_ = (std::max)(0.f, fadeValue_ - step);
+			if (body && body->visual) body->visual.Opacity(fadeValue_);
+			if (fadeValue_ > 0.f)
+			{
+				setTimer(kFadeStepMs, kFadeTimerId);
+				return;
+			}
+			DoClose(pendingRestoreFocus_);
+			return;
+		}
+	});
+
+	onDestroy.add([uid = uid_]()
+	{
+		if (auto* app = Ling::App::get())
+		{
+			app->dq.TryEnqueue([uid]()
+			{
+				if (gClip && gClip->uid_ == uid) gClip.reset();
+			});
+		}
+	});
+
+	onDpiChanged.add([this]()
+	{
+		HideTip();
+		tip_.reset();
+		// 停悬预览按旧 dpi 算的尺寸作废：直接销毁，下次停悬按新 dpi 重建
+		if (hoverPreview_) hoverPreview_.reset();
+		hoverPreviewShown_ = -1;
+		// 标签编辑窗按旧 dpi 算的几何/字号都作废：直接收起并销毁，下次按新 dpi 重建
+		if (tagEditor_)
+		{
+			tagEditor_->closeEditor(false, false);
+			tagEditor_.reset();
+		}
+		formatScale_ = 0.f;
+		refresh();
+	});
+}
+
+namespace
+{
+	bool LooksLikeImage(const std::wstring& path)
+	{
+		std::wstring ext = std::filesystem::path(path).extension().wstring();
+		for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+		return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp"
+			|| ext == L".gif" || ext == L".webp";
+	}
+
+	std::wstring LowerCopy(const std::wstring& text)
+	{
+		std::wstring out = text;
+		for (auto& c : out) c = static_cast<wchar_t>(towlower(c));
+		return out;
+	}
+
+}
+
+bool WinClipboard::isOpen()
+{
+	return gClip && gClip->hwnd;
+}
+
+void WinClipboard::toggle()
+{
+	if (gClip && gClip->hwnd)
+	{
+		if (gClip->closeQueued_) return;
+		gClip->RequestClose(true);
+		return;
+	}
+	if (!gClip)
+	{
+		gClip = std::unique_ptr<WinClipboard>(new WinClipboard());
+		if (!gClip->hwnd) { gClip.reset(); return; }
+	}
+	gClip->OpenPanel();
+}
+
+void WinClipboard::closeIfOpen()
+{
+	if (gClip && gClip->hwnd) gClip->RequestClose(true);
+}
+
+void WinClipboard::closeIfOpenUnlessPinned()
+{
+	if (gClip && gClip->hwnd && !gClip->pinned_) gClip->RequestClose(true);
+}
+
+void WinClipboard::OpenPanel()
+{
+	if (!hwnd) return;
+	pinned_ = Setting::get() ? Setting::get()->getClipboardPinned() : false;
+	closeQueued_ = false;
+	LoadCategoryPrefs();
+	ReloadItems();
+	RebuildShown();
+	ShowAtCursor();
+	StartFadeIn();
+	InstallHooks();
+	refresh();
+}
+
+void WinClipboard::ShowAtCursor()
+{
+	if (!hwnd) return;
+	POINT pt{};
+	GetCursorPos(&pt);
+	dpi = DpiUtil::dpiForPoint(pt);
+	if (dpi <= 0.f) dpi = 1.f;
+	const int wpx = static_cast<int>(std::lround(kPanelW * dpi));
+	const int hpx = static_cast<int>(std::lround(kPanelH * dpi));
+	MONITORINFO mi{ sizeof(MONITORINFO) };
+	if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi))
+	{
+		int x = pt.x - wpx / 2;
+		int y = pt.y - hpx / 2;
+		x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - wpx);
+		y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - hpx);
+		setPosition(x, y);
+	}
+	setSize(kPanelW, kPanelH);
+	ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
+void WinClipboard::InstallHooks()
+{
+	if (!hwnd) return;
+	hookOwner_ = this;
+	auto mod = GetModuleHandleW(nullptr);
+	if (!mouseHook_) mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, mod, 0);
+	if (!keyHook_) keyHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, mod, 0);
+}
+
+void WinClipboard::UninstallHooks()
+{
+	if (hookOwner_ != this) return;
+	if (keyHook_) { UnhookWindowsHookEx(keyHook_); keyHook_ = nullptr; }
+	if (mouseHook_) { UnhookWindowsHookEx(mouseHook_); mouseHook_ = nullptr; }
+	hookOwner_ = nullptr;
+}
+
+void WinClipboard::ActivateForInput(bool focusInput)
+{
+	if (!hwnd) return;
+	activated_ = true;
+	if (!prevForeground_)
+	{
+		prevForeground_ = GetForegroundWindow();
+		if (prevForeground_ == hwnd) prevForeground_ = nullptr;
+	}
+	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+	SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+	SetForegroundWindow(hwnd);
+	SetFocus(hwnd);
+	if (!focusInput) return;
+	if (modalKind_ != ModalKind::None)
+	{
+		if (modalEdit_) modalEdit_->focus();
+	}
+	else if (search_)
+	{
+		search_->focus();
+	}
+}
+
+void WinClipboard::RestorePreviousFocus()
+{
+	const bool wasActivated = activated_;
+	activated_ = false;
+	if (!wasActivated) return;
+	if (hwnd && GetForegroundWindow() == hwnd && prevForeground_ && IsWindow(prevForeground_))
+		SetForegroundWindow(prevForeground_);
+	prevForeground_ = nullptr;
+}
+
+void WinClipboard::RequestClose(bool restoreFocus)
+{
+	if (!hwnd || closeQueued_) return;
+	// 面板要收：贴在旁边的标签编辑窗一起收（不保存），别留一个孤立弹窗在桌面上
+	if (TagEditorOpen()) CloseTagEditor(false, restoreFocus);
+	if (fadeIn_ || fadeValue_ < 0.999f)
+	{
+		DoClose(restoreFocus);
+		return;
+	}
+	StartFadeOut(restoreFocus);
+}
+
+void WinClipboard::StartFadeIn()
+{
+	if (!hwnd) return;
+	fadeIn_ = true;
+	fadeValue_ = 0.f;
+	if (body && body->visual) body->visual.Opacity(0.f);
+	setTimer(kFadeStepMs, kFadeTimerId);
+}
+
+void WinClipboard::StartFadeOut(bool restoreFocus)
+{
+	HideTip();
+	HideHoverPreview();
+	if (!hwnd) return;
+	fadeIn_ = false;
+	pendingRestoreFocus_ = restoreFocus;
+	pendingRestoreFocus_ = restoreFocus;
+	fadeValue_ = 1.f;
+	setTimer(kFadeStepMs, kFadeTimerId);
+}
+
+void WinClipboard::DoClose(bool restoreFocus)
+{
+	if (!hwnd) return;
+	HideTip();
+	HideHoverPreview();
+	// 标签编辑窗先收（不保存、不还原焦点，下面一起还原）
+	if (TagEditorOpen()) CloseTagEditor(false, false);
+	if (restoreFocus) RestorePreviousFocus();
+	closeQueued_ = true;
+	UninstallHooks();
+	// close() 之后不要再碰成员：onDestroy 会通过 DispatcherQueue 释放 gClip
+	close();
+	hwnd = nullptr;
+}
+
+void WinClipboard::BuildCategories()
+{
+	categories_.clear();
+	categories_.push_back({ Lang::get(L"setting.historyTabAll"), 0, false });
+	categories_.push_back({ Lang::get(L"setting.historyTabShots"), 1, false });
+	categories_.push_back({ Lang::get(L"setting.tagText"), 2, false });
+	categories_.push_back({ Lang::get(L"setting.tagImage"), 3, false });
+	categories_.push_back({ Lang::get(L"setting.tagFile"), 4, false });
+	// 和历史导航一致：录屏 / 其他 / 贴图 默认收在下卡（隐藏栏）
+	categories_.push_back({ Lang::get(L"setting.historyTabRecord"), 5, true });
+	categories_.push_back({ Lang::get(L"setting.historyTabOther"), 6, true });
+	categories_.push_back({ Lang::get(L"setting.historyTabPin"), 7, true });
+	for (const auto& name : customCategories_)
+		categories_.push_back({ name, -1, false });
+}
+
+void WinClipboard::ReloadItems()
+{
+	auto* setting = Setting::get();
+	if (!setting) return;
+	std::vector<Entry> list;
+
+	// 历史条目先拿一份：既给下面的历史卡片用，也用来识别剪切板里的文件是不是本软件产出的
+	const auto history = setting->getHistoryItemsForUi();
+	std::unordered_map<std::wstring, std::wstring> sourceByPath;
+	for (const auto& h : history)
+		if (!h.filePath.empty()) sourceByPath[LowerCopy(h.filePath)] = h.source;
+	// 本软件产出的文件（截图 / 长截图 / 录屏 / 贴图…）按历史里的来源标签显示；
+	// 找不到来源的用户文件仍按「图片 / 文件」。
+	auto tagForFile = [&](const std::wstring& path, const std::wstring& fallback) -> std::wstring
+	{
+		auto found = sourceByPath.find(LowerCopy(path));
+		if (found != sourceByPath.end()) return SourceTypeTag(found->second);
+		if (setting->isOwnHistoryFile(path)) return SourceTypeTag(L"capture");
+		return fallback;
+	};
+
+	// 剪切板条目（最新在前）
+	for (const auto& c : setting->getClipboardItems())
+	{
+		Entry e;
+		e.clipboard = true;
+		e.item.id = c.id;
+		e.item.text = c.text;
+		e.item.filePath = c.filePath;
+		e.item.files = c.files;
+		e.item.width = c.width;
+		e.item.height = c.height;
+		e.item.createdAt = c.createdAt;
+		e.item.source = L"clipboard";
+		e.tags = c.tags;
+
+		if (c.type == L"image")
+		{
+			e.kind = L"image";
+			e.typeTag = Lang::get(L"setting.tagImage");
+			e.imagePath = c.filePath;
+		}
+		else if (c.type == L"files")
+		{
+			bool allImages = !c.files.empty();
+			for (const auto& path : c.files)
+			{
+				std::error_code ec;
+				if (std::filesystem::is_directory(path, ec) || !LooksLikeImage(path)) { allImages = false; break; }
+			}
+			if (allImages)
+			{
+				e.kind = L"image";
+				// 从本软件历史目录里复制过来的截图/长截图/贴图：沿用它的来源标签
+				e.typeTag = tagForFile(c.files.front(), Lang::get(L"setting.tagImage"));
+				e.imagePath = c.files.front();
+				e.item.filePath = c.files.front();
+			}
+			else
+			{
+				e.kind = L"files";
+				e.typeTag = (c.files.size() == 1)
+					? tagForFile(c.files.front(), Lang::get(L"setting.tagFile"))
+					: Lang::get(L"setting.tagFile");
+			}
+		}
+		else
+		{
+			uint32_t rgb = 0;
+			if (ColorText::ParseToken(c.text, &rgb))
+			{
+				e.kind = L"text";
+				e.typeTag = Lang::get(L"setting.tagColor");
+				e.isColor = true;
+				e.colorRgb = rgb;
+				e.colorRgbFirst = ColorText::IsRgbSource(c.text);
+			}
+			else
+			{
+				e.kind = L"text";
+				e.typeTag = Lang::get(L"setting.tagText");
+			}
+		}
+		list.push_back(std::move(e));
+	}
+
+	// 历史记录（截图 / 长截图 / 录屏 / 贴图 / 其它文件）
+	for (const auto& h : history)
+	{
+		Entry e;
+		e.clipboard = false;
+		e.item = h;
+		// 目录扫描出来的用户文件（id == 路径且不是本软件产出的）按「图片 / 视频 / 文件」；
+		// 本软件产出的沿用历史记录页的来源标签（截图 / 长截图 / 屏幕录制 / 贴图…）。
+		const bool userFile = (h.id == h.filePath) && !setting->isOwnHistoryFile(h.filePath);
+		const bool isRecord = (h.source == L"record");
+		const bool isPin = (h.source == L"pin");
+		const bool image = !isRecord && LooksLikeImage(h.filePath);
+		if (isRecord)
+		{
+			e.kind = L"files";
+			e.typeTag = userFile ? Lang::get(L"setting.tagVideo") : SourceTypeTag(h.source);
+		}
+		else if (image)
+		{
+			e.kind = isPin ? L"image" : L"screenshot";
+			e.typeTag = userFile ? Lang::get(L"setting.tagImage") : SourceTypeTag(h.source);
+			e.imagePath = h.filePath;
+		}
+		else
+		{
+			e.kind = L"files";
+			e.typeTag = userFile ? Lang::get(L"setting.tagFile") : SourceTypeTag(h.source);
+		}
+		e.tags = setting->getHistoryTags(h.filePath);
+		list.push_back(std::move(e));
+	}
+
+	// 统一按时间倒序（同时间保持原顺序）
+	std::stable_sort(list.begin(), list.end(), [](const Entry& a, const Entry& b)
+	{
+		return a.item.createdAt > b.item.createdAt;
+	});
+
+	items_ = std::move(list);
+	RebuildShown();
+}
+
+void WinClipboard::RebuildShown()
+{
+	// 卡片和 shown_ 下标的对应关系要从头重排了：停悬预览是按「卡片下标」缓存当前内容的
+	// （hoverPreviewShown_），而它只在鼠标移动时才重算。所以这里必须先收起 ——
+	// 否则删掉当前这张卡、鼠标又没动时，右边会一直挂着已经删掉的那条内容；
+	// 更糟的是下标顺移后，新占用同一位置的那条会被误判成「同一张卡」而不再更新。
+	HideHoverPreview();
+	shown_.clear();
+	rowHeights_.clear();
+	rowTops_.clear();
+	rowTextH_.clear();
+	copiedShown_ = -1;   // 下标会变，绿描边不再指向原来那条
+	float y = 0.f;
+	for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+	{
+		const auto& item = items_[static_cast<size_t>(i)];
+		if (!MatchesFilter(item) || !MatchesQuery(item)) continue;
+		if (!tagFilterTag_.empty() &&
+			std::find(item.tags.begin(), item.tags.end(), tagFilterTag_) == item.tags.end())
+			continue;
+		float textH = 0.f;
+		if (item.kind == L"text" && !item.isColor)
+			MeasurePreviewLines(PreviewText(item.item.text), &textH);
+		const float h = CardHeightLogical(item, textH / dpi);
+		shown_.push_back(i);
+		rowTops_.push_back(y);
+		rowHeights_.push_back(h);
+		rowTextH_.push_back(textH / dpi);
+		y += h + kCardGap;
+	}
+	if (!rowTops_.empty()) y -= kCardGap;
+
+	const float viewport = listRect_.bottom > listRect_.top
+		? (listRect_.bottom - listRect_.top) : (kPanelH - ListTopLogical() - kPad) * dpi;
+	const float maxScroll = (std::max)(0.f, y * dpi - viewport);
+	scrollY_ = std::clamp(scrollY_, 0.f, maxScroll);
+	if (shown_.empty()) sel_ = -1;
+	else sel_ = std::clamp(sel_ < 0 ? 0 : sel_, 0, static_cast<int>(shown_.size()) - 1);
+	hover_ = -1;
+	hoverAction_ = 0;
+}
+
+void WinClipboard::RemeasureRowHeights()
+{
+	if (!bodyFormat_ || rowHeights_.size() != shown_.size()) return;
+	float y = 0.f;
+	for (size_t k = 0; k < shown_.size(); ++k)
+	{
+		const auto& item = items_[static_cast<size_t>(shown_[k])];
+		float textH = 0.f;
+		if (item.kind == L"text" && !item.isColor)
+			MeasurePreviewLines(PreviewText(item.item.text), &textH);
+		rowTextH_[k] = textH / dpi;
+		const float h = CardHeightLogical(item, rowTextH_[k]);
+		rowHeights_[k] = h;
+		rowTops_[k] = y;
+		y += h + kCardGap;
+	}
+}
+
+bool WinClipboard::MatchesFilter(const Entry& item) const
+{
+	if (filter_ <= 0 || filter_ >= static_cast<int>(categories_.size())) return true;
+	const auto& category = categories_[static_cast<size_t>(filter_)];
+	switch (category.builtin)
+	{
+	case 1: return item.kind == L"screenshot";
+	case 2: return item.kind == L"text";
+	case 3: return item.kind == L"image" || item.kind == L"screenshot";
+	case 4: return item.kind == L"files";
+	case 5: return item.item.source == L"record";
+	case 6:
+		return item.item.source != L"record" && item.item.source != L"pin"
+			&& item.kind != L"screenshot" && item.kind != L"image"
+			&& item.kind != L"text" && item.kind != L"files";
+	case 7: return item.item.source == L"pin";
+	default: break;
+	}
+	return std::find(item.tags.begin(), item.tags.end(), category.name) != item.tags.end();
+}
+
+bool WinClipboard::MatchesQuery(const Entry& item) const
+{
+	if (query_.empty()) return true;
+	const std::wstring needle = LowerCopy(query_);
+	if (LowerCopy(item.item.text).find(needle) != std::wstring::npos) return true;
+	if (LowerCopy(item.item.filePath).find(needle) != std::wstring::npos) return true;
+	for (const auto& path : item.item.files)
+		if (LowerCopy(path).find(needle) != std::wstring::npos) return true;
+	for (const auto& tag : item.tags)
+		if (LowerCopy(tag).find(needle) != std::wstring::npos) return true;
+	return false;
+}
+
+int WinClipboard::MeasurePreviewLines(const std::wstring& text, float* outHeight)
+{
+	if (outHeight) *outHeight = 0.f;
+	if (text.empty() || !bodyFormat_) return 0;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return 0;
+	const float d = dpi > 0.f ? dpi : 1.f;
+	const float width = (kPanelW - kPad * 2.f - kCardPadX * 2.f) * d;
+	ComPtr<IDWriteTextLayout> layout;
+	if (FAILED(d2d->dwriteFactory->CreateTextLayout(text.c_str(),
+		static_cast<UINT32>(text.size()), bodyFormat_.Get(), width, 4096.f,
+		layout.GetAddressOf())) || !layout)
+		return 0;
+	layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+	layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
+		kCardLineSpacing * d, kCardLineSpacing * d * 0.75f);
+	DWRITE_LINE_METRICS lineMetrics[64]{};
+	UINT32 lineCount = 0;
+	if (FAILED(layout->GetLineMetrics(lineMetrics, 64, &lineCount)) || lineCount == 0) return 0;
+	const int visible = (std::min)(kCardMaxLines, static_cast<int>(lineCount));
+	if (outHeight)
+	{
+		float h = 0.f;
+		for (int i = 0; i < visible; ++i) h += lineMetrics[i].height;
+		*outHeight = h;
+	}
+	return visible;
+}
+
+float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) const
+{
+	float contentH = 18.f;
+	if (item.isColor)
+	{
+		contentH = kColorContentH;
+	}
+	else if (item.kind == L"files")
+	{
+		contentH = kFilesContentH;
+	}
+	else if (item.kind == L"image" || item.kind == L"screenshot")
+	{
+		float fit = 1.f;
+		if (item.item.width > 0 && item.item.height > 0)
+		{
+			fit = (std::min)({ 1.f,
+				kThumbW / static_cast<float>(item.item.width),
+				kThumbH / static_cast<float>(item.item.height) });
+			contentH = static_cast<float>(item.item.height) * fit;
+		}
+		else
+		{
+			contentH = 120.f;
+		}
+		contentH = (std::max)(24.f, contentH);
+	}
+	else
+	{
+		contentH = (std::max)(18.f, textContentH);
+	}
+	return kCardBaseH + contentH;
+}
+
+float WinClipboard::ContentHeightLogical() const
+{
+	if (rowTops_.empty() || rowHeights_.empty()) return 0.f;
+	return rowTops_.back() + rowHeights_.back();
+}
+
+int WinClipboard::RowAt(POINT pos) const
+{
+	for (size_t i = 0; i < rowRects_.size(); ++i)
+		if (PtInRectF(rowRects_[i], pos))
+			return i < rowRectIndex_.size() ? rowRectIndex_[i] : -1;
+	return -1;
+}
+
+// 点中导航胶囊时，如果它被裁掉（被「全部」盖住或超出右边），自动横向滚一点让它完整显示
+void WinClipboard::EnsureChipVisible(int chip)
+{
+	if (chip <= 0 || chipScrollMax_ <= 0.f) return;
+	int idx = -1;
+	for (size_t i = 0; i < chipIndices_.size() && i < chipRects_.size(); ++i)
+	{
+		if (chipIndices_[i] == chip) { idx = static_cast<int>(i); break; }
+	}
+	if (idx <= 0) return;
+	const float bandLeft = chipRects_.empty() ? kPad * dpi
+		: chipRects_[0].right + kChipGap * dpi;      // 「全部」右侧就是可视区左界
+	const float bandRight = (kPanelW - kPad) * dpi;
+	const D2D1_RECT_F& r = chipRects_[static_cast<size_t>(idx)];
+	const float margin = 4.f * dpi;
+	float delta = 0.f;
+	if (r.right > bandRight - margin) delta = r.right - (bandRight - margin);
+	else if (r.left < bandLeft + margin) delta = r.left - (bandLeft + margin);
+	if (std::abs(delta) <= 0.5f) return;
+	chipScroll_ = std::clamp(chipScroll_ + delta, 0.f, chipScrollMax_);
+	refresh();
+}
+int WinClipboard::ChipAt(POINT pos) const
+{
+	for (size_t i = 0; i < chipRects_.size(); ++i)
+		if (PtInRectF(chipRects_[i], pos))
+			return i < chipIndices_.size() ? chipIndices_[i] : -1;
+	return -1;
+}
+
+int WinClipboard::ActionAt(POINT pos, int row) const
+{
+	if (row < 0) return 0;
+	for (int k = 0; k < 3; ++k)
+		if (PtInRectF(actionRects_[k], pos)) return k + 1;
+	return 0;
+}
+
+int WinClipboard::ColorLineAt(POINT pos) const
+{
+	for (size_t i = 0; i < colorLineRects_.size(); ++i)
+		if (PtInRectF(colorLineRects_[i], pos)) return static_cast<int>(i);
+	return -1;
+}
+
+float WinClipboard::ColorLineFlashFactor() const
+{
+	if (colorFlashLine_ < 0 || colorFlashStart_ == 0) return 0.f;
+	const double t = static_cast<double>(GetTickCount64() - colorFlashStart_);
+	const double total = static_cast<double>(kCopiedFlashMs);
+	auto smooth = [](double x) {
+		x = std::clamp(x, 0.0, 1.0);
+		return x * x * (3.0 - 2.0 * x);
+	};
+	if (t < kFlashInMs) return static_cast<float>(smooth(t / kFlashInMs));
+	if (t > total - kFlashOutMs) return static_cast<float>(smooth((total - t) / kFlashOutMs));
+	return 1.f;
+}
+
+namespace
+{
+	// 把图片文件放进剪贴板（CF_DIB），这样点图片卡片再 Ctrl+V 贴的是图，不是地址
+	bool PutImageFileOnClipboard(const std::wstring& path)
+	{
+		auto wic = WicFactory();
+		if (!wic || path.empty()) return false;
+		ComPtr<IWICBitmapDecoder> decoder;
+		if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+			WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) || !decoder)
+			return false;
+		ComPtr<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || !frame) return false;
+		UINT width = 0, height = 0;
+		if (FAILED(frame->GetSize(&width, &height)) || !width || !height) return false;
+		ComPtr<IWICFormatConverter> converter;
+		if (FAILED(wic->CreateFormatConverter(converter.GetAddressOf())) || !converter) return false;
+		if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+			WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+			return false;
+		const UINT stride = width * 4;
+		const UINT size = stride * height;
+		std::vector<BYTE> pixels(size);
+		if (FAILED(converter->CopyPixels(nullptr, stride, size, pixels.data()))) return false;
+
+		const UINT headerSize = sizeof(BITMAPINFOHEADER);
+		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerSize + size);
+		if (!mem) return false;
+		auto* base = static_cast<BYTE*>(GlobalLock(mem));
+		if (!base) { GlobalFree(mem); return false; }
+		auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(base);
+		ZeroMemory(bi, headerSize);
+		bi->biSize = headerSize;
+		bi->biWidth = static_cast<LONG>(width);
+		bi->biHeight = -static_cast<LONG>(height);   // 自上而下
+		bi->biPlanes = 1;
+		bi->biBitCount = 32;
+		bi->biCompression = BI_RGB;
+		bi->biSizeImage = size;
+		memcpy(base + headerSize, pixels.data(), size);
+		GlobalUnlock(mem);
+
+		if (!OpenClipboard(nullptr)) { GlobalFree(mem); return false; }
+		EmptyClipboard();
+		const bool ok = SetClipboardData(CF_DIB, mem) != nullptr;
+		if (!ok) GlobalFree(mem);
+		CloseClipboard();
+		return ok;
+	}
+}
+namespace
+{
+	// 把文件本体放进剪贴板（CF_HDROP）：粘贴到对话框是文件，而不是路径字符串
+	bool PutFilesOnClipboard(const std::vector<std::wstring>& paths)
+	{
+		std::vector<std::wstring> list;
+		for (const auto& path : paths)
+		{
+			std::error_code ec;
+			if (!path.empty() && std::filesystem::exists(path, ec)) list.push_back(path);
+		}
+		if (list.empty()) return false;
+
+		size_t chars = 1;   // 结尾双 \0
+		for (const auto& path : list) chars += path.size() + 1;
+		const size_t headerSize = sizeof(DROPFILES);
+		const size_t bytes = headerSize + chars * sizeof(wchar_t);
+		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+		if (!mem) return false;
+		auto* base = static_cast<BYTE*>(GlobalLock(mem));
+		if (!base) { GlobalFree(mem); return false; }
+		auto* df = reinterpret_cast<DROPFILES*>(base);
+		df->pFiles = static_cast<DWORD>(headerSize);
+		df->fWide = TRUE;
+		wchar_t* dst = reinterpret_cast<wchar_t*>(base + headerSize);
+		for (const auto& path : list)
+		{
+			memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+			dst += path.size() + 1;
+		}
+		*dst = L'\0';
+		GlobalUnlock(mem);
+
+		if (!OpenClipboard(nullptr)) { GlobalFree(mem); return false; }
+		EmptyClipboard();
+		const bool ok = SetClipboardData(CF_HDROP, mem) != nullptr;
+		if (!ok) GlobalFree(mem);
+		CloseClipboard();
+		return ok;
+	}
+}
+bool WinClipboard::CopyItem(const Entry& entry)
+{
+	// 图片 / 截图：直接放位图进剪贴板，粘贴到对话框就是图片本身
+	if ((entry.kind == L"image" || entry.kind == L"screenshot") && !entry.imagePath.empty())
+	{
+		std::error_code ec;
+		if (std::filesystem::exists(entry.imagePath, ec) && PutImageFileOnClipboard(entry.imagePath))
+		{
+			if (auto* setting = Setting::get())
+			{
+				setting->markOwnClipboardWrite();
+				if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+			}
+			return true;
+		}
+	}
+	// 文件卡片：放文件本体（CF_HDROP），粘贴出来是文件而不是路径
+	if (entry.kind == L"files")
+	{
+		std::vector<std::wstring> paths = entry.item.files;
+		if (paths.empty() && !entry.item.filePath.empty()) paths.push_back(entry.item.filePath);
+		if (!paths.empty() && PutFilesOnClipboard(paths))
+		{
+			if (auto* setting = Setting::get())
+			{
+				setting->markOwnClipboardWrite();
+				if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+			}
+			return true;
+		}
+	}
+	std::wstring text;
+	if (!entry.item.text.empty()) text = entry.item.text;
+	else if (!entry.item.files.empty())
+	{
+		for (size_t i = 0; i < entry.item.files.size(); ++i)
+		{
+			if (i) text += L"\r\n";
+			text += entry.item.files[i];
+		}
+	}
+	else if (!entry.item.filePath.empty())
+	{
+		text = entry.item.filePath;
+	}
+	if (text.empty()) return false;
+	Ling::Util::setTextToClipboard(text);
+	if (auto* setting = Setting::get())
+	{
+		setting->markOwnClipboardWrite();
+		if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+	}
+	return true;
+}
+
+bool WinClipboard::PinItem(const Entry& entry)
+{
+	if (entry.kind == L"image" || entry.kind == L"screenshot")
+	{
+		if (entry.imagePath.empty()) return false;
+		ClipPin::showFiles({ entry.imagePath });
+		return true;
+	}
+	if (!entry.item.files.empty())
+	{
+		ClipPin::showFiles(entry.item.files);
+		return true;
+	}
+	if (!entry.item.text.empty())
+	{
+		ClipPin::showText(entry.item.text);
+		return true;
+	}
+	return false;
+}
+
+bool WinClipboard::CopyShown(int shownIndex)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return false;
+	if (!CopyItem(items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])])) return false;
+	sel_ = shownIndex;
+	copiedShown_ = shownIndex;
+	flashStart_ = GetTickCount64();
+	if (hwnd)
+	{
+		setTimer(kCopiedFlashMs, kCopiedTimerId);
+		setTimer(kFlashTickMs, kFlashTickId);
+	}
+	refresh();
+	return true;
+}
+
+void WinClipboard::PasteShown(int shownIndex)
+{
+	if (!CopyShown(shownIndex)) return;
+	if (activated_) RestorePreviousFocus();
+	pastePending_ = true;
+	if (hwnd) setTimer(kPasteDelayMs, kPasteTimerId);
+}
+
+void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineIndex)
+{
+	if (text.empty()) return;
+	Ling::Util::setTextToClipboard(text);
+	auto* setting = Setting::get();
+	if (setting)
+	{
+		setting->markOwnClipboardWrite();
+		if (shownIndex >= 0 && shownIndex < static_cast<int>(shown_.size()))
+		{
+			const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
+			if (item.clipboard) setting->touchClipboardItem(item.item.id);
+		}
+	}
+	colorFlashLine_ = lineIndex;
+	colorFlashStart_ = GetTickCount64();
+	if (hwnd) setTimer(kFlashTickMs, kFlashTickId);
+	refresh();
+	if (activated_) RestorePreviousFocus();
+	pastePending_ = true;
+	if (hwnd) setTimer(kPasteDelayMs, kPasteTimerId);
+}
+
+void WinClipboard::PasteSelected()
+{
+	if (sel_ >= 0) PasteShown(sel_);
+}
+
+void WinClipboard::DeleteShown(int shownIndex)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
+	auto* setting = Setting::get();
+	if (!setting) return;
+	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
+	if (item.clipboard) setting->removeClipboardItem(item.item.id);
+	else setting->removeHistoryItem(item.item.id, true);
+	ReloadItems();
+	refresh();
+}
+
+void WinClipboard::LoadCategoryPrefs()
+{
+	customCategories_.clear();
+	BuildCategories();
+	auto* setting = Setting::get();
+	if (!setting) return;
+	const std::wstring text = setting->getLocalDataText(L"clipCategories");
+	if (!text.empty())
+	{
+		JsonObject obj{ nullptr };
+		if (JsonObject::TryParse(text, obj) && obj)
+		{
+			const std::wstring custom{ obj.GetNamedString(L"custom", L"") };
+			for (const auto& part : Ling::Util::splitStr(custom, L','))
+			{
+				if (part.empty()) continue;
+				customCategories_.push_back(part);
+			}
+			BuildCategories();
+
+			// 顺序：先按保存的 order 排，后面再补上新出现的分类/标签
+			const std::wstring order{ obj.GetNamedString(L"order", L"") };
+			if (!order.empty())
+			{
+				std::vector<Category> managed(categories_.begin() + 1, categories_.end());
+				std::vector<Category> sorted;
+				std::vector<bool> used(managed.size(), false);
+				for (const auto& key : Ling::Util::splitStr(order, L','))
+				{
+					for (size_t i = 0; i < managed.size(); ++i)
+					{
+						if (used[i]) continue;
+						if (CategoryKey(managed[i].name, managed[i].builtin) != key) continue;
+						sorted.push_back(managed[i]);
+						used[i] = true;
+						break;
+					}
+				}
+				for (size_t i = 0; i < managed.size(); ++i)
+					if (!used[i]) sorted.push_back(managed[i]);
+				categories_.resize(1);
+				for (auto& c : sorted) categories_.push_back(std::move(c));
+			}
+
+			const std::wstring hidden{ obj.GetNamedString(L"hidden", L"") };
+			for (const auto& part : Ling::Util::splitStr(hidden, L','))
+			{
+				if (part.empty()) continue;
+				int builtin = 0;
+				if (part == L"screenshot") builtin = 1;
+				else if (part == L"text") builtin = 2;
+				else if (part == L"image") builtin = 3;
+				else if (part == L"files") builtin = 4;
+				for (auto& category : categories_)
+				{
+					if (builtin > 0 && category.builtin == builtin) category.hidden = true;
+					else if (builtin == 0 && category.builtin < 0 && category.name == part)
+						category.hidden = true;
+				}
+			}
+		}
+	}
+	if (filter_ < 0 || filter_ >= static_cast<int>(categories_.size())
+		|| categories_[static_cast<size_t>(filter_)].hidden)
+		filter_ = 0;
+}
+
+namespace
+{
+	// 分类在 clipCategories 里的稳定 key：内置分类用英文键，自定义分类用名字
+	std::wstring CategoryKey(const std::wstring& name, int builtin)
+	{
+		switch (builtin)
+		{
+		case 1: return L"screenshot";
+		case 2: return L"text";
+		case 3: return L"image";
+		case 4: return L"files";
+		case 5: return L"record";
+		case 6: return L"other";
+		case 7: return L"pin";
+		default: return name;
+		}
+	}
+}
+void WinClipboard::SaveCategoryPrefs()
+{
+	auto* setting = Setting::get();
+	if (!setting) return;
+	std::wstring custom;
+	for (const auto& name : customCategories_)
+	{
+		if (!custom.empty()) custom.push_back(L',');
+		custom += name;
+	}
+	std::wstring order;
+	for (size_t i = 1; i < categories_.size(); ++i)
+	{
+		if (!order.empty()) order.push_back(L',');
+		order += CategoryKey(categories_[i].name, categories_[i].builtin);
+	}
+	std::wstring hidden;
+	auto appendHidden = [&](const std::wstring& key)
+	{
+		if (!hidden.empty()) hidden.push_back(L',');
+		hidden += key;
+	};
+	for (const auto& category : categories_)
+	{
+		if (!category.hidden || category.builtin == 0) continue;
+		appendHidden(CategoryKey(category.name, category.builtin));
+	}
+	JsonObject obj;
+	obj.SetNamedValue(L"custom", JsonValue::CreateStringValue(custom));
+	obj.SetNamedValue(L"order", JsonValue::CreateStringValue(order));
+	obj.SetNamedValue(L"hidden", JsonValue::CreateStringValue(hidden));
+	setting->setLocalDataText(L"clipCategories", std::wstring{ obj.Stringify() });
+}
+
+void WinClipboard::SyncCustomCategories()
+{
+	// 标签是历史/剪切板里的真实数据，分类列表直接跟着标签补齐，不另存一份
+	std::set<std::wstring> existing;
+	for (const auto& category : categories_) existing.insert(category.name);
+	for (const auto& entry : items_)
+	{
+		for (const auto& tag : entry.tags)
+		{
+			if (tag.empty() || !existing.insert(tag).second) continue;
+			customCategories_.push_back(tag);
+			categories_.push_back({ tag, -1, false });
+		}
+	}
+}
+
+void WinClipboard::ClearManagerDrag()
+{
+	managerDrag_ = -1;
+	managerDragging_ = false;
+	managerDrop_ = -1;
+	managerDropAfter_ = false;
+	managerDropHidden_ = false;
+	HideManagerGhost();
+}
+
+void WinClipboard::ShowManagerGhost(int categoryIndex, POINT pos)
+{
+	if (!managerGhost_ || !managerGhostLabel_) return;
+	if (categoryIndex <= 0 || categoryIndex >= static_cast<int>(categories_.size())) return;
+	const std::wstring& name = categories_[static_cast<size_t>(categoryIndex)].name;
+	managerGhostLabel_->setText(name);
+	const float d = dpi > 0.f ? dpi : 1.f;
+	const float textW = MeasureTextWidth(name, chipFormat_.Get()) / d;
+	const float wLogical = (std::max)(72.f, textW + 24.f);
+	managerGhostW_ = wLogical * d;
+	managerGhost_->setSize(wLogical, 34.f);
+	managerGhost_->show();
+	MoveManagerGhost(pos);
+}
+
+void WinClipboard::MoveManagerGhost(POINT pos)
+{
+	if (!managerGhost_ || managerGhostW_ <= 0.f) return;
+	const float half = managerGhostW_ * 0.5f;
+	managerGhost_->setPosition(Ling::Edge::Left, static_cast<float>(pos.x) - half);
+	managerGhost_->setPosition(Ling::Edge::Top, static_cast<float>(pos.y) - 17.f * dpi);
+}
+
+void WinClipboard::HideManagerGhost()
+{
+	if (managerGhost_) managerGhost_->hide();
+	managerGhostW_ = 0.f;
+}
+
+void WinClipboard::MoveCategory(int from, int dropIndex, bool dropAfter, bool dropHidden)
+{
+	if (from <= 0 || from >= static_cast<int>(categories_.size())) return;
+	if (dropIndex == from) return;
+	const std::wstring filterName = (filter_ >= 0 && filter_ < static_cast<int>(categories_.size()))
+		? categories_[static_cast<size_t>(filter_)].name : std::wstring{};
+	const std::wstring dropName = (dropIndex > 0 && dropIndex < static_cast<int>(categories_.size()))
+		? categories_[static_cast<size_t>(dropIndex)].name : std::wstring{};
+	Category moved = categories_[static_cast<size_t>(from)];
+	categories_.erase(categories_.begin() + from);
+
+	int insert = static_cast<int>(categories_.size());
+	if (!dropName.empty())
+	{
+		for (int i = 1; i < static_cast<int>(categories_.size()); ++i)
+		{
+			if (categories_[static_cast<size_t>(i)].name != dropName) continue;
+			insert = i + (dropAfter ? 1 : 0);
+			break;
+		}
+	}
+	insert = std::clamp(insert, 1, static_cast<int>(categories_.size()));
+	moved.hidden = dropHidden;
+	categories_.insert(categories_.begin() + insert, moved);
+
+	filter_ = 0;
+	for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+	{
+		if (categories_[static_cast<size_t>(i)].name != filterName) continue;
+		if (!categories_[static_cast<size_t>(i)].hidden) filter_ = i;
+		break;
+	}
+	SaveCategoryPrefs();
+	RebuildShown();
+	refresh();
+}
+
+void WinClipboard::ToggleCategoryHidden(int index)
+{
+	if (index <= 0 || index >= static_cast<int>(categories_.size())) return;
+	auto& category = categories_[static_cast<size_t>(index)];
+	category.hidden = !category.hidden;
+	if (category.hidden && filter_ == index) filter_ = 0;
+	SaveCategoryPrefs();
+	RebuildShown();
+	refresh();
+}
+
+void WinClipboard::CreateCategory(const std::wstring& name)
+{
+	std::wstring trimmed = name;
+	while (!trimmed.empty() && (trimmed.front() == L' ' || trimmed.front() == L'\t'))
+		trimmed.erase(trimmed.begin());
+	while (!trimmed.empty() && (trimmed.back() == L' ' || trimmed.back() == L'\t'))
+		trimmed.pop_back();
+	if (trimmed.empty()) return;
+	for (const auto& category : categories_)
+		if (category.name == trimmed) return;
+	customCategories_.push_back(trimmed);
+	categories_.push_back({ trimmed, -1, false });
+	SaveCategoryPrefs();
+}
+
+void WinClipboard::DeleteCategory(int index)
+{
+	if (index <= 0 || index >= static_cast<int>(categories_.size())) return;
+	if (categories_[static_cast<size_t>(index)].builtin >= 0) return;
+	if (categoryDeleteIndex_ == index) { categoryDeleteIndex_ = -1; hoverCategoryDeleteButton_ = 0; }
+	auto* setting = Setting::get();
+	if (!setting) return;
+	const std::wstring name = categories_[static_cast<size_t>(index)].name;
+	for (const auto& entry : items_)
+	{
+		const auto found = std::find(entry.tags.begin(), entry.tags.end(), name);
+		if (found == entry.tags.end()) continue;
+		std::vector<std::wstring> tags = entry.tags;
+		tags.erase(tags.begin() + (found - entry.tags.begin()));
+		if (entry.clipboard) setting->setClipboardTags(entry.item.id, tags);
+		else setting->setHistoryTags(entry.item.filePath, tags);
+	}
+	categories_.erase(categories_.begin() + index);
+	customCategories_.erase(std::remove(customCategories_.begin(), customCategories_.end(), name),
+		customCategories_.end());
+	if (filter_ >= index) filter_ = filter_ == index ? 0 : filter_ - 1;
+	SaveCategoryPrefs();
+	ReloadItems();
+	refresh();
+}
+
+// 分类下有多少条内容：0 就是空分类，点 × 直接删；有内容才弹确认。
+int WinClipboard::CountCategoryItems(int index) const
+{
+	if (index <= 0 || index >= static_cast<int>(categories_.size())) return 0;
+	const std::wstring& name = categories_[static_cast<size_t>(index)].name;
+	int count = 0;
+	for (const auto& entry : items_)
+		if (std::find(entry.tags.begin(), entry.tags.end(), name) != entry.tags.end())
+			++count;
+	return count;
+}
+
+void WinClipboard::BeginDeleteCategory(int index)
+{
+	if (index <= 0 || index >= static_cast<int>(categories_.size())) return;
+	if (categories_[static_cast<size_t>(index)].builtin >= 0) return;
+	HideHoverPreview();
+	categoryDeleteIndex_ = index;
+	hoverCategoryDeleteButton_ = 0;
+	refresh();
+}
+
+void WinClipboard::CancelDeleteCategory()
+{
+	if (categoryDeleteIndex_ < 0) return;
+	categoryDeleteIndex_ = -1;
+	hoverCategoryDeleteButton_ = 0;
+	categoryDeleteCardRect_ = D2D1_RECT_F{};
+	categoryDeleteCancelRect_ = D2D1_RECT_F{};
+	categoryDeleteOkRect_ = D2D1_RECT_F{};
+	refresh();
+}
+
+void WinClipboard::BeginCreateCategory()
+{
+	if (creatingCategory_) return;
+	creatingCategory_ = true;
+	newCategoryName_.clear();
+	if (search_)
+	{
+		search_->setPlaceholder(Lang::get(L"clip.categoryName"));
+		syncingSearch_ = true;
+		search_->setText(L"");
+		syncingSearch_ = false;
+		search_->setVisible(true);
+		ActivateForInput();
+		search_->focus();
+	}
+	refresh();
+}
+
+void WinClipboard::FinishCreateCategory(bool save)
+{
+	if (!creatingCategory_) return;
+	if (save)
+	{
+		// 中文输入法上屏后 onTextChanged 不一定会再触发，直接读输入框当前文本兜底
+		std::wstring name = newCategoryName_;
+		if (search_)
+		{
+			const std::wstring visible = search_->getText();
+			if (!visible.empty()) name = visible;
+		}
+		CreateCategory(name);
+	}
+	creatingCategory_ = false;
+	newCategoryName_.clear();
+	if (search_)
+	{
+		search_->setPlaceholder(Lang::get(L"clip.searchPlaceholder"));
+		syncingSearch_ = true;
+		search_->setText(query_);
+		syncingSearch_ = false;
+		search_->setVisible(!settingsOpen_);
+	}
+	RebuildShown();
+	refresh();
+}
+
+D2D1_RECT_F WinClipboard::TagPlusRectForShown(int shownIndex) const
+{
+	for (size_t k = 0; k < rowRectIndex_.size(); ++k)
+	{
+		if (rowRectIndex_[k] != shownIndex) continue;
+		if (k < rowPlusRects_.size()) return rowPlusRects_[k];
+	}
+	return D2D1_RECT_F{};
+}
+
+D2D1_RECT_F WinClipboard::RowRectForShown(int shownIndex) const
+{
+	for (size_t k = 0; k < rowRectIndex_.size(); ++k)
+	{
+		if (rowRectIndex_[k] != shownIndex) continue;
+		if (k < rowRects_.size()) return rowRects_[k];
+	}
+	return D2D1_RECT_F{};
+}
+
+void WinClipboard::HideHoverPreview()
+{
+	hoverPreviewShown_ = -1;
+	if (hoverPreview_) hoverPreview_->hideNow();
+}
+
+// 停悬预览：和历史记录页一样，鼠标停在卡片上时在旁边弹大图 / 文字 / 文件卡。
+// 只在设置里开了「悬停预览」时生效；弹窗 / 分类设置 / 筛选 / 拖动时一律收起。
+void WinClipboard::UpdateHoverPreview()
+{
+	auto* setting = Setting::get();
+	if (!setting || !setting->getHoverPreview()
+		|| TagEditorOpen() || settingsOpen_ || tagFilterOpen_ || tagMenuOpen_
+		|| modalKind_ != ModalKind::None || categoryDeleteIndex_ >= 0
+		|| scrollDragging_ || chipDragActive_ || managerDrag_ >= 0
+		|| titleDragging_ || closeQueued_ || !fadeIn_)
+	{
+		HideHoverPreview();
+		return;
+	}
+	if (hover_ < 0 || hover_ >= static_cast<int>(shown_.size()))
+	{
+		HideHoverPreview();
+		return;
+	}
+	if (hoverPreviewShown_ == hover_) return;   // 同一张卡不重复摆窗
+	const D2D1_RECT_F card = RowRectForShown(hover_);
+	if (card.right <= card.left || card.bottom <= card.top || !hwnd)
+	{
+		HideHoverPreview();
+		return;
+	}
+
+	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(hover_)])];
+	POINT tl{ static_cast<LONG>(card.left), static_cast<LONG>(card.top) };
+	ClientToScreen(hwnd, &tl);
+	RECT cellScreen{};
+	cellScreen.top = tl.y;
+	cellScreen.bottom = tl.y + static_cast<LONG>(card.bottom - card.top);
+	// 横向按「面板可见边缘」算间距：用卡片的左右边 + 面板内边距反推可见边缘，
+	// 不依赖窗口矩形 / 客户区 —— 它们可能包含阴影、DWM 隐形边框，算出来会多出几十像素。
+	const LONG padPx = static_cast<LONG>(std::lround(kPad * dpi));
+	cellScreen.left = tl.x - padPx;
+	cellScreen.right = tl.x + static_cast<LONG>(card.right - card.left) + padPx;
+
+	// 间距 = kHoverPreviewGap × DPI（ShotPreview 内部 gapLogical*dpi）；图片 / 文字 / 文件同一口径。
+	if (!hoverPreview_) hoverPreview_ = std::make_unique<ShotPreview>(dpi, kHoverPreviewGap);
+	hoverPreviewShown_ = hover_;
+
+	// 图片 / 截图：1:1 大图。尺寸必须用图片文件的真实宽高：条目里记的是剪贴板位图尺寸，
+	// 和磁盘上的 PNG 在 DPI 缩放下可能不一致，传错会让 loadImg 先等比缩进窗口、四周留透明边，
+	// 看上去就是预览离面板忽远忽近（间距被透明边放大了）。
+	if (!item.imagePath.empty()
+		&& (item.kind == L"screenshot" || item.kind == L"image"))
+	{
+		int w = 0;
+		int h = 0;
+		const auto size = Util::imageSize(item.imagePath);
+		if (size.first > 0 && size.second > 0)
+		{
+			w = size.first;
+			h = size.second;
+		}
+		else
+		{
+			w = item.item.width;
+			h = item.item.height;
+		}
+		if (w > 0 && h > 0)
+		{
+			hoverPreview_->showImage(item.imagePath, w, h, cellScreen);
+			return;
+		}
+	}
+	// 文字：复用历史记录页的文字气泡（长文按工作区取可见前缀）
+	if (item.kind == L"text" && !item.item.text.empty())
+	{
+		hoverPreview_->showText(item.item.text, cellScreen);
+		return;
+	}
+	// 文件 / 文件夹：图标 + 名字 + 来源
+	if (item.kind == L"files")
+	{
+		std::vector<std::wstring> files = item.item.files;
+		if (files.empty() && !item.item.filePath.empty()) files.push_back(item.item.filePath);
+		if (!files.empty())
+		{
+			hoverPreview_->showFiles(files, cellScreen);
+			return;
+		}
+	}
+	HideHoverPreview();
+}
+
+int WinClipboard::ManagerChipAt(POINT pos) const
+{
+	for (size_t i = 0; i < managerChipRects_.size(); ++i)
+		if (PtInRectF(managerChipRects_[i], pos))
+			return i < managerChipIndices_.size() ? managerChipIndices_[i] : -1;
+	return -1;
+}
+
+bool WinClipboard::IsAddCategoryAt(POINT pos) const
+{
+	return PtInRectF(addCategoryRect_, pos);
+}
+
+bool WinClipboard::ManagerDeleteAt(int index, POINT pos) const
+{
+	if (index < 0 || index >= static_cast<int>(categories_.size())) return false;
+	if (categories_[static_cast<size_t>(index)].builtin >= 0) return false;
+	for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+	{
+		if (managerChipIndices_[k] != index) continue;
+		const auto& chip = managerChipRects_[k];
+		const D2D1_RECT_F xr = D2D1::RectF(chip.right - 14.f * dpi, chip.top + 2.f * dpi,
+			chip.right - 3.f * dpi, chip.top + 13.f * dpi);
+		return PtInRectF(xr, pos);
+	}
+	return false;
+}
+
+void WinClipboard::OpenTagMenu(int shownIndex)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
+	tagMenuOpen_ = true;
+	tagMenuShown_ = shownIndex;
+	tagMenuRow_ = -1;
+	refresh();
+}
+
+void WinClipboard::CloseTagMenu()
+{
+	tagMenuOpen_ = false;
+	tagMenuShown_ = -1;
+	tagMenuRow_ = -1;
+	refresh();
+}
+
+int WinClipboard::TagAt(POINT pos) const
+{
+	for (size_t i = 0; i < rowTagRects_.size(); ++i)
+		if (PtInRectF(rowTagRects_[i], pos))
+			return i < rowTagOwners_.size() ? rowTagOwners_[i] : -1;
+	return -1;
+}
+
+int WinClipboard::ModalButtonAt(POINT pos) const
+{
+	if (modalKind_ == ModalKind::None) return 0;
+	if (PtInRectF(modalCancelRect_, pos)) return 1;
+	if (PtInRectF(modalSaveRect_, pos)) return 2;
+	return 0;
+}
+
+// 「新建分类 / 重命名」小弹窗：标题 + 一行输入框 + 取消/确定。
+// （「分类与标签」不再画在面板里：标签多了会被 360×520 的面板裁掉，见 ClipTagWindow）
+void WinClipboard::LayoutModal()
+{
+	if (!modalEdit_ || modalKind_ == ModalKind::None) return;
+	const float d = dpi > 0.f ? dpi : 1.f;
+	const float padX = 18.f * d;
+	const float padY = 16.f * d;
+	const float cardW = 320.f * d;
+	const float right = cardW - padX;
+	float y = padY;
+	modalTitleRect_ = D2D1::RectF(padX, y, right, y + 20.f * d);
+	y = modalTitleRect_.bottom + 14.f * d;
+	modalFieldRect_ = D2D1::RectF(padX, y, right, y + 32.f * d);
+	modalEditRect_ = modalFieldRect_;
+	const float buttonH = 30.f * d;
+	const float buttonW = 72.f * d;
+	y = modalFieldRect_.bottom + 14.f * d;
+	modalSaveRect_ = D2D1::RectF(right - buttonW, y, right, y + buttonH);
+	modalCancelRect_ = D2D1::RectF(modalSaveRect_.left - 8.f * d - buttonW, y,
+		modalSaveRect_.left - 8.f * d, y + buttonH);
+	const float cardH = y + buttonH + padY;
+	const float left = (w - cardW) * 0.5f;
+	const float top = (h - cardH) * 0.5f;
+	modalCardRect_ = D2D1::RectF(left, top, left + cardW, top + cardH);
+	auto shift = [&](D2D1_RECT_F& r)
+	{
+		if (r.right <= r.left && r.bottom <= r.top) return;
+		r = D2D1::RectF(r.left + left, r.top + top, r.right + left, r.bottom + top);
+	};
+	shift(modalTitleRect_);
+	shift(modalFieldRect_);
+	shift(modalEditRect_);
+	shift(modalCancelRect_);
+	shift(modalSaveRect_);
+	modalEdit_->setPosition(Ling::Edge::Left, modalEditRect_.left / d);
+	modalEdit_->setPosition(Ling::Edge::Top, modalEditRect_.top / d);
+	modalEdit_->setSize((modalEditRect_.right - modalEditRect_.left) / d,
+		(modalEditRect_.bottom - modalEditRect_.top) / d);
+}
+
+void WinClipboard::OpenCategoryModal()
+{
+	HideHoverPreview();
+	modalKind_ = ModalKind::Category;
+	LayoutModal();
+	if (search_) search_->setVisible(false);
+	if (modalEdit_)
+	{
+		modalEdit_->setPlaceholder(Lang::get(L"clip.categoryPlaceholder"));
+		std::wstring prefill;
+		if (renameCategory_ > 0 && renameCategory_ < static_cast<int>(categories_.size()))
+			prefill = categories_[static_cast<size_t>(renameCategory_)].name;
+		modalEdit_->setText(prefill);
+		modalEdit_->show();
+	}
+	ActivateForInput();
+	if (modalEdit_) modalEdit_->focus();
+	refresh();
+}
+
+// 标签编辑：单独开一个窗（ClipTagWindow），贴在面板里（正对面板居中、限制在面板范围内）。
+// 标签越攒越多时，标签区自己滚动，底部输入框 / 取消 / 确定始终可见 —— 不会再被 360×520 裁掉。
+void WinClipboard::OpenTagEditor(int shownIndex)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
+	HideTip();
+	HideHoverPreview();
+	if (TagEditorOpen()) CloseTagEditor(false, false);
+	if (search_) { search_->blur(); search_->setVisible(false); }
+
+	// 「标签」区：所有条目上用过的标签（分类名除外），带「有多少条内容」
+	std::set<std::wstring> seen;
+	for (const auto& category : categories_) seen.insert(category.name);
+	std::vector<std::wstring> pool;
+	for (const auto& entry : items_)
+		for (const auto& tag : entry.tags)
+		{
+			if (tag.empty() || !seen.insert(tag).second) continue;
+			pool.push_back(tag);
+		}
+	std::vector<int> counts;
+	for (const auto& name : pool)
+	{
+		int count = 0;
+		for (const auto& entry : items_)
+			if (std::find(entry.tags.begin(), entry.tags.end(), name) != entry.tags.end())
+				++count;
+		counts.push_back(count);
+	}
+
+	if (tagEditor_ && tagEditor_->dpi != dpi) tagEditor_.reset();
+	if (!tagEditor_) tagEditor_ = std::make_unique<ClipTagWindow>(hwnd, dpi);
+
+	RECT panelRect{};
+	GetWindowRect(hwnd, &panelRect);
+	const int ownerShown = shownIndex;
+	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(ownerShown)])];
+	tagEditor_->openEditor(item.tags, customCategories_, pool, counts, panelRect,
+		[this, ownerShown](const std::vector<std::wstring>& tags)
+		{
+			// 保存：当前输入词已经由弹窗提交进来，这里只做去重与落盘
+			if (ownerShown < 0 || ownerShown >= static_cast<int>(shown_.size())) return;
+			auto* setting = Setting::get();
+			if (!setting) return;
+			std::vector<std::wstring> unique;
+			for (const auto& tag : tags)
+				if (!tag.empty() && std::find(unique.begin(), unique.end(), tag) == unique.end())
+					unique.push_back(tag);
+			const auto& entry = items_[static_cast<size_t>(shown_[static_cast<size_t>(ownerShown)])];
+			if (entry.clipboard) setting->setClipboardTags(entry.item.id, unique);
+			else setting->setHistoryTags(entry.item.filePath, unique);
+			ReloadItems();
+			refresh();
+		},
+		[this]()
+		{
+			// 弹窗收起：搜索框恢复、面板撤掉压暗层
+			if (search_) search_->setVisible(!settingsOpen_);
+			// 面板如果被激活过（点过搜索框），把焦点还给原来的窗口 —— 和收起旧模态一致
+			if (hwnd && activated_ && GetForegroundWindow() == hwnd) RestorePreviousFocus();
+			refresh();
+		});
+	refresh();
+}
+
+void WinClipboard::CloseTagEditor(bool save, bool restoreFocus)
+{
+	if (tagEditor_) tagEditor_->closeEditor(save, restoreFocus);
+}
+
+bool WinClipboard::TagEditorOpen() const
+{
+	return tagEditor_ && tagEditor_->isOpen();
+}
+
+void WinClipboard::SaveModal()
+{
+	if (modalKind_ != ModalKind::Category || !modalEdit_) return;
+	const std::wstring text = modalEdit_->getText();
+	if (renameCategory_ > 0 && renameCategory_ < static_cast<int>(categories_.size())
+		&& !text.empty())
+	{
+		const std::wstring oldName = categories_[static_cast<size_t>(renameCategory_)].name;
+		if (oldName != text)
+		{
+			categories_[static_cast<size_t>(renameCategory_)].name = text;
+			for (auto& name : customCategories_)
+				if (name == oldName) name = text;
+			// 条目上的同名标签一起改
+			auto* setting = Setting::get();
+			for (const auto& entry : items_)
+			{
+				auto tags = entry.tags;
+				for (auto& tag : tags)
+					if (tag == oldName) tag = text;
+				if (tags == entry.tags) continue;
+				if (entry.clipboard && setting) setting->setClipboardTags(entry.item.id, tags);
+				else if (setting) setting->setHistoryTags(entry.item.filePath, tags);
+			}
+			SaveCategoryPrefs();
+			ReloadItems();
+		}
+	}
+	else
+	{
+		CreateCategory(text);
+		ReloadItems();
+	}
+	CloseModal(false);
+}
+
+void WinClipboard::CloseModal(bool save)
+{
+	if (save) { SaveModal(); return; }
+	modalKind_ = ModalKind::None;
+	renameCategory_ = -1;
+	hoverModalButton_ = 0;
+	if (modalEdit_) modalEdit_->hide();
+	if (search_) search_->setVisible(!settingsOpen_);
+	RestorePreviousFocus();
+	refresh();
+}
+
+
+int WinClipboard::TagMenuRowAt(POINT pos) const
+{
+	for (size_t i = 0; i < tagMenuRects_.size(); ++i)
+		if (PtInRectF(tagMenuRects_[i], pos)) return static_cast<int>(i);
+	return -1;
+}
+
+void WinClipboard::ToggleItemTag(int shownIndex, const std::wstring& categoryName)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
+	auto* setting = Setting::get();
+	if (!setting) return;
+	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
+	std::vector<std::wstring> tags = item.tags;
+	const auto found = std::find(tags.begin(), tags.end(), categoryName);
+	if (found == tags.end()) tags.push_back(categoryName);
+	else tags.erase(found);
+	if (item.clipboard) setting->setClipboardTags(item.item.id, tags);
+	else setting->setHistoryTags(item.item.filePath, tags);
+	tagMenuOpen_ = false;
+	ReloadItems();
+	refresh();
+}
+
+int WinClipboard::TagFilterRowAt(POINT pos) const
+{
+	for (size_t i = 0; i < tagFilterRects_.size(); ++i)
+		if (PtInRectF(tagFilterRects_[i], pos)) return static_cast<int>(i);
+	return -1;
+}
+
+// 筛选胶囊右上角的删除小 ×：悬停时才画出来。位置/大小与「分类设置」里的分类 × 一致
+// （圆心在胶囊右上角往内缩 5px，半径 7），所以命中区也按这个圆来。
+D2D1_RECT_F WinClipboard::TagFilterCloseRect(const D2D1_RECT_F& chip) const
+{
+	const float r = 7.f * dpi;
+	const float cx = chip.right - 5.f * dpi;
+	const float cy = chip.top + 5.f * dpi;
+	return D2D1::RectF(cx - r, cy - r, cx + r, cy + r);
+}
+
+int WinClipboard::TagFilterCloseAt(POINT pos) const
+{
+	for (size_t i = 0; i < tagFilterRects_.size(); ++i)
+		if (PtInRectF(TagFilterCloseRect(tagFilterRects_[i]), pos)) return static_cast<int>(i);
+	return -1;
+}
+
+// 从所有条目上删掉这个标签；如果它还是自定义分类，连分类胶囊一起删。
+// 调用方负责先确认（tagDeleteName_）。
+void WinClipboard::DeleteTagEverywhere(const std::wstring& name)
+{
+	if (name.empty()) return;
+	auto* setting = Setting::get();
+	if (setting)
+	{
+		for (const auto& entry : items_)
+		{
+			const auto found = std::find(entry.tags.begin(), entry.tags.end(), name);
+			if (found == entry.tags.end()) continue;
+			auto tags = entry.tags;
+			tags.erase(tags.begin() + (found - entry.tags.begin()));
+			if (entry.clipboard) setting->setClipboardTags(entry.item.id, tags);
+			else setting->setHistoryTags(entry.item.filePath, tags);
+		}
+	}
+	for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+	{
+		if (categories_[static_cast<size_t>(i)].builtin >= 0
+			|| categories_[static_cast<size_t>(i)].name != name)
+			continue;
+		categories_.erase(categories_.begin() + i);
+		customCategories_.erase(
+			std::remove(customCategories_.begin(), customCategories_.end(), name),
+			customCategories_.end());
+		if (filter_ >= i) filter_ = (filter_ == i) ? 0 : filter_ - 1;
+		SaveCategoryPrefs();
+		break;
+	}
+	if (tagFilterTag_ == name) tagFilterTag_.clear();
+	tagDeleteName_.clear();
+	hoverTagDeleteButton_ = 0;
+	ReloadItems();
+	ReloadTagFilterData();
+	if (tagFilterNames_.empty())
+	{
+		tagFilterOpen_ = false;
+		tagFilterPanelRect_ = D2D1_RECT_F{};
+		tagFilterRects_.clear();
+	}
+	refresh();
+}
+
+void WinClipboard::ToggleTagFilter()
+{
+	if (tagFilterOpen_)
+	{
+		SetFilterOpen(false);
+		return;
+	}
+	ReloadTagFilterData();
+	SetFilterOpen(true);
+}
+
+// 收集筛选胶囊：所有自定义标签（排除内置分类名）+ 每个标签的条数。
+// 打开筛选、删掉一个标签之后都走这里，保证列表和条目数据一致。
+void WinClipboard::ReloadTagFilterData()
+{
+	tagFilterNames_.clear();
+	tagFilterCounts_.clear();
+	std::set<std::wstring> skip;
+	skip.insert(Lang::get(L"setting.historyTabAll"));
+	skip.insert(Lang::get(L"setting.tagText"));
+	skip.insert(Lang::get(L"setting.tagImage"));
+	skip.insert(Lang::get(L"setting.tagFile"));
+	skip.insert(Lang::get(L"setting.tagVideo"));
+	std::set<std::wstring> seen;
+	for (const auto& entry : items_)
+	{
+		for (const auto& tag : entry.tags)
+		{
+			if (tag.empty() || skip.count(tag) || !seen.insert(tag).second) continue;
+			int count = 0;
+			for (const auto& other : items_)
+				if (std::find(other.tags.begin(), other.tags.end(), tag) != other.tags.end())
+					++count;
+			tagFilterNames_.push_back(tag);
+			tagFilterCounts_.push_back(count);
+		}
+	}
+}
+// 视图切换只从这里走，两个按钮的互斥逻辑只存在一份
+void WinClipboard::SetFilterOpen(bool open)
+{
+	HideHoverPreview();
+	if (open && settingsOpen_)
+	{
+		settingsOpen_ = false;
+		hoverFilterButton_ = false;
+		hoverManagerChip_ = -1;
+		hoverManagerDelete_ = -1;
+		hoverAddCategory_ = false;
+		ClearManagerDrag();
+		if (search_) search_->setVisible(true);
+	}
+	tagFilterOpen_ = open;
+	hoverTagFilter_ = false;
+	hoverTagFilterRow_ = -1;
+	tagDeleteName_.clear();
+	hoverTagDeleteButton_ = 0;
+	if (!open)
+	{
+		tagFilterPanelRect_ = D2D1_RECT_F{};
+		tagFilterRects_.clear();
+		tagFilterScroll_ = 0;
+	}
+	refresh();
+}
+
+void WinClipboard::SetSettingsOpen(bool open)
+{
+	if (open && tagFilterOpen_)
+	{
+		tagFilterOpen_ = false;
+		hoverTagFilter_ = false;
+		hoverTagFilterRow_ = -1;
+		tagFilterScroll_ = 0;
+		tagFilterPanelRect_ = D2D1_RECT_F{};
+		tagFilterRects_.clear();
+		tagDeleteName_.clear();
+		hoverTagDeleteButton_ = 0;
+	}
+	if (open == settingsOpen_) { refresh(); return; }
+	ToggleCategorySettings();
+}
+void WinClipboard::ToggleCategorySettings()
+{
+	HideHoverPreview();
+	// 两个按钮互斥：打开分类设置就关掉筛选
+	tagFilterOpen_ = false;
+	tagFilterScroll_ = 0;
+	hoverTagFilter_ = false;
+	hoverTagFilterRow_ = -1;
+	tagDeleteName_.clear();
+	hoverTagDeleteButton_ = 0;
+	categoryDeleteIndex_ = -1;
+	hoverCategoryDeleteButton_ = 0;
+	if (creatingCategory_) FinishCreateCategory(false);
+	settingsOpen_ = !settingsOpen_;
+	hoverManagerChip_ = -1;
+	hoverManagerDelete_ = -1;
+	hoverAddCategory_ = false;
+	ClearManagerDrag();
+	if (GetCapture() == hwnd) ReleaseCapture();
+	hover_ = -1;
+	hoverChip_ = -1;
+	hoverAction_ = 0;
+	hoverFilterButton_ = settingsOpen_;
+	tagMenuOpen_ = false;
+	if (search_)
+	{
+		if (settingsOpen_) search_->blur();
+		search_->setVisible(!settingsOpen_);
+	}
+	refresh();
+}
+
+void WinClipboard::TogglePin()
+{
+	// 「窗口固定」= 固定这块浮层：点面板外/失去焦点时不自动关闭，直到点关闭、Esc 或再按 Alt+V。
+	// 不是切换置顶 —— 浮层始终是 WS_EX_TOPMOST。
+	pinned_ = !pinned_;
+	// 持久化：下次打开浮层继续沿用这个状态，而不是每次重开都回到「不固定」
+	if (auto* s = Setting::get()) s->setClipboardPinned(pinned_);
+	refresh();
+}
+
+// ========================================================================
+//  交互
+// ========================================================================
+
+void WinClipboard::SetQuery(const std::wstring& query)
+{
+	std::wstring next = query.substr(0, kQueryCap);
+	if (next == query_) return;
+	query_ = std::move(next);
+	SyncSearchText();
+	RebuildShown();
+	if (sel_ < 0 && !shown_.empty()) sel_ = 0;
+	refresh();
+}
+
+void WinClipboard::SyncSearchText()
+{
+	if (!search_) return;
+	syncingSearch_ = true;
+	search_->setText(query_);
+	syncingSearch_ = false;
+}
+
+void WinClipboard::MoveSelection(int delta)
+{
+	if (shown_.empty()) return;
+	const int current = sel_ < 0 ? 0 : sel_;
+	const int next = std::clamp(current + delta, 0, static_cast<int>(shown_.size()) - 1);
+	if (next == sel_) return;
+	sel_ = next;
+	EnsureSelectionVisible();
+	refresh();
+}
+
+void WinClipboard::EnsureSelectionVisible()
+{
+	if (sel_ < 0 || sel_ >= static_cast<int>(rowTops_.size())) return;
+	const float viewport = listRect_.bottom - listRect_.top;
+	if (viewport <= 0.f) return;
+	const float top = rowTops_[static_cast<size_t>(sel_)] * dpi;
+	const float bottom = top + rowHeights_[static_cast<size_t>(sel_)] * dpi;
+	if (top < scrollY_) scrollY_ = top;
+	else if (bottom > scrollY_ + viewport) scrollY_ = bottom - viewport;
+	const float maxScroll = (std::max)(0.f, ContentHeightLogical() * dpi - viewport);
+	scrollY_ = std::clamp(scrollY_, 0.f, maxScroll);
+}
+
+void WinClipboard::ScrollBy(float delta)
+{
+	const float viewport = listRect_.bottom - listRect_.top;
+	if (viewport <= 0.f) return;
+	const float maxScroll = (std::max)(0.f, ContentHeightLogical() * dpi - viewport);
+	const float next = std::clamp(scrollY_ + delta, 0.f, maxScroll);
+	if (next == scrollY_) return;
+	scrollY_ = next;
+	refresh();
+}
+
+void WinClipboard::UpdateHover(POINT pos)
+{
+	if (TagEditorOpen()) return;   // 标签编辑窗开着：面板只是背景，不更新悬停，也不弹提示
+	// 删除分类确认开着：只更新「取消 / 删除」两个按钮的悬停
+	if (categoryDeleteIndex_ >= 0)
+	{
+		const int overButton = PtInRectF(categoryDeleteOkRect_, pos) ? 2
+			: (PtInRectF(categoryDeleteCancelRect_, pos) ? 1 : 0);
+		if (overButton != hoverCategoryDeleteButton_)
+		{
+			hoverCategoryDeleteButton_ = overButton;
+			refresh();
+		}
+		return;
+	}
+	const bool overPin = PtInRectF(pinButtonRect_, pos);
+	const bool overClose = PtInRectF(closeButtonRect_, pos);
+
+	// 标签菜单开着时只更新菜单行，其它命中区冻结
+	if (tagMenuOpen_)
+	{
+		const int menuRow = TagMenuRowAt(pos);
+		if (menuRow != tagMenuRow_)
+		{
+			tagMenuRow_ = menuRow;
+			refresh();
+		}
+		return;
+	}
+
+	// 筛选胶囊的删除确认开着：只更新「取消 / 删除」两个按钮的悬停，其它冻结
+	if (tagFilterOpen_ && !tagDeleteName_.empty())
+	{
+		const int overButton = PtInRectF(tagDeleteOkRect_, pos) ? 2
+			: (PtInRectF(tagDeleteCancelRect_, pos) ? 1 : 0);
+		bool dirty = false;
+		if (overButton != hoverTagDeleteButton_) { hoverTagDeleteButton_ = overButton; dirty = true; }
+		if (hoverTagFilterRow_ != -1) { hoverTagFilterRow_ = -1; dirty = true; }
+		if (dirty) refresh();
+		return;
+	}
+
+	const bool overFilter = PtInRectF(settingsButtonRect_, pos);
+	const bool overTagFilter = PtInRectF(filterButtonRect_, pos);
+	int managerChip = -1;
+	bool overAdd = false;
+	int managerDelete = -1;
+	const bool overSearch = !settingsOpen_ && PtInRectF(searchRect_, pos);
+	int overTagRow = tagFilterOpen_ ? TagFilterRowAt(pos) : -1;
+	// 悬停到胶囊右上角的小 × 上时也算悬停这个胶囊（小 × 只在悬停时出现）
+	if (overTagRow < 0 && tagFilterOpen_) overTagRow = TagFilterCloseAt(pos);
+	int chip = -1;
+	int row = -1;
+	int action = 0;
+	int tagPlus = -1;
+	int tagChip = -1;
+	int colorLine = -1;
+	if (settingsOpen_)
+	{
+		managerChip = ManagerChipAt(pos);
+		overAdd = IsAddCategoryAt(pos);
+		if (managerChip >= 0 && ManagerDeleteAt(managerChip, pos)) managerDelete = managerChip;
+	}
+	else
+	{
+		chip = ChipAt(pos);
+		if (PtInRectF(listRect_, pos))
+		{
+			row = RowAt(pos);
+			if (row >= 0)
+			{
+				action = ActionAt(pos, row);
+				const D2D1_RECT_F plus = TagPlusRectForShown(row);
+				if (plus.right > plus.left && PtInRectF(plus, pos)) tagPlus = row;
+				// 标签胶囊：光标落在这张卡的某个标签上时记下它（提示 / 手型光标都靠它）
+				for (size_t i = 0; i < rowTagRects_.size(); ++i)
+				{
+					if (i >= rowTagOwners_.size() || rowTagOwners_[i] != row) continue;
+					if (PtInRectF(rowTagRects_[i], pos)) { tagChip = static_cast<int>(i); break; }
+				}
+				colorLine = ColorLineAt(pos);
+			}
+		}
+	}
+
+	const bool changed = overPin != hoverPin_ || overClose != hoverClose_
+		|| overFilter != hoverFilterButton_ || overTagFilter != hoverTagFilter_ || managerChip != hoverManagerChip_
+		|| managerDelete != hoverManagerDelete_
+		|| overAdd != hoverAddCategory_ || tagPlus != hoverTagPlus_
+		|| tagChip != hoverTagChip_
+		|| colorLine != hoverColorLine_
+		|| overTagRow != hoverTagFilterRow_
+		|| overSearch != hoverSearch_ || chip != hoverChip_
+		|| row != hover_ || action != hoverAction_
+		|| (row >= 0 && row != sel_);
+	hoverPin_ = overPin;
+	hoverClose_ = overClose;
+	hoverFilterButton_ = overFilter;
+	hoverTagFilter_ = overTagFilter;
+	hoverManagerChip_ = managerChip;
+	hoverManagerDelete_ = managerDelete;
+	hoverAddCategory_ = overAdd;
+	hoverTagPlus_ = tagPlus;
+	hoverTagChip_ = tagChip;
+	hoverColorLine_ = colorLine;
+	hoverTagFilterRow_ = overTagRow;
+	hoverSearch_ = overSearch;
+	hoverChip_ = chip;
+	hover_ = row;
+	hoverAction_ = action;
+	if (row >= 0 && row != sel_)
+	{
+		sel_ = row;
+	}
+	if (changed) refresh();
+}
+
+// —— 悬停提示：命中什么就提示什么，气泡画在独立小窗里（可以超出面板边界）——
+bool WinClipboard::currentTip(std::wstring& text, D2D1_RECT_F& anchor) const
+{
+	text.clear();
+	anchor = D2D1_RECT_F{};
+	if (hoverPin_)
+	{
+		// 与快捷翻译统一：固定显示「窗口固定」，不随固定状态切换「取消固定」
+		text = Lang::get(L"clip.pinWindow");
+		anchor = pinButtonRect_;
+	}
+	else if (hoverClose_)
+	{
+		text = Lang::get(L"clip.close");
+		anchor = closeButtonRect_;
+	}
+	else if (hoverAddCategory_ && addCategoryRect_.right > addCategoryRect_.left)
+	{
+		text = Lang::get(L"clip.addShort");
+		anchor = addCategoryRect_;
+	}
+	else if (hoverTagFilter_)
+	{
+		text = Lang::get(L"setting.filter");
+		anchor = filterButtonRect_;
+	}
+	else if (hoverFilterButton_)
+	{
+		text = Lang::get(L"clip.categorySettings");
+		anchor = settingsButtonRect_;
+	}
+	else if (hover_ >= 0 && hoverAction_ >= 1 && hoverAction_ <= 3)
+	{
+		// 卡片右上角的复制 / 贴图 / 删除
+		static const wchar_t* kActionKeys[3] = { L"setting.copy", L"clip.pinToScreen", L"setting.delete" };
+		text = Lang::get(kActionKeys[hoverAction_ - 1]);
+		anchor = actionRects_[hoverAction_ - 1];
+	}
+	else if (hoverTagPlus_ >= 0)
+	{
+		// 标签行末尾的「+」：打开标签编辑（新增标签）
+		text = Lang::get(L"clip.tagAdd");
+		anchor = TagPlusRectForShown(hoverTagPlus_);
+	}
+	else if (hoverTagChip_ >= 0 && static_cast<size_t>(hoverTagChip_) < rowTagRects_.size())
+	{
+		// 标签胶囊的提示统一是「修改标签」，不显示标签自身文字
+		text = Lang::get(L"clip.tagEdit");
+		anchor = rowTagRects_[static_cast<size_t>(hoverTagChip_)];
+	}
+	return !text.empty() && anchor.right > anchor.left;
+}
+
+void WinClipboard::UpdateTip(POINT pos)
+{
+	(void)pos;
+	if (!hwnd) { HideTip(); return; }
+	if (TagEditorOpen() || modalKind_ != ModalKind::None || tagMenuOpen_
+		|| titleDragging_ || scrollDragging_ || managerDrag_ >= 0)
+	{
+		HideTip();
+		return;
+	}
+
+	std::wstring text;
+	D2D1_RECT_F anchor{};
+	if (!currentTip(text, anchor))
+	{
+		tipSuppressText_.clear();
+		HideTip();
+		return;
+	}
+	// 与快捷翻译浮层统一：点击后 600ms 静默期 + 被点的那条提示在光标离开/换目标前不再弹
+	if (GetTickCount64() < tipSuppressUntil_)
+	{
+		HideTip();
+		return;
+	}
+	if (!tipSuppressText_.empty())
+	{
+		if (text == tipSuppressText_) { HideTip(); return; }
+		tipSuppressText_.clear();
+	}
+	ShowTip(text, anchor);
+}
+
+void WinClipboard::ShowTip(const std::wstring& text, const D2D1_RECT_F& anchorInClient)
+{
+	if (text.empty() || !hwnd) { HideTip(); return; }
+	if (text == tipText_
+		&& anchorInClient.left == tipAnchor_.left && anchorInClient.top == tipAnchor_.top
+		&& anchorInClient.right == tipAnchor_.right && anchorInClient.bottom == tipAnchor_.bottom)
+		return;   // 同一个锚点、同一句提示：不重复搬窗口
+	tipText_ = text;
+	tipAnchor_ = anchorInClient;
+	if (!tip_)
+	{
+		tip_ = std::make_unique<ClipTipWindow>(dpi);
+		if (!tip_->hwnd) { tip_.reset(); return; }
+	}
+	POINT p1{ (LONG)std::lround(anchorInClient.left), (LONG)std::lround(anchorInClient.top) };
+	POINT p2{ (LONG)std::lround(anchorInClient.right), (LONG)std::lround(anchorInClient.bottom) };
+	ClientToScreen(hwnd, &p1);
+	ClientToScreen(hwnd, &p2);
+	const RECT anchor{ p1.x, p1.y, p2.x, p2.y };
+	tip_->showTip(text, anchor);
+}
+
+void WinClipboard::HideTip()
+{
+	tipText_.clear();
+	tipAnchor_ = D2D1_RECT_F{};
+	if (tip_) tip_->hideTip();
+}
+// 滚轮统一入口：导航行横滚 / 分类设置滚胶囊 / 其余滚内容
+void WinClipboard::HandleWheel(POINT pos, float space)
+{
+	HideTip();
+	HideHoverPreview();   // 滚动后卡片位置变了，先收起，下一次鼠标移动再按新位置弹
+	if (categoryDeleteIndex_ >= 0) return;   // 删除分类确认开着时不让背后的分类卡片滚动
+	if (tagFilterOpen_)
+	{
+		// 删除确认开着时不滚标签（按钮位置是固定的，别滚跑）
+		if (!tagDeleteName_.empty()) return;
+		// 筛选卡片：滚轮纵向翻看所有标签
+		const float pad = 12.f * dpi;
+		const float innerH = (filterCardRect_.bottom - pad) - (filterCardRect_.top + pad);
+		const float maxScroll = (std::max)(0.f, tagFilterContentH_ - innerH);
+		tagFilterScrollV_ = std::clamp(tagFilterScrollV_ + (space > 0.f ? -1.f : 1.f) * 40.f * dpi,
+			0.f, maxScroll);
+		refresh();
+		return;
+	}
+
+	// 导航（分类胶囊行）：横向滚动，「全部」固定
+	if (!settingsOpen_)
+	{
+		const float bandTop = ChipTopLogical() * dpi;
+		const float bandBottom = bandTop + kChipH * dpi;
+		if (chipScrollMax_ > 0.f && pos.y >= bandTop && pos.y <= bandBottom)
+		{
+			// 反向：滚轮向下 = 往右看后面的分类
+			const float step = 48.f * dpi * (space > 0.f ? -1.f : 1.f);
+			chipScroll_ = std::clamp(chipScroll_ + step, 0.f, chipScrollMax_);
+			refresh();
+			return;
+		}
+	}
+
+	// 分类设置页：悬停在哪张卡上就滚哪张卡里的分类胶囊
+	if (settingsOpen_)
+	{
+		const float pad = 8.f * dpi;
+		const float step = (space > 0.f ? -1.f : 1.f) * 40.f * dpi;
+		if (PtInRectF(hiddenCardRect_, pos))
+		{
+			const float innerH = (hiddenCardRect_.bottom - pad) - (hiddenCardRect_.top + pad);
+			const float maxScroll = (std::max)(0.f, managerContentHHidden_ - innerH);
+			managerScrollHidden_ = std::clamp(managerScrollHidden_ + step, 0.f, maxScroll);
+		}
+		else
+		{
+			const float innerH = (visibleCardRect_.bottom - pad) - (visibleCardRect_.top + pad);
+			const float maxScroll = (std::max)(0.f, managerContentH_ - innerH);
+			managerScroll_ = std::clamp(managerScroll_ + step, 0.f, maxScroll);
+		}
+		refresh();
+		return;
+	}
+
+	ScrollBy(-space);
+}
+// 绿描边当前的透明度：120ms 缓入 → 保持 → 260ms 缓出（smoothstep，两端都柔和）
+float WinClipboard::FlashAlpha() const
+{
+	if (copiedShown_ < 0 || flashStart_ == 0) return 0.f;
+	const double t = static_cast<double>(GetTickCount64() - flashStart_);
+	const double total = static_cast<double>(kCopiedFlashMs);
+	auto smooth = [](double x) {
+		x = std::clamp(x, 0.0, 1.0);
+		return x * x * (3.0 - 2.0 * x);
+	};
+	if (t < kFlashInMs) return static_cast<float>(smooth(t / kFlashInMs));
+	if (t > total - kFlashOutMs) return static_cast<float>(smooth((total - t) / kFlashOutMs));
+	return 1.f;
+}
+
+bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
+{
+	(void)repeat;
+	if (vk >= 256) return false;
+	const bool isDown = down;
+	if (!isDown)
+	{
+		if (consumedKey_[vk])
+		{
+			consumedKey_[vk] = false;
+			return true;
+		}
+		return false;
+	}
+
+	// 修饰键本身不消耗；组合键（Ctrl+… / Alt+… / Win+…）一律放行：
+	// 其中 Alt+V 会命中全局热键，toggle() 自己把面板关掉。
+	if (IsModifierOnly(vk)) return false;
+	const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+	const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+	const bool win = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0)
+		|| ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+	if (ctrl || alt || win) return false;
+
+	if (TagEditorOpen()) return false;   // 标签编辑窗接管键盘
+	// 删除分类确认：Esc 取消、Enter 确认
+	if (categoryDeleteIndex_ >= 0)
+	{
+		if (vk == VK_ESCAPE)
+		{
+			CancelDeleteCategory();
+			return true;
+		}
+		if (vk == VK_RETURN)
+		{
+			const int index = categoryDeleteIndex_;
+			CancelDeleteCategory();
+			DeleteCategory(index);
+			return true;
+		}
+		return false;
+	}
+	// 筛选标签的删除确认：Esc 取消、Enter 确认（面板通常不抢焦点，键盘走这里）
+	if (tagFilterOpen_ && !tagDeleteName_.empty())
+	{
+		if (vk == VK_ESCAPE)
+		{
+			tagDeleteName_.clear();
+			hoverTagDeleteButton_ = 0;
+			refresh();
+			return true;
+		}
+		if (vk == VK_RETURN)
+		{
+			DeleteTagEverywhere(tagDeleteName_);
+			return true;
+		}
+		return false;
+	}
+	if (modalKind_ != ModalKind::None)
+	{
+		if (IsImeComposing()) return false;
+		if (vk == VK_RETURN) { SaveModal(); return true; }
+		if (vk == VK_ESCAPE) { CloseModal(false); return true; }
+		// 面板没抢到焦点时，模态输入框靠这里兜底收字符
+		if (modalEdit_)
+		{
+			std::wstring text = modalEdit_->getText();
+			if (vk == VK_BACK)
+			{
+				if (!text.empty()) text.pop_back();
+				modalEdit_->setText(text);
+				return true;
+			}
+			wchar_t chars[8]{};
+			BYTE state[256]{};
+			GetKeyboardState(state);
+			const HWND fg = GetForegroundWindow();
+			const DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+			const HKL layout = tid ? GetKeyboardLayout(tid) : GetKeyboardLayout(0);
+			const UINT scan = static_cast<UINT>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+			const int count = ToUnicodeEx(vk, scan, state, chars, 8, 0, layout);
+			if (count > 0)
+			{
+				for (int i = 0; i < count; ++i)
+					if (chars[i] >= 0x20) text.push_back(chars[i]);
+				modalEdit_->setText(text);
+				return true;
+			}
+		}
+		return false;
+	}
+	if (creatingCategory_)
+	{
+		if (IsImeComposing()) return false;
+		if (vk == VK_RETURN)
+		{
+			FinishCreateCategory(true);
+			return true;
+		}
+		if (vk == VK_ESCAPE)
+		{
+			FinishCreateCategory(false);
+			return true;
+		}
+		return false;
+	}
+	if (tagMenuOpen_)
+	{
+		if (vk == VK_ESCAPE) CloseTagMenu();
+		return true;
+	}
+	if (settingsOpen_)
+	{
+		// 分类设置打开时：Esc/Enter 退回列表；其它键也先退回，再按原逻辑处理
+		if (vk == VK_ESCAPE || vk == VK_RETURN)
+		{
+			ToggleCategorySettings();
+			return true;
+		}
+		ToggleCategorySettings();
+	}
+
+	switch (vk)
+	{
+	case VK_ESCAPE:
+		DoClose(true);
+		return true;
+	case VK_RETURN:
+		PasteSelected();
+		return true;
+	case VK_SPACE:
+		break;   // 空格按普通字符进搜索框
+	case VK_UP:
+		MoveSelection(-1);
+		consumedKey_[vk] = true;
+		return true;
+	case VK_DOWN:
+		MoveSelection(1);
+		consumedKey_[vk] = true;
+		return true;
+	case VK_PRIOR:
+		MoveSelection(-5);
+		consumedKey_[vk] = true;
+		return true;
+	case VK_NEXT:
+		MoveSelection(5);
+		consumedKey_[vk] = true;
+		return true;
+	case VK_HOME:
+		sel_ = shown_.empty() ? -1 : 0;
+		EnsureSelectionVisible();
+		refresh();
+		consumedKey_[vk] = true;
+		return true;
+	case VK_END:
+		sel_ = shown_.empty() ? -1 : static_cast<int>(shown_.size()) - 1;
+		EnsureSelectionVisible();
+		refresh();
+		consumedKey_[vk] = true;
+		return true;
+	case VK_BACK:
+	{
+		if (query_.empty()) return true;
+		std::wstring next = query_;
+		next.pop_back();
+		if (!next.empty())
+		{
+			const wchar_t last = next.back();
+			if (last >= 0xD800 && last <= 0xDBFF) next.pop_back();
+		}
+		SetQuery(next);
+		return true;
+	}
+	default:
+		break;
+	}
+
+	// 普通字符：转成文本进搜索框（不抢焦点，所以没有输入法，只能直接输入）；
+	// 其它功能键（F1 截图、Alt+Tab 等）先把面板收掉再放行，避免被一起截进图里。
+	if (vk == VK_PROCESSKEY || vk == VK_PACKET) return false;
+	wchar_t chars[8]{};
+	BYTE state[256]{};
+	GetKeyboardState(state);
+	const HWND foreground = GetForegroundWindow();
+	const DWORD threadId = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+	const HKL layout = threadId ? GetKeyboardLayout(threadId) : GetKeyboardLayout(0);
+	UINT scanCode = static_cast<UINT>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+	const int count = ToUnicodeEx(vk, scanCode, state, chars, 8, 0, layout);
+	if (count == -1) return false;   // 死键（重音等）：不吃，交给系统
+	if (count > 0)
+	{
+		std::wstring text;
+		for (int i = 0; i < count; ++i)
+			if (chars[i] >= 0x20) text.push_back(chars[i]);
+		if (!text.empty())
+		{
+			SetQuery(query_ + text);
+			consumedKey_[vk] = true;
+			return true;
+		}
+	}
+
+	// 不是可打印字符：收起面板，把按键让给系统（截图/录屏等热键要能正常触发）；
+	// 插入/删除这类编辑键则直接吃掉，避免把按键漏给后面的程序。
+	DoClose(true);
+	const bool globalHotkeyKey = (vk >= VK_F1 && vk <= VK_F24)
+		|| vk == VK_SNAPSHOT || vk == VK_SCROLL || vk == VK_PAUSE;
+	return !globalHotkeyKey;
+}
+
+bool WinClipboard::IsImeComposing() const
+{
+	if (!hwnd) return false;
+	HIMC himc = ImmGetContext(hwnd);
+	if (!himc) return false;
+	const LONG length = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+	ImmReleaseContext(hwnd, himc);
+	return length > 0;
+}
+
+LRESULT CALLBACK WinClipboard::KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+	auto* self = hookOwner_;
+	if (code == HC_ACTION && self && self->hwnd)
+	{
+		const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+		const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+		if (isDown || isUp)
+		{
+			auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+			// 只有「刚呼出、尚未固定」的浮层才全局接管按键；固定后的浮动窗
+			// 若已切到别的程序，不应继续吞键盘（否则会把用户输入打进搜索框）。
+			// 标签编辑窗自己处理键盘（它是真实焦点窗），这里必须放行。
+			const HWND editor = self->TagEditorOpen() ? self->tagEditor_->window() : nullptr;
+			const HWND foreground = GetForegroundWindow();
+			if (!self->pinned_ && foreground != self->hwnd && foreground != editor)
+			{
+				if (self->HandleCapturedKey(kb->vkCode, isDown, false)) return 1;
+			}
+		}
+	}
+	return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+LRESULT CALLBACK WinClipboard::MouseHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+	auto* self = hookOwner_;
+	if (code == HC_ACTION && self && self->hwnd)
+	{
+		auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
+		if (wParam == WM_MOUSEWHEEL)
+		{
+			if (WindowFromPoint(ms->pt) == self->hwnd)
+			{
+				const int delta = static_cast<short>(HIWORD(ms->mouseData));
+				POINT pt = ms->pt;
+				ScreenToClient(self->hwnd, &pt);
+				// 交给统一入口：导航横滚 / 设置页滚胶囊 / 内容区滚列表
+				self->HandleWheel(pt, static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA)
+					* 60.f * self->dpi);
+				return 1;
+			}
+		}
+		else if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)
+		{
+			// 标签编辑窗是「面板的一部分」：点它不能把面板收掉
+			const HWND target = WindowFromPoint(ms->pt);
+			const HWND editor = self->TagEditorOpen() ? self->tagEditor_->window() : nullptr;
+			if (target != self->hwnd && target != editor && !self->pinned_)
+			{
+				// 让这次点击照常落到目标窗口，面板随后关闭（不抢回焦点）
+				self->RequestClose(false);
+			}
+		}
+	}
+	return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+// ========================================================================
+//  绘制
+// ========================================================================
+
+void WinClipboard::layout()
+{
+	Ling::WinBase::layout();
+	if (!canvas_) return;
+	// 首次 layout 之前 D2D/DWrite 可能还没起来：ReloadItems 里的折行测量会退化成 1 行。
+	// 等格式真正建好后再补量一次；补量只更新行数与卡片高度，不动悬停/选中/滚动 ——
+	// RebuildShown 会清掉 hover_，每次重绘都会把卡片右上角的复制/置顶/删除擦掉
+	// （点上去就变成点卡片 → 复制并关闭）。
+	if (EnsureFormats()) RemeasureRowHeights();
+	PaintPanel();
+}
+
+bool WinClipboard::EnsureFormats()
+{
+	if (formatScale_ == dpi && titleFormat_ && bodyFormat_ && metaFormat_ && chipFormat_
+		&& tagFormat_ && iconFormat_)
+		return false;
+	formatScale_ = dpi;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return false;
+	auto* dwrite = d2d->dwriteFactory.Get();
+	auto make = [&](float size, Microsoft::WRL::ComPtr<IDWriteTextFormat>& out,
+		DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL)
+	{
+		out.Reset();
+		if (FAILED(dwrite->CreateTextFormat(L"Microsoft YaHei", nullptr,
+			weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+			size * dpi, L"zh-CN", out.GetAddressOf())))
+			return;
+		out->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+		out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+		out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+	};
+	make(12.f, titleFormat_);
+	make(13.f, bodyFormat_);
+	make(11.f, metaFormat_);
+	make(12.f, chipFormat_);
+	make(11.f, tagFormat_);
+	iconFormat_ = d2d->getTextFormat(Icon::Family);
+	return bodyFormat_ != nullptr;
+}
+
+float WinClipboard::MeasureTextWidth(const std::wstring& text, IDWriteTextFormat* format)
+{
+	if (!format || text.empty()) return 0.f;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return 0.f;
+	ComPtr<IDWriteTextLayout> layout;
+	if (FAILED(d2d->dwriteFactory->CreateTextLayout(text.c_str(),
+		static_cast<UINT32>(text.size()), format, 4096.f, 128.f, layout.GetAddressOf())) || !layout)
+		return 0.f;
+	DWRITE_TEXT_METRICS metrics{};
+	if (FAILED(layout->GetMetrics(&metrics))) return 0.f;
+	return metrics.widthIncludingTrailingWhitespace;
+}
+
+void WinClipboard::DrawTextInRect(ID2D1DeviceContext* ctx, const std::wstring& text,
+	IDWriteTextFormat* format, const D2D1_RECT_F& rect, ID2D1Brush* brush,
+	DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT paraAlign, bool wrap,
+	float lineSpacing, DWRITE_FONT_WEIGHT weight)
+{
+	if (!ctx || !format || !brush || text.empty()) return;
+	const float width = rect.right - rect.left;
+	const float height = rect.bottom - rect.top;
+	if (width <= 0.f || height <= 0.f) return;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return;
+	ComPtr<IDWriteTextLayout> layout;
+	if (FAILED(d2d->dwriteFactory->CreateTextLayout(text.c_str(),
+		static_cast<UINT32>(text.size()), format, width, height, layout.GetAddressOf())) || !layout)
+		return;
+	layout->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+	layout->SetTextAlignment(align);
+	layout->SetParagraphAlignment(paraAlign);
+	// 正文卡片固定行距（与 MeasurePreviewLines 的测量口径一致），保证每行间距均匀
+	if (lineSpacing > 0.f)
+		layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineSpacing, lineSpacing * 0.75f);
+	if (weight != DWRITE_FONT_WEIGHT_NORMAL)
+		layout->SetFontWeight(weight, DWRITE_TEXT_RANGE{ 0, UINT32_MAX });
+	ComPtr<IDWriteInlineObject> ellipsis;
+	if (SUCCEEDED(d2d->dwriteFactory->CreateEllipsisTrimmingSign(format, ellipsis.GetAddressOf()))
+		&& ellipsis)
+	{
+		DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+		layout->SetTrimming(&trimming, ellipsis.Get());
+	}
+	// 彩色 emoji（Segoe UI Emoji 的 COLR 字形）必须显式打开 ENABLE_COLOR_FONT，
+	// 否则 D2D 只画单色轮廓 —— 卡片里 😀 / ✅ 变成黑白就是这里少了这个 flag。
+	ctx->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush,
+		D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+}
+
+void WinClipboard::DrawIconGlyph(ID2D1DeviceContext* ctx, const wchar_t* glyph,
+	const D2D1_RECT_F& rect, ID2D1Brush* brush, float size)
+{
+	if (!ctx || !glyph || !*glyph || !brush || !iconFormat_) return;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return;
+	ComPtr<IDWriteTextLayout> layout;
+	if (FAILED(d2d->dwriteFactory->CreateTextLayout(glyph,
+		static_cast<UINT32>(wcslen(glyph)), iconFormat_,
+		rect.right - rect.left, rect.bottom - rect.top, layout.GetAddressOf())) || !layout)
+		return;
+	layout->SetFontSize(size, DWRITE_TEXT_RANGE{ 0, 0xFFFFFFFF });
+	layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+	layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+	ctx->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush);
+}
+
+ID2D1Bitmap* WinClipboard::ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path,
+	int& outW, int& outH)
+{
+	outW = outH = 0;
+	auto found = thumbs_.find(path);
+	if (found != thumbs_.end())
+	{
+		outW = found->second.width;
+		outH = found->second.height;
+		return found->second.bitmap.Get();
+	}
+
+	ThumbEntry entry;
+	auto wic = WicFactory();
+	if (wic && !path.empty())
+	{
+		std::error_code ec;
+		if (std::filesystem::exists(path, ec))
+		{
+			ComPtr<IWICBitmapDecoder> decoder;
+			if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+				WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) && decoder)
+			{
+				ComPtr<IWICBitmapFrameDecode> frame;
+				if (SUCCEEDED(decoder->GetFrame(0, frame.GetAddressOf())) && frame)
+				{
+					UINT sw = 0, sh = 0;
+					if (SUCCEEDED(frame->GetSize(&sw, &sh)) && sw > 0 && sh > 0)
+					{
+						const float maxW = kThumbW * dpi;
+						const float maxH = kThumbH * dpi;
+						float fit = (std::min)(maxW / static_cast<float>(sw),
+							maxH / static_cast<float>(sh));
+						if (fit > 1.f) fit = 1.f;   // 不放大
+						const UINT tw = (std::max)(1u, static_cast<UINT>(std::lround(sw * fit)));
+						const UINT th = (std::max)(1u, static_cast<UINT>(std::lround(sh * fit)));
+						ComPtr<IWICBitmapScaler> scaler;
+						if (SUCCEEDED(wic->CreateBitmapScaler(scaler.GetAddressOf())) && scaler
+							&& SUCCEEDED(scaler->Initialize(frame.Get(), tw, th,
+								WICBitmapInterpolationModeFant)))
+						{
+							ComPtr<IWICFormatConverter> converter;
+							if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf()))
+								&& converter
+								&& SUCCEEDED(converter->Initialize(scaler.Get(),
+									GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+									nullptr, 0.f, WICBitmapPaletteTypeCustom)))
+							{
+								ComPtr<ID2D1Bitmap> bitmap;
+								if (SUCCEEDED(ctx->CreateBitmapFromWicBitmap(converter.Get(),
+									nullptr, bitmap.GetAddressOf())) && bitmap)
+								{
+									entry.bitmap = bitmap;
+									entry.width = static_cast<int>(tw);
+									entry.height = static_cast<int>(th);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if (!entry.bitmap) entry.width = entry.height = 0;
+	outW = entry.width;
+	outH = entry.height;
+	auto inserted = thumbs_.emplace(path, std::move(entry));
+	return inserted.first->second.bitmap.Get();
+}
+
+void WinClipboard::PaintPanel()
+{
+	if (!canvas_ || !hwnd) return;
+	ID2D1DeviceContext* ctx = canvas_->startPaint();
+	if (!ctx) return;
+
+	ctx->Clear(0);
+
+	const bool dark = SettingTheme::isDark();
+	const uint32_t panelBg = SettingTheme::popover;
+	const uint32_t borderColor = dark ? 0x3A3A3AFFu : 0xE6E3E3FFu;
+	const uint32_t cardBg = CardBgColor();
+	const uint32_t fg = SettingTheme::foreground;
+	const uint32_t muted = SettingTheme::mutedForeground;
+	const uint32_t chipSel = ChipSelectedColor();
+	const uint32_t chipHover = ChipHoverColor();
+	const uint32_t tagBg = TagBgColor();
+	const uint32_t danger = SettingTheme::destructive;
+	const uint32_t scrollColor = dark ? 0x5A5A5AFFu : 0xC9C5C5FFu;
+
+	auto makeBrush = [&](uint32_t color)
+	{
+		ComPtr<ID2D1SolidColorBrush> brush;
+		ctx->CreateSolidColorBrush(Ling::Color(color).getD2DColor(), brush.GetAddressOf());
+		return brush;
+	};
+	auto panelBrush = makeBrush(panelBg);
+	auto borderBrush = makeBrush(borderColor);
+	auto cardBrush = makeBrush(cardBg);
+	auto fgBrush = makeBrush(fg);
+	auto mutedBrush = makeBrush(muted);
+	auto chipSelBrush = makeBrush(chipSel);
+	auto chipHoverBrush = makeBrush(chipHover);
+	auto tagBgBrush = makeBrush(tagBg);
+	auto dangerBrush = makeBrush(danger);
+	auto scrollBrush = makeBrush(scrollColor);
+	auto successBrush = makeBrush(SettingTheme::accentGreen);
+	auto iconBgBrush = makeBrush(dark ? 0x3A3A3AFFu : 0xF5F4F4FFu);
+	auto iconHoverBrush = makeBrush(dark ? 0x4A4A4AFFu : 0xE5E5E5FFu);
+
+	const float s = dpi;
+	const float W = w;
+	const float H = h;
+
+	// 面板底 + 描边
+	const D2D1_ROUNDED_RECT panelRect = D2D1::RoundedRect(
+		D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), kPanelRadius * s, kPanelRadius * s);
+	if (panelBrush) ctx->FillRoundedRectangle(panelRect, panelBrush.Get());
+	if (borderBrush) ctx->DrawRoundedRectangle(panelRect, borderBrush.Get(), 1.f);
+
+	// 命中区基准（搜索框是绝对定位的 TextBox，位置要跟它一致）
+	searchRect_ = D2D1::RectF(kPad * s, kSearchTop * s,
+		W - (kPad + kFilterW * 2.f + kFilterGap * 2.f) * s, (kSearchTop + kSearchH) * s);
+	// 最右 = 漏斗（筛选自定义标签）；它左边 = 插件集成图标（分类设置）
+	filterButtonRect_ = D2D1::RectF(W - (kPad + kFilterW) * s, kSearchTop * s,
+		W - kPad * s, (kSearchTop + kSearchH) * s);
+	settingsButtonRect_ = D2D1::RectF(filterButtonRect_.left - (kFilterW + kFilterGap) * s,
+		kSearchTop * s, filterButtonRect_.left - kFilterGap * s, (kSearchTop + kSearchH) * s);
+	listRect_ = D2D1::RectF(kPad * s, ListTopLogical() * s,
+		W - kPad * s, H - kPad * s);
+
+	// —— 标题栏：左「SnowAir 剪切板」，右「置顶 / 关闭」——
+	{
+		const float buttonTop = (kTitleH - kTitleButton) * 0.5f * s;
+		closeButtonRect_ = D2D1::RectF(W - (kPad + kTitleButton) * s, buttonTop,
+			W - kPad * s, buttonTop + kTitleButton * s);
+		pinButtonRect_ = D2D1::RectF(
+			closeButtonRect_.left - (kTitleButton + kTitleButtonGap) * s, buttonTop,
+			closeButtonRect_.left - kTitleButtonGap * s, buttonTop + kTitleButton * s);
+
+		const std::wstring title = L"SnowAir " + Lang::get(L"setting.historyTabClipboard");
+		// 和设置窗口标题栏一致：Logo 16、标题 12（系统标题栏字号），不是品牌区的大 Logo
+		auto logoBrush = makeBrush(0x34C759FFu);
+		const float logoSize = 16.f * s;
+		const D2D1_RECT_F logoRect = D2D1::RectF((kPad + 2.f) * s,
+			(kTitleH * s - logoSize) * 0.5f, (kPad + 2.f) * s + logoSize,
+			(kTitleH * s + logoSize) * 0.5f);
+		DrawIconGlyph(ctx, Icon::Logo, logoRect, logoBrush.Get(), logoSize);
+		DrawTextInRect(ctx, title, titleFormat_.Get(),
+			D2D1::RectF(logoRect.right + 6.f * s, 0.f,
+				pinButtonRect_.left - 8.f * s, kTitleH * s),
+			fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+			DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+		// 窗口固定：选中 = 绿色实心底 + 白色图标（不是图标变绿）
+		if (pinned_)
+		{
+			if (successBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(pinButtonRect_, 7.f * s, 7.f * s), successBrush.Get());
+			auto whitePin = makeBrush(0xFFFFFFFFu);
+			DrawIconGlyph(ctx, Icon::Pin, pinButtonRect_,
+				whitePin ? whitePin.Get() : fgBrush.Get(), 14.f * s);
+		}
+		else
+		{
+			if (hoverPin_ && iconHoverBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(pinButtonRect_, 7.f * s, 7.f * s), iconHoverBrush.Get());
+			DrawIconGlyph(ctx, Icon::Pin, pinButtonRect_,
+				hoverPin_ ? fgBrush.Get() : mutedBrush.Get(), 14.f * s);
+		}
+
+		if (hoverClose_)
+		{
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(closeButtonRect_, 7.f * s, 7.f * s), iconHoverBrush.Get());
+		}
+		DrawIconGlyph(ctx, Icon::Cancel, closeButtonRect_,
+			hoverClose_ ? fgBrush.Get() : mutedBrush.Get(), 14.f * s);
+
+		// 标题栏与内容之间一条很淡的分隔线
+		if (borderBrush)
+		{
+			ComPtr<ID2D1SolidColorBrush> separator;
+			const uint32_t sepColor = (borderColor & 0xFFFFFF00u) | 0x66u;
+			ctx->CreateSolidColorBrush(Ling::Color(sepColor).getD2DColor(),
+				separator.GetAddressOf());
+			if (separator)
+				ctx->DrawLine(D2D1::Point2F(kPad * s, kTitleH * s),
+					D2D1::Point2F(W - kPad * s, kTitleH * s), separator.Get(), 1.f);
+		}
+	}
+
+	// —— 搜索框右侧两个按钮：漏斗（筛选自定义标签）+ 插件集成图标（分类设置）——
+	{
+		const bool hovered = hoverTagFilter_ || tagFilterOpen_;
+		ID2D1Brush* fill = hovered ? iconHoverBrush.Get() : iconBgBrush.Get();
+		if (fill)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(filterButtonRect_, 8.f * s, 8.f * s), fill);
+		DrawIconGlyph(ctx, Icon::Filter, filterButtonRect_,
+			tagFilterOpen_ ? successBrush.Get() : (hovered ? fgBrush.Get() : mutedBrush.Get()),
+			16.f * s);
+	}
+	{
+		const bool active = settingsOpen_;
+		const bool hovered = hoverFilterButton_ || active;
+		ID2D1Brush* fill = hovered ? iconHoverBrush.Get() : iconBgBrush.Get();
+		if (fill)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(settingsButtonRect_, 8.f * s, 8.f * s), fill);
+		DrawIconGlyph(ctx, Icon::Plugin, settingsButtonRect_,
+			active ? successBrush.Get() : (hovered ? fgBrush.Get() : mutedBrush.Get()), 16.f * s);
+	}
+
+
+	// 分类设置 / 弹窗打开时 TextBox 会被隐藏（它会浮在遮罩上面），
+	// 这里由 Canvas 补一块搜索框底与占位文字，样子和平时一致，只是被弹窗遮罩压暗
+	if (settingsOpen_ || modalKind_ != ModalKind::None || TagEditorOpen())
+	{
+		auto searchBgBrush = makeBrush(SearchBgColor());
+		if (searchBgBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(searchRect_, 8.f * s, 8.f * s), searchBgBrush.Get());
+		DrawTextInRect(ctx, Lang::get(L"clip.searchPlaceholder"), bodyFormat_.Get(),
+			D2D1::RectF(searchRect_.left + 10.f * s, searchRect_.top,
+				searchRect_.right - 10.f * s, searchRect_.bottom),
+			mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+			DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+	}
+
+	chipRects_.clear();
+	chipIndices_.clear();
+	if (!settingsOpen_ && !tagFilterOpen_)
+	{
+		const float chipTop = ChipTopLogical() * s;
+		const float chipH = kChipH * s;
+		const float rowLeft = kPad * s;
+		const float rowRight = W - kPad * s;
+		auto chipWidth = [&](const std::wstring& name)
+		{
+			return (std::max)(34.f * s, MeasureTextWidth(name, chipFormat_.Get()) + 16.f * s);
+		};
+		// 「全部」固定不滚；其余按 chipScroll_ 横向滚动
+		float fixedW = 0.f;
+		float scrollW = 0.f;
+		bool firstSeen = false;
+		for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+		{
+			const auto& category = categories_[static_cast<size_t>(i)];
+			if (category.hidden) continue;
+			const float w = chipWidth(category.name);
+			if (!firstSeen) { fixedW = w; firstSeen = true; }
+			else scrollW += w + kChipGap * s;
+		}
+		const float viewLeft = rowLeft + fixedW + kChipGap * s;
+		chipsRowRect_ = D2D1::RectF(rowLeft, chipTop, rowRight, chipTop + chipH);
+		chipScrollMax_ = (std::max)(0.f, scrollW - (rowRight - viewLeft));
+		chipScroll_ = std::clamp(chipScroll_, 0.f, chipScrollMax_);
+
+		auto drawChip = [&](int index, const D2D1_RECT_F& chip)
+		{
+			chipRects_.push_back(chip);
+			chipIndices_.push_back(index);
+			const bool selected = index == filter_;
+			const bool hovered = index == hoverChip_;
+			if (selected && chipSelBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(chip, 7.f * s, 7.f * s), chipSelBrush.Get());
+			else if (hovered && chipHoverBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(chip, 7.f * s, 7.f * s), chipHoverBrush.Get());
+			DrawTextInRect(ctx, categories_[static_cast<size_t>(index)].name, chipFormat_.Get(), chip,
+				selected ? fgBrush.Get() : mutedBrush.Get(),
+				DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+		};
+
+		bool fixedDrawn = false;
+		for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+		{
+			const auto& category = categories_[static_cast<size_t>(i)];
+			if (category.hidden) continue;
+			if (!fixedDrawn)
+			{
+				const float w = chipWidth(category.name);
+				drawChip(i, D2D1::RectF(rowLeft, chipTop, rowLeft + w, chipTop + chipH));
+				fixedDrawn = true;
+				break;   // 「全部」先单独画，剩下的在裁剪区里滚
+			}
+		}
+		ctx->PushAxisAlignedClip(D2D1::RectF(viewLeft, chipTop, rowRight, chipTop + chipH),
+			D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+		float scrolled = 0.f;
+		bool firstSkipped = false;
+		for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+		{
+			const auto& category = categories_[static_cast<size_t>(i)];
+			if (category.hidden) continue;
+			const float w = chipWidth(category.name);
+			if (!firstSkipped) { firstSkipped = true; continue; }
+			const float left = viewLeft + scrolled - chipScroll_;
+			drawChip(i, D2D1::RectF(left, chipTop, left + w, chipTop + chipH));
+			scrolled += w + kChipGap * s;
+		}
+		ctx->PopAxisAlignedClip();
+	}
+
+	// 三个卡片（分类设置的上/下两张 + 筛选的一张）在这里用同一套几何算一次；
+	// 绘制、命中都只读这些矩形。底边额外缩 4px，避开窗口 DWM 圆角的裁切弧。
+	const float cardAreaTop = ChipTopLogical() * s;
+	const float cardAreaBottom = H - kPad * s;
+	{
+		const float gap = 10.f * s;
+		const float visibleH = (cardAreaBottom - cardAreaTop - gap) * 0.5f;
+		visibleCardRect_ = D2D1::RectF(kPad * s, cardAreaTop, W - kPad * s, cardAreaTop + visibleH);
+		hiddenCardRect_ = D2D1::RectF(kPad * s, cardAreaTop + visibleH + gap,
+			W - kPad * s, cardAreaBottom);
+		filterCardRect_ = D2D1::RectF(kPad * s, cardAreaTop, W - kPad * s, cardAreaBottom);
+		tagFilterPanelRect_ = filterCardRect_;
+	}
+	// 卡片底：两种视图共用同一个画法（同一个刷子、同一个 8px 圆角）
+	auto fillCard = [&](const D2D1_RECT_F& rect)
+	{
+		if (cardBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(rect, 8.f * s, 8.f * s), cardBrush.Get());
+	};
+
+	// —— 分类设置（插件集成图标打开，与信封气泡同款的两张分类卡）——
+	if (settingsOpen_)
+	{
+		const float gap = 10.f * s;
+		const float areaTop = cardAreaTop;
+		const float areaBottom = cardAreaBottom;
+		fillCard(visibleCardRect_);
+		fillCard(hiddenCardRect_);
+
+		managerChipRects_.clear();
+		managerChipIndices_.clear();
+		const float chipH = 38.f * s;
+		const float chipGap = 4.f * s;
+		const float pad = 8.f * s;
+
+		auto onDangerBrush = makeBrush(0xFFFFFFFFu);
+		auto drawCategoryChip = [&](int index, float& x, float& y,
+			const D2D1_RECT_F& card, float bottomLimit)
+		{
+			const auto& category = categories_[static_cast<size_t>(index)];
+			const bool custom = category.builtin < 0;
+			const float chipW = MeasureTextWidth(category.name, chipFormat_.Get())
+				+ (custom ? 40.f : 24.f) * s;
+			if (x + chipW > card.right - pad)
+			{
+				x = card.left + pad;
+				y += chipH + chipGap;
+			}
+			if (y + chipH > bottomLimit) return;
+			const D2D1_RECT_F chip = D2D1::RectF(x, y, x + chipW, y + chipH);
+			managerChipRects_.push_back(chip);
+			managerChipIndices_.push_back(index);
+			if (hoverManagerChip_ == index && chipHoverBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(chip, 8.f * s, 8.f * s), chipHoverBrush.Get());
+			else if (tagBgBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(chip, 8.f * s, 8.f * s), tagBgBrush.Get());
+			DrawTextInRect(ctx, category.name, chipFormat_.Get(),
+				D2D1::RectF(chip.left + 12.f * s, chip.top,
+					chip.right - (custom ? 18.f : 6.f) * s, chip.bottom),
+				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			if (custom && (hoverManagerChip_ == index || hoverManagerDelete_ == index))
+			{
+				// 复用外观设置的关闭按钮样式：红圆底 + 白叉，压在胶囊右上角（不占胶囊内部宽度）
+				const float badgeR = 7.f * s;
+				const float bcx = chip.right - 5.f * s;
+				const float bcy = chip.top + 5.f * s;
+				if (dangerBrush)
+					ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bcx, bcy), badgeR, badgeR), dangerBrush.Get());
+				if (onDangerBrush)
+				{
+					ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy - 2.4f * s),
+						D2D1::Point2F(bcx + 2.4f * s, bcy + 2.4f * s), onDangerBrush.Get(), 1.4f * s);
+					ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy + 2.4f * s),
+						D2D1::Point2F(bcx + 2.4f * s, bcy - 2.4f * s), onDangerBrush.Get(), 1.4f * s);
+				}
+			}
+			x += chipW + chipGap;
+		};
+
+		// —— 分类胶囊：两段式排版（先排全部算高度，再按滚动偏移画可见的）——
+		struct MgrChip { int index; D2D1_RECT_F rect; bool isAdd; };
+		auto layoutChips = [&](const D2D1_RECT_F& card, bool hiddenList, std::vector<MgrChip>& out, float& contentH)
+		{
+			float cx = card.left + pad;
+			float cy = card.top + pad;
+			for (int i = 1; i < static_cast<int>(categories_.size()); ++i)
+			{
+				if (categories_[static_cast<size_t>(i)].hidden != hiddenList) continue;
+				const float chipW = MeasureTextWidth(categories_[static_cast<size_t>(i)].name,
+					chipFormat_.Get()) + 24.f * s;
+				if (cx + chipW > card.right - pad)
+				{
+					cx = card.left + pad;
+					cy += chipH + chipGap;
+				}
+				out.push_back({ i, D2D1::RectF(cx, cy, cx + chipW, cy + chipH), false });
+				cx += chipW + chipGap;
+			}
+			if (!hiddenList)
+			{
+				const float addW = chipH;   // 方形：宽=高
+				if (cx + addW > card.right - pad)
+				{
+					cx = card.left + pad;
+					cy += chipH + chipGap;
+				}
+				out.push_back({ -1, D2D1::RectF(cx, cy, cx + addW, cy + chipH), true });
+			}
+			contentH = (cy + chipH) - (card.top + pad);
+		};
+
+		// 上卡：显示中的分类 + 末尾「+」
+		std::vector<MgrChip> topChips;
+		layoutChips(visibleCardRect_, false, topChips, managerContentH_);
+		{
+			const float innerH = (visibleCardRect_.bottom - pad) - (visibleCardRect_.top + pad);
+			managerScroll_ = std::clamp(managerScroll_, 0.f, (std::max)(0.f, managerContentH_ - innerH));
+		}
+
+		managerChipRects_.clear();
+		managerChipIndices_.clear();
+		addCategoryRect_ = D2D1_RECT_F{};
+
+		auto drawChips = [&](const D2D1_RECT_F& card, const std::vector<MgrChip>& chips, float offset)
+		{
+			ctx->PushAxisAlignedClip(card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+			for (const auto& c : chips)
+			{
+				const D2D1_RECT_F chip = D2D1::RectF(c.rect.left, c.rect.top - offset,
+					c.rect.right, c.rect.bottom - offset);
+				if (chip.bottom < card.top + 1.f * s || chip.top > card.bottom - 1.f * s) continue;
+				if (c.isAdd)
+				{
+					addCategoryRect_ = chip;
+					const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(chip, 8.f * s, 8.f * s);
+					if (hoverAddCategory_ && chipHoverBrush) ctx->FillRoundedRectangle(rr, chipHoverBrush.Get());
+					else if (tagBgBrush) ctx->FillRoundedRectangle(rr, tagBgBrush.Get());
+					const float acx = (chip.left + chip.right) * 0.5f;
+					const float acy = (chip.top + chip.bottom) * 0.5f;
+					ID2D1Brush* ink = hoverAddCategory_ ? fgBrush.Get() : mutedBrush.Get();
+					ctx->DrawLine(D2D1::Point2F(acx - 5.f * s, acy),
+						D2D1::Point2F(acx + 5.f * s, acy), ink, 1.4f * s);
+					ctx->DrawLine(D2D1::Point2F(acx, acy - 5.f * s),
+						D2D1::Point2F(acx, acy + 5.f * s), ink, 1.4f * s);
+					continue;
+				}
+				const int index = c.index;
+				const auto& category = categories_[static_cast<size_t>(index)];
+				const bool custom = category.builtin < 0;
+				const bool hovered = hoverManagerChip_ == index;
+				const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(chip, 8.f * s, 8.f * s);
+				if (hovered && chipHoverBrush) ctx->FillRoundedRectangle(rr, chipHoverBrush.Get());
+				else if (tagBgBrush) ctx->FillRoundedRectangle(rr, tagBgBrush.Get());
+				DrawTextInRect(ctx, category.name, chipFormat_.Get(), chip, fgBrush.Get(),
+					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				if (custom && (hoverManagerChip_ == index || hoverManagerDelete_ == index))
+				{
+					// 角标：红色圆底 + 白叉，压在胶囊右上角（不占胶囊内部宽度）
+					const float badgeR = 7.f * s;
+					const float bcx = chip.right - 5.f * s;
+					const float bcy = chip.top + 5.f * s;
+					if (dangerBrush)
+						ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bcx, bcy), badgeR, badgeR),
+							dangerBrush.Get());
+					if (onDangerBrush)
+					{
+						ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy - 2.4f * s),
+							D2D1::Point2F(bcx + 2.4f * s, bcy + 2.4f * s),
+							onDangerBrush.Get(), 1.4f * s);
+						ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy + 2.4f * s),
+							D2D1::Point2F(bcx + 2.4f * s, bcy - 2.4f * s),
+							onDangerBrush.Get(), 1.4f * s);
+					}
+				}
+				managerChipRects_.push_back(chip);
+				managerChipIndices_.push_back(index);
+			}
+			ctx->PopAxisAlignedClip();
+		};
+
+		drawChips(visibleCardRect_, topChips, managerScroll_);
+
+		// 下卡：隐藏的分类（同样两段式，独立滚动）
+		std::vector<MgrChip> hiddenChips;
+		layoutChips(hiddenCardRect_, true, hiddenChips, managerContentHHidden_);
+		{
+			const float innerH = (hiddenCardRect_.bottom - pad) - (hiddenCardRect_.top + pad);
+			managerScrollHidden_ = std::clamp(managerScrollHidden_, 0.f,
+				(std::max)(0.f, managerContentHHidden_ - innerH));
+		}
+		if (!hiddenChips.empty())
+			drawChips(hiddenCardRect_, hiddenChips, managerScrollHidden_);
+		// 提示文案：胶囊还没盖到它时一直显示（含滚动位置），快盖住才收起
+		{
+			const float contentBottom = hiddenCardRect_.top + pad
+				+ (managerContentHHidden_ - managerScrollHidden_);
+			const float hintTop = (hiddenCardRect_.top + hiddenCardRect_.bottom) * 0.5f - 10.f * s;
+			if (hiddenChips.empty() || contentBottom < hintTop)
+			{
+				DrawTextInRect(ctx, Lang::get(L"clip.hiddenHint"), chipFormat_.Get(),
+					D2D1::RectF(hiddenCardRect_.left + 12.f * s, hiddenCardRect_.top,
+						hiddenCardRect_.right - 12.f * s, hiddenCardRect_.bottom),
+					mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_CENTER,
+					DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			}
+		}
+
+		// 拖拽中的插入线（ghost 由独立 Ling 节点绘制，避免整张 Canvas 重绘）
+		if (managerDragging_ && managerDrag_ > 0
+			&& managerDrag_ < static_cast<int>(categories_.size()) && successBrush)
+		{
+			D2D1_RECT_F bar{};
+			if (managerDrop_ > 0)
+			{
+				for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+				{
+					if (managerChipIndices_[k] != managerDrop_) continue;
+					const auto& r = managerChipRects_[k];
+					const float barX = managerDropAfter_ ? r.right + 1.f * s : r.left - 3.f * s;
+					bar = D2D1::RectF(barX, r.top + 3.f * s, barX + 2.f * s, r.bottom - 3.f * s);
+					break;
+				}
+			}
+			if (bar.right <= bar.left)
+			{
+				const auto& card = managerDropHidden_ ? hiddenCardRect_ : visibleCardRect_;
+				bar = D2D1::RectF(card.left + 8.f * s, card.top + 8.f * s,
+					card.left + 10.f * s, card.top + 8.f * s + chipH);
+			}
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(bar, 1.f * s, 1.f * s), successBrush.Get());
+		}
+	}
+	else
+	{
+		managerChipRects_.clear();
+		managerChipIndices_.clear();
+		visibleCardRect_ = D2D1_RECT_F{};
+		hiddenCardRect_ = D2D1_RECT_F{};
+		addCategoryRect_ = D2D1_RECT_F{};
+	}
+
+	// —— 卡片列表 ——
+	if (!settingsOpen_ && !tagFilterOpen_)
+	{
+	rowRects_.clear();
+	rowRectIndex_.clear();
+	rowPlusRects_.clear();
+	rowTagRects_.clear();
+	rowTagTexts_.clear();
+	colorLineRects_.clear();
+	colorLineTexts_.clear();
+	colorLineOwners_.clear();
+	rowTagOwners_.clear();
+	actionRects_[0] = D2D1_RECT_F{};
+	actionRects_[1] = D2D1_RECT_F{};
+	actionRects_[2] = D2D1_RECT_F{};
+	scrollTrackRect_ = D2D1_RECT_F{};
+	scrollThumbRect_ = D2D1_RECT_F{};
+
+	ctx->PushAxisAlignedClip(listRect_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+	for (size_t k = 0; k < shown_.size(); ++k)
+	{
+		const float itemTop = listRect_.top + rowTops_[k] * s - scrollY_;
+		const float itemH = rowHeights_[k] * s;
+		if (itemTop + itemH < listRect_.top - 1.f) continue;
+		if (itemTop > listRect_.bottom + 1.f) break;
+
+		const int shownIndex = static_cast<int>(k);
+		const auto& item = items_[static_cast<size_t>(shown_[k])];
+		const D2D1_RECT_F card = D2D1::RectF(kPad * s, itemTop,
+			W - kPad * s, itemTop + itemH);
+		rowRects_.push_back(card);
+		rowRectIndex_.push_back(shownIndex);
+
+		const bool hovered = (hover_ == shownIndex);
+		// 悬停不换底色、不描边：只显示右上角操作与标签行右侧的「+」。
+		ctx->FillRoundedRectangle(D2D1::RoundedRect(card, kCardRadius * s, kCardRadius * s),
+			cardBrush.Get());
+		// 刚复制过的那条：绿描边，透明度按 120ms 缓入 / 260ms 缓出逐帧算（~1.2s）
+		const float flashA = (copiedShown_ == shownIndex) ? FlashAlpha() : 0.f;
+		if (flashA > 0.01f)
+		{
+			// 矩形先吸附到整像素、内收 1px、线宽 2px：直边正好盖满像素列，不会忽明忽暗
+			const float inset = 1.f * s;
+			const D2D1_RECT_F br = D2D1::RectF(
+				std::round(card.left) + inset, std::round(card.top) + inset,
+				std::round(card.right) - inset, std::round(card.bottom) - inset);
+			const float brRadius = (std::max)(1.f, kCardRadius * s - inset);
+			const uint32_t rgba = (SettingTheme::accentGreen & 0xFFFFFF00u)
+				| static_cast<uint32_t>(std::lround(flashA * 255.f));
+			auto flashBrush = makeBrush(rgba);
+			if (flashBrush && br.right > br.left && br.bottom > br.top)
+				ctx->DrawRoundedRectangle(
+					D2D1::RoundedRect(br, brRadius, brRadius), flashBrush.Get(), 2.f * s);
+		}
+
+		// 顶部：日期 + 截图元信息（尺寸在同一行、日期后面）+ 右上角悬停操作
+		const float headerTop = itemTop + kCardHeaderTop * s;
+		const std::wstring timeText = FormatWhen(item.item.createdAt);
+		const D2D1_RECT_F timeRect = D2D1::RectF(card.left + kCardPadX * s, headerTop - 2.f * s,
+			card.right - kCardPadX * s - 110.f * s, headerTop + 16.f * s);
+		DrawTextInRect(ctx, timeText, metaFormat_.Get(), timeRect,
+			mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+
+		if ((item.kind == L"screenshot" || item.kind == L"image")
+			&& item.item.width > 0 && item.item.height > 0)
+		{
+			const std::wstring dims = std::to_wstring(item.item.width) + L"×"
+				+ std::to_wstring(item.item.height);
+			const float dateW = MeasureTextWidth(timeText, metaFormat_.Get());
+			DrawTextInRect(ctx, dims, metaFormat_.Get(),
+				D2D1::RectF(timeRect.left + dateW + 8.f * s, timeRect.top,
+					timeRect.right, timeRect.bottom),
+				mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+				DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+		}
+
+		if (hovered)
+		{
+			const float right = card.right - kCardPadX * s;
+			const float top = headerTop + (kCardHeaderH - kActionSize) * 0.5f * s;
+			const float size = kActionSize * s;
+			const float groupW = 3.f * size + 2.f * kActionGap * s;
+			const float start = right - groupW;
+			for (int i = 0; i < 3; ++i)
+			{
+				const float left = start + i * (size + kActionGap * s);
+				actionRects_[i] = D2D1::RectF(left, top, left + size, top + size);
+				const bool activeAction = (hoverAction_ == i + 1);
+				if (activeAction && chipHoverBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(actionRects_[i], 6.f * s, 6.f * s), chipHoverBrush.Get());
+				else if (tagBgBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(actionRects_[i], 6.f * s, 6.f * s), tagBgBrush.Get());
+				const wchar_t* glyph = i == 0 ? Icon::Copy : (i == 1 ? Icon::Pin : Icon::Remove);
+				ID2D1Brush* ink = activeAction
+					? (i == 2 ? dangerBrush.Get() : fgBrush.Get()) : mutedBrush.Get();
+				DrawIconGlyph(ctx, glyph, actionRects_[i], ink, 12.f * s);
+			}
+		}
+
+		// 内容
+		const float contentTop = itemTop
+			+ (kCardHeaderTop + kCardHeaderH + kCardHeaderGap) * s;
+		const float contentLeft = card.left + kCardPadX * s;
+		const float contentWidth = card.right - card.left - 2.f * kCardPadX * s;
+		if (item.kind == L"image" || item.kind == L"screenshot")
+		{
+			const float contentH = (std::max)(24.f * s, itemH - kCardBaseH * s);
+			int iw = 0, ih = 0;
+			ID2D1Bitmap* bitmap = ThumbnailFor(ctx, item.imagePath, iw, ih);
+			if (bitmap && iw > 0 && ih > 0)
+			{
+				// 最大 240×200，按原图比例自适应宽高；小图保持原尺寸，不放大、不裁剪。
+				const float dw = static_cast<float>(iw);
+				const float dh = static_cast<float>(ih);
+				const float x = contentLeft;
+				const float y = contentTop;
+				const D2D1_RECT_F dest = D2D1::RectF(x, y, x + dw, y + dh);
+				// 预览图小圆角（kThumbRadius）：用圆角几何做图层蒙版裁掉四个直角（DrawBitmap 本身不支持圆角裁切）
+				auto* d2d = Ling::D2D::get();
+				Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> roundGeo;
+				Microsoft::WRL::ComPtr<ID2D1Layer> roundLayer;
+				const bool masked = d2d && d2d->d2dFactory
+					&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(
+						D2D1::RoundedRect(dest, kThumbRadius * s, kThumbRadius * s), roundGeo.GetAddressOf()))
+					&& roundGeo
+					&& SUCCEEDED(ctx->CreateLayer(nullptr, roundLayer.GetAddressOf())) && roundLayer;
+				if (tagBgBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(dest, kThumbRadius * s, kThumbRadius * s), tagBgBrush.Get());
+				if (masked)
+				{
+					const D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
+						D2D1::InfiniteRect(), roundGeo.Get(),
+						D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+					ctx->PushLayer(params, roundLayer.Get());
+					ctx->DrawBitmap(bitmap, dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+					ctx->PopLayer();
+				}
+				else
+				{
+					ctx->DrawBitmap(bitmap, dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+				}
+			}
+			else
+			{
+				DrawIconGlyph(ctx, Icon::ImageBackground,
+					D2D1::RectF(contentLeft, contentTop, contentLeft + contentWidth,
+						contentTop + contentH),
+					mutedBrush.Get(), 20.f * s);
+			}
+			// 截图/图片只显示这一张图，不再画文件名（尺寸已经在日期后面）
+		}
+		else if (item.kind == L"files")
+		{
+			const std::wstring first = item.item.files.empty() ? std::wstring{} : item.item.files.front();
+			const std::wstring name = FileNameOf(first.c_str());
+			const std::wstring parent = ParentNameOf(first.c_str());
+			std::wstring sub;
+			if (item.item.files.size() > 1)
+			{
+				sub = FmtOne(L"clip.itemCount", std::to_wstring(item.item.files.size()));
+			}
+			else
+			{
+				sub = parent;
+			}
+			// 与贴屏的文件行同款：左边系统图标（36 槽 / 34 图标），右边文件名 + 目录（或「N 项」）
+			const float slot = 36.f * s;
+			const float iconSize = 34.f * s;
+			const float slotTop = contentTop + (kFilesContentH * s - slot) * 0.5f;
+			bool isDir = false;
+			if (!first.empty())
+			{
+				std::error_code ec;
+				isDir = std::filesystem::is_directory(first, ec);
+			}
+			const std::wstring iconPng = first.empty() ? std::wstring{} : Util::typeIconPng(first, isDir);
+			int iw = 0, ih = 0;
+			ID2D1Bitmap* icon = iconPng.empty() ? nullptr : ThumbnailFor(ctx, iconPng, iw, ih);
+			if (icon && iw > 0 && ih > 0)
+			{
+				const float inset = (slot - iconSize) * 0.5f;
+				const D2D1_RECT_F iconRect = D2D1::RectF(contentLeft + inset, slotTop + inset,
+					contentLeft + inset + iconSize, slotTop + inset + iconSize);
+				ctx->DrawBitmap(icon, iconRect, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+			}
+			else
+			{
+				DrawIconGlyph(ctx, isDir ? Icon::Folder : Icon::Plugin,
+					D2D1::RectF(contentLeft, slotTop, contentLeft + slot, slotTop + slot),
+					mutedBrush.Get(), 20.f * s);
+			}
+			const float textLeft = contentLeft + slot + 10.f * s;
+			const float line1H = 18.f * s;
+			const float line2H = 15.f * s;
+			const float textTop = slotTop + (slot - (line1H + line2H)) * 0.5f;
+			DrawTextInRect(ctx, name.empty() ? first : name, bodyFormat_.Get(),
+				D2D1::RectF(textLeft, textTop, contentLeft + contentWidth, textTop + line1H),
+				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+			DrawTextInRect(ctx, sub, metaFormat_.Get(),
+				D2D1::RectF(textLeft, textTop + line1H, contentLeft + contentWidth,
+					textTop + line1H + line2H),
+				mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+		}
+		else if (item.isColor)
+		{
+			// 与贴屏的色值卡同款：左侧 36 圆角色块（带 1px 细描边，浅色/白色也看得出边界），
+			// 右侧两行 —— 上面是复制进来时的格式，下面是另一种格式（HEX ↔ RGB）
+			const float slot = 36.f * s;
+			const float slotTop = contentTop + (kColorContentH * s - slot) * 0.5f;
+			const D2D1_RECT_F swatch = D2D1::RectF(contentLeft, slotTop,
+				contentLeft + slot, slotTop + slot);
+			if (auto swatchBrush = makeBrush((item.colorRgb << 8) | 0xFFu))
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(swatch, 6.f * s, 6.f * s), swatchBrush.Get());
+			if (auto edgeBrush = makeBrush(SettingTheme::isDark() ? 0xFFFFFF33u : 0x00000026u))
+				ctx->DrawRoundedRectangle(
+					D2D1::RoundedRect(swatch, 6.f * s, 6.f * s), edgeBrush.Get(), 1.f);
+
+			const std::wstring hex = ColorText::FormatHex(item.colorRgb);
+			const std::wstring rgb = ColorText::FormatRgb(item.colorRgb);
+			const std::wstring& topText = item.colorRgbFirst ? rgb : hex;
+			const std::wstring& bottomText = item.colorRgbFirst ? hex : rgb;
+			const float textLeft = contentLeft + slot + 8.f * s;
+			const float line1H = 18.f * s;
+			const float line2H = 15.f * s;
+			const float textTop = slotTop + (slot - (line1H + line2H)) * 0.5f;
+			// 命中 / 悬停只认文字本身：矩形按文字实测宽度收紧，右边空白不再触发
+			const int topIndex = static_cast<int>(colorLineRects_.size());
+			const int bottomIndex = topIndex + 1;
+			// 宽度按文字实测值 +8px 余量：加粗后字宽会略涨，余量不够会被省略号裁掉
+			const float topW = MeasureTextWidth(topText, bodyFormat_.Get()) + 8.f * s;
+			const float bottomW = MeasureTextWidth(bottomText, metaFormat_.Get()) + 8.f * s;
+			const D2D1_RECT_F topRect = D2D1::RectF(textLeft, textTop,
+				textLeft + topW, textTop + line1H);
+			const D2D1_RECT_F bottomRect = D2D1::RectF(textLeft, textTop + line1H,
+				textLeft + bottomW, textTop + line1H + line2H);
+			// 悬停在那行文字上：只把那行加粗；点过之后：那行文字平滑染绿再淡回原色
+			const bool topBold = (hoverColorLine_ == topIndex);
+			const bool bottomBold = (hoverColorLine_ == bottomIndex);
+			const float lineFlash = (colorFlashLine_ == topIndex || colorFlashLine_ == bottomIndex)
+				? ColorLineFlashFactor() : 0.f;
+			ID2D1Brush* topInk = fgBrush.Get();
+			ID2D1Brush* bottomInk = mutedBrush.Get();
+			ComPtr<ID2D1SolidColorBrush> topFlashBrush, bottomFlashBrush;
+			if (lineFlash > 0.01f)
+			{
+				// 通道必须用有符号整数算：uint32_t 相减会回绕，插值结果会变成黑 / 粉这类鬼颜色
+				auto blendToGreen = [&](uint32_t base) -> uint32_t
+				{
+					const uint32_t to = SettingTheme::accentGreen;
+					auto ch = [&](int shift) -> uint32_t
+					{
+						const int a = static_cast<int>((base >> shift) & 0xFFu);
+						const int b = static_cast<int>((to >> shift) & 0xFFu);
+						const int v = static_cast<int>(std::lround(static_cast<double>(a) + (b - a) * lineFlash));
+						return static_cast<uint32_t>(std::clamp(v, 0, 255));
+					};
+					return (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+				};
+				if (colorFlashLine_ == topIndex)
+				{
+					topFlashBrush = makeBrush(blendToGreen(fg));
+					if (topFlashBrush) topInk = topFlashBrush.Get();
+				}
+				if (colorFlashLine_ == bottomIndex)
+				{
+					bottomFlashBrush = makeBrush(blendToGreen(muted));
+					if (bottomFlashBrush) bottomInk = bottomFlashBrush.Get();
+				}
+			}
+			DrawTextInRect(ctx, topText, bodyFormat_.Get(), topRect,
+				topInk, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+				false, 0.f, topBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+			DrawTextInRect(ctx, bottomText, metaFormat_.Get(), bottomRect,
+				bottomInk, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+				false, 0.f, bottomBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+			colorLineRects_.push_back(topRect);
+			colorLineTexts_.push_back(topText);
+			colorLineOwners_.push_back(shownIndex);
+			colorLineRects_.push_back(bottomRect);
+			colorLineTexts_.push_back(bottomText);
+			colorLineOwners_.push_back(shownIndex);
+		}
+		else
+		{
+			// 正文区按实测行高定高（不是 18×行数），上下留白才是同一个值
+			const float textH = (k < rowTextH_.size() && rowTextH_[k] > 0.f)
+				? rowTextH_[k] : 18.f;
+			const std::wstring preview = PreviewText(item.item.text);
+			DrawTextInRect(ctx, preview, bodyFormat_.Get(),
+				D2D1::RectF(contentLeft, contentTop, contentLeft + contentWidth,
+					contentTop + textH * s),
+				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true,
+				kCardLineSpacing * s);
+		}
+
+		// 底部：类型标签 + 自定义标签（内容下面，与信封气泡一致）
+		const float tagTop = itemTop + itemH - (kCardBottomPad + kCardTagH) * s;
+		const float tagRight = card.right - kCardPadX * s;
+		const float tagLimit = tagRight - (kCardTagH + 5.f) * s;
+		const float tagH = kCardTagH * s;
+		float tagX = card.left + kCardPadX * s;
+		auto drawTagChip = [&](const std::wstring& text)
+		{
+			if (text.empty()) return;
+			const float chipW = MeasureTextWidth(text, tagFormat_.Get()) + 10.f * s;
+			if (tagX + chipW > tagLimit) return;
+			const D2D1_RECT_F chip = D2D1::RectF(tagX, tagTop, tagX + chipW, tagTop + tagH);
+			rowTagRects_.push_back(chip);
+			rowTagTexts_.push_back(text);
+			rowTagOwners_.push_back(shownIndex);
+			if (tagBgBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(chip, 4.f * s, 4.f * s), tagBgBrush.Get());
+			DrawTextInRect(ctx, text, tagFormat_.Get(),
+				D2D1::RectF(chip.left + 5.f * s, chip.top, chip.right - 4.f * s, chip.bottom),
+				mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			tagX += chipW + 5.f * s;
+		};
+		drawTagChip(item.typeTag);
+		for (const auto& tag : item.tags) drawTagChip(tag);
+
+		// 标签右侧的「+」：常驻显示，点开标签菜单
+		const float plusX = (std::min)(tagX, tagRight - kCardTagH * s);
+		const D2D1_RECT_F plus = D2D1::RectF(plusX, tagTop, plusX + kCardTagH * s, tagTop + tagH);
+		rowPlusRects_.push_back(plus);
+		if (tagBgBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(plus, 4.f * s, 4.f * s),
+				hoverTagPlus_ == shownIndex ? chipHoverBrush.Get() : tagBgBrush.Get());
+		const float plusCx = (plus.left + plus.right) * 0.5f;
+		const float plusCy = (plus.top + plus.bottom) * 0.5f;
+		ID2D1Brush* plusInk = hoverTagPlus_ == shownIndex ? fgBrush.Get() : mutedBrush.Get();
+		ctx->DrawLine(D2D1::Point2F(plusCx - 4.f * s, plusCy),
+			D2D1::Point2F(plusCx + 4.f * s, plusCy), plusInk, 1.3f * s);
+		ctx->DrawLine(D2D1::Point2F(plusCx, plusCy - 4.f * s),
+			D2D1::Point2F(plusCx, plusCy + 4.f * s), plusInk, 1.3f * s);
+	}
+		// 右下角：当前筛选/搜索下「共 N 条」——小胶囊压在列表上，滚动时也一直可见
+		{
+			const std::wstring total = FmtOne(L"clip.totalCount", std::to_wstring(shown_.size()));
+			if (!total.empty() && tagFormat_)
+			{
+				const float textW = MeasureTextWidth(total, tagFormat_.Get());
+				const float pillH = 18.f * s;
+				const float pillW = textW + 14.f * s;
+				const D2D1_RECT_F pill = D2D1::RectF(
+					listRect_.right - pillW - 4.f * s, listRect_.bottom - pillH - 4.f * s,
+					listRect_.right - 4.f * s, listRect_.bottom - 4.f * s);
+				if (tagBgBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(pill, 9.f * s, 9.f * s), tagBgBrush.Get());
+				DrawTextInRect(ctx, total, tagFormat_.Get(), pill, mutedBrush.Get(),
+					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			}
+		}
+	ctx->PopAxisAlignedClip();
+
+	// 细滚动条
+	const float viewport = listRect_.bottom - listRect_.top;
+	const float totalH = ContentHeightLogical() * s;
+	if (totalH > viewport + 1.f && viewport > 10.f && scrollBrush)
+	{
+		const float trackTop = listRect_.top;
+		const float thumbH = (std::max)(24.f * s, viewport * viewport / totalH);
+		const float maxScroll = totalH - viewport;
+		const float t = maxScroll > 0.f ? std::clamp(scrollY_ / maxScroll, 0.f, 1.f) : 0.f;
+		const float thumbTop = trackTop + t * (viewport - thumbH);
+		scrollThumbRect_ = D2D1::RectF(W - 7.f * s, thumbTop, W - 3.f * s, thumbTop + thumbH);
+		scrollTrackRect_ = D2D1::RectF(W - 10.f * s, trackTop, W - 2.f * s, listRect_.bottom);
+		if (tagFilterOpen_)
+		{
+			// 筛选卡片开着时整块内容区被卡片盖住：滚动条不画、也不可拖
+			scrollTrackRect_ = D2D1_RECT_F{};
+			scrollThumbRect_ = D2D1_RECT_F{};
+		}
+		else
+		{
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(scrollThumbRect_, 2.f * s, 2.f * s), scrollBrush.Get());
+		}
+	}
+
+	// 空态 / 读不出来
+	if (shown_.empty())
+	{
+		std::wstring message;
+		auto* setting = Setting::get();
+		if (items_.empty() && setting && setting->clipboardStoreUnreadable())
+			message = Lang::get(L"setting.clipboardEncryptUnreadable");
+		else if (items_.empty())
+			message = Lang::get(L"setting.noClipboardHistory");
+		else
+			message = Lang::get(L"clip.noMatch");
+		const D2D1_RECT_F textRect = D2D1::RectF(
+			listRect_.left + 20.f * s, listRect_.top + 60.f * s,
+			listRect_.right - 20.f * s, listRect_.bottom - 20.f * s);
+		DrawTextInRect(ctx, message, bodyFormat_.Get(), textRect, mutedBrush.Get(),
+			DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+	}
+
+	} // !settingsOpen_
+
+	// —— 卡片标签菜单（点标签行右侧「+」打开）——
+	if (tagMenuOpen_ && tagMenuShown_ >= 0
+		&& tagMenuShown_ < static_cast<int>(shown_.size()))
+	{
+		const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(tagMenuShown_)])];
+		const int count = (std::max)(1, static_cast<int>(customCategories_.size()));
+		const float menuW = 170.f * s;
+		const float rowH = 30.f * s;
+		const float menuPad = 5.f * s;
+		const D2D1_RECT_F plus = TagPlusRectForShown(tagMenuShown_);
+		float menuX = plus.right - menuW;
+		menuX = std::clamp(menuX, kPad * s, (std::max)(kPad * s, W - kPad * s - menuW));
+		float menuY = plus.bottom + 4.f * s;
+		const float menuH = menuPad * 2.f + count * rowH;
+		if (menuY + menuH > H - kPad * s) menuY = plus.top - menuH - 4.f * s;
+		menuY = std::clamp(menuY, kPad * s, (std::max)(kPad * s, H - kPad * s - menuH));
+		tagMenuRect_ = D2D1::RectF(menuX, menuY, menuX + menuW, menuY + menuH);
+
+		const uint32_t menuBg = dark ? 0x2C2C2CFFu : 0xFFFFFFFFu;
+		auto menuBrush = makeBrush(menuBg);
+		if (menuBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(tagMenuRect_, 8.f * s, 8.f * s), menuBrush.Get());
+		if (borderBrush)
+			ctx->DrawRoundedRectangle(
+				D2D1::RoundedRect(tagMenuRect_, 8.f * s, 8.f * s), borderBrush.Get(), 1.f);
+
+		tagMenuRects_.clear();
+		for (int i = 0; i < static_cast<int>(customCategories_.size()); ++i)
+		{
+			const D2D1_RECT_F row = D2D1::RectF(
+				tagMenuRect_.left + menuPad,
+				tagMenuRect_.top + menuPad + i * rowH,
+				tagMenuRect_.right - menuPad,
+				tagMenuRect_.top + menuPad + (i + 1) * rowH);
+			tagMenuRects_.push_back(row);
+			if (i == tagMenuRow_ && chipHoverBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(row, 6.f * s, 6.f * s), chipHoverBrush.Get());
+			DrawTextInRect(ctx, customCategories_[static_cast<size_t>(i)], chipFormat_.Get(),
+				D2D1::RectF(row.left + 10.f * s, row.top, row.right - 30.f * s, row.bottom),
+				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			if (std::find(item.tags.begin(), item.tags.end(),
+				customCategories_[static_cast<size_t>(i)]) != item.tags.end()
+				&& successBrush)
+			{
+				DrawIconGlyph(ctx, Icon::Done,
+					D2D1::RectF(row.right - 28.f * s, row.top, row.right - 8.f * s, row.bottom),
+					successBrush.Get(), 12.f * s);
+			}
+		}
+		if (customCategories_.empty())
+		{
+			DrawTextInRect(ctx, Lang::get(L"clip.noCustomCategory"), metaFormat_.Get(),
+				tagMenuRect_, mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_CENTER,
+				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+		}
+	}
+	else
+	{
+		tagMenuRects_.clear();
+		tagMenuRect_ = D2D1_RECT_F{};
+	}
+
+	// —— 筛选：和分类设置页同一块区域、同一个 cardBrush、同一个 8px 圆角 ——
+	if (tagFilterOpen_ && !settingsOpen_)
+	{
+		const D2D1_RECT_F card = filterCardRect_;
+		if (cardBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(card, 8.f * s, 8.f * s), cardBrush.Get());
+			// 胶囊尺寸对齐「分类与标签」弹窗里的标签胶囊：高 20、左右 +12
+			const float pad = 12.f * s;
+			const float chipH = 20.f * s;
+			const float gapX = 6.f * s;
+			const float gapY = 6.f * s;
+			tagFilterRects_.clear();
+			tagFilterIndices_.clear();
+			// 先排版全部标签（不裁剪）算出内容高，再按滚动偏移画可见的
+			struct FilterChip { size_t index; D2D1_RECT_F rect; };
+			std::vector<FilterChip> chips;
+			{
+				float x = card.left + pad;
+				float rowTop = card.top + pad;
+				for (size_t i = 0; i < tagFilterNames_.size(); ++i)
+				{
+					const std::wstring label = tagFilterNames_[i] + L"  "
+						+ std::to_wstring(i < tagFilterCounts_.size() ? tagFilterCounts_[i] : 0);
+					const float wChip = MeasureTextWidth(label, chipFormat_.Get()) + 12.f * s;
+					if (x + wChip > card.right - pad && x > card.left + pad)
+					{
+						x = card.left + pad;
+						rowTop += chipH + gapY;
+					}
+					chips.push_back({ i, D2D1::RectF(x, rowTop, x + wChip, rowTop + chipH) });
+					x += wChip + gapX;
+				}
+				tagFilterContentH_ = chips.empty() ? 0.f
+					: (chips.back().rect.bottom - (card.top + pad));
+				const float innerH = (card.bottom - pad) - (card.top + pad);
+				tagFilterScrollV_ = std::clamp(tagFilterScrollV_, 0.f,
+					(std::max)(0.f, tagFilterContentH_ - innerH));
+			}
+			ctx->PushAxisAlignedClip(card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+			for (const auto& fc : chips)
+			{
+				const D2D1_RECT_F chip = D2D1::RectF(fc.rect.left, fc.rect.top - tagFilterScrollV_,
+					fc.rect.right, fc.rect.bottom - tagFilterScrollV_);
+				if (chip.bottom < card.top + 1.f * s || chip.top > card.bottom - 1.f * s) continue;
+				const size_t i = fc.index;
+				const std::wstring label = tagFilterNames_[i] + L"  "
+					+ std::to_wstring(i < tagFilterCounts_.size() ? tagFilterCounts_[i] : 0);
+				// 样式/圆角与「分类与标签」弹窗里的标签胶囊一致；悬停用历史页标签色
+				const bool hovered = static_cast<int>(tagFilterRects_.size()) == hoverTagFilterRow_;
+				const bool active = (tagFilterTag_ == tagFilterNames_[i]);
+				const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(chip, 4.f * s, 4.f * s);
+				auto hoverFill = makeBrush(dark ? 0x3A3A3AFFu : 0xE5E5E5FFu);
+				if (active && successBrush) ctx->FillRoundedRectangle(rounded, successBrush.Get());
+				else if (hovered && hoverFill) ctx->FillRoundedRectangle(rounded, hoverFill.Get());
+				else if (tagBgBrush) ctx->FillRoundedRectangle(rounded, tagBgBrush.Get());
+				DrawTextInRect(ctx, label, chipFormat_.Get(), chip,
+					(active || hovered) ? fgBrush.Get() : mutedBrush.Get(),
+					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				tagFilterRects_.push_back(chip);
+				tagFilterIndices_.push_back(static_cast<int>(i));
+			}
+			// 悬停的胶囊右上角浮一个红色小 ×：点它就是删标签（先弹确认）。
+			// 样式与「分类设置」里自定义分类的删除角标一致：红圆底 + 白叉，压在右上角上。
+			if (tagDeleteName_.empty() && hoverTagFilterRow_ >= 0
+				&& hoverTagFilterRow_ < static_cast<int>(tagFilterRects_.size()))
+			{
+				const D2D1_RECT_F chip = tagFilterRects_[static_cast<size_t>(hoverTagFilterRow_)];
+				const float badgeR = 7.f * s;
+				const float bcx = chip.right - 5.f * s;
+				const float bcy = chip.top + 5.f * s;
+				if (dangerBrush)
+					ctx->FillEllipse(
+						D2D1::Ellipse(D2D1::Point2F(bcx, bcy), badgeR, badgeR),
+						dangerBrush.Get());
+				auto badgeInk = makeBrush(0xFFFFFFFFu);
+				if (badgeInk)
+				{
+					ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy - 2.4f * s),
+						D2D1::Point2F(bcx + 2.4f * s, bcy + 2.4f * s), badgeInk.Get(), 1.4f * s);
+					ctx->DrawLine(D2D1::Point2F(bcx - 2.4f * s, bcy + 2.4f * s),
+						D2D1::Point2F(bcx + 2.4f * s, bcy - 2.4f * s), badgeInk.Get(), 1.4f * s);
+				}
+			}
+			ctx->PopAxisAlignedClip();
+
+			// —— 删除确认：压在筛选卡中间，取消 / 删除两个按钮 ——
+			if (!tagDeleteName_.empty())
+			{
+				auto dim = makeBrush(dark ? 0x00000066u : 0x00000026u);
+				if (dim)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(card, 8.f * s, 8.f * s), dim.Get());
+
+				const float cw = (std::min)(286.f * s, (card.right - card.left) - 32.f * s);
+				const float ch = 128.f * s;
+				const float cx = (card.left + card.right) * 0.5f - cw * 0.5f;
+				const float cy = (card.top + card.bottom) * 0.5f - ch * 0.5f;
+				tagDeleteCardRect_ = D2D1::RectF(cx, cy, cx + cw, cy + ch);
+
+				auto popBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+				if (popBg)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(tagDeleteCardRect_, 10.f * s, 10.f * s), popBg.Get());
+				if (borderBrush)
+					ctx->DrawRoundedRectangle(
+						D2D1::RoundedRect(tagDeleteCardRect_, 10.f * s, 10.f * s),
+						borderBrush.Get(), 1.f);
+
+				const float textPad = 16.f * s;
+				DrawTextInRect(ctx, Lang::get(L"clip.tagDeleteTitle"), bodyFormat_.Get(),
+					D2D1::RectF(cx + textPad, cy + 12.f * s, cx + cw - textPad, cy + 32.f * s),
+					fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+					DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				DrawTextInRect(ctx, FmtOne(L"clip.tagDeleteConfirm", tagDeleteName_),
+					metaFormat_.Get(),
+					D2D1::RectF(cx + textPad, cy + 36.f * s, cx + cw - textPad, cy + 82.f * s),
+					mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+					DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+				const float bw = 68.f * s;
+				const float bh = 26.f * s;
+				const float gap = 8.f * s;
+				const float by = cy + ch - 12.f * s - bh;
+				tagDeleteOkRect_ = D2D1::RectF(cx + cw - textPad - bw, by,
+					cx + cw - textPad, by + bh);
+				tagDeleteCancelRect_ = D2D1::RectF(tagDeleteOkRect_.left - gap - bw, by,
+					tagDeleteOkRect_.left - gap, by + bh);
+				if (tagBgBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(tagDeleteCancelRect_, 8.f * s, 8.f * s),
+						hoverTagDeleteButton_ == 1 && chipHoverBrush
+							? chipHoverBrush.Get() : tagBgBrush.Get());
+				DrawTextInRect(ctx, Lang::get(L"clip.cancel"), chipFormat_.Get(),
+					tagDeleteCancelRect_, fgBrush.Get(),
+					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				auto dangerHover = makeBrush(0xDC2626FFu);
+				if (dangerBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(tagDeleteOkRect_, 8.f * s, 8.f * s),
+						hoverTagDeleteButton_ == 2 && dangerHover
+							? dangerHover.Get() : dangerBrush.Get());
+				auto whiteBadge = makeBrush(0xFFFFFFFFu);
+				DrawTextInRect(ctx, Lang::get(L"setting.delete"), chipFormat_.Get(),
+					tagDeleteOkRect_, whiteBadge ? whiteBadge.Get() : fgBrush.Get(),
+					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			}
+			else
+			{
+				tagDeleteCardRect_ = D2D1_RECT_F{};
+				tagDeleteCancelRect_ = D2D1_RECT_F{};
+				tagDeleteOkRect_ = D2D1_RECT_F{};
+			}
+	}
+	// —— 压暗层：面板内的分类小弹窗 / 面板外的标签编辑窗开着时，面板整体退到背景 ——
+	const bool popupOpen = modalKind_ != ModalKind::None
+		&& modalCardRect_.right > modalCardRect_.left;
+	if (popupOpen || TagEditorOpen())
+	{
+		auto dim = makeBrush(dark ? 0x00000073u : 0x00000033u);
+		if (dim) // 压暗层跟着面板圆角走，不要画出面板外（不然四角会露直角）
+			ctx->FillRoundedRectangle(D2D1::RoundedRect(
+				D2D1::RectF(0.f, 0.f, W, H), kPanelRadius * s, kPanelRadius * s), dim.Get());
+	}
+	// —— 「新建分类 / 重命名」小弹窗（样式与晾衣架信封一致）——
+	// 「分类与标签」已经搬到面板外的独立窗（ClipTagWindow），这里只画小号输入弹窗。
+	if (popupOpen)
+	{
+		auto modalBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+		if (modalBg)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(modalCardRect_, 10.f * s, 10.f * s), modalBg.Get());
+		if (borderBrush)
+			ctx->DrawRoundedRectangle(
+				D2D1::RoundedRect(modalCardRect_, 10.f * s, 10.f * s), borderBrush.Get(), 1.f);
+
+		DrawTextInRect(ctx, Lang::get(renameCategory_ > 0 ? L"clip.categoryRename"
+			: L"clip.categoryTitle"),
+			bodyFormat_.Get(), modalTitleRect_, fgBrush.Get(),
+			DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+
+		auto fieldBg = makeBrush(SearchBgColor());
+		if (fieldBg)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(modalFieldRect_, 8.f * s, 8.f * s), fieldBg.Get());
+
+		// 弹窗按钮与标签编辑窗 / 晾衣架插件同一套：取消 = 卡片底色，确定 = 主题主色，6px 圆角
+		auto cancelBgBrush = makeBrush(SettingTheme::card);
+		auto cancelHoverBrush = makeBrush(SettingTheme::dialogCancelHoverColor());
+		auto primaryBrush = makeBrush(SettingTheme::primary);
+		auto primaryHoverBrush = makeBrush(SettingTheme::lightenColor(SettingTheme::primary, 0.09f));
+		auto primaryFgBrush = makeBrush(SettingTheme::primaryForeground);
+		if (modalCancelRect_.right > modalCancelRect_.left)
+		{
+			if (cancelBgBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(modalCancelRect_, 6.f * s, 6.f * s),
+					hoverModalButton_ == 1 && cancelHoverBrush
+						? cancelHoverBrush.Get() : cancelBgBrush.Get());
+			DrawTextInRect(ctx, Lang::get(L"clip.cancel"), chipFormat_.Get(), modalCancelRect_,
+				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_CENTER,
+				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+		}
+		if (modalSaveRect_.right > modalSaveRect_.left)
+		{
+			if (primaryBrush)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(modalSaveRect_, 6.f * s, 6.f * s),
+					hoverModalButton_ == 2 && primaryHoverBrush
+						? primaryHoverBrush.Get() : primaryBrush.Get());
+			DrawTextInRect(ctx, Lang::get(L"clip.create"),
+				chipFormat_.Get(), modalSaveRect_,
+				primaryFgBrush ? primaryFgBrush.Get() : fgBrush.Get(),
+				DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+		}
+	}
+	// —— 删除分类确认：分类下还有条目时才出现（空分类直接删）——
+	if (categoryDeleteIndex_ >= 0
+		&& categoryDeleteIndex_ < static_cast<int>(categories_.size()))
+	{
+		auto dim = makeBrush(dark ? 0x00000073u : 0x00000033u);
+		if (dim)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(D2D1::RectF(0.f, 0.f, W, H), kPanelRadius * s,
+					kPanelRadius * s), dim.Get());
+
+		const float cardW = 300.f * s;
+		const float cardH = 150.f * s;
+		const float left = (W - cardW) * 0.5f;
+		const float top = (H - cardH) * 0.5f;
+		categoryDeleteCardRect_ = D2D1::RectF(left, top, left + cardW, top + cardH);
+
+		auto cardBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+		if (cardBg)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(categoryDeleteCardRect_, 10.f * s, 10.f * s), cardBg.Get());
+		if (borderBrush)
+			ctx->DrawRoundedRectangle(
+				D2D1::RoundedRect(categoryDeleteCardRect_, 10.f * s, 10.f * s),
+				borderBrush.Get(), 1.f);
+
+		DrawTextInRect(ctx, Lang::get(L"clip.categoryDeleteTitle"), bodyFormat_.Get(),
+			D2D1::RectF(left + 16.f * s, top + 14.f * s,
+				left + cardW - 16.f * s, top + 36.f * s),
+			fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+			DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+		DrawTextInRect(ctx, Lang::get(L"clip.categoryDeleteConfirm"), metaFormat_.Get(),
+			D2D1::RectF(left + 16.f * s, top + 44.f * s,
+				left + cardW - 16.f * s, top + 86.f * s),
+			mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+			DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+		const float btnY = top + cardH - 44.f * s;
+		categoryDeleteCancelRect_ = D2D1::RectF(left + cardW - 148.f * s, btnY,
+			left + cardW - 84.f * s, btnY + 28.f * s);
+		categoryDeleteOkRect_ = D2D1::RectF(left + cardW - 76.f * s, btnY,
+			left + cardW - 16.f * s, btnY + 28.f * s);
+
+		// 取消：卡片底 + 描边（悬停 dialogCancelHover）；删除：danger（悬停提亮）
+		auto cancelHover = makeBrush(SettingTheme::dialogCancelHoverColor());
+		if (cardBg)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(categoryDeleteCancelRect_, 8.f * s, 8.f * s),
+				hoverCategoryDeleteButton_ == 1 && cancelHover
+					? cancelHover.Get() : cardBg.Get());
+		if (borderBrush)
+			ctx->DrawRoundedRectangle(
+				D2D1::RoundedRect(categoryDeleteCancelRect_, 8.f * s, 8.f * s),
+				borderBrush.Get(), 1.f);
+		DrawTextInRect(ctx, Lang::get(L"clip.cancel"), chipFormat_.Get(),
+			categoryDeleteCancelRect_, fgBrush.Get(),
+			DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+		auto dangerHover = makeBrush(SettingTheme::lightenColor(SettingTheme::destructive, 0.09f));
+		if (dangerBrush)
+			ctx->FillRoundedRectangle(
+				D2D1::RoundedRect(categoryDeleteOkRect_, 8.f * s, 8.f * s),
+				hoverCategoryDeleteButton_ == 2 && dangerHover
+					? dangerHover.Get() : dangerBrush.Get());
+		auto whiteDelete = makeBrush(0xFFFFFFFFu);
+		DrawTextInRect(ctx, Lang::get(L"setting.delete"), chipFormat_.Get(),
+			categoryDeleteOkRect_, whiteDelete ? whiteDelete.Get() : fgBrush.Get(),
+			DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+	}
+	canvas_->finishPaint();
+}

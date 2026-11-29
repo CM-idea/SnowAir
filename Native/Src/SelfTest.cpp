@@ -2,6 +2,7 @@
 #include "SelfTest.h"
 #include "BlacklistMatch.h"
 #include "ConfigMerge.h"
+#include "Security/FowStore.h"
 #include "Shape/RoundBox.h"
 #include "Shape/LinkGeom.h"
 #include "Shape/ShapeBase.h"
@@ -682,6 +683,51 @@ int RunSelfTest()
 			check(ok && badAccept == 0 && st.height() == scroll + H && bad < 0, buf);
 		}
 	}
+	// —— FowStore：剪切板独立存储文件（local.fow）——
+	{
+		const std::wstring fowPath = dir + L"SnowAir-fow-selftest.fow";
+		const std::wstring payload = LR"({"items":[{"id":"c1","type":"text","text":"hello 你好"}]})";
+		std::wstring error;
+
+		check(FowStore::selfCheck(error), L"FowStore::selfCheck（本机可读写）");
+		DeleteFileW(fowPath.c_str());
+		check(FowStore::save(fowPath, payload, error), L"FowStore::save 写入成功");
+
+		std::wstring loaded;
+		check(FowStore::load(fowPath, loaded, error) == FowStore::Status::Ok && loaded == payload,
+			L"FowStore::load 读出后与原文一致");
+
+		// 改一个字节：必须判为读不出，而不是悄悄给出一份空数据
+		{
+			HANDLE h = CreateFileW(fowPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+				OPEN_EXISTING, 0, nullptr);
+			check(h != INVALID_HANDLE_VALUE, L"FowStore 篡改测试：文件可打开");
+			if (h != INVALID_HANDLE_VALUE) {
+				LARGE_INTEGER size{};
+				GetFileSizeEx(h, &size);
+				LARGE_INTEGER pos{};
+				pos.QuadPart = size.QuadPart - 1;
+				BYTE b = 0;
+				DWORD got = 0;
+				SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+				if (ReadFile(h, &b, 1, &got, nullptr) && got == 1) {
+					b ^= 0x5A;
+					SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+					WriteFile(h, &b, 1, &got, nullptr);
+				}
+				CloseHandle(h);
+			}
+			std::wstring tampered;
+			check(FowStore::load(fowPath, tampered, error) == FowStore::Status::Unreadable,
+				L"FowStore::load 被改过的文件判为读不出");
+		}
+
+		std::wstring missing;
+		check(FowStore::load(fowPath + L".missing", missing, error) == FowStore::Status::Missing,
+			L"FowStore::load 文件不存在返回 Missing");
+		DeleteFileW(fowPath.c_str());
+	}
+
 	if (g_log)
 	{
 		fwprintf(g_log, L"\n失败项：%d\n", g_fail);

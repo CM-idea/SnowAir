@@ -16,6 +16,7 @@
 #include "./Win/WinImageEdit.h"
 #include "./Win/ScreenCapture.h"
 #include "./Win/ClipPin.h"
+#include "./Win/WinClipboard.h"
 #include "Ocr/LwPpOcrEngine.h"
 #include "Translate/BergamotEngine.h"
 #include "Plugin/PluginHost.h"

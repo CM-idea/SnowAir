@@ -27,6 +27,10 @@ namespace
 	DWORD  g_tid{ 0 };
 	HANDLE g_ready{ nullptr };
 	// 下面这些只被钩子线程读写（setBindings/uninstall 在起停前后设置，天然有先后）
+	// —— 延迟 Win（有 Win 组合热键时整条接管）——
+	std::atomic<bool> g_winDeferredOn{ false }; // UI 线程写：是否启用延迟 Win
+	bool g_winHeld{ false };      // 钩子线程：Win 目前被我们扣着（系统没看到它按下）
+	bool g_winUsed{ false };      // 钩子线程：这次 Win 期间命中了我们的组合
 	HHOOK g_hook{ nullptr };
 	bool g_hookOk{ false };
 	UINT g_liveMods{ 0 };             // 当前物理按下的修饰键
@@ -90,6 +94,16 @@ namespace
 		}
 	}
 
+	// 把 Win 的按下/抬起补发给系统（注入事件带 LLKHF_INJECTED，本钩子会忽略它们）
+	void injectWin(bool up)
+	{
+		INPUT in{};
+		in.type = INPUT_KEYBOARD;
+		in.ki.wVk = VK_LWIN;
+		in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+		SendInput(1, &in, sizeof(INPUT));
+	}
+
 	LRESULT CALLBACK hookProc(int code, WPARAM wp, LPARAM lp)
 	{
 		if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
@@ -118,7 +132,26 @@ namespace
 			return 1;
 		}
 		if (const UINT bit = modBit(kb->vkCode)) {
-			if (up) g_liveMods &= ~bit;
+			// Win 的抬起：本次组合如果是本进程的 Win 热键，就连抬起一起吞掉，
+			// 否则系统会在松手时弹出开始菜单（快捷功能生效了，菜单也弹了）。
+			if (bit == MOD_WIN && g_winDeferredOn.load(std::memory_order_relaxed)) {
+				if (up) {
+					g_liveMods &= ~bit;
+					const bool wasHeld = g_winHeld;
+					const bool used = g_winUsed;
+					g_winHeld = false;
+					g_winUsed = false;
+					// 扣着的时候松手：命中过组合 → 什么都不补（不弹菜单）；
+					// 只是单独按了 Win → 补发按下+抬起，开始菜单照常出来
+					if (wasHeld && !used) { injectWin(false); injectWin(true); }
+					return 1;
+				}
+				g_liveMods |= bit;
+				g_winHeld = true;
+				g_winUsed = false;
+				return 1;
+			}
+			else if (up) g_liveMods &= ~bit;
 			else g_liveMods |= bit;
 			// 纯修饰键双击绑定：只观察，不吞键。任何普通键按下都会清掉"第一下"，
 			// 这样 Ctrl+C、Ctrl+V 这类组合不会误判成双击 Ctrl。
@@ -145,6 +178,23 @@ namespace
 		// 普通键打断"双击修饰键"的第一下
 		if (!up) {
 			for (auto& b : g_bindings) if (b.doubleTap) b.tapArmed = false;
+		}
+		// 扣着 Win 时来了别的键：先看它是不是我们的 Win 组合。
+		// 命中 → 交给下面的绑定匹配（它会吞主键），并标记"这次 Win 已用掉"；
+		// 没命中 → 立刻把 Win 补发回去再放行，Win+E 这类系统组合不受影响。
+		if (!up && g_winHeld) {
+			const UINT vk = kb->vkCode;
+			bool match = false;
+			for (const auto& b : g_bindings) {
+				if (b.key == vk && (b.mods & MOD_WIN)) { match = true; break; }
+			}
+			if (!match) {
+				injectWin(false);
+				g_winHeld = false;
+			}
+			else {
+				g_winUsed = true;
+			}
 		}
 		// 代号取本线程装钩子那一刻的快照。读全局的话，一个没退干净的旧线程会冒充成
 		// 新一代去派发，动作就串了（按 F1 却去录音、按贴图却去截图）。
@@ -332,6 +382,11 @@ namespace HotkeyHook
 	{
 		g_session = std::move(bindings);
 		installMerged();
+	}
+
+	void setWinDeferred(bool on)
+	{
+		g_winDeferredOn.store(on, std::memory_order_relaxed);
 	}
 
 	void uninstall()

@@ -1506,6 +1506,25 @@ void AnnotHost::annotChar(UINT ch)
 	}
 }
 
+// 文字编辑中粘贴：读系统剪贴板的纯文本，过滤掉会把布局撑坏的控制字符再整段插进去。
+// 走 insertText 而不是逐字 insert，空行/连续文字的重排与矩形同步都沿用同一条路径。
+void AnnotHost::pasteTextFromClipboard()
+{
+	if (!editingText || !editingText->isEditingNow()) return;
+	const std::wstring src = Ling::Util::getTextFromClipboard();
+	if (src.empty()) return;
+	std::wstring clean;
+	clean.reserve(src.size());
+	for (wchar_t c : src) {
+		if (c == L'\r') continue;                    // CRLF 归一，只要 LF
+		if (c == L'\t') { clean.push_back(L' '); continue; }
+		if (c == L'\n' || c >= 32) clean.push_back(c);
+	}
+	if (clean.empty()) return;
+	editingText->insertText(clean);
+	if (editingText && editingText->isEditingNow()) positionImeWindow();
+}
+
 void AnnotHost::positionImeWindow()
 {
 	if (!editingText || !hwnd || !editingText->isEditingNow()) return;
@@ -2769,6 +2788,8 @@ void AnnotHost::annotKey(UINT key)
 		// 不会落到命令表里被当成"截图工具"的 Ctrl+A。
 		const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		if (ctrl && key == 'A') editingText->selectAllText();
+		// 编辑文字时 Ctrl+V = 粘贴文字（不是粘贴标注）；没有编辑框时 Ctrl+V 仍走粘贴形状
+		else if (ctrl && key == 'V') pasteTextFromClipboard();
 		else if (key == VK_ESCAPE) editingText->finishEdit();
 		else if (key == VK_BACK) editingText->backspace();
 		else if (key == VK_DELETE) editingText->deleteForward();

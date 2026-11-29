@@ -51,6 +51,10 @@ public:
 	bool hitSelViewport(POINT clientPos) const;
 	bool isEditMode() const;
 	bool isPreviewPanning() const;
+	// 正在拖裁剪手柄：抬起要交回给 CapLong 收尾（否则会被标注分支截走，线跟着鼠标跑）
+	bool isTrimming() const { return trimDrag_ >= 0; }
+	// 主窗口里按下裁剪线：返回 true 表示这一下被裁剪线吃掉了（宿主别再交给标注层）
+	bool beginTrimLineDrag(POINT clientPos);
 	bool isSelViewportPanning() const { return selViewportPanning; }
 	bool beginSelViewportPan(POINT clientPos);
 	void setEditMode(bool on);
@@ -65,10 +69,16 @@ public:
 	bool beginLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
 	bool beginLongPreviewAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
 	void endLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
-	bool exportPixels(std::vector<BYTE>& out);
+	// 导出当前长图（含标注、并应用编辑态的首尾裁剪）。outH 回传导出后的真实像素高：
+	// 裁剪生效时它比 resultH（画布高）小，落盘 / 剪贴板 / 贴图都必须用这个高度，
+	// 否则按画布高去读裁剪后的缓冲区会越界，编出来的文件也是坏的。
+	bool exportPixels(std::vector<BYTE>& out, int* outH = nullptr);
 private:
 	// —— 采集 / 拼接 ——
 	std::vector<BYTE> captureFrame();
+	// 底图必须等「挖洞 / 排除捕获」的合成落定再取：否则拿到的是上一种画面的缓存帧，
+	// 后面每一帧都对不上它，长图永远长不高（表现为长截图退化成一张普通截图）。
+	std::vector<BYTE> settledFirstFrame();
 	void startGrabThread();
 	void stopGrabThread();
 	void grabLoop(const RECT& sel);
@@ -87,6 +97,8 @@ private:
 	void startAutoScroll();
 	void stopAutoScroll();
 	void autoPulseTick();
+	// 「已结束」状态下点长截图按钮 = 重新开始（不让按钮变成死键）
+	void restartCapture();
 	void pumpTick();
 	// 自动滚动优先“按位置滚动”（UIA ScrollPattern）：位置由我们给定，没有应用自己的加速动画；
 	// 容器不支持时才退回滚轮事件流。
@@ -107,6 +119,25 @@ private:
 	void syncToolBtn();
 	// —— 预览 / 交互 ——
 	void paintImgPreview(ID2D1DeviceContext* ctx);
+	// 编辑态：预览图上下两条手柄，用来二次裁剪长图范围（裁掉多余的顶/底）
+	void paintTrimHandles(ID2D1DeviceContext* ctx);
+	// 编辑态裁剪的实时预览：在选区里直接显示裁完之后长什么样
+	void paintTrimLineInSel(ID2D1DeviceContext* ctx);
+	// 主窗口里也能拖裁剪线：命中判定、跟手、拖动时的放大镜
+	int  hitTrimLineInSel(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边
+	void dragTrimToInSel(int handle, float clientY);
+	void paintTrimMagnifier(ID2D1DeviceContext* ctx);
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimLineBrush_;
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimShellBrush_;   // 放大镜外壳（深色底）
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimShadowBrush_;  // 放大镜投影
+	Microsoft::WRL::ComPtr<ID2D1StrokeStyle> trimDashStyle_;        // 主窗口裁剪线用虚线
+	int  hitTrimHandle(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边
+	float previewImgScale() const;               // 预览位图行 / 源图行
+	// 编辑态裁剪后，右侧预览只在保留范围内滚动（被裁掉的部分不再出现在预览里）
+	void clampPreviewPanToTrim();
+	// 把"当前看到的位置"夹进保留范围：右侧绿框不允许拖到已裁掉的区域
+	void clampInspectToTrim();
+	void dragTrimTo(int handle, float clientY);
 	void paintSelViewport(ID2D1DeviceContext* ctx);
 	void paintStartHint(ID2D1DeviceContext* ctx);
 	void paintTooFastHint(ID2D1DeviceContext* ctx); // 滚太快、这一帧拼不上时的临时提示
@@ -162,14 +193,23 @@ private:
 	bool excludedFromCapture{ false };
 	bool toolChromeHidden{ false }; // 工具条被临时收起（拖边/拖移选区），右上角文字提示随之隐藏
 	bool timerResRaised{ false };
-	bool manualMagActive{ false }; // 抓帧线程当前是否走放大镜（决定能否恢复窗口）
-	int capPipeline{ -1 };         // 抓帧管线：-1 未定，0 放大镜，1 DXGI，2 GDI
+	bool cleanCaptureActive{ false }; // 抓帧线程当前是否走 WGC 且遮罩已被排除（决定能否恢复窗口）
+	int capPipeline{ -1 };         // 抓帧管线：-1 未定，0 WGC，1 DXGI，2 GDI
 	HHOOK mouseHook{ nullptr };
 	// 自动滚动：匀速。按拍投递很小的滚轮量，投递量/投递频率按“画布实际滚过的像素”闭环校准。
 	double autoUnitsPerPulse{ 3.0 };    // 每个滚轮事件携带的滚轮单位（120 = 一个 notch）
 	double autoPulseIntervalMs{ 12.0 }; // 相邻两个事件之间的间隔
 	double autoPulseAccum{ 0.0 };       // 毫秒预算（不足一个间隔就不发）
-	std::atomic<int> movedPx{ 0 };      // 上一次测速以来画布实际滚过的像素
+	std::atomic<int> movedPx{ 0 };      // 上一次测速以来画布实际滚过的像素（只统计成功落子的帧）
+	// 速度闭环的可信度：成功落子的帧数 / 「画面在动但拼不上」的帧数。
+	// 后者一多说明滚太快（位移超出可拼接范围），这一窗口的实测速度不可信。
+	std::atomic<int> acceptedFrames{ 0 };
+	std::atomic<int> unmatchedMotion{ 0 };
+	// 采集心跳：lastFrameMs = 抓到了一帧（哪怕内容没变）；lastChangeMs = 画面内容真的变了。
+	// 「到底」必须同时看这两个，不能只看"位移估计"——否则滚太快估不出位移就会被误判成到底。
+	std::atomic<ULONGLONG> lastFrameMs{ 0 };
+	std::atomic<ULONGLONG> lastChangeMs{ 0 };
+	ULONGLONG bottomHoldMs{ 0 };        // 「没有位移、但画面还在变」的起始时刻（推迟到底判定）
 	std::atomic<int> manualUnits{ 0 };  // 手动滚动时累计的用户滚轮单位（用来学刻度）
 	ULONGLONG manualScaleMs{ 0 };
 	int autoQuickSamples{ 0 };          // 还剩几个“快速收敛”采样窗口
@@ -221,6 +261,17 @@ private:
 	bool previewFollowBottom{ true };
 	bool previewFollowTop{ false };
 	bool previewHot{ false };
+	// 编辑态的裁剪范围（源像素）：从顶/底各裁掉多少；导出时只保留中间这段
+	int trimTop_{ 0 };
+	int trimBottom_{ 0 };
+	int trimDrag_{ -1 };      // 正在拖的手柄索引
+	bool trimArmed_{ false };    // 在缩略图上拖过一次之后，主窗口才显示/允许拖裁剪线
+	bool trimDragInSel_{ false };// 当前这次拖动发生在主窗口（否则在缩略图）
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimDimBrush_;   // 被裁掉区域的遮罩
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimGripBrush_;  // 手柄线
+	// 裁剪后的实际高度读数（上下两个手柄都算进去），拖动时实时更新
+	Microsoft::WRL::ComPtr<IDWriteTextLayout> trimLabelLayout_;
+	int trimLabelPx_{ -1 };
 	// 悬停预览触发的临时暂停（独立于用户主动暂停 isPaused）
 	bool previewHold{ false };
 	bool previewPanning{ false };

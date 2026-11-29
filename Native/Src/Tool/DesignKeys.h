@@ -14,5 +14,6 @@ namespace DesignKey
 {
 	inline constexpr wchar_t Form[] = L"form", Width[] = L"width", Head[] = L"head",
 		Opacity[] = L"opacity", Border[] = L"border", Angle[] = L"angle",
-		Sides[] = L"sides", Points[] = L"points", Enabled[] = L"enabled";
+		Sides[] = L"sides", Points[] = L"points", Enabled[] = L"enabled",
+		Text[] = L"text";   // 水印的初始文字
 }

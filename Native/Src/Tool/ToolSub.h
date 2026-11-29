@@ -259,7 +259,7 @@ public:
 	int patinaWmSize{ 20 };
 	float watermarkAngle{ 45.f };
 	// 水印不透明度（5–50，默认 15）
-	int watermarkOpacity{ 15 };
+	int watermarkOpacity{ 10 };
 	std::wstring watermarkText;
 	std::wstring serialEmoji; // Emoji 序号当前表情
 	float cornerRadius{ 0.f }; // 0–100：0 = 直角，100 = 该形状能到的最大圆角
