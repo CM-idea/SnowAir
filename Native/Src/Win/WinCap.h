@@ -31,8 +31,9 @@ public:
 	static void beginRecordPick();
 	// 托盘「演示画布」：整屏实时画布 + 顶部居中工具栏（全屏画布/演示模式）
 	static void beginDemoCanvas();
-	// 静默截图关闭时：跳过框选，按给定屏幕矩形直接进入标注并显示截图工具栏，由用户手动完成
-	static void beginWithRect(const RECT& screenRect);
+	// 静默截图关闭时：跳过框选，按给定屏幕矩形直接进入标注并显示截图工具栏，由用户手动完成。
+	// focusWindow=true 表示这次是「截取焦点窗口」热键带进来的：开着「保存窗口名」时用固定文件名。
+	static void beginWithRect(const RECT& screenRect, bool focusWindow = false);
 	// 启动后的一次性预热：建一个隐藏小窗 + Tip，把 comctl32/tooltip 首次初始化提前付掉。
 	// tip（默认）只热 tooltip；tipd2d 还把 D3D/D2D 设备热掉；off 关闭。
 	// requestedMode 为空时读 SNOWAIR_WARMUP；再为空则默认 "tip"。
@@ -147,6 +148,9 @@ public:
 	void startOcr();
 	void startTranslate();
 	void clearOcrPanel();
+	// 识别/翻译浮层是后建的 TOPMOST 窗口，会压在工具栏/属性栏上；
+	// 把它重新压到这两扇窗下面（点击浮层后也要保持）。
+	void raiseToolsAboveOcr();
 	// 文字识别面板是否开着（工具栏据此决定该按钮是否显示选中态）
 	bool hasOcrPanel() const { return toolOcr != nullptr; }
 	// 当前浮层是「翻译」还是「文字识别」（无浮层时都返回 false）—— 工具栏据此点亮对应按钮
@@ -169,6 +173,9 @@ public:
 	// keepOpen：演示画布用 —— 复制/保存后不关窗（画布只由 ✕ / Esc 退出）
 	void saveToFile(bool keepOpen = false);
 	void copyToClipboard(bool keepOpen = false);
+	// 本次会话是否用固定「焦点窗口_<时间>」文件名：
+	// 必须是「截取焦点窗口」热键带进来的会话，且「其他功能 → 保存窗口名」已打开。
+	bool useFocusedWindowSaveName() const;
 	// 用户主动退出截图（Esc / 关闭按钮）：开启「截图自动保存」时先把当前选区落盘再关
 	void closeByUser();
 	bool isAnnotating() const { return annotLive; }
@@ -319,6 +326,14 @@ private:
 private:
 	enum class CapStage { Select, Adjust, Long, Video };
 	CapStage stage{ CapStage::Select };
+	// 截图回溯：只有「手动区域截图」或「关闭静默截图后的全屏/重复/焦点窗口」进入回溯栈
+	bool captureTrailEligible_{ false };
+	void initCaptureTrail();
+	void storeCaptureTrailCurrent();
+	void captureTrailSessionClosed();
+	void captureTrailAbandon();
+	bool commitCaptureTrail();
+	bool navigateCaptureTrail(int delta);
 	std::unique_ptr<CapLong> capLong;
 	std::unique_ptr<CapVideo> capVideo;
 	std::unique_ptr<ToolOcr> toolOcr;
@@ -443,6 +458,8 @@ private:
 	bool selectionFromElement_{ false };
 	// 会话开始前记录的前台应用名（用于 {{FOCUS_WINDOW_APP_NAME}}）
 	std::wstring focusAppName_;
+	// 本次会话由「截取焦点窗口」热键带进来：配合「保存窗口名」开关决定是否用固定文件名
+	bool focusWindowCapture_{ false };
 	// 「录制中显示按键」浮层：文本 + 过期时刻；约 1.5s 后自动清掉
 	// 录制中按键提示：最多保留最近 3 条（新的追加，同一组合补全时替换最后一条）
 	std::vector<std::wstring> keyOverlayLines_;
@@ -498,6 +515,10 @@ private:
 	void paintMouseTrail(ID2D1DeviceContext* ctx);
 	void paintClickRipple(ID2D1DeviceContext* ctx);
 	void paintZoomCursor(ID2D1DeviceContext* ctx);   // 放大动画期间由覆盖层画实时光标
+	// 「全屏参考线」：把截图时的十字光标换成贯穿全屏的十字细线（0.5px 粗）
+	void paintGuideLines(ID2D1DeviceContext* ctx);
+	// 仅框选阶段：是否用全屏细线替代系统十字光标（Adjust 阶段的贴边线由 paintGuideLines 自己判）
+	bool guideLinesOn() const;
 	ID2D1Bitmap1* ensureCursorBitmap();               // 延迟建光标位图（paintCursor / 单击放大共用）
 	ID2D1SolidColorBrush* ensureMouseFxBrush();       // 轨迹/波纹共用笔刷（颜色变了才重建）
 	struct MouseClickFx { POINT pt; ULONGLONG t; };
@@ -520,6 +541,8 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> mouseHlBrush_;
 	UINT32 mouseFxColor_{ 0 };
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> mouseFxBrush_;
+	// 全屏参考线的笔刷：颜色固定，建一次即可
+	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> guideBrush_;
 	ULONGLONG lastDownTime{ 0 };
 	POINT lastDownPos{ 0, 0 };
 	bool hideScreenImg{ false };

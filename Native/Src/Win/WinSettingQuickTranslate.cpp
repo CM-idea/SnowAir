@@ -92,6 +92,7 @@ namespace {
 	const ProviderItem kProviders[] = {
 		{ L"youdao",    L"setting.fnTransYoudao" },
 		{ L"baidu",     L"setting.fnTransBaidu" },
+		{ L"index",     L"setting.fnTransIndex" },
 		{ L"microsoft", L"setting.fnTransMs" },
 		{ L"google",    L"setting.fnTransGoogle" },
 		{ L"offline",   L"setting.fnTransOffline" },

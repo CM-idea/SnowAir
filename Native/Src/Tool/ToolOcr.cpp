@@ -9,9 +9,16 @@
 #include "IconCodes.h"
 #include "ToolbarTheme.h"
 #include <timeapi.h>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
+#include <d2d1helper.h>
+#include <dwrite.h>
 #pragma comment(lib, "winmm.lib")
 
 namespace {
+
+
 	// 去掉段首圆点（• · ● …）及其后的空白：翻译前后都自己管圆点，左右才齐
 	void stripLeadingBullet(std::wstring& t)
 	{
@@ -84,6 +91,9 @@ namespace {
 		float inkH{ 0.f };   // 当前字号下的字形高度（物理像素；竖排时是整列墨迹高）
 		float vFill{ 1.f };  // 纵向允许占到的框高比例（CJK 留余量，防上下两行叠字）
 		float scale_{ 1.f }; // 本次布局的视觉缩放比（命中测试用）
+		// 译文行：宽度必须压在识别行内（最多 1~2px 抗锯齿余量），不能为了不缩字号
+		// 横向溢出到旁边的图形/图标上。OCR 原位覆盖仍保留原来的 20% 容忍。
+		bool strictWidth{ false };
 		int align{ 0 };      // 原文对齐：0=居左 1=居中 2=居右（译文比原文短时才有区别）
 		// 竖排：控件里的文本是"每字一行"（用换行符堆叠），logical 才是真正要复制/选区的串。
 		bool vertical{ false };
@@ -104,11 +114,13 @@ namespace {
 			// 字号已经在建框时按识别框适配过（见 rebuildEditors 里的 measureTextSize）；
 			// 这里只做最后兜底，并且**只缩不放**：放大等于把文字画布整体拉伸，边缘会发虚。
 			// 竖排是"每字一行"的多行文本，行距由排版决定、不能再用 inkH 估算，直接按整列自然高度缩放。
+			const float widthScale = strictWidth
+				? std::min(1.f, fitW / w)
+				// OCR 原位覆盖：允许 20% 以内的横向溢出，不为了几像素再缩一次
+				: (w > fitW * 1.20f ? fitW / w : 1.f);
 			const float s = vertical
 				? std::min(std::min(fitW / w, fitH * 0.98f / h), 1.f)
-				// 横排：允许 20% 以内的横向溢出，不为了几像素再缩一次 ——
-				// 逐行缩放会让同一段里的字（包括圆点）大小忽大忽小，看着不齐
-				: std::min(std::min((w > fitW * 1.20f ? fitW / w : 1.f), fitH * vFill / inkH), 1.f);
+				: std::min(std::min(widthScale, fitH * vFill / inkH), 1.f);
 			scale_ = s;
 			const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
 			auto snap = [d](float v) { return std::round(v * d) / d; };
@@ -164,6 +176,35 @@ namespace {
 		}
 	};
 
+	// 斜排整段译文：固定尺寸、按宽度折行，整体绕段落块中心旋转。
+	// 与 OcrText 的逐行旋转不同，这里不缩放文字 —— 字号在外部按整块大小算好，
+	// 同一段里每一行都同一个字号（逐行各自缩放正是"同页字大小不一"的来源）。
+	struct OcrBlockText : Ling::TextBox
+	{
+		explicit OcrBlockText(Ling::WinBase* win) : Ling::TextBox(win) {}
+		float blockDeg{ 0.f };
+	protected:
+		void layout() override
+		{
+			Ling::TextBox::layout();
+			if (w <= 0.f || h <= 0.f) return;
+			// Node::layout 已按当前节点位置设好 visual.Offset/Size；这里只加绕自身中心的
+			// 旋转，**不再改写 Offset** —— 否则滚轮滚动（改节点 Top）会被固定中心覆盖。
+			visual.CenterPoint({ w * 0.5f, h * 0.5f, 0.f });
+			visual.RotationAngleInDegrees(blockDeg);
+			// 命中/选区用旋转后的轴对齐包围盒（x/y 此时已是屏幕坐标）。
+			const float cx = x + w * 0.5f, cy = y + h * 0.5f;
+			const float rad = blockDeg * kPi / 180.f;
+			const float ca = std::fabs(std::cos(rad)), sa = std::fabs(std::sin(rad));
+			const float ex = w * 0.5f * ca + h * 0.5f * sa;
+			const float ey = w * 0.5f * sa + h * 0.5f * ca;
+			x = cx - ex;
+			y = cy - ey;
+			w = ex * 2.f;
+			h = ey * 2.f;
+		}
+	};
+
 	// 斜排识别框在面板上的几何（物理像素）：中心、基线长度、行厚与旋转角。
 	// 斜排框的要素都在四点里，包围盒（x/y/w/h）只用于取色和命中。
 	struct RotatedRegion {
@@ -196,7 +237,58 @@ namespace {
 		return g;
 	}
 
-	// 量一段文本按指定宽度折行后的总高度，设备像素（折行设置与 TextBox 保持一致）。
+	// 斜排段落块：把同一段里各行的四点并到同一个旋转坐标系，得到整块的
+	// 基线长 / 法线方向长度 / 中心 / 角度。翻译整段折行时用它当排版框
+	// （逐行槽位做不到折行，长译文只能缩到很小或截断）。
+	struct RotatedBlock {
+		bool valid{ false };
+		float deg{ 0.f };
+		float cx{ 0.f }, cy{ 0.f };   // 块中心（面板物理像素）
+		float w{ 0.f }, h{ 0.f };     // 局部坐标系里的宽 / 高
+		float u0{ 0.f }, v0{ 0.f };   // 局部左上角
+		float thick{ 0.f };           // 段内平均行厚
+	};
+	RotatedBlock rotatedParagraphGeometry(const std::vector<OcrRegion>& regions,
+		size_t begin, size_t end, float scaleX, float scaleY)
+	{
+		RotatedBlock b;
+		if (begin >= end) return b;
+		const RotatedRegion first = rotatedRegionGeometry(regions[begin], scaleX, scaleY);
+		if (!first.valid) return b;
+		const float rad = first.deg * kPi / 180.f;
+		const float cs = std::cos(rad), sn = std::sin(rad);
+		float minU = 1e9f, maxU = -1e9f, minV = 1e9f, maxV = -1e9f;
+		float thickSum = 0.f;
+		for (size_t k = begin; k < end; ++k) {
+			const RotatedRegion g = rotatedRegionGeometry(regions[k], scaleX, scaleY);
+			if (!g.valid) return b;
+			for (int c = 0; c < 4; ++c) {
+				const float x = regions[k].quadX[c] * scaleX;
+				const float y = regions[k].quadY[c] * scaleY;
+				const float u = x * cs + y * sn;
+				const float v = -x * sn + y * cs;
+				minU = std::min(minU, u); maxU = std::max(maxU, u);
+				minV = std::min(minV, v); maxV = std::max(maxV, v);
+			}
+			thickSum += g.thick;
+		}
+		const float uC = (minU + maxU) * 0.5f;
+		const float vC = (minV + maxV) * 0.5f;
+		b.deg = first.deg;
+		b.cx = uC * cs - vC * sn;
+		b.cy = uC * sn + vC * cs;
+		b.w = maxU - minU;
+		b.h = maxV - minV;
+		b.u0 = minU;
+		b.v0 = minV;
+		b.thick = thickSum / (float)(end - begin);
+		b.valid = b.w > 1.f && b.h > 1.f && b.thick > 1.f;
+		return b;
+	}
+
+	// 量一段文本按指定宽度折行后的总高度，设备像素。
+	// 折行方式必须与 Ling::TextBox 一致（EMERGENCY_BREAK：超长无空格串也按宽度断开）；
+	// 用 WRAP 会把长 URL 当成一行，量出来的高度偏小、最后一行被裁。
 	float measureTextHeight(const std::wstring& s, float fontSizeLogical, float maxWidthLogical, float dpi,
 		bool bold = false)
 	{
@@ -395,6 +487,174 @@ namespace {
 		return true;
 	}
 
+	// 点是否落在识别框的四点四边形内（斜排取色/分段共用）
+	bool pointInQuad(const OcrRegion& r, float x, float y)
+	{
+		bool inside = false;
+		for (int k = 0, j = 3; k < 4; j = k++) {
+			const float xk = r.quadX[k], yk = r.quadY[k];
+			const float xj = r.quadX[j], yj = r.quadY[j];
+			if (((yk > y) != (yj > y))
+				&& (x < (xj - xk) * (y - yk) / (yj - yk) + xk))
+				inside = !inside;
+		}
+		return inside;
+	}
+
+	// 从原图像素里取这段文字的"主色"：以框外圈中位色为底，取与底色差得最远的那批像素
+	// 的中位色。紫标题、蓝链接、深色正文都能跟着原文走；取不到/对比度不够时返回 false，
+	// 调用方继续用按底色亮度反相的默认色。
+	bool sampleTextColor(const std::vector<BYTE>& px, int W, int H,
+		const OcrRegion& r, uint32_t& out)
+	{
+		if (px.empty() || W <= 0 || H <= 0 || (size_t)W * (size_t)H * 4 > px.size()) return false;
+		int br = 0, bg = 0, bb = 0;
+		if (!regionBg(px, W, H, r.x, r.y, r.w, r.h, br, bg, bb)) return false;
+		const int left = std::clamp((int)std::floor(r.x), 0, W - 1);
+		const int top = std::clamp((int)std::floor(r.y), 0, H - 1);
+		const int right = std::clamp((int)std::ceil(r.x + r.w), left + 1, W);
+		const int bottom = std::clamp((int)std::ceil(r.y + r.h), top + 1, H);
+		struct Pix { int d; BYTE r, g, b; };
+		std::vector<Pix> cand;
+		int maxD = 0;
+		for (int y = top; y < bottom; ++y) {
+			const BYTE* row = px.data() + (size_t)y * W * 4;
+			for (int x = left; x < right; ++x) {
+				if (r.rotated && !pointInQuad(r, (float)x + 0.5f, (float)y + 0.5f)) continue;
+				const BYTE* p = row + (size_t)x * 4;
+				if (p[3] < 32) continue;
+				const int d = std::abs((int)p[2] - br) + std::abs((int)p[1] - bg) + std::abs((int)p[0] - bb);
+				if (d > maxD) maxD = d;
+				if (d >= 60) cand.push_back({ d, p[2], p[1], p[0] });
+			}
+		}
+		if (maxD < 60 || cand.size() < 8) return false;
+		const int thr = std::max(60, (int)(maxD * 0.62f));
+		std::vector<int> rs, gs, bs;
+		for (const auto& c : cand) {
+			if (c.d < thr) continue;
+			rs.push_back(c.r); gs.push_back(c.g); bs.push_back(c.b);
+		}
+		if (rs.size() < 6) return false;
+		int mr = medianOf(rs), mg = medianOf(gs), mb = medianOf(bs);
+		// 细字体的抗锯齿像素会把黑色抬成中灰，也会在黑字边缘留下色偏；用相对饱和度判断：
+		// 灰色/近黑接近 0，紫标题、蓝链接接近 1。无彩色时吸附到近黑/近白，避免正文发灰；
+		// 真正有彩色的标题/链接保留原色。
+		const int mx = (std::max)({ mr, mg, mb });
+		const int mn = (std::min)({ mr, mg, mb });
+		const float sat = mx > 0 ? (float)(mx - mn) / (float)mx : 0.f;
+		if (sat <= 0.35f) {
+			// 无彩色文字统一按明暗二值化：细字抗锯齿的中灰不会把正文画成"半透明"。
+			const int lum = (mr * 299 + mg * 587 + mb * 114) / 1000;
+			if (lum < 210) { mr = 20; mg = 24; mb = 28; }
+			else { mr = 248; mg = 251; mb = 251; }
+		}
+		out = ((uint32_t)mr << 24) | ((uint32_t)mg << 16)
+			| ((uint32_t)mb << 8) | 0xFFu;
+		return true;
+	}
+
+	// 一段彩色文字的范围（相对整行宽度的 0~1）：用于"黑正文 + 蓝链接"这种一行里
+	// 多色的情况。OCR 层按源文字下标着色，翻译层按相同相对位置近似映射到译文。
+	struct TextColorRun {
+		float a{ 0.f }, b{ 1.f };
+		uint32_t color{ 0 };
+	};
+	bool sampleColorRuns(const std::vector<BYTE>& px, int W, int H,
+		const OcrRegion& r, uint32_t baseColor, std::vector<TextColorRun>& out)
+	{
+		out.clear();
+		if (px.empty() || W <= 0 || H <= 0 || r.text.size() < 2) return false;
+		// 整行本身就是彩色（紫标题/纯蓝链接）：不需要再拆 run。
+		const int baseR = (int)((baseColor >> 24) & 0xFF);
+		const int baseG = (int)((baseColor >> 16) & 0xFF);
+		const int baseB = (int)((baseColor >> 8) & 0xFF);
+		if ((std::max)({ baseR, baseG, baseB }) - (std::min)({ baseR, baseG, baseB }) >= 28)
+			return false;
+		int br = 0, bg = 0, bb = 0;
+		if (!regionBg(px, W, H, r.x, r.y, r.w, r.h, br, bg, bb)) return false;
+		const float rad = r.rotated ? r.angle : 0.f;
+		const float cs = std::cos(rad), sn = std::sin(rad);
+		float u0 = 0.f, u1 = 1.f;
+		if (r.rotated) {
+			u0 = 1e9f; u1 = -1e9f;
+			for (int k = 0; k < 4; ++k) {
+				const float u = r.quadX[k] * cs + r.quadY[k] * sn;
+				u0 = std::min(u0, u); u1 = std::max(u1, u);
+			}
+		}
+		else {
+			u0 = r.x; u1 = r.x + r.w;
+		}
+		const float span = std::max(1.f, u1 - u0);
+		const int left = std::clamp((int)std::floor(r.x), 0, W - 1);
+		const int top = std::clamp((int)std::floor(r.y), 0, H - 1);
+		const int right = std::clamp((int)std::ceil(r.x + r.w), left + 1, W);
+		const int bottom = std::clamp((int)std::ceil(r.y + r.h), top + 1, H);
+		constexpr int Bins = 64;
+		struct Bin { int n{ 0 }; int r{ 0 }, g{ 0 }, b{ 0 }; };
+		std::vector<Bin> bins(Bins);
+		for (int y = top; y < bottom; ++y) {
+			const BYTE* row = px.data() + (size_t)y * W * 4;
+			for (int x = left; x < right; ++x) {
+				if (r.rotated && !pointInQuad(r, (float)x + 0.5f, (float)y + 0.5f)) continue;
+				const BYTE* p = row + (size_t)x * 4;
+				if (p[3] < 32) continue;
+				const int dr = std::abs((int)p[2] - br);
+				const int dg = std::abs((int)p[1] - bg);
+				const int db = std::abs((int)p[0] - bb);
+				if ((std::max)({ dr, dg, db }) < 50) continue;
+				const int pmax = (std::max)({ (int)p[2], (int)p[1], (int)p[0] });
+				const int pmin = (std::min)({ (int)p[2], (int)p[1], (int)p[0] });
+				// 只用相对饱和度：抗锯齿灰边的绝对差可能也有 30~60，但不是彩色。
+				if (pmax <= 0 || (float)(pmax - pmin) / (float)pmax < 0.35f) continue;
+				const int cd = std::abs((int)p[2] - baseR) + std::abs((int)p[1] - baseG)
+					+ std::abs((int)p[0] - baseB);
+				if (cd < 45) continue;
+				const float u = r.rotated ? ((float)x + 0.5f) * cs + ((float)y + 0.5f) * sn
+					: (float)x + 0.5f;
+				const int bin = std::clamp((int)((u - u0) / span * Bins), 0, Bins - 1);
+				Bin& bn = bins[bin];
+				++bn.n; bn.r += p[2]; bn.g += p[1]; bn.b += p[0];
+			}
+		}
+		int runStart = -1;
+		for (int i = 0; i <= Bins; ++i) {
+			const bool on = i < Bins && bins[i].n >= 1;
+			if (on && runStart < 0) runStart = i;
+			if ((!on || i == Bins) && runStart >= 0) {
+				const int runEnd = i;   // exclusive
+				const int len = runEnd - runStart;
+				if (len >= 2) {
+					int rr = 0, gg = 0, bb2 = 0, n = 0;
+					for (int k = runStart; k < runEnd; ++k) {
+						rr += bins[k].r; gg += bins[k].g; bb2 += bins[k].b; n += bins[k].n;
+					}
+					if (n >= 4) {
+						const int cr = rr / n, cg = gg / n, cb = bb2 / n;
+						const int cmax = (std::max)({ cr, cg, cb });
+						const int cmin = (std::min)({ cr, cg, cb });
+						// 聚出来的颜色本身必须明显有彩色，否则就是抗锯齿灰边。
+						if (cmax > 0 && (float)(cmax - cmin) / (float)cmax >= 0.35f) {
+							TextColorRun run;
+							run.a = (float)runStart / Bins;
+							run.b = (float)runEnd / Bins;
+							run.color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16)
+								| ((uint32_t)cb << 8) | 0xFFu;
+							out.push_back(run);
+						}
+					}
+				}
+				runStart = -1;
+			}
+		}
+		// 合并相邻/重叠的 run，避免同一段文字拆成很多小段。
+		std::sort(out.begin(), out.end(), [](const TextColorRun& a, const TextColorRun& b) {
+			return a.a < b.a;
+		});
+		return !out.empty();
+	}
+
 	// 整层底色：对各框背景色再取中位数（纯色背景下每个框结果一致 → 整层同色，不会一块深一块浅）；
 	// 文字色按底色亮度反相（亮底近黑 / 暗底近白），保证任何主题、任何截图上都读得清。
 	void sampleLayerPalette(const std::vector<BYTE>& px, int W, int H,
@@ -423,9 +683,12 @@ namespace {
 	// 掐掉上下零星的抗锯齿/标点尾巴，得到真实字身高度。
 	// 它与检测框松紧无关 —— 系统 OCR 的框紧贴字身、PP-OCR 的框带边距，同一个字量出的墨迹高一致，
 	// 所以能拿它当跨引擎的统一标尺，避免"同一个字、不同引擎给出不同字号"。
+	// outTop（可空）：墨迹第一行相对识别框顶的行号（image 像素）—— 翻译排版用它把译文墨迹顶
+	// 对齐到原文墨迹顶。框自带留白，且不同引擎留白不一定对称，所以不能用"框高 - 墨迹高"来估。
 	float estimateInkHeight(const std::vector<BYTE>& px, int W, int H,
-		float fx, float fy, float fw, float fh)
+		float fx, float fy, float fw, float fh, float* outTop = nullptr)
 	{
+		if (outTop) *outTop = 0.f;
 		if (px.empty() || W <= 0 || H <= 0 || (size_t)W * (size_t)H * 4 > px.size()) return 0.f;
 		const int x0 = std::clamp((int)std::floor(fx), 0, W - 1);
 		const int y0 = std::clamp((int)std::floor(fy), 0, H - 1);
@@ -465,6 +728,7 @@ namespace {
 			if (counts[y] >= thr) { if (first < 0) first = y; last = y; }
 		}
 		if (first < 0 || last < first) return 0.f;
+		if (outTop) *outTop = (float)first;
 		return (float)(last - first + 1);
 	}
 
@@ -718,12 +982,7 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 	onKeyDown.add([this](UINT key) {
 		const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		// 文本重排且文本框已聚焦：编辑键、Ctrl+A/C/V 全归 TextBox，只把 Esc 透给宿主。
-		// Ctrl+Z / Ctrl+Y 例外：TextBox 没有 undo，交给本类的编辑历史 —— 否则会被当成"撤销标注"。
 		if (reflow_ && !editors.empty() && editors[0] && editors[0]->isFocused()) {
-			if (ctrl && (key == 'Z' || key == 'Y')) {
-				undoRedoReflow(key == 'Y');
-				return;
-			}
 			if (key == VK_ESCAPE && this->host) this->host->onKeyDown(key);
 			return;
 		}
@@ -979,15 +1238,106 @@ void ToolOcr::rebuildEditors()
 		return;
 	}
 
-	// 文本重排只作用于 OCR 结果；翻译仍要保留"译文对齐原文位置"的语义。
-	reflow_ = !translateMode_ && Setting::get()->getOcrResultMode() == 1;
+	// 文本重排也作用于翻译：整块纯色底、左对齐、从上往下铺译文（不再逐行贴回原位）。
+	// 「原位覆盖」才保留"译文对齐原文位置"的语义。
+	reflow_ = Setting::get()->getOcrResultMode() == 1;
 	// OCR 结果要重绘识别文字：否则用户看不到识别结果，没法核对对错。
 	// 字号按识别框适配（见下面的 measureTextSize），不再用 visual.Scale 拉伸位图。
-	// 加粗只对大字标题估，小字不猜；文本重排是整段一个框，不做逐行加粗。
-	if (!reflow_) estimateBoldRegions(srcImage_, imgW, imgH, result_.regions, dpi);
+	// 加粗只对大字标题估，小字不猜；文本重排现在也逐行还原粗细，所以两种版式都要估。
+	estimateBoldRegions(srcImage_, imgW, imgH, result_.regions, dpi);
 
 	const float scaleX = (imgW > 0) ? (w / (float)imgW) : 1.f;
 	const float scaleY = (imgH > 0) ? (h / (float)imgH) : 1.f;
+
+	// 识别 / 翻译共用：建一个 OcrText 并设好两边相同的部分（行框、定位、配色、内边距、命中设置）。
+	// 字号 / 墨迹高 / 旋转 / 竖排这些两边的口径不同，由调用方随后补。
+	auto newOcrText = [&](float fitW, float fitH, float boxL, float boxT,
+		float posX, float posY, uint32_t color, bool bold) {
+		auto* box = body->makeChild<OcrText>();
+		// OCR 覆盖层统一用 UI 字体：中英文同族、字面更饱满；正文/标题字重仍由 setBold 控制。
+		box->setFontFamily(L"Microsoft YaHei UI");
+		box->fitW = fitW;
+		box->fitH = fitH;
+		box->boxL = boxL;
+		box->boxT = boxT;
+		box->setPositionType(Ling::Position::Absolute);
+		// 节点自身几何按识别框摆放（文字命中选择用）；实际绘制位置由 layout() 精确定位。
+		box->setPosition(Ling::Edge::Left, posX);
+		box->setPosition(Ling::Edge::Top, posY);
+		box->setColor(color);
+		// 拖选文字的背景色统一 #1890FF（原位覆盖 / 逐行翻译一致）
+		box->setSelectionBgColor(0x1890FFFF);
+		box->setSelectionTextColor(0xFFFFFFFF);   // 拖选反白
+		if (bold) box->setBold(true);             // 大字标题估出的加粗；小字不猜
+		// 不能留 TextBox 默认的 6px 内边距：OcrText 的缩放比是按「框宽 / 控件宽」算的，
+		// 控件宽含内边距就会被算成"文字比框宽 12px"，文字被整体压小一圈（短行尤其明显），
+		// 纵向也会因为多出的上下内边距而偏移。原位覆盖不需要内边距。
+		box->setPadding(0.f);
+		box->setAutoSize(true);
+		box->setMouseSelectionEnabled(false);     // 选区由 ToolOcr 统一接管
+		return box;
+	};
+
+	// 面板物理像素的轴对齐底色块
+	auto addBgRect = [&](float bx0, float by0, float bx1, float by1, uint32_t color) {
+		auto* bgNode = body->makeChild<Ling::Node>();
+		bgNode->setPositionType(Ling::Position::Absolute);
+		bgNode->setPosition(Ling::Edge::Left, bx0 / dpi);
+		bgNode->setPosition(Ling::Edge::Top, by0 / dpi);
+		bgNode->setSize(std::max(1.f, bx1 - bx0) / dpi, std::max(1.f, by1 - by0) / dpi);
+		bgNode->setBg(color);
+		bgNode->setBorderRadius(2.f);
+		bgs_.push_back(bgNode);
+	};
+	// 绕中心旋转的底色块（斜排文字用）：几何按"基线长 × 行厚"，中心与角度跟原文一致
+	auto addBgRotated = [&](float cx, float cy, float len, float thick, float deg, uint32_t color) {
+		const float bgPad = std::clamp(thick * 0.08f, 2.f, 4.f);   // 物理像素
+		const float bgW = len + bgPad * 2.f;
+		// 行厚里已经含引擎盖抗锯齿留的 15% 外扩，再按「行厚 + 外扩」铺块就比字高出一圈
+		// （实测每边多 6~7px，看着像块比字大一号）。按墨迹实高取块：仍比字形每边多 2px
+		// 左右，既盖得住原字，又不会显得比文字高。
+		const float bgH = thick * 0.88f;
+		auto* bgNode = body->makeChild<Ling::Node>();
+		bgNode->setPositionType(Ling::Position::Absolute);
+		bgNode->setPosition(Ling::Edge::Left, (cx - bgW * 0.5f) / dpi);
+		bgNode->setPosition(Ling::Edge::Top, (cy - bgH * 0.5f) / dpi);
+		bgNode->setSize(bgW / dpi, bgH / dpi);
+		bgNode->setBg(color);
+		bgNode->setBorderRadius(2.f);
+		// 旋转绕块中心：节点几何仍是未旋转的矩形，肉眼看到的才是斜排覆盖块。
+		bgNode->visual.CenterPoint({ bgW * 0.5f, bgH * 0.5f, 0.f });
+		bgNode->visual.RotationAngleInDegrees(deg);
+		bgs_.push_back(bgNode);
+	};
+	// 绕中心旋转的整段底色块：宽高由调用方按"段落四点并集"算好，不再按单行行厚缩高。
+	auto addBgRotatedBlock = [&](float cx, float cy, float bw, float bh, float deg, uint32_t color) {
+		bw = std::max(1.f, bw);
+		bh = std::max(1.f, bh);
+		auto* bgNode = body->makeChild<Ling::Node>();
+		bgNode->setPositionType(Ling::Position::Absolute);
+		bgNode->setPosition(Ling::Edge::Left, (cx - bw * 0.5f) / dpi);
+		bgNode->setPosition(Ling::Edge::Top, (cy - bh * 0.5f) / dpi);
+		bgNode->setSize(bw / dpi, bh / dpi);
+		bgNode->setBg(color);
+		bgNode->setBorderRadius(2.f);
+		bgNode->visual.CenterPoint({ bw * 0.5f, bh * 0.5f, 0.f });
+		bgNode->visual.RotationAngleInDegrees(deg);
+		bgs_.push_back(bgNode);
+	};
+	// 识别 / 翻译共用：一个识别框的底色块。斜排按四点的"基线长 × 行厚"建块并绕中心旋转 ——
+	// 直接盖包围盒会把上下相邻的文字也一起盖掉（书页拍照的包围盒被角度撑得很高）；
+	// 横排按框外扩 2~4px 盖住抗锯齿外沿。
+	auto addOcrBgBlock = [&](const OcrRegion& r, uint32_t color) {
+		const RotatedRegion g = rotatedRegionGeometry(r, scaleX, scaleY);
+		if (g.valid) {
+			addBgRotated(g.cx, g.cy, g.len, g.thick, g.deg, color);
+			return;
+		}
+		const float x = r.x * scaleX, y = r.y * scaleY;
+		const float w = std::max(1.f, r.w * scaleX), h = std::max(1.f, r.h * scaleY);
+		const float pad = std::clamp(std::min(w, h) * 0.08f, 2.f, 4.f);
+		addBgRect(x - pad, y - pad, x + w + pad, y + h + pad, color);
+	};
 
 	// 正文统一字号：同一段正文里各框松紧不一（PP-OCR 的框带边距、混排时还会更高），逐框按自身高度
 	// 算就会"一行大一行小"。做法：取偏低分位当**正文基准**（大标题会把均值/中位抬高，偏低分位对
@@ -1054,7 +1404,17 @@ void ToolOcr::rebuildEditors()
 			}
 		}
 		for (size_t i = 0; i < n; i++) {
-			hEff[i] = isHeading(i) ? ik[i] : bodyInk;
+			// 短行 + 粗体（Important 这类彩色小标题）也用自己的字身，不压回正文：
+			// 原文识别结果是加粗/略大的，译文不该被全局正文基准抹平。
+			const bool boldHeading = result_.regions[i].bold
+				&& result_.regions[i].text.size() <= 40;
+			hEff[i] = (isHeading(i) || boldHeading) ? ik[i] : bodyInk;
+			// 短行（小标题/按钮标签）再拿检测框高兜一下：OCR 结果本身就是按
+			// "框高 + 墨迹" 适配的，只用全局正文字身会把 Important 这类短标题压平。
+			if (result_.regions[i].text.size() <= 40) {
+				const float boxHint = result_.regions[i].h * scaleY * 0.68f;
+				hEff[i] = std::max(hEff[i], boxHint);
+			}
 			inkEff[i] = hEff[i];
 		}
 		// 表格里的"高个子"不是标题：标题独占一行，表格一行里有好几个格子。
@@ -1071,6 +1431,27 @@ void ToolOcr::rebuildEditors()
 					inkEff[i] = bodyInk;
 					break;
 				}
+			}
+		}
+	}
+	// 每个识别框的源文字色（取不到则 0）：紫标题、蓝链接、深色正文都按原文画，
+	// 不再全用"按底色反相"的黑/白。
+	std::vector<uint32_t> textColors(result_.regions.size(), 0);
+	std::vector<std::vector<TextColorRun>> colorRuns(result_.regions.size());
+	for (size_t i = 0; i < result_.regions.size(); ++i) {
+		uint32_t c = 0;
+		if (sampleTextColor(srcImage_, imgW, imgH, result_.regions[i], c)) textColors[i] = c;
+		// 一行里的彩色段（黑正文 + 蓝链接这类）：OCR 按源文字下标着色，
+		// 翻译按相同相对位置近似映射。
+		sampleColorRuns(srcImage_, imgW, imgH, result_.regions[i],
+			textColors[i] ? textColors[i] : palFg_, colorRuns[i]);
+		// 整行基本只有一种彩色（纯蓝链接行等）：把整行主色改成它，
+		// 避免主色取样落到抗锯齿灰上导致"只有半行蓝"。
+		for (const auto& run : colorRuns[i]) {
+			if (run.b - run.a >= 0.55f) {
+				textColors[i] = run.color;
+				colorRuns[i].clear();
+				break;
 			}
 		}
 	}
@@ -1162,11 +1543,13 @@ void ToolOcr::rebuildEditors()
 		}
 	}
 
-	// 翻译：译文按**段**排版 —— 同一段的折行（OCR 的视觉行、续行还带缩进）先并成一个框，
-	// 再按原段宽折行、字号取原文行高。整段超出选区时滚轮上下滚动（不画滚动条）。
-	if (translateMode_ && !result_.regions.empty()) {
-		// 译文不再原位覆盖原文，行被推开后空档会露出原字 —— 整块用采样底色盖死
-		body->setBg(palBg_);
+	// 翻译：文本仍按**段**翻（同一段的折行先拼起来，句子不会被切碎），排到画面上时**逐行落位** ——
+	// 按原文每一行的宽度把整段译文切开，一行一段塞进各自的识别框，和识别模式看起来一模一样。
+	// 斜排 / 竖排没有"行槽位"，退回整段一个可滚动文本框。
+	if (translateMode_ && !reflow_ && !result_.regions.empty()) {
+		// 面板整体保持透明（onCreated 里 setBg(0)）：只盖「原文文字所占的位置 ∪ 译文」，
+		// 其余像素仍然露出原图。早先是把整层刷成采样纯色 —— 译文确实看得清了，可原图的
+		// 图片、图标、表格线、留白全被抹平，用户没法拿译文和原图对照（反馈的正是这一点）。
 		float pushDown = 0.f;    // 物理像素：前面段落放不下时，后续段落整体下移的量
 		float maxBottom = 0.f;   // 物理像素：所有段落的最下沿（用于滚动范围）
 		const size_t n = result_.regions.size();
@@ -1181,31 +1564,175 @@ void ToolOcr::rebuildEditors()
 		std::vector<size_t> paras;   // 每段的段首 region 下标
 		for (size_t k = 0; k < n; ++k)
 			if (k == 0 || result_.regions[k].para != result_.regions[k - 1].para) paras.push_back(k);
-		for (size_t p = 0; p < paras.size(); ++p) {
+		// —— 斜排的通用排版参数 ——
+		// 每个 OCR 行是一个独立布局单元（保留识别出来的换行）。先为每行算：
+		//   fSrc：原文这行的字号；
+		//   s：译文要在"本行到下一行之间"放下，需要缩到原文的几成；
+		// 再按原文字号把行分成"同字号组"，组内取统一缩放比。这样：
+		//   · 同字号的 OCR 行译文大小一致（不会有的 16px、有的 33px）；
+		//   · 标题/正文/照片角落的小字仍按各自原文大小分组，不会被拉平；
+		//   · 缩放比按"到下一行的行距"算，译文优先缩，不靠占下一行的位置。
+		struct RotLineFit {
+			bool ok{ false };
+			RotatedBlock block;
+			float fSrc{ 0.f };     // 原文行厚换算出的字号（逻辑像素）
+			float s{ 1.f };        // 为放进本行行距需要缩到的比例
+			float pad{ 0.f };
+			float fitW{ 0.f };
+			float fitLimit{ 0.f };
+		};
+		std::vector<RotLineFit> rotFits(n);
+		auto fitRotLine = [&](size_t k) -> RotLineFit {
+			RotLineFit fit;
+			const auto& r = result_.regions[k];
+			if (!r.rotated || r.vertical) return fit;
+			std::wstring t = r.displayText;
+			if (t.empty()) return fit;
+			if (r.bullet) { stripLeadingBullet(t); t = std::wstring(L"\u2022  ") + t; }
+			fit.block = rotatedParagraphGeometry(result_.regions, k, k + 1, scaleX, scaleY);
+			if (!fit.block.valid) return fit;
+			const RotatedBlock& b = fit.block;
+			fit.pad = std::clamp(b.thick * 0.12f, 1.5f, 6.f);
+			fit.fitW = std::max(4.f, b.w - fit.pad * 2.f);
+			const float fitH0 = std::max(4.f, b.h - fit.pad * 2.f);
+			const float rad = b.deg * kPi / 180.f;
+			const float cs = std::cos(rad), sn = std::sin(rad);
+			// 借右侧空白：同一视觉行上、本行右边最近的文字块决定可用宽度；
+			// 诗词/手写这种"一行后面大片留白"的版面，英文不用为了行宽硬缩成小字。
+			float rightLimit = 1e9f;
+			{
+				const float curV = b.v0 + b.h * 0.5f;
+				for (size_t q = 0; q < n; ++q) {
+					if (q == k || !result_.regions[q].rotated || result_.regions[q].vertical) continue;
+					float qMinU = 1e9f, qMaxU = -1e9f, qMinV = 1e9f, qMaxV = -1e9f;
+					for (int c = 0; c < 4; ++c) {
+						const float qx = result_.regions[q].quadX[c] * scaleX;
+						const float qy = result_.regions[q].quadY[c] * scaleY;
+						const float qu = qx * cs + qy * sn;
+						const float qv = -qx * sn + qy * cs;
+						qMinU = std::min(qMinU, qu); qMaxU = std::max(qMaxU, qu);
+						qMinV = std::min(qMinV, qv); qMaxV = std::max(qMaxV, qv);
+					}
+					if (std::fabs((qMinV + qMaxV) * 0.5f - curV)
+						> 0.5f * (b.h + (qMaxV - qMinV))) continue;
+					if (qMinU > b.u0 + 1.f) rightLimit = std::min(rightLimit, qMinU);
+				}
+				// 面板右边界：按本行的 v 中心/上下沿反算 u 上限，保证旋转后的
+				// 块 AABB 不越出面板（不能用 u 支撑点，那样斜排会在右下角戳出去）。
+				const float margin = 14.f;
+				const float vX = b.v0 + (sn < 0.f ? b.h : 0.f);
+				const float vY = b.v0 + (cs > 0.f ? b.h : 0.f);
+				float panelRightU = 1e9f;
+				if (cs > 0.2f) panelRightU = std::min(panelRightU, (w - margin + vX * sn) / cs);
+				if (sn > 0.2f) panelRightU = std::min(panelRightU, (h - margin - vY * cs) / sn);
+				rightLimit = std::min(rightLimit, panelRightU);
+			}
+			fit.fitW = std::max(fit.fitW,
+				std::min(rightLimit - b.u0 - fit.pad * 2.f - 4.f, 4000.f));
+			// 本行到下一行顶的法线距离（没有下一行/下一行不是斜排时放开）
+			float availH = 1e9f;
+			if (k + 1 < n && result_.regions[k + 1].rotated && !result_.regions[k + 1].vertical) {
+				float nextTop = 1e9f;
+				for (int c = 0; c < 4; ++c) {
+					const float nx = result_.regions[k + 1].quadX[c] * scaleX;
+					const float ny = result_.regions[k + 1].quadY[c] * scaleY;
+					nextTop = std::min(nextTop, -nx * sn + ny * cs);
+				}
+				if (nextTop > b.v0) availH = nextTop - b.v0;
+			}
+			fit.fitLimit = std::max(fitH0, availH - fit.pad * 2.f - 3.f);
+			const float srcInk = std::max(3.f, b.thick * 0.72f);
+			const bool srcWide = hasWideGlyph(r.text);
+			const float srcRatio = srcWide ? kCjkInkRatio : kYaheiInkRatio;
+			const bool trWide = hasWideGlyph(t);
+			// 译文只缩不放：OCR 多大就最多多大，不为了"看着饱满"把字号加上去。
+			const float scriptAdj = (!trWide && srcWide) ? 0.95f : 1.f;
+			fit.fSrc = std::clamp(srcInk / (srcRatio * dpi) * scriptAdj, 6.f / dpi, 300.f / dpi);
+			auto hAt = [&](float s) {
+				const float measureW = std::max(4.f, fit.fitW - 8.f);
+				const float hgt = measureTextHeight(t, fit.fSrc * s, measureW / dpi, dpi, r.bold);
+				return hgt > 0.f ? hgt : 0.f;
+			};
+			// 可读下限：字号不低于 8 逻辑像素；比例不低于 0.40。
+			const float sMin = std::clamp(8.f / std::max(1.f, fit.fSrc), 0.40f, 1.f);
+			float s = 1.f;
+			if (hAt(1.f) > fit.fitLimit) {
+				float lo = sMin, hi = 1.f;
+				for (int it = 0; it < 18; ++it) {
+					const float mid = (lo + hi) * 0.5f;
+					if (hAt(mid) <= fit.fitLimit) { lo = mid; s = mid; }
+					else hi = mid;
+				}
+				s = std::max(sMin, lo);
+			}
+			fit.s = s;
+			fit.ok = true;
+			return fit;
+		};
+		for (size_t k = 0; k < n; ++k) rotFits[k] = fitRotLine(k);
+		// 同字号组：组内取最小缩放比（能放下最长的那行），整组用同一个字号。
+		std::vector<float> rotScale(n, 0.f);
+		for (size_t k = 0; k < n; ++k) {
+			if (!rotFits[k].ok) continue;
+			float s = rotFits[k].s;
+			for (size_t q = 0; q < n; ++q) {
+				if (!rotFits[q].ok) continue;
+				if (std::fabs(rotFits[q].fSrc - rotFits[k].fSrc)
+					> std::max(1.2f, rotFits[k].fSrc * 0.18f)) continue;
+				s = std::min(s, rotFits[q].s);
+			}
+			rotScale[k] = s;
+		}
+		size_t paraIdx = 0;
+		while (paraIdx < paras.size()) {
 			// 本段范围 [i, j)：同 para 的行算一段（段落归并在 ocrResultMergedToLines 里做）
-			const size_t i = paras[p];
-			const size_t j = (p + 1 < paras.size()) ? paras[p + 1] : n;
+			size_t i = paras[paraIdx];
+			size_t j = (paraIdx + 1 < paras.size()) ? paras[paraIdx + 1] : n;
 			const auto& reg = result_.regions[i];
+			// 竖排：连续的几列在语义上是"一块竖排文字"，一列一个框会互相压住 —— 合并成一块，
+			// 一列一行。横排段落不受影响。
+			std::vector<std::pair<size_t, size_t>> vcols;
+			if (reg.vertical) {
+				vcols.emplace_back(i, j);
+				while (paraIdx + 1 < paras.size() && result_.regions[paras[paraIdx + 1]].vertical) {
+					++paraIdx;
+					const size_t ni = paras[paraIdx];
+					const size_t nj = (paraIdx + 1 < paras.size()) ? paras[paraIdx + 1] : n;
+					vcols.emplace_back(ni, nj);
+					j = nj;
+				}
+			}
+			++paraIdx;
 			// 圆点：引擎识别到的直接用，漏掉的从原图像素里找回
 			bool bullet = reg.bullet;
 			float bulletX = -1.f;   // 像素里找到的圆点左边界（image 像素）：排版按它左对齐
 			if (!bullet && !reg.rotated && !reg.vertical)
 				bulletX = ocr::leadingBulletDotX(srcImage_, imgW, imgH, reg.x, reg.y, reg.h);
 			if (bulletX >= 0.f) bullet = true;
-			std::wstring text = reg.displayText;
-			if (text.empty()) {
-				// 没有译文（例如目标语言与原文相同）：退回原文，按行拼起来（原文自带圆点）
-				for (size_t k = i; k < j; ++k) {
-					if (!text.empty()) text += L' ';
-					text += result_.regions[k].text;
+			std::wstring text;
+			if (!vcols.empty()) {
+				// 竖排块：一列一行
+				for (const auto& col : vcols) {
+					std::wstring line = result_.regions[col.first].displayText;
+					if (line.empty()) {
+						for (size_t k = col.first; k < col.second; ++k) line += result_.regions[k].text;
+					}
+					if (line.empty()) continue;
+					if (!text.empty()) text += L'\n';
+					text += line;
 				}
 			}
-			else if (bullet) {
-				// 圆点自己补：引擎对"•"保留/丢弃不一致，补上后所有条目左端才在同一列
-				stripLeadingBullet(text);
-				text = std::wstring(L"\u2022  ") + text;   // 圆点后留两个空格：和正文拉开一点
+			else {
+				text = reg.displayText;
+				// 没有译文（目标语言与原文相同，或这一行没翻回来）：保持截图原样，不重绘原文，
+				// 免得和原图叠成重影。
+				if (text.empty()) continue;
+				if (bullet) {
+					// 圆点自己补：引擎对“•”保留/丢弃不一致，补上后所有条目左端才在同一列
+					stripLeadingBullet(text);
+					text = std::wstring(L"\u2022  ") + text;   // 圆点后留两个空格：和正文拉开一点
+				}
 			}
-			if (text.empty()) continue;
 			const float py = reg.y * scaleY;
 			const float ph = (hEff[i] > 0.f) ? hEff[i] : std::max(1.f, reg.h * scaleY);
 			float rightMost = (reg.x + reg.w) * scaleX;   // 段内最右（段宽按它算）
@@ -1233,8 +1760,8 @@ void ToolOcr::rebuildEditors()
 					f *= std::clamp(s, 0.5f, 1.f);
 				}
 			}
-			// 目标语言的字形大小补偿：英→中放一点、中→英收一点
-			const float scriptAdj = (wide && !srcWide) ? 1.0f : (!wide && srcWide) ? 0.95f : 1.f;
+			// 译文只缩不放：西文→中文不再加字号，OCR 多大最多画多大。
+			const float scriptAdj = (!wide && srcWide) ? 0.95f : 1.f;
 			const float fLogical = std::max(7.f / dpi, f * scriptAdj);
 			// 段内所有行统一按这一段的宽度重排：早先"译文逐行贴回原行槽位"会让译文继承
 			// 原行折行留下的参差右边（一段三行的正文被拆成三条短行、右侧空一大截）。
@@ -1275,6 +1802,7 @@ void ToolOcr::rebuildEditors()
 					paraBold = pi > 3.f && bodyInkAll > 3.f && pi > bodyInkAll * 1.2f;
 				}
 			}
+
 			// 中文译文装不下本段原本的高度时缩字号（不往下顶）：顶部锚在原段首行、高度限制在原段
 			// 最后一行，段落位置保持不变。西文不缩字号（缩了没法读），改为按实际高度往后顺延。
 			const float availH = std::max(1.f, bottomMost - py);
@@ -1289,29 +1817,372 @@ void ToolOcr::rebuildEditors()
 					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
 				}
 			}
-			const float boxH = std::max(1.f, measured > 0.f ? measured + 1.f : ph);
+			// 这一段自己的底色：按**本段原文的包围盒**（多行并成一块，逐段取色）采外圈中位色，
+			// 与 OCR 原位覆盖同一套取色口径 —— 深底/彩色背景上才不会糊一块白板。
+			uint32_t paraBg = palBg_, paraFg = palFg_;
+			float ox0 = reg.x, oy0 = reg.y, ox1 = reg.x + reg.w, oy1 = reg.y + reg.h;
+			for (size_t k = i + 1; k < j; ++k) {
+				const auto& rk = result_.regions[k];
+				ox0 = std::min(ox0, rk.x); oy0 = std::min(oy0, rk.y);
+				ox1 = std::max(ox1, rk.x + rk.w); oy1 = std::max(oy1, rk.y + rk.h);
+			}
+			int br = 0, bgc = 0, bbc = 0;
+			if (regionBg(srcImage_, imgW, imgH, ox0, oy0, ox1 - ox0, oy1 - oy0, br, bgc, bbc)) {
+				paraBg = ((uint32_t)br << 24) | ((uint32_t)bgc << 16) | ((uint32_t)bbc << 8) | 0xFFu;
+				const int lum = (br * 299 + bgc * 587 + bbc * 114) / 1000;
+				paraFg = (lum > 150) ? 0x14181CFF : 0xF8FBFBFF;
+			}
+			if (i < textColors.size() && textColors[i]) paraFg = textColors[i];
+			const float fDrawPx = fDraw * dpi;
 			const float top = py + pushDown;
-			auto* box = body->makeChild<Ling::TextBox>();
-			box->setPositionType(Ling::Position::Absolute);
-			box->setPosition(Ling::Edge::Left, px / dpi);
-			box->setPosition(Ling::Edge::Top, top / dpi);
-			box->setSize(boxWidth / dpi, boxH / dpi);
-			box->setColor(palFg_);
-			box->setPadding(0.f);
-			box->setFontSize(fDraw);
-			if (paraBold) box->setBold(true);
-			box->setScrollBarVisible(false);   // 单个框不滚（高度已按内容给足），滚动只发生在整层
-			box->setTextAlignCenter(aligns[i] == 1);
-			box->setSelectionBgColor(0x1890FFFF);
-			box->setSelectionTextColor(0xFFFFFFFF);
-			box->setMouseSelectionEnabled(false);   // 选区由 ToolOcr 统一接管
-			box->setText(text);
-			editors.push_back(box);
-			trBoxes_.push_back(box);
-			trTops_.push_back(top);
+			float contentBottom = top;   // 译文内容的最下沿（滚轮范围 + 后续段落下移量都用它）
+
+			// —— 逐行落位：和识别模式**完全一致** ——
+			// 识别模式是一行文字一个 OcrText、按行框贴住原文（斜排的行跟着原文旋转）；
+			// 翻译以前整段一个框，落点必然对不上。这里把整段译文按原文各行的长度切开，
+			// 一行一段塞进各自的行框，用同一个 OcrText 排版。
+			bool verticalPara = false;
+			for (size_t k = i; k < j; ++k) {
+				if (result_.regions[k].vertical) { verticalPara = true; break; }
+			}
+			// 斜排逐行成块：WinCap 让每个斜排行独立成 para，这里用该行的旋转矩形放译文；
+			// 长译文继续往下长，不再截断补省略号。
+			RotatedBlock rotBlock;
+			bool rotatedBlock = false;
+			if (!verticalPara) {
+				rotBlock = rotatedParagraphGeometry(result_.regions, i, j, scaleX, scaleY);
+				rotatedBlock = rotBlock.valid;
+				if (rotatedBlock) {
+					for (size_t k = i; k < j; ++k)
+						if (!result_.regions[k].rotated) { rotatedBlock = false; break; }
+				}
+			}
+			bool perLine = !verticalPara && !rotatedBlock;
+			bool forceBlock = false;   // 横排逐行也塞不下：整段折行兜底，不截断
+			if (perLine) {
+				const size_t lineCount = j - i;
+				// 每行的行框：斜排取四点的基线长度/行厚（跟原文角度走），横排取框宽/框高；
+				// 宽高都去掉识别框留白（0.115 与识别模式同一套系数）。
+				struct LineSlot {
+					float len{ 0.f };    // 基线长度（物理像素）
+					float thick{ 0.f };  // 行厚
+					float pad{ 0.f };
+					float ext{ 0.f };    // 可用的横向长度：原文行长度 ∪ 右侧空白（译文比原文长时借右侧）
+					RotatedRegion rot{}; // 斜排几何（rot.valid=false 表示横排）
+				};
+				std::vector<LineSlot> slots(lineCount);
+				for (size_t k = 0; k < lineCount; ++k) {
+					const auto& rk = result_.regions[i + k];
+					LineSlot& slot = slots[k];
+					slot.rot = rotatedRegionGeometry(rk, scaleX, scaleY);
+					slot.len = slot.rot.valid ? slot.rot.len : std::max(1.f, rk.w * scaleX);
+					slot.thick = slot.rot.valid ? slot.rot.thick : std::max(1.f, rk.h * scaleY);
+					slot.pad = std::min(slot.len, slot.thick) * 0.115f;
+					// 这一行右边还有多少空白可以借：只看**同一视觉行**上的其它识别框。
+					// 斜排的包围盒很高（被角度撑开），按包围盒判会把上下相邻的行也当成"右边有字"，
+					// 所以用旋转后的**行厚**和行中心来判断。
+					const float lineStart = rk.x * scaleX;
+					const float lineCy = slot.rot.valid ? slot.rot.cy : (rk.y + rk.h * 0.5f) * scaleY;
+					float rightLimit = w;
+					for (size_t o = 0; o < n; ++o) {
+						if (o >= i && o < j) continue;
+						const auto& orr = result_.regions[o];
+						const float oxw = orr.x * scaleX;
+						if (oxw <= lineStart + 0.5f) continue;
+						const RotatedRegion og = rotatedRegionGeometry(orr, scaleX, scaleY);
+						const float oCy = og.valid ? og.cy : (orr.y + orr.h * 0.5f) * scaleY;
+						const float oThick = og.valid ? og.thick : std::max(1.f, orr.h * scaleY);
+						if (std::fabs(oCy - lineCy) > 0.5f * (slot.thick + oThick)) continue;
+						rightLimit = std::min(rightLimit, oxw);
+					}
+					// 横排不借右侧空白：识别行右边可能就是图形/图标，译文不能为了少缩
+					// 一个字就压过去；斜排仍保留借空白（诗行右侧通常是大片纸面）。
+					slot.ext = slot.rot.valid
+						? std::max(slot.len, std::max(1.f, rightLimit - lineStart))
+						: slot.len;
+				}
+				// 字号上限：整段译文放不进这些行槽位的总长度时，按比例缩字号，下限是可读性下限
+				// （中文 13 / 西文 11 逻辑像素）；缩到下限仍放不下的，整段退回下面的折行兜底。
+				float fLine = fDraw;
+				{
+					const float minRead = hasWideGlyph(text) ? 13.f : 11.f;
+					float totalCap = 0.f;
+					for (const auto& sl : slots) totalCap += std::max(1.f, sl.ext - sl.pad * 2.f);
+					float totalW = 0.f, totalH = 0.f;
+					if (totalCap > 1.f
+						&& measureTextSize(text, fLine, dpi, paraBold, totalW, totalH) && totalW > totalCap)
+						fLine = std::max(std::max(minRead, 7.f / dpi), fLine * (totalCap / totalW));
+				}
+				// 切分：按原文每一行的长度切，最多 lineCount 段；最后一行兜住剩余全文，
+				// 放不下就按可读性下限缩到这一行放得下；再放不下退回整段折行（不截断）。
+				std::vector<std::tuple<std::wstring, int, float>> segs;   // <文本, 槽位, 字号>
+				{
+					auto widthOf = [&](const std::wstring& s, float fs) {
+						float w = 0.f, h = 0.f;
+						return measureTextSize(s, fs, dpi, paraBold, w, h) ? w : 1e9f;
+					};
+					const float minRead = hasWideGlyph(text) ? 13.f : 11.f;
+					size_t pos = 0;
+					for (size_t slot = 0; slot < lineCount && pos < text.size(); ++slot) {
+						const LineSlot& ls = slots[slot];
+						const float limit = std::max(4.f, ls.ext - ls.pad * 2.f);
+						if (slot + 1 == lineCount) {
+							// 最后一行：剩余全文都放这里，先缩字号（到可读下限），还放不下退回整段折行
+							std::wstring rest = text.substr(pos);
+							float fs = fLine;
+							while (fs > minRead && widthOf(rest, fs) > limit) {
+								const float next = std::max(minRead, fs * 0.92f);
+								if (next >= fs - 0.01f) break;
+								fs = next;
+							}
+							if (widthOf(rest, fs) > limit) {
+								// 不截断：这一段落回整段排版（按段宽自然折行、往下顺延），
+								// 完整译文一条不少地画出来。
+								forceBlock = true;
+								break;
+							}
+							segs.emplace_back(rest, (int)slot, fs);
+							pos = text.size();
+							break;
+						}
+						size_t lo = 0, hi = text.size() - pos;
+						while (lo < hi) {
+							const size_t mid = (lo + hi + 1) / 2;
+							if (widthOf(text.substr(pos, mid), fLine) <= limit) lo = mid;
+							else hi = mid - 1;
+						}
+						size_t take = (lo > 0) ? lo : 1;   // 至少切一个字，否则死循环
+						// 断点回退：别把西文单词劈开（最多回退十来个字）
+						if (pos + take < text.size() && take > 1) {
+							size_t back = take;
+							for (int n = 0; n < 12 && back > 1; ++n, --back) {
+								const wchar_t next = text[pos + back];
+								const wchar_t prev = text[pos + back - 1];
+								if (next == L' ' || prev == L' ' || prev == L'\t'
+									|| wcschr(L"，。、；：！？,.;:!?)）】」』", prev) != nullptr)
+									break;
+							}
+							if (back >= take / 2) take = back;
+						}
+						segs.emplace_back(text.substr(pos, take), (int)slot, fLine);
+						pos += take;
+					}
+				}
+				if (forceBlock) {
+					segs.clear();
+					perLine = false;   // 交给下面的整段兜底：按段宽折行 + pushDown，不截断
+				}
+				// 原文每一行都要盖住（译文更短时，剩下的原字也在块下面）。块始终按**原文位置**铺：
+				// 它盖的是截图里的原文，译文往下顺延时原文位置没动。
+				// 走整段兜底时由兜底路径统一铺一块大底，这里不再逐行铺（避免重复节点）。
+				if (!forceBlock) {
+					for (size_t k = 0; k < lineCount; ++k) addOcrBgBlock(result_.regions[i + k], paraBg);
+				}
+				// 建节点：一行一个 OcrText（与识别模式同一个类、同一套行框对齐）
+				for (auto& seg : segs) {
+					const std::wstring& s = std::get<0>(seg);
+					if (s.empty()) continue;
+					const size_t slotIdx = (size_t)std::get<1>(seg);
+					const float fSeg = std::get<2>(seg);
+					const OcrRegion& base = result_.regions[i + slotIdx];
+					const LineSlot& slot = slots[slotIdx];
+					const float fitWpx = std::max(1.f, slot.ext - slot.pad * 2.f);
+					const float fitHpx = std::max(1.f, slot.thick - slot.pad * 2.f);
+					float boxL = 0.f, boxT = 0.f;
+					float rotCx = 0.f, rotCy = 0.f;
+					if (slot.rot.valid) {
+						// 斜排：绕"原文行框中心"旋转；文字比原文长/短时沿基线把中心挪开，
+						// 让文字仍从原文行首起排（否则会以行中心为轴往两边长）。
+						float segW = 0.f, segH = 0.f;
+						if (!measureTextSize(s, fSeg, dpi, paraBold, segW, segH)) segW = slot.len;
+						const float drawnW = std::min(segW, fitWpx);
+						const float rad = slot.rot.deg * kPi / 180.f;
+						const float along = (drawnW - slot.len) * 0.5f;
+						rotCx = slot.rot.cx + along * std::cos(rad);
+						rotCy = slot.rot.cy + along * std::sin(rad) + pushDown;
+						boxL = rotCx - fitWpx * 0.5f;
+						boxT = rotCy - fitHpx * 0.5f;
+					}
+					else {
+						boxL = base.x * scaleX + slot.pad;
+						boxT = base.y * scaleY + slot.pad + pushDown;
+					}
+					const size_t colorIdx = i + slotIdx;
+					const uint32_t segFg = (colorIdx < textColors.size() && textColors[colorIdx])
+						? textColors[colorIdx] : paraFg;
+					// 字重跟 OCR 结果逐行一致：OCR 没判粗的行，译文也不加粗。
+					const bool segBold = result_.regions[colorIdx].bold;
+					auto* lineBox = newOcrText(fitWpx, fitHpx, boxL, boxT, boxL / dpi, boxT / dpi, segFg, segBold);
+					// 译文只缩不放，且宽度严格压在识别行内，不能压到旁边的图形上。
+					lineBox->strictWidth = true;
+					if (slot.rot.valid) {
+						lineBox->rotated = true;
+						lineBox->rotDeg = slot.rot.deg;
+						lineBox->rotCx = rotCx;
+						lineBox->rotCy = rotCy;
+					}
+					const bool wideSeg = hasWideGlyph(s);
+					lineBox->inkH = fSeg * dpi * (wideSeg ? kCjkInkRatio : kYaheiInkRatio);
+					lineBox->vFill = wideSeg ? kCjkVFill : 1.f;
+					lineBox->align = 0;   // 译文从行首起排
+					lineBox->setFontSize(fSeg);
+					lineBox->setText(s);
+					editors.push_back(lineBox);
+					trBoxes_.push_back(lineBox);
+					trTops_.push_back(boxT);
+					contentBottom = std::max(contentBottom, boxT + fitHpx);
+				}
+			}
+			if (rotatedBlock) {
+				// 通用做法：每个 OCR 行一块，字号来自原文行厚；同字号组用同一个缩放比
+				// （见上面的 rotFits/rotScale），块高按"到下一行的行距"控制。
+				const RotLineFit& rf = rotFits[i];
+				const float rad = rotBlock.deg * kPi / 180.f;
+				const float cs = std::cos(rad), sn = std::sin(rad);
+				const float pad = rf.ok ? rf.pad : std::clamp(rotBlock.thick * 0.12f, 1.5f, 6.f);
+				const float fitW = rf.ok ? rf.fitW : std::max(4.f, rotBlock.w - pad * 2.f);
+				const float fBlock = rf.ok
+					? rf.fSrc * (rotScale[i] > 0.f ? rotScale[i] : rf.s)
+					: std::max(8.f, rotBlock.thick * 0.72f / (kCjkInkRatio * dpi));
+				auto heightAt = [&](float fs) {
+					// 量宽比文本框实际内容宽再收 8px：Yoga 会把宽度吸附到整像素、
+					// TextBox 的内容区也可能略窄；按名义宽度量会少算一行，最后一行被裁。
+					const float measureW = std::max(4.f, fitW - 8.f);
+					const float hgt = measureTextHeight(text, fs, measureW / dpi, dpi, paraBold);
+					return hgt > 0.f ? hgt : 0.f;
+				};
+				const float need = heightAt(fBlock);
+				const float blockH = std::max(rotBlock.h, need + pad * 2.f + 3.f);
+				const float blockW = rf.ok ? std::max(rotBlock.w, rf.fitW + pad * 2.f) : rotBlock.w;
+				const float boxW = std::max(4.f, blockW - pad * 2.f);
+				const float boxH = std::max(4.f, blockH - pad * 2.f);
+				const float uC = rotBlock.u0 + blockW * 0.5f;
+				const float vC = rotBlock.v0 + blockH * 0.5f;
+				const float bcx = uC * cs - vC * sn;
+				const float bcy = uC * sn + vC * cs;
+				// 本块一块底色：盖住该行原文，并给加高后的译文垫底。
+				const float bgPad = std::clamp(rotBlock.thick * 0.06f, 2.f, 4.f);
+				addBgRotatedBlock(bcx, bcy, blockW + bgPad * 2.f, blockH + bgPad * 2.f,
+					rotBlock.deg, paraBg);
+				auto* box = body->makeChild<OcrBlockText>();
+				box->setFontFamily(L"Microsoft YaHei UI");
+				box->setPositionType(Ling::Position::Absolute);
+				box->setPosition(Ling::Edge::Left, (bcx - boxW * 0.5f) / dpi);
+				box->setPosition(Ling::Edge::Top, (bcy - boxH * 0.5f) / dpi);
+				box->setSize(boxW / dpi, boxH / dpi);
+				box->setPadding(0.f);
+				box->setAutoSize(false);
+				box->setScrollBarVisible(false);
+				box->setMouseSelectionEnabled(false);
+				box->setSelectionBgColor(0x1890FFFF);
+				box->setSelectionTextColor(0xFFFFFFFF);
+				box->setColor(paraFg);
+				if (result_.regions[i].bold) box->setBold(true);
+				box->setFontSize(fBlock);
+				box->setText(text);
+				box->blockDeg = rotBlock.deg;
+				editors.push_back(box);
+				// 滚动范围/内容底按旋转后的轴对齐包围盒算
+				const float ca = std::fabs(cs), sa = std::fabs(sn);
+				const float ey = boxW * 0.5f * sa + boxH * 0.5f * ca;
+				trBoxes_.push_back(box);
+				trTops_.push_back(bcy - ey);
+				contentBottom = std::max(contentBottom, bcy + ey);
+				maxBottom = std::max(maxBottom, contentBottom);
+				continue;
+			}
+			if (!perLine) {
+				// 竖排：字号缩到整段能放进列高为止，但有可读性下限（缩到看不清就没有意义了）；
+				// 宽框仍按"西文借右侧空白"来（列宽只有几十像素，硬塞会把字号压到看不清）。
+				// 字号上限按**列宽**定：竖排的"墨迹高"是整列的高度，按它算会得出几百像素的字号，
+				// 再缩就一路缩到下限、字小得看不清。
+				if (verticalPara) {
+					fDraw = std::min(fDraw, std::max(12.f, pw * 0.55f));
+					const float minRead = hasWideGlyph(text) ? 13.f : 11.f;
+					for (int it = 0; it < 8; ++it) {
+						measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+						if (measured <= availH || fDraw <= minRead) break;
+						const float next = std::max(std::min(minRead, fDraw),
+							fDraw * (availH / measured) * 0.97f);
+						if (next >= fDraw - 0.01f) break;
+						fDraw = next;
+					}
+					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+				}
+				// —— 整段兜底：竖排（一个字一行，没有行框）或者译文比原文长（逐行塞不下）——
+				// 译文按原文段宽折行，放不下就往下顺延，后面的段落跟着整体下移。
+				// 行距：让译文整段占据**原文这一段的高度**（n 行译文 → 每行 = 段高 / n）。
+				const float oneLine = measureTextHeight(L"Hg", fDraw, 1e5f, dpi, paraBold);
+				const int trLines = (oneLine > 0.f && measured > 0.f)
+					? std::max(1, (int)std::lround(measured / oneLine)) : 1;
+				float gapPitch = 0.f;   // 原文相邻行框顶的行距（中位）
+				if (j - i >= 2) {
+					std::vector<float> gaps;
+					gaps.reserve(j - i - 1);
+					for (size_t k = i + 1; k < j; ++k) {
+						const float g = (result_.regions[k].y - result_.regions[k - 1].y) * scaleY;
+						if (g > 0.f) gaps.push_back(g);
+					}
+					if (!gaps.empty()) {
+						std::sort(gaps.begin(), gaps.end());
+						gapPitch = gaps[gaps.size() / 2];
+					}
+				}
+				float lineAdvance = 0.f;   // 物理像素；0 = 用控件默认行高
+				if (oneLine > 0.f && trLines <= (int)(j - i) && availH > 1.f) {
+					float adv = availH / (float)trLines;
+					if (gapPitch > 0.f) adv = std::min(adv, gapPitch);
+					lineAdvance = std::clamp(adv, fDrawPx * 1.15f, fDrawPx * 1.6f);
+				}
+				float boxH = std::max(1.f, measured > 0.f ? measured + 1.f : ph);
+				if (lineAdvance > 0.f) boxH = std::max(boxH, (float)trLines * lineAdvance);
+				// 首行落点：把译文第一行的**墨迹顶**对齐原文第一行的墨迹顶（识别框自带留白，
+				// 直接拿框顶当文字顶会整体低 3~4px）。
+				float topAdj = 0.f;
+				{
+					float inkL = 0.f, inkW = 0.f, inkH = 0.f, inkT = 0.f;
+					float inkTopRow = 0.f;
+					const float origInkH = estimateInkHeight(srcImage_, imgW, imgH, reg.x, reg.y, reg.w, reg.h,
+						&inkTopRow) * scaleY;
+					if (origInkH > 0.f
+						&& measureTextInk(text, fDraw, dpi, paraBold, inkL, inkT, inkW, inkH) && inkT > 0.f) {
+						const float origInkTop = (reg.y + inkTopRow) * scaleY;   // 原文第一行墨迹顶（面板像素）
+						topAdj = std::clamp(origInkTop - inkT - top, -fDrawPx, fDrawPx);
+					}
+				}
+				const float drawTop = top + topAdj;
+				auto* box = body->makeChild<Ling::TextBox>();
+				box->setFontFamily(L"Microsoft YaHei UI");
+				box->setPositionType(Ling::Position::Absolute);
+				box->setPosition(Ling::Edge::Left, px / dpi);
+				box->setPosition(Ling::Edge::Top, drawTop / dpi);
+				box->setSize(boxWidth / dpi, boxH / dpi);
+				// 译文框自带底色：滚轮把整段推上去后它可能落在别的段落/图片上方，得有自己的底
+				box->setBg(paraBg);
+				box->setColor(paraFg);
+				box->setPadding(0.f);
+				box->setFontSize(fDraw);
+				if (lineAdvance > 0.f) box->setLineSpacing(lineAdvance / dpi);
+				if (paraBold) box->setBold(true);
+				box->setScrollBarVisible(false);   // 单个框不滚（高度已按内容给足），滚动只发生在整层
+				box->setTextAlignCenter(aligns[i] == 1);
+				box->setSelectionBgColor(0x1890FFFF);
+				box->setSelectionTextColor(0xFFFFFFFF);
+				box->setMouseSelectionEnabled(false);   // 选区由 ToolOcr 统一接管
+				box->setText(text);
+				editors.push_back(box);
+				trBoxes_.push_back(box);
+				trTops_.push_back(drawTop);
+				contentBottom = drawTop + boxH;
+				// 整段一块底色：原文包围盒 ∪ 译文框（竖排没有逐行槽位，做不了"一行一块"）。
+				constexpr float kBgPad = 2.f;   // 物理像素：盖住原字抗锯齿的外沿
+				addBgRect(std::min(ox0 * scaleX, px) - kBgPad, std::min(oy0 * scaleY, drawTop) - kBgPad,
+					std::max(ox1 * scaleX, px + boxWidth) + kBgPad,
+					std::max(oy1 * scaleY, drawTop + boxH) + kBgPad, paraBg);
+			}
 			// 这一段比原文高出的部分，让后面的段落整体下移，避免压到下一段
-			pushDown += std::max(0.f, boxH - availH);
-			maxBottom = std::max(maxBottom, top + boxH);
+			pushDown += std::max(0.f, contentBottom - bottomMost);
+			maxBottom = std::max(maxBottom, contentBottom);
 		}
 		trMaxScroll_ = std::max(0.f, maxBottom - h);
 	}
@@ -1336,41 +2207,10 @@ void ToolOcr::rebuildEditors()
 			const int lum = (r * 299 + g * 587 + b * 114) / 1000;
 			fg = (lum > 150) ? 0x14181CFF : 0xF8FBFBFF;
 		}
+		if (i < textColors.size() && textColors[i]) fg = textColors[i];
 
-		// 1) 背景块：按识别框短边外扩 2~4px，覆盖文字抗锯齿外沿。
-		//    斜排按"基线长 × 行厚"建块并绕中心旋转 —— 直接盖包围盒会把上下相邻的
-		//    文字也一起盖掉（书页拍照的包围盒被角度撑得很高）。
-		if (rotGeo.valid) {
-			const float bgPad = std::clamp(rotGeo.thick * 0.08f, 2.f, 4.f);   // 物理像素
-			const float bgW = rotGeo.len + bgPad * 2.f;
-			// 行厚里已经含引擎盖抗锯齿留的 15% 外扩，再按「行厚 + 外扩」铺块就比字高出一圈
-			// （实测每边多 6~7px，看着像块比字大一号）。按墨迹实高取块：仍比字形每边多 2px
-			// 左右，既盖得住原字，又不会显得比文字高。
-			const float bgH = rotGeo.thick * 0.88f;
-			auto* bgNode = body->makeChild<Ling::Node>();
-			bgNode->setPositionType(Ling::Position::Absolute);
-			bgNode->setPosition(Ling::Edge::Left, (rotGeo.cx - bgW * 0.5f) / dpi);
-			bgNode->setPosition(Ling::Edge::Top, (rotGeo.cy - bgH * 0.5f) / dpi);
-			bgNode->setSize(bgW / dpi, bgH / dpi);
-			bgNode->setBg(bg);
-			bgNode->setBorderRadius(2.f);
-			// 旋转绕块中心：节点几何仍是未旋转的矩形，肉眼看到的才是斜排覆盖块。
-			bgNode->visual.CenterPoint({ bgW * 0.5f, bgH * 0.5f, 0.f });
-			bgNode->visual.RotationAngleInDegrees(rotGeo.deg);
-			bgs_.push_back(bgNode);
-		}
-		else {
-			const float shortSide = std::min(reg.w * scaleX, reg.h * scaleY);
-			const float bgPad = std::clamp(shortSide * 0.08f, 2.f, 4.f) / dpi;
-			auto* bgNode = body->makeChild<Ling::Node>();
-			bgNode->setPositionType(Ling::Position::Absolute);
-			bgNode->setPosition(Ling::Edge::Left, rx - bgPad);
-			bgNode->setPosition(Ling::Edge::Top, ry - bgPad);
-			bgNode->setSize(rw + bgPad * 2.f, rh + bgPad * 2.f);
-			bgNode->setBg(bg);
-			bgNode->setBorderRadius(2.f);
-			bgs_.push_back(bgNode);
-		}
+		// 1) 背景块：识别框外扩 2~4px 盖住文字抗锯齿外沿；斜排按"基线长 × 行厚"绕中心旋转。
+		addOcrBgBlock(reg, bg);
 
 		// 2) 文字：字号按"字形高度 = 识别框高"取，再交给 OcrText 在 layout() 里
 		//    按**真实排版尺寸**缩放并居中到识别框（字形与框上下齐平、左右拉满）。
@@ -1394,11 +2234,9 @@ void ToolOcr::rebuildEditors()
 			? std::max(1.f, reg.h * scaleY)
 			: ((hEff[i] > 0.f) ? hEff[i] : std::max(1.f, reg.h * scaleY));
 
-		auto* box = body->makeChild<OcrText>();
-		box->fitW = fitBoxW;
-		box->fitH = (reg.vertical || rotGeo.valid) ? fitBoxH : boxH;
-		box->boxL = reg.x * scaleX + textPad;
-		box->boxT = reg.y * scaleY + textPad;
+		// 重绘识别文字：用户要能看到识别结果才能核对；字号已在建框时按识别框适配过。
+		auto* box = newOcrText(fitBoxW, (reg.vertical || rotGeo.valid) ? fitBoxH : boxH,
+			reg.x * scaleX + textPad, reg.y * scaleY + textPad, rx, ry, fg, reg.bold);
 		if (rotGeo.valid) {
 			// 斜排：交给 OcrText 绕识别框中心旋转排版（见 OcrText::layout）。
 			box->rotated = true;
@@ -1406,23 +2244,6 @@ void ToolOcr::rebuildEditors()
 			box->rotCx = rotGeo.cx;
 			box->rotCy = rotGeo.cy;
 		}
-		box->setPositionType(Ling::Position::Absolute);
-		// 节点自身几何按识别框摆放（文字命中选择用）；实际绘制位置由 layout() 精确定位。
-		box->setPosition(Ling::Edge::Left, rx);
-		box->setPosition(Ling::Edge::Top, ry);
-		// 重绘识别文字：用户要能看到识别结果才能核对；字号已在建框时按识别框适配过。
-		box->setColor(fg);
-		// 拖选文字的背景色统一 #1890FF（原位覆盖 / 文本重排一致）
-		box->setSelectionBgColor(0x1890FFFF);
-		box->setSelectionTextColor(0xFFFFFFFF);   // 拖选反白
-		// 大字标题估出的加粗；小字不猜
-		if (reg.bold) box->setBold(true);
-		// 不能留 TextBox 默认的 6px 内边距：OcrText 的缩放比是按「识别框宽 / 控件宽」算的，
-		// 控件宽含内边距就会被算成"文字比框宽 12px"，文字被整体压小一圈（短行尤其明显），
-		// 纵向也会因为多出的上下内边距而偏移。识别文字是原位覆盖，不需要内边距。
-		box->setPadding(0.f);
-		box->setAutoSize(true);
-		box->setMouseSelectionEnabled(false);   // 选区由 ToolOcr 统一接管
 		box->align = (i < aligns.size()) ? aligns[i] : 0;
 
 		if (reg.vertical && !text.empty()) {
@@ -1482,6 +2303,12 @@ void ToolOcr::rebuildEditors()
 				box->setText(text);
 			}
 		}
+		// 行内多色：只给彩色段着色（黑正文 + 蓝链接）。
+		for (const auto& run : colorRuns[i]) {
+			const int a = std::clamp((int)std::lround(run.a * (float)text.size()), 0, (int)text.size());
+			const int b = std::clamp((int)std::lround(run.b * (float)text.size()), a, (int)text.size());
+			if (b > a) box->setTextRangeColor(a, b, Ling::Color(run.color));
+		}
 		editors.push_back(box);
 	}
 	// 文本重排（或没有逐框结果时）落成一个整段文本框：可编辑、Enter 换行，
@@ -1497,7 +2324,15 @@ void ToolOcr::rebuildEditors()
 	}
 	if ((reflow_ || editors.empty()) && !fullText.empty()) {
 		if (reflow_) {
-			// 整块铺满选区：完全不露出原画面（文字框四周也不透出来）
+			// 文本重排：整块纯色底，完全盖住原图（与「原位覆盖」只盖文字块区分）。
+			// 底色按原图亮度取纯白/纯黑，文字反相。
+			const int r = (int)((palBg_ >> 24) & 0xFF);
+			const int g = (int)((palBg_ >> 16) & 0xFF);
+			const int b = (int)((palBg_ >> 8) & 0xFF);
+			const bool light = (r * 299 + g * 587 + b * 114) / 1000 > 128;
+			// Ling 的颜色是 0xRRGGBBAA（不是 ARGB）：黑色是 0x000000FF，别写成 0xFF000000
+			palBg_ = light ? 0xFFFFFFFFu : 0x000000FFu;
+			palFg_ = light ? 0x1F2328FFu : 0xE6EDF3FFu;
 			auto* bgNode = body->makeChild<Ling::Node>();
 			bgNode->setPositionType(Ling::Position::Absolute);
 			bgNode->setPosition(Ling::Edge::Left, 0.f);
@@ -1542,7 +2377,6 @@ void ToolOcr::rebuildEditors()
 			}
 
 			std::wstring text;
-			float bx0 = 1e9f, by0 = 1e9f;
 			for (const auto& r : result_.regions) {
 				std::wstring t = r.displayText.empty() ? r.text : r.displayText;
 				if (t.empty()) continue;
@@ -1554,8 +2388,6 @@ void ToolOcr::rebuildEditors()
 				}
 				if (!text.empty()) text += L'\n';
 				text += t;
-				bx0 = std::min(bx0, r.x);
-				by0 = std::min(by0, r.y);
 			}
 			if (!text.empty()) {
 				// 统一字号：识别字身（墨迹高中位）换算后再 +1 —— 同字号下重排出来的观感偏小，
@@ -1564,40 +2396,113 @@ void ToolOcr::rebuildEditors()
 				const float ratio = cjk ? kCjkInkRatio : kYaheiInkRatio;
 				const float minFont = cjk ? kMinFontCjk : kMinFontLatin;
 				const float bodyFont = std::clamp(bodyInk / (ratio * dpi) + 1.f, minFont, 21.f);
-				const float pad = 2.f * dpi;
-				const float left = std::max(0.f, bx0 * scaleX - pad);
-				const float top = std::max(0.f, by0 * scaleY - pad);
-				auto* box = body->makeChild<Ling::TextBox>();
-				box->setPositionType(Ling::Position::Absolute);
-				box->setPosition(Ling::Edge::Left, left / dpi);
-				box->setPosition(Ling::Edge::Top, top / dpi);
-				box->setSize(std::max(80.f, w - left / dpi - 2.f), std::max(40.f, h - top / dpi - 2.f));
-				box->setPadding(0.f);
-				box->setFontSize(bodyFont);
-				box->setLineSpacing(bodyFont * 1.75f);
-				box->setBg(palBg_);
-				box->setColor(palFg_);
-				box->setSelectionBgColor(0x1890FFFF);
-				box->setSelectionTextColor(0xFFFFFFFF);
-				box->setText(text);
-				reflowHistory_.assign(1, text);
-				reflowHistPos_ = 0;
-				box->onTextChanged.add([this](Ling::TextBox*, const std::wstring& t) {
-					if (reflowHistGuard_) return;
-					reflowHistory_.resize((size_t)reflowHistPos_ + 1);
-					reflowHistory_.push_back(t);
-					reflowHistPos_ = (int)reflowHistory_.size() - 1;
-					if (reflowHistory_.size() > 200) {
-						reflowHistory_.erase(reflowHistory_.begin());
-						reflowHistPos_ = (int)reflowHistory_.size() - 1;
+				// 文本重排：逐行建框、左对齐从上往下排；
+				// 颜色/加粗/字号沿用「原位覆盖」的逐行取样，但行距/段距统一。
+				const float margin = 14.f * dpi;
+				const float widthPx = std::max(80.f, w - margin * 2.f);
+				const float baseLineSpacing = bodyFont * 1.15f;      // 框内折行的行距
+				const float lineGapPx = bodyFont * dpi * 0.10f;      // 相邻视觉行之间（比段距小得多）
+				const float paraGapPx = bodyFont * dpi * 1.0f;       // 段落之间
+				// 整块统一对齐方式：按识别出的逐行对齐投票（左 / 中 / 右）
+				int alignVotes[3]{};
+				for (size_t i = 0; i < result_.regions.size(); ++i) {
+					const auto& r = result_.regions[i];
+					if (r.text.empty() && r.displayText.empty()) continue;
+					const int a = (i < aligns.size()) ? std::clamp(aligns[i], 0, 2) : 0;
+					alignVotes[a]++;
+				}
+				int blockAlign = 0;
+				if (alignVotes[1] > alignVotes[0] && alignVotes[1] >= alignVotes[2]) blockAlign = 1;
+				else if (alignVotes[2] > alignVotes[0] && alignVotes[2] > alignVotes[1]) blockAlign = 2;
+				// 字体按「段」统一：同一段内各视觉行共用一个字号/字重（取段内墨迹中位数），
+				// 不再让同一段每行字号忽大忽小。
+				const size_t rn = result_.regions.size();
+				std::vector<float> paraFont(rn, bodyFont);
+				std::vector<bool> paraBold(rn, false);
+				for (size_t pi = 0; pi < rn;) {
+					size_t pj = pi;
+					while (pj + 1 < rn && result_.regions[pj + 1].para == result_.regions[pi].para) ++pj;
+					std::vector<float> inks;
+					int boldCount = 0, lineCount = 0;
+					std::wstring sample;
+					for (size_t k = pi; k <= pj; ++k) {
+						const auto& rk = result_.regions[k];
+						const std::wstring tk = rk.displayText.empty() ? rk.text : rk.displayText;
+						if (tk.empty()) continue;
+						++lineCount;
+						if (rk.bold) ++boldCount;
+						if (k < inkOf.size() && inkOf[k] >= 3.f) inks.push_back(inkOf[k]);
+						if (sample.empty()) sample = tk;
 					}
-				});
-				editors.push_back(box);
+					float f = bodyFont;
+					if (!inks.empty()) {
+						std::sort(inks.begin(), inks.end());
+						const float med = inks[inks.size() / 2];
+						const bool cjk = hasWideGlyph(sample);
+						const float ratio = cjk ? kCjkInkRatio : kYaheiInkRatio;
+						const float minF = cjk ? kMinFontCjk : kMinFontLatin;
+						f = std::clamp(med / (ratio * dpi) + 1.f, minF, 64.f);
+					}
+					const bool bold = lineCount > 0 && boldCount * 2 >= lineCount;
+					for (size_t k = pi; k <= pj; ++k) {
+						paraFont[k] = f;
+						paraBold[k] = bold;
+					}
+					pi = pj + 1;
+				}
+				float y = margin;
+				int prevPara = -1;
+				bool firstLine = true;
+				for (size_t i = 0; i < result_.regions.size(); ++i) {
+					const auto& r = result_.regions[i];
+					// 翻译模式下，同一段只有第一行带译文；续行 displayText 为空，
+					// 不能再拿 r.text（原文）顶上去，否则译文里会混进英文原文。
+					std::wstring line = r.displayText;
+					if (line.empty()) {
+						if (translateMode_) continue;
+						line = r.text;
+					}
+					if (line.empty()) continue;
+					if (!firstLine) y += (r.para != prevPara) ? paraGapPx : lineGapPx;
+					firstLine = false;
+					prevPara = r.para;
+					const wchar_t lead = leadingBulletChar(line);
+					if (lead) {
+						stripLeadingBullet(line);
+						line = std::wstring(1, bulletChar ? bulletChar : lead) + L"  " + line;
+					}
+					const bool bold = (i < paraBold.size()) ? paraBold[i] : r.bold;
+					const float lineFont = (i < paraFont.size()) ? paraFont[i] : bodyFont;
+					const uint32_t color = (i < textColors.size() && textColors[i]) ? textColors[i] : palFg_;
+					float hgt = measureTextHeight(line, lineFont, widthPx / dpi, dpi, bold);
+					if (hgt <= 0.f) hgt = lineFont * dpi * 1.6f;
+					auto* box = body->makeChild<Ling::TextBox>();
+					box->setFontFamily(L"Microsoft YaHei UI");
+					box->setPositionType(Ling::Position::Absolute);
+					box->setPosition(Ling::Edge::Left, margin / dpi);
+					box->setPosition(Ling::Edge::Top, y / dpi);
+					box->setSize(widthPx / dpi, (hgt + 4.f * dpi) / dpi);
+					box->setPadding(0.f);
+					box->setFontSize(lineFont);
+					box->setBold(bold);
+					box->setScrollBarVisible(false);        // 重排块不要内部滚动条
+					box->setLineSpacing(baseLineSpacing);   // 统一行距，不随各行字号变
+					if (blockAlign == 1) box->setTextAlignCenter(true);
+					else if (blockAlign == 2) box->setTextAlignRight(true);
+					box->setBg(0);
+					box->setColor(color);
+					box->setSelectionBgColor(0x1890FFFF);
+					box->setSelectionTextColor(0xFFFFFFFF);
+					box->setText(line);
+					editors.push_back(box);
+					y += hgt + 2.f * dpi;
+				}
 			}
 		}
 		if (editors.empty()) {
 			// 兜底（没有区域信息）：整段一个框
 			auto* box = body->makeChild<Ling::TextBox>();
+			box->setFontFamily(L"Microsoft YaHei UI");
 			box->setPositionType(Ling::Position::Absolute);
 			box->setPosition(Ling::Edge::Left, 8.f);
 			box->setPosition(Ling::Edge::Top, 40.f);
@@ -1938,18 +2843,6 @@ void ToolOcr::clearBanner()
 {
 	banner_.clear();
 	if (bannerNode) bannerNode->hide();
-}
-
-void ToolOcr::undoRedoReflow(bool redo)
-{
-	if (reflowHistory_.empty() || editors.empty() || !editors[0]) return;
-	const int next = reflowHistPos_ + (redo ? 1 : -1);
-	if (next < 0 || next >= (int)reflowHistory_.size()) return;
-	reflowHistPos_ = next;
-	reflowHistGuard_ = true;
-	editors[0]->setText(reflowHistory_[(size_t)next]);
-	reflowHistGuard_ = false;
-	repaint();
 }
 
 void ToolOcr::copyAll()

@@ -1,8 +1,10 @@
 #include "pch.h"
 #include "PinMenu.h"
 #include "MenuTheme.h"
+#include "../Tool/DpiUtil.h"
 #include "../Tool/IconCodes.h"
 #include "../Tool/PropSlider.h"
+#include "../Tool/ToolbarChrome.h"
 #include "../App.h"
 
 using namespace MenuTheme;
@@ -30,8 +32,7 @@ HHOOK PinMenu::s_hook{ nullptr };
 PinMenu::PinMenu(std::vector<Item> items, bool fromPlugin)
 	: Ling::WinBase(), items_(std::move(items)), fromPlugin_(fromPlugin)
 {
-	dpi = (float)GetDpiForSystem() / 96.f;
-	if (dpi <= 0.f) dpi = 1.f;
+	// 构造时的 dpi 仅作为初始值；实际值在 openAt / openSubmenu 中按菜单所在显示器确定。
 	createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
 }
 
@@ -103,6 +104,14 @@ void PinMenu::applySize()
 
 void PinMenu::openAt(POINT at)
 {
+	// 先移到目标位置并处理 WM_DPICHANGED，再按最终 DPI 计算尺寸。
+	ToolbarChrome::settleDpiAt(this, at.x, at.y);
+	const float targetDpi = DpiUtil::dpiForPoint(at);
+	if (targetDpi > 0.f && std::fabs(targetDpi - dpi) > 0.01f) {
+		dpi = targetDpi;
+		body->applyDpiChange();
+	}
+
 	applySize();
 	const int mw = (int)(w + 0.5f);
 	const int mh = (int)(h + 0.5f);
@@ -132,19 +141,27 @@ void PinMenu::openSubmenu(int rowIndex, Ling::Button* ownerBtn)
 	if (submenu_ && submenuOwner_ == rowIndex) return;
 	closeSubmenu();
 
+	// 子菜单位于父菜单右缘同一行：先移到父菜单位置处理 WM_DPICHANGED，再计算尺寸。
+	const int parentLeft = x;
+	const int parentRight = (int)std::lround(x + w);
+	// ownerBtn->y 已是 Node 累加后的物理像素坐标，不应再乘 dpi，
+	// 否则高缩放下子菜单的垂直偏移会被重复放大。
+	const int rowY = (int)std::lround(y + ownerBtn->y);
+
 	auto sub = std::unique_ptr<PinMenu>(new PinMenu(items_[rowIndex].submenu, fromPlugin_));
 	if (!sub->hwnd) return;
+	ToolbarChrome::settleDpiAt(sub.get(), parentRight, rowY);
+	const float targetDpi = DpiUtil::dpiForPoint(POINT{ parentRight, rowY });
+	if (targetDpi > 0.f && std::fabs(targetDpi - sub->dpi) > 0.01f) {
+		sub->dpi = targetDpi;
+		sub->body->applyDpiChange();
+	}
 	sub->applySize();
 
 	const int mw = (int)(sub->w + 0.5f);
 	const int mh = (int)(sub->h + 0.5f);
-	// 默认贴父窗右缘、与父行顶对齐；右侧放不下就翻到父窗左侧
-	const int parentLeft = x;
-	const int parentRight = (int)std::lround(x + w);
 	int mx = parentRight;
-	// ownerBtn->y 已是 Node 累加后的物理像素坐标，不能再乘 dpi
-	// （否则高缩放屏上子菜单会被多推一段距离，越靠下的行偏移越大）。
-	int my = (int)std::lround(y + ownerBtn->y);
+	int my = rowY;
 
 	MONITORINFO mi{ sizeof(MONITORINFO) };
 	GetMonitorInfoW(MonitorFromPoint(POINT{ mx, my }, MONITOR_DEFAULTTONEAREST), &mi);

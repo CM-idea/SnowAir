@@ -279,6 +279,7 @@
     <ClCompile Include="Tray.cpp" />
     <ClCompile Include="TrayIcon.cpp" />
     <ClCompile Include="Update.cpp" />
+    <ClCompile Include="Image\AnimatedImage.cpp" />
     <ClCompile Include="Image\WebpCodec.cpp" />
     <ClCompile Include="Util.cpp" />
     <ClCompile Include="SingleInstance.cpp" />
@@ -293,6 +294,7 @@
     <ClCompile Include="Win\ScreenCapture.cpp" />
     <ClCompile Include="Win\SettingWidgets.cpp" />
     <ClCompile Include="Win\WinCap.cpp" />
+    <ClCompile Include="Win\WinCapTrail.cpp" />
     <ClCompile Include="Win\WinClipboard.cpp" />
     <ClCompile Include="Win\WinQuickTranslate.cpp" />
     <ClCompile Include="Win\ClipTagWindow.cpp" />
@@ -407,6 +409,7 @@
     <ClInclude Include="Tray.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="Update.h" />
+    <ClInclude Include="Image\AnimatedImage.h" />
     <ClInclude Include="Image\WebpCodec.h" />
     <ClInclude Include="Util.h" />
     <ClInclude Include="Win\AnnotHost.h" />

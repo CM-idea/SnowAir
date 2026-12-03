@@ -1,4 +1,4 @@
-﻿{
+{
     "cap": {
         "mark": "Разметка изображения",
         "long": "Скриншот с прокруткой",
@@ -92,7 +92,7 @@
         "systemKeys": "Системные клавиши",
         "hotkeysTip": "Нажмите справа, чтобы начать запись (до 3 клавиш); отпустите — сохранить. Backspace/Delete — очистить, Esc — отменить",
         "quick": "Быстрый перевод",
-        "quickDesc": "Быстрый перевод текста (Microsoft / Google / Youdao / Baidu / офлайн)",
+        "quickDesc": "Быстрый перевод текста (Microsoft / Google / Youdao / Baidu / Index Перевод / офлайн)",
         "history": "История снимков",
         "historyDesc": "История, срок хранения, очистка и экспорт",
         "retention": "Срок хранения",
@@ -281,6 +281,7 @@
         "fnTransGoogle": "Google Перевод",
         "fnTransYoudao": "Youdao Перевод",
         "fnTransBaidu": "Baidu Перевод",
+        "fnTransIndex": "Index Перевод",
         "fnTransOffline": "Офлайн-перевод",
         "fnDictMode": "Словарный режим",
         "quickNewSession": "Новый сеанс при открытии",

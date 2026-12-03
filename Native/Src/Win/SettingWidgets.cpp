@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "SettingWidgets.h"
 #include "SettingTheme.h"
+#include "WinSetting.h"   // Content 作用域：内容卡片的精确矩形
 #include "../Tool/IconCodes.h"
 #include "../Tool/ToolbarChrome.h"   // 悬停气泡外壳（圆角 + 小三角）复用工具栏那套
 #include "../App.h"
@@ -10,6 +11,7 @@
 #include "../Tip.h"                  // 系统 tooltip（设置项旁的「?」说明）
 #include <algorithm>
 #include <map>
+#include <unordered_map>
 
 namespace SettingUi {
 
@@ -27,6 +29,8 @@ struct NodeFriendAccess {
 namespace {
 
 std::unique_ptr<SettingUi::Popup> gPopup;
+std::unordered_map<Ling::Button*, Ling::Label*> gDdlValueLabels;
+std::unordered_map<Ling::Button*, std::shared_ptr<int>> gDdlCurrent;
 
 void destroyPopup()
 {
@@ -73,6 +77,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
     // 选中值放进共享状态：展开时按「最新选中」渲染首行/排除项，选项被选中后即时更新。
     // 否则 current 是绑定那一刻的值，再次展开看到的还是初始默认项（首行恒为默认选项的 BUG）。
     auto sel = std::make_shared<int>(current);
+    gDdlCurrent[btn] = sel;
     btn->onClick.add([btn, options, sel, onChange, setValue, headerFromOptions, compact, hints](Ling::Button*) mutable {
         auto* w = btn->win;
         // 开关切换：若浮层已展开且正好锚定在该按钮上，再次点击仅关闭（toggle 关），不再重开。
@@ -278,9 +283,12 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
                 tail->setFlexShrink(0.f);
             }
             item->onClick.add([onPick, btn](Ling::Button*) {
-                if (onPick) onPick();
+                // 先收起下拉，再执行选项动作：动作里可能打开 Modal（如「自定义」）。
+                // destroyPopup 是延后释放，先调用可保证它排在 Modal::open 之前出队，
+                // 避免下拉浮层在遮罩上多压一帧。
                 btn->setBorderWidth(1.f);   // 恢复触发框描边
                 destroyPopup();
+                if (onPick) onPick();
             });
             return item;
         };
@@ -376,8 +384,19 @@ Ling::Button* makeBtn(Ling::Node* parent, const std::wstring& text,
 Popup::Popup(Ling::WinBase* host, float pw, float totalH)
     : Ling::WinBase(), host(host), pw(pw), totalH(totalH)
 {
+    // DPI 跟随宿主窗口所在显示器（跨屏时由 WM_DPICHANGED 更新）。
+    // GetDpiForSystem 的值来自登录时的主显示器，热插拔后可能未更新，不能用于布局。
     dpi = host->dpi;
-    createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
+    // 置顶属性跟随宿主：设置页不是置顶窗，下拉只需压在宿主之上（owner 关系），
+    // 不要无条件 HWND_TOPMOST —— 无主的 topmost 浮层每次出现/销毁都会让宿主
+    // 原生标题栏重新结算一次激活态，表现为标题栏闪一下。
+    DWORD exStyle = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    if (host && host->hwnd && (GetWindowLongPtrW(host->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        exStyle |= WS_EX_TOPMOST;
+    createNativeWindow(exStyle, WS_POPUP);
+    // 归属宿主：浮层销毁/宿主失活时不会去激活另一个顶层窗口，也保证它始终压在宿主之上。
+    if (host && host->hwnd && hwnd)
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host->hwnd));
 }
 
 Popup::~Popup()
@@ -426,13 +445,15 @@ void Popup::open()
     h = totalH * dpi;
     place();  // 填充 this->x / this->y（屏幕物理坐标；其内部 setPosition 已含 SWP_NOACTIVATE）
     if (hwnd) {
-        // 一次性完成 置顶 + 定位 + 显示，并强制 SWP_NOACTIVATE：
+        // 一次性完成 置顶/定位/显示，并强制 SWP_NOACTIVATE：
         // 浮层带 WS_EX_NOACTIVATE，本就不该参与激活；SWP_SHOWWINDOW 让窗口出现，
         // SWP_NOACTIVATE 保证出现瞬间不夺走宿主激活态，宿主始终保持前台/激活，标题栏不闪。
-        // 不再调用 SetForegroundWindow —— 那会引发"浮层显焦→再强制夺回"的前台拉锯，正是在
-        // SW_SHOWNA 之外仍产生闪烁的根源。
-        SetWindowPos(hwnd, HWND_TOPMOST, (int)x, (int)y, (int)w, (int)h,
-                     SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        // 宿主不是置顶窗时只用 HWND_TOP + owner，不做 topmost 层级切换。
+        const bool topmostHost = host && host->hwnd &&
+            (GetWindowLongPtrW(host->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        SetWindowPos(hwnd, topmostHost ? HWND_TOPMOST : HWND_TOP,
+                     (int)x, (int)y, (int)w, (int)h,
+                     SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
     // 打开即挂全局低级鼠标钩子：点击浮层窗口之外的任何位置（其他进程窗口/宿主空白/桌面）
     // 都能命中并关闭浮层，不再依赖宿主是否失焦/失活。同一时刻仅一个浮层 → sOpen 单例。
@@ -989,9 +1010,9 @@ namespace {
             { L"双击后执行", L"双击贴图时执行的操作" },
             { L"默认工具", L"进入全屏画布时默认选中的工具" },
             { L"工具栏贴边", L"贴边时吸附上/下边缘，或收起到顶部，鼠标移到边缘临时显示" },
-            { L"编码模式", L"自动按本机支持情况选择 H.265 或 H.264" },
+            { L"编码模式", L"自动使用系统自带、稳定的软件 H.264；需要更小体积可手动选 H.265（需本机有 HEVC 编码器）" },
             { L"编码质量", L"质量越高画面越清晰，文件体积也越大" },
-            { L"硬件加速", L"编码模式不适配会导致录制失败；花屏或异常时建议关闭" },
+            { L"硬件加速", L"默认关闭；开启后使用显卡硬件编码器，驱动/编码器不兼容时可能导致录制失败或崩溃" },
             { L"视频清晰度", L"输出高度上限：区域更高时等比缩小，不放大" },
             { L"动图清晰度", L"动图的输出高度上限，同样只缩不放" },
             { L"动图格式", L"GIF 兼容最好 / WebP 体积最小 / APNG 无损" },
@@ -1309,9 +1330,12 @@ Ling::Button* selectDdl(Ling::Node* parent,
                         int current,
                         std::function<void(int, const std::wstring&)> onChange,
                         bool compact,
-                        const std::vector<std::wstring>& hints)
+                        const std::vector<std::wstring>& hints,
+                        const std::wstring& displayOverride)
 {
-    if (current < 0 || current >= (int)options.size()) current = 0;
+    // current = -1 表示「没有对应选项的当前值」（如截图回溯的自定义张数）：
+    // 触发框用 displayOverride 显示实际值，展开时列出全部选项，不排除任何一项。
+    if (current < -1 || current >= (int)options.size()) current = 0;
     auto* btn = parent->makeChild<Ling::Button>();
     btn->setHeight(SettingTheme::ctrlH);
     btn->setBorderRadius(SettingTheme::radiusCtl);   // 与所在行的外框(10)同心
@@ -1329,6 +1353,7 @@ Ling::Button* selectDdl(Ling::Node* parent,
 
     // 选中值（左，普通字体，宽度不足可收缩截断）
     auto* valueLab = btn->makeChild<Ling::Label>();
+    gDdlValueLabels[btn] = valueLab;
     valueLab->setFontSize(compact ? 12.f : SettingTheme::fontBase);
     valueLab->setColor(compact ? SettingTheme::textTertiary : SettingTheme::popupFg);
     valueLab->setFlexShrink(1.f);
@@ -1346,7 +1371,8 @@ Ling::Button* selectDdl(Ling::Node* parent,
         btn->setJustifyContent(Ling::Justify::Start);
         btn->setPadding(4.f, 0, 4.f, 0);
     }
-    if (!options.empty()) valueLab->setText(options[current]);
+    if (!displayOverride.empty()) valueLab->setText(displayOverride);
+    else if (current >= 0 && !options.empty()) valueLab->setText(options[current]);
 
     // 弹性空白：把下拉图标推到按钮最右侧
     auto* spacer = btn->makeChild<Ling::Node>();
@@ -1378,6 +1404,21 @@ Ling::Button* selectDdl(Ling::Node* parent,
         [valueLab](const std::wstring& t) { valueLab->setText(t); }, false, compact, hints);
     return btn;
 }
+
+void setSelectDdlDisplay(Ling::Button* ddl, const std::wstring& text)
+{
+    if (!ddl) return;
+    auto it = gDdlValueLabels.find(ddl);
+    if (it != gDdlValueLabels.end() && it->second) it->second->setText(text);
+}
+
+void setSelectDdlCurrent(Ling::Button* ddl, int current)
+{
+    if (!ddl) return;
+    if (auto it = gDdlCurrent.find(ddl); it != gDdlCurrent.end() && it->second)
+        *it->second = current;
+}
+
 
 // 方形图标下拉：外观同 Outline 按钮（白底 + 描边），只显示一个图标；点击弹出选项列表
 Ling::Button* selectDdlIcon(Ling::Node* parent,
@@ -1924,145 +1965,160 @@ void boxBlurBGRA(std::vector<BYTE>& img, int w, int h, int radius)
 }
 }   // namespace
 
-ConfirmDialog* ConfirmDialog::s_open = nullptr;
+Modal* Modal::s_open = nullptr;
 
-ConfirmDialog::ConfirmDialog(Ling::WinBase* host, std::wstring message,
-    std::wstring confirmText, std::wstring cancelText, std::function<void(bool)> onResult)
-    : host(host), message(std::move(message)),
-    confirmText(std::move(confirmText)), cancelText(std::move(cancelText)),
-    onResult(std::move(onResult))
+Modal::Modal(Ling::WinBase* host, ModalOptions options)
+    : Ling::WinBase(), host_(host), options_(std::move(options))
 {
-    if (host) dpi = host->dpi;
+    if (host_ && host_->dpi > 0.f) dpi = host_->dpi;
+    // Content 作用域不建窗口：它挂在宿主内容卡片里，宿主保持激活（标题栏不会变灰）。
+    if (options_.scope == ModalScope::Content) return;
     // 置顶属性跟随宿主：宿主本身是置顶窗口（如全屏截图覆盖窗）才置顶，否则做成普通弹窗，
     // 免得本窗口失焦后仍悬浮在其他窗口之上。普通宿主下靠 owned 关系依旧盖在宿主之上。
     DWORD exStyle = WS_EX_TOOLWINDOW;
-    if (host && host->hwnd && (GetWindowLongPtrW(host->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+    if (host_ && host_->hwnd && (GetWindowLongPtrW(host_->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
         exStyle |= WS_EX_TOPMOST;
     createNativeWindow(exStyle, WS_POPUP);
+    if (host_ && host_->hwnd && hwnd)
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host_->hwnd));
+    disableWinAnimation();
 }
 
-ConfirmDialog::~ConfirmDialog()
+Modal::~Modal()
 {
-    // host 在宿主销毁路径里会被置空（那一路的 onDestroy 回调），这里只在宿主还活着时解绑
-    if (host) host->onDestroy.remove(hostDestroyTok);
     if (s_open == this) s_open = nullptr;
-    // WinBase 析构不销毁 HWND：不 close 就析构会留下"幽灵窗"，WndProc 重入已释放对象
-    if (hwnd) { close(); hwnd = nullptr; }
-}
-
-bool ConfirmDialog::isOpen()
-{
-    return s_open != nullptr;
-}
-
-void ConfirmDialog::ask(Ling::WinBase* host, const std::wstring& message,
-    std::function<void(bool)> onResult, std::wstring confirmText, std::wstring cancelText,
-    bool noticeOnly)
-{
-    if (s_open) return;   // 同一时刻只弹一个
-    if (confirmText.empty()) confirmText = Lang::get(L"setting.confirm");
-    if (cancelText.empty() && !noticeOnly) cancelText = Lang::get(L"setting.cancel");
-    auto* dlg = new ConfirmDialog(host, message, std::move(confirmText),
-        std::move(cancelText), std::move(onResult));
-    s_open = dlg;
-    dlg->placeOverHost();
-    dlg->prepareBackdrop();   // 必须在 show() 之前抓：晚了就抓到弹窗自己
-    dlg->show();
-    dlg->refresh();
-    if (dlg->hwnd) {
-        // 确认框永远不该出现在截图/录屏画面里（录屏中按 Esc 会弹它）
-        App::excludeFromCapture(dlg->hwnd);
-        SetForegroundWindow(dlg->hwnd);
-        SetFocus(dlg->hwnd);      // 拿到键盘焦点，Esc 才生效
+    removeHostHooks();
+    // Content：宿主还活着就移除页内遮罩并清输入门；宿主销毁路径已把 layer_ 置空。
+    if (layer_) {
+        // 即使 layer 已随着别处销毁，clearInputBlocker 只比较指针，仍然安全且必须清掉，
+        // 否则输入门会一直挂在宿主上。
+        if (host_) host_->clearInputBlocker(layer_);
+        if (layerAlive_.lock() && layer_->parent) layer_->parent->removeChild(layer_);
+        layer_ = nullptr;
     }
+    // WinBase 析构不销毁 HWND：不 close 就析构会留下"幽灵窗"，WndProc 重入已释放对象
+    if (hwnd && IsWindow(hwnd)) close();
+    hwnd = nullptr;
 }
 
-void ConfirmDialog::placeOverHost()
+// 卡片/标题/正文/自定义内容/按钮行的共同构建：Window 作用域挂在独立窗口 body，
+// Content 作用域挂在页内 layer。只有「压暗层的圆角」按作用域不同。
+Ling::Node* Modal::buildCard(Ling::Node* root, float radius)
 {
-    if (!host || !host->hwnd || !hwnd) return;
-    RECT rc{};
-    GetClientRect(host->hwnd, &rc);
-    POINT tl{ rc.left, rc.top };
-    ClientToScreen(host->hwnd, &tl);
-    const float d = dpi > 0.f ? dpi : 1.f;
-    setSize((rc.right - rc.left) / d, (rc.bottom - rc.top) / d);
-    setPosition(tl.x, tl.y);
-    // owned 窗口：始终盖在宿主之上
-    SetWindowLongPtr(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host->hwnd));
-}
-
-void ConfirmDialog::onCreated()
-{
-    // 居中：body 定为「主轴/交叉轴都居中」，卡片作为普通子节点即落在正中
-    body->setFlexDirection(Ling::FlexDirection::Row);
-    body->setJustifyContent(Ling::Justify::Center);
-    body->setAlignItems(Ling::Align::Center);
-
-    // 毛玻璃背景：自绘画布铺满整窗，layout() 里把模糊图拉满画上去
-    blurCanvas = body->makeChild<Ling::Canvas>();
-    blurCanvas->setPositionType(Ling::Position::Absolute);
-    blurCanvas->setPosition(Ling::Edge::Left, 0.f);
-    blurCanvas->setPosition(Ling::Edge::Top, 0.f);
-    blurCanvas->setPosition(Ling::Edge::Right, 0.f);
-    blurCanvas->setPosition(Ling::Edge::Bottom, 0.f);
-
-    // 压暗层：叠在模糊之上（点击它 = 点卡片外 = 取消）
-    auto* dim = body->makeChild<Ling::Node>();
+    auto* dim = root->makeChild<Ling::Node>();
     dim->setPositionType(Ling::Position::Absolute);
     dim->setPosition(Ling::Edge::Left, 0.f);
     dim->setPosition(Ling::Edge::Top, 0.f);
     dim->setPosition(Ling::Edge::Right, 0.f);
     dim->setPosition(Ling::Edge::Bottom, 0.f);
     dim->setBg(0x00000059);
+    if (radius > 0.f) dim->setBorderRadius(radius);
 
-    card = body->makeChild<Ling::Node>();
-    card->setWidth(320.f);
+    auto* card = root->makeChild<Ling::Node>();
+    card->setWidth(options_.width > 0.f ? options_.width : 320.f);
     card->setFlexDirection(Ling::FlexDirection::Column);
     card->setBg(SettingTheme::card);
     card->setBorder(1.f, SettingTheme::border);
     card->setBorderRadius(SettingTheme::radiusLg);
-    card->setPadding(20.f, 18.f, 20.f, 18.f);
+    card->setPadding(options_.paddingX, options_.paddingY,
+        options_.paddingX, options_.paddingY);
 
-    auto* msg = card->makeChild<Ling::Label>();
-    msg->setText(message);
-    msg->setFontSize(SettingTheme::fontBase);
-    msg->setColor(SettingTheme::textPrimary);
-    msg->setWidthPercent(100.f);
-    msg->setJustifyContent(Ling::Justify::Start);
-    msg->setAlignItems(Ling::Align::FlexStart);
+    if (!options_.title.empty()) {
+        auto* title = card->makeChild<Ling::Label>();
+        title->setText(options_.title);
+        title->setFontSize(SettingTheme::fontBase);
+        title->setColor(SettingTheme::textPrimary);
+        title->setMarginBottom(10.f);
+    }
+    if (!options_.message.empty()) {
+        auto* msg = card->makeChild<Ling::Label>();
+        msg->setText(options_.message);
+        msg->setFontSize(SettingTheme::fontBase);
+        msg->setColor(SettingTheme::textPrimary);
+        msg->setWidthPercent(100.f);
+        msg->setJustifyContent(Ling::Justify::Start);
+        msg->setAlignItems(Ling::Align::FlexStart);
+    }
+    if (options_.build) options_.build(card);
 
     auto* row = card->makeChild<Ling::Node>();
     row->setFlexDirection(Ling::FlexDirection::Row);
     row->setWidthPercent(100.f);
     row->setJustifyContent(Ling::Justify::End);
     row->setAlignItems(Ling::Align::Center);
-    row->setMarginTop(18.f);
+    row->setMarginTop(options_.buttonsTop);
 
-    if (!cancelText.empty()) {
-        auto* cancel = btnOutline(row, cancelText, [this]() { this->finish(false); }, 80.f);
+    if (!options_.cancelText.empty()) {
+        auto* cancel = btnOutline(row, options_.cancelText,
+            [this]() { requestCancel(); }, options_.buttonWidth);
         cancel->setMarginRight(8.f);
     }
-    btnPrimary(row, confirmText, [this]() { this->finish(true); }, 80.f);
+    btnPrimary(row, options_.confirmText, [this]() { requestConfirm(); }, options_.buttonWidth);
+    return card;
+}
 
-    downTok = onMouseDown.add([this](POINT pos, bool) {
-        if (card && !card->isPosIn(pos)) this->finish(false);
-    });
-    keyTok = onKeyDown.add([this](UINT key) {
-        if (key == VK_ESCAPE) this->finish(false);
-    });
-    // 失焦即取消：点到其他进程窗口 / Alt+Tab 失去键盘焦点时自动收掉弹窗（等同取消），
-    // 不缠着把窗口一直挂在最上面。
-    blurTok = onBlur.add([this]() { this->finish(false); });
+void Modal::onCreated()
+{
+    body->setBg(0);
+    body->setFlexDirection(Ling::FlexDirection::Row);
+    body->setJustifyContent(Ling::Justify::Center);
+    body->setAlignItems(Ling::Align::Center);
 
-    // 宿主销毁时跟着收掉：不执行回调（调用方页面也在销毁），并置空 host 免得析构里回访
-    if (host) {
-        hostDestroyTok = host->onDestroy.add([this]() {
-            if (done) return;
-            done = true;
+    // Window 作用域：整块客户区，不切圆角；毛玻璃只用于确认框。
+    if (options_.blurBackdrop) {
+        blurCanvas_ = body->makeChild<Ling::Canvas>();
+        blurCanvas_->setPositionType(Ling::Position::Absolute);
+        blurCanvas_->setPosition(Ling::Edge::Left, 0.f);
+        blurCanvas_->setPosition(Ling::Edge::Top, 0.f);
+        blurCanvas_->setPosition(Ling::Edge::Right, 0.f);
+        blurCanvas_->setPosition(Ling::Edge::Bottom, 0.f);
+    }
+    card_ = buildCard(body.get(), 0.f);
+
+    // 事件订阅放在控件创建之后：TextBox 等先拿到按键，Modal 只做兜底。
+    downTok_ = onMouseDown.add([this](POINT pos, bool) {
+        if (!done_ && !hitCard(pos)) requestCancel();
+    });
+    keyTok_ = onKeyDown.add([this](UINT key) {
+        if (done_) return;
+        if (options_.onKey && options_.onKey(key)) return;
+        if (key == VK_ESCAPE) requestCancel();
+        else if (key == VK_RETURN && options_.confirmOnEnter) requestConfirm();
+    });
+    blurTok_ = onBlur.add([this]() {
+        if (!done_) requestCancel();
+    });
+    winDestroyTok_ = onDestroy.add([this]() {
+        if (done_) return;
+        done_ = true;
+        if (s_open == this) s_open = nullptr;
+        removeHostHooks();
+        hwnd = nullptr;   // 已随 WM_DESTROY 销毁
+        auto self = this;
+        if (auto* app = Ling::App::get()) app->dq.TryEnqueue([self]() { delete self; });
+        else delete self;
+    });
+
+    if (host_) {
+        hostMoveTok_ = host_->onMoved.add([this]() { if (!done_) place(); });
+        hostSizeTok_ = host_->onSizeChanged.add([this]() { if (!done_) place(); });
+        hostDpiTok_ = host_->onDpiChanged.add([this]() { if (!done_) place(); });
+        hostDestroyTok_ = host_->onDestroy.add([this]() {
+            // 宿主正在销毁：不能再 remove 它自己的 onDestroy（正在派发中），
+            // 其余钩子逐个摘掉后把 host_ 置空，析构里就不会再回访。
+            if (host_) {
+                host_->onMouseDown.remove(hostDownTok_);
+                host_->onKeyDown.remove(hostKeyTok_);
+                host_->onBlur.remove(hostBlurTok_);
+                host_->onMoved.remove(hostMoveTok_);
+                host_->onSizeChanged.remove(hostSizeTok_);
+                host_->onDpiChanged.remove(hostDpiTok_);
+                host_ = nullptr;
+            }
+            if (done_) return;   // finish 已排了 delete
+            done_ = true;
             if (s_open == this) s_open = nullptr;
-            onResult = nullptr;
-            host = nullptr;
-            close();
+            if (hwnd) ShowWindow(hwnd, SW_HIDE);
             auto self = this;
             if (auto* app = Ling::App::get()) app->dq.TryEnqueue([self]() { delete self; });
             else delete self;
@@ -2070,26 +2126,185 @@ void ConfirmDialog::onCreated()
     }
 }
 
-void ConfirmDialog::layout()
+void Modal::buildContentLayer()
 {
-    Ling::WinBase::layout();
-    if (!blurCanvas || !blurBmp) return;
-    auto ctx = blurCanvas->startPaint();
-    if (!ctx) return;
-    ctx->Clear(0);
-    // 小图拉满整窗：线性插值把降采样后的色块糊开，得到毛玻璃观感
-    ctx->DrawBitmap(blurBmp.Get(), D2D1::RectF(0.f, 0.f, w, h), 1.f,
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-    blurCanvas->finishPaint();
+    if (!host_ || !host_->hwnd) return;
+
+    Ling::Node* parent = nullptr;
+    if (dynamic_cast<WinSetting*>(host_)) parent = WinSetting::modalContentHost();
+    if (!parent) parent = host_->body.get();
+    if (!parent) return;
+
+    layer_ = parent->makeChild<Ling::Node>();
+    layer_->setPositionType(Ling::Position::Absolute);
+    layer_->setPosition(Ling::Edge::Left, 0.f);
+    layer_->setPosition(Ling::Edge::Top, 0.f);
+    layer_->setPosition(Ling::Edge::Right, 0.f);
+    layer_->setPosition(Ling::Edge::Bottom, 0.f);
+    layer_->setBorderRadius(SettingTheme::contentCardRadius);
+    layer_->setFlexDirection(Ling::FlexDirection::Row);
+    layer_->setJustifyContent(Ling::Justify::Center);
+    layer_->setAlignItems(Ling::Align::Center);
+
+    card_ = buildCard(layer_, SettingTheme::contentCardRadius);
+    layerAlive_ = layer_->getWeakThis();
+
+    // 先排版拿到卡片/遮罩的精确矩形，再把输入门限定在内容卡片内。
+    host_->layout();
+    updateInputBlocker();
+
+    // 页内模态：宿主保持激活，只有菜单等遮罩范围外的点击能到宿主。
+    hostDownTok_ = host_->onMouseDown.add([this](POINT pos, bool) {
+        if (done_) return;
+        if (hitCard(pos)) return;
+        if (hitContentArea(pos)) {
+            // 内容区空白：等同于取消（要恢复下拉原来的显示）。
+            requestCancel();
+        }
+        else {
+            // 菜单/侧栏/内容区外：切页由菜单自己处理。这里静默收起，
+            // 避免 loadPage 先销毁页面、之后取消回调再去碰旧页控件。
+            finish(false, false);
+        }
+    });
+    hostKeyTok_ = host_->onKeyDown.add([this](UINT key) {
+        if (done_) return;
+        if (options_.onKey && options_.onKey(key)) return;
+        if (key == VK_ESCAPE) requestCancel();
+        else if (key == VK_RETURN && options_.confirmOnEnter) requestConfirm();
+    });
+    hostBlurTok_ = host_->onBlur.add([this]() {
+        if (!done_) requestCancel();
+    });
+    hostSizeTok_ = host_->onSizeChanged.add([this]() {
+        if (!done_) updateInputBlocker();
+    });
+    hostDestroyTok_ = host_->onDestroy.add([this]() {
+        // 宿主正在销毁：layer 会随宿主一起销毁，不能再 remove 它的 onDestroy。
+        if (host_) {
+            host_->onMouseDown.remove(hostDownTok_);
+            host_->onKeyDown.remove(hostKeyTok_);
+            host_->onBlur.remove(hostBlurTok_);
+            host_->onSizeChanged.remove(hostSizeTok_);
+            if (layer_) host_->clearInputBlocker(layer_);
+            layer_ = nullptr;
+            host_ = nullptr;
+        }
+        resultPending_ = false;   // 宿主都没了，结果回调不再有意义
+        if (done_) return;        // finish 已排了 teardown/delete
+        done_ = true;
+        if (s_open == this) s_open = nullptr;
+        auto self = this;
+        if (auto* app = Ling::App::get()) app->dq.TryEnqueue([self]() { delete self; });
+        else delete self;
+    });
+
+    // 打开前停在宿主上的 hover / 预览先清掉；宿主不会失焦，标题栏保持正常。
+    host_->onMouseMove(POINT{ INT_MAX, INT_MAX });
+    if (options_.onShown) options_.onShown();
 }
 
-void ConfirmDialog::prepareBackdrop()
+void Modal::updateInputBlocker()
 {
-    if (!host || !host->hwnd) return;
+    if (!host_ || !host_->hwnd || !layer_) return;
     RECT rc{};
-    GetClientRect(host->hwnd, &rc);
+    if (dynamic_cast<WinSetting*>(host_)) {
+        const D2D1_RECT_F r = WinSetting::modalContentRect();
+        rc.left = static_cast<LONG>(std::lround(r.left));
+        rc.top = static_cast<LONG>(std::lround(r.top));
+        rc.right = static_cast<LONG>(std::lround(r.right));
+        rc.bottom = static_cast<LONG>(std::lround(r.bottom));
+    }
+    if (rc.right <= rc.left || rc.bottom <= rc.top) GetClientRect(host_->hwnd, &rc);
+    host_->setInputBlocker(layer_, rc);
+}
+
+void Modal::teardownContent()
+{
+    // 先执行结果回调：它要读弹窗里的输入框/标签状态，此时 layer 还没删；
+    // 同时已经离开宿主的事件派发，回调里重建页面不会踩到正在派发的控件。
+    if (resultPending_ && options_.onResult) {
+        auto cb = std::move(options_.onResult);
+        options_.onResult = nullptr;
+        resultPending_ = false;
+        cb(resultOk_);
+    }
+    removeHostHooks();   // 这里已离开宿主事件派发，可以安全摘钩子
+    if (host_ && layer_) host_->clearInputBlocker(layer_);
+    if (!layerAlive_.lock()) {
+        layer_ = nullptr;
+        return;
+    }
+    if (layer_ && layer_->parent) layer_->parent->removeChild(layer_);
+    layer_ = nullptr;
+}
+
+void Modal::layout()
+{
+    Ling::WinBase::layout();
+    if (!blurCanvas_ || !blurBmp_) return;
+    auto ctx = blurCanvas_->startPaint();
+    if (!ctx) return;
+    ctx->Clear(0);
+    // 原分辨率 1:1 画回去：模糊图与窗口客户区等大
+    ctx->DrawBitmap(blurBmp_.Get(), D2D1::RectF(0.f, 0.f, w, h), 1.f,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    blurCanvas_->finishPaint();
+}
+
+bool Modal::hitCard(POINT pos) const
+{
+    return card_ && card_->isPosIn(pos);
+}
+
+bool Modal::hitContentArea(POINT pos) const
+{
+    if (!host_ || !host_->hwnd) return false;
+    RECT rc{};
+    if (dynamic_cast<WinSetting*>(host_)) {
+        const D2D1_RECT_F r = WinSetting::modalContentRect();
+        rc.left = static_cast<LONG>(std::lround(r.left));
+        rc.top = static_cast<LONG>(std::lround(r.top));
+        rc.right = static_cast<LONG>(std::lround(r.right));
+        rc.bottom = static_cast<LONG>(std::lround(r.bottom));
+    }
+    if (rc.right <= rc.left || rc.bottom <= rc.top) GetClientRect(host_->hwnd, &rc);
+    return pos.x >= rc.left && pos.x < rc.right && pos.y >= rc.top && pos.y < rc.bottom;
+}
+
+void Modal::place()
+{
+    if (!hwnd || !host_ || !host_->hwnd) return;
+
+    RECT rc{};
+    GetClientRect(host_->hwnd, &rc);
+
     POINT tl{ rc.left, rc.top };
-    ClientToScreen(host->hwnd, &tl);
+    ClientToScreen(host_->hwnd, &tl);
+    const int nw = (std::max)(1L, rc.right - rc.left);
+    const int nh = (std::max)(1L, rc.bottom - rc.top);
+
+    w = static_cast<float>(nw);
+    h = static_cast<float>(nh);
+    x = tl.x;
+    y = tl.y;
+    // 位置/尺寸直接按物理像素写，不经过 setSize（那会再乘一次 dpi）。
+    // HWND_TOP：owned 窗口创建后 owner 关系并不保证立即压到宿主之上，显式抬一层。
+    SetWindowPos(hwnd, HWND_TOP, tl.x, tl.y, nw, nh,
+        SWP_NOACTIVATE);
+    layout();
+    refresh();
+}
+
+void Modal::prepareBackdrop()
+{
+    if (!host_ || !host_->hwnd) return;
+
+    RECT rc{};
+    GetClientRect(host_->hwnd, &rc);
+
+    POINT tl{ rc.left, rc.top };
+    ClientToScreen(host_->hwnd, &tl);
     const int cw = rc.right - rc.left, chh = rc.bottom - rc.top;
     if (cw <= 1 || chh <= 1) return;
     auto pix = Util::captureScreen(tl.x, tl.y, cw, chh);
@@ -2108,22 +2323,167 @@ void ConfirmDialog::prepareBackdrop()
     };
     Ling::D2D::get()->deviceContext->CreateBitmap(
         D2D1::SizeU((UINT32)cw, (UINT32)chh), pix.data(), (UINT32)cw * 4, &prop,
-        blurBmp.GetAddressOf());
+        blurBmp_.GetAddressOf());
 }
 
-void ConfirmDialog::finish(bool ok)
+void Modal::requestConfirm()
 {
-    if (done) return;
-    done = true;
+    if (done_) return;
+    finish(true, true);
+}
+
+void Modal::requestCancel()
+{
+    if (done_) return;
+    finish(false, true);
+}
+
+void Modal::finish(bool ok, bool notify)
+{
+    if (done_) return;
+    done_ = true;
     if (s_open == this) s_open = nullptr;
-    auto cb = std::move(onResult);
-    onResult = nullptr;
-    close();                    // 先让弹窗消失
-    if (cb) cb(ok);             // 再回调（调用方可能重建页面 / 删条目）
-    // 延后销毁：finish 常常跑在某个按钮自己的 onClick 调用栈里，同步 delete 会当场把该按钮拆掉
+
+    if (options_.scope == ModalScope::Content) {
+        // 页内遮罩：这里可能正处在宿主的 onMouseDown/onKeyDown 派发中，
+        // 不能同步 removeHostHooks（会让事件迭代器失效）；钩子留到 teardown 时再摘。
+        // 先把 layer 隐藏，输入门继续保持到 teardown，防止同一次点击落到下层控件。
+        if (layer_ && layerAlive_.lock()) layer_->setVisible(false);
+        if (host_ && host_->hwnd && GetCapture() == host_->hwnd) ReleaseCapture();
+        if (host_ && host_->hwnd && GetForegroundWindow() == host_->hwnd)
+            SetFocus(host_->hwnd);
+        resultPending_ = notify && options_.onResult != nullptr;
+        resultOk_ = ok;
+        auto self = this;
+        if (auto* app = Ling::App::get()) {
+            app->dq.TryEnqueue([self]() {
+                self->teardownContent();
+                delete self;
+            });
+        }
+        else {
+            teardownContent();
+            delete self;
+        }
+        return;
+    }
+
+    removeHostHooks();
+    // 先隐藏再回调：回调里可能重建页面/打开下一个弹窗；本对象延后一拍析构，
+    // 避免在按钮自己的 onClick 调用栈里同步拆掉窗口。
+    // 只有「弹窗还拿着前台」时才把焦点还给宿主；若是点到别的程序导致失焦关闭，
+    // 不能反过来把前台从用户刚点的窗口抢回来。
+    const bool hadFocus = hwnd && GetForegroundWindow() == hwnd;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    if (hwnd) ShowWindow(hwnd, SW_HIDE);
+    if (hadFocus && host_ && host_->hwnd && IsWindow(host_->hwnd)) {
+        SetForegroundWindow(host_->hwnd);
+        SetFocus(host_->hwnd);
+    }
+    if (notify && options_.onResult) {
+        auto cb = std::move(options_.onResult);
+        options_.onResult = nullptr;
+        cb(ok);
+    }
     auto self = this;
     if (auto* app = Ling::App::get()) app->dq.TryEnqueue([self]() { delete self; });
     else delete self;
 }
 
+void Modal::removeHostHooks()
+{
+    if (!host_) return;
+    // Content 作用域
+    host_->onMouseDown.remove(hostDownTok_);
+    host_->onKeyDown.remove(hostKeyTok_);
+    host_->onBlur.remove(hostBlurTok_);
+    // Window 作用域（hostSizeTok_ 两个作用域都可能用到）
+    host_->onMoved.remove(hostMoveTok_);
+    host_->onSizeChanged.remove(hostSizeTok_);
+    host_->onDpiChanged.remove(hostDpiTok_);
+    host_->onDestroy.remove(hostDestroyTok_);
+}
+
+Modal* Modal::open(Ling::WinBase* host, ModalOptions options)
+{
+    if (!host || !host->hwnd || s_open) return nullptr;
+    if (options.confirmText.empty()) options.confirmText = Lang::get(L"setting.confirm");
+
+    // 下拉浮层 / 悬停气泡都是置顶窗口，先收掉，避免压在遮罩上方。
+    closePopup(host);
+    if (auto* tip = helpTip()) tip->hideTip();
+
+    auto* dlg = new Modal(host, std::move(options));
+    s_open = dlg;
+
+    if (dlg->options_.scope == ModalScope::Content) {
+        dlg->buildContentLayer();
+        if (!dlg->layer_) {
+            // 宿主没有可用内容容器：按打开失败处理，避免留下一个空 s_open。
+            if (s_open == dlg) s_open = nullptr;
+            delete dlg;
+            return nullptr;
+        }
+        return dlg;
+    }
+
+    dlg->place();
+    if (dlg->options_.blurBackdrop) dlg->prepareBackdrop();
+    dlg->show();
+    dlg->refresh();
+    if (dlg->hwnd) {
+        // 确认框默认从捕获中排除；设置页内容弹窗按选项允许被截进去。
+        if (dlg->options_.excludeFromCapture) App::excludeFromCapture(dlg->hwnd);
+        SetWindowPos(dlg->hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetForegroundWindow(dlg->hwnd);
+        SetFocus(dlg->hwnd);
+    }
+    return dlg;
+}
+
+bool Modal::isOpen()
+{
+    return s_open != nullptr;
+}
+
+bool Modal::isOpenFor(Ling::WinBase* host)
+{
+    return s_open && s_open->host_ == host;
+}
+
+bool Modal::isConfirmDialogOpen()
+{
+    return s_open && s_open->options_.confirmDialogKind;
+}
+
+void Modal::dismissFor(Ling::WinBase* host)
+{
+    if (s_open && s_open->host_ == host) s_open->finish(false, false);
+}
+
+// ─── ConfirmDialog：Modal 的 Window 作用域预设 ─────────────────────────
+void ConfirmDialog::ask(Ling::WinBase* host, const std::wstring& message,
+    std::function<void(bool)> onResult, std::wstring confirmText, std::wstring cancelText,
+    bool noticeOnly)
+{
+    if (Modal::isOpen()) return;   // 同一时刻只弹一个
+    if (cancelText.empty() && !noticeOnly) cancelText = Lang::get(L"setting.cancel");
+
+    ModalOptions o;
+    o.scope = ModalScope::Window;
+    o.message = message;
+    o.confirmText = std::move(confirmText);
+    o.cancelText = std::move(cancelText);
+    o.blurBackdrop = true;
+    o.confirmDialogKind = true;
+    o.excludeFromCapture = true;
+    o.onResult = std::move(onResult);
+    Modal::open(host, std::move(o));
+}
+
+bool ConfirmDialog::isOpen()
+{
+    return Modal::isConfirmDialogOpen();
+}
 } // namespace SettingUi

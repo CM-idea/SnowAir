@@ -1,6 +1,7 @@
 #pragma once
 #include <include/Ling.h>
 #include <functional>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -64,12 +65,11 @@ private:
 	// 通用标签编辑：key = 标签存储键（文件历史用路径，剪切板用条目 id）
 	void showTagDialogFor(const std::wstring& key, std::vector<std::wstring> tags,
 		std::function<void(const std::vector<std::wstring>&)> save);
-	void closeModal();
-	Ling::Node* makeModalCard(float width, const std::wstring& title);
-	// 点击外部 / Esc：收起筛选面板或页内弹窗（pos 传 {INT_MAX,INT_MAX} 表示 Esc）
+	// 点击外部 / Esc：收起筛选面板（pos 传 {INT_MAX,INT_MAX} 表示 Esc）
 	void closeTransientUi(POINT pos);
-	// 有筛选气泡 / 页内弹窗时，下层卡片不应再响应点击（Ling 的 Button 只按几何命中，不判遮挡）
-	bool overlayOpen() const { return filterPanel != nullptr || modal != nullptr || dismissingClick; }
+	// 有筛选气泡 / 统一 Modal 打开时，下层卡片不应再响应点击
+	bool overlayOpen() const { return filterPanel != nullptr || dismissingClick
+		|| SettingUi::Modal::isOpenFor(win); }
 	// 「复制成功」提示：铺在当前被复制的缩略图上（#0FDC78 底 + 居中文字），短暂停留
 	void showCopyToast(Ling::Node* thumbHost);
 	void hideCopyToast();
@@ -84,6 +84,8 @@ private:
 	// 一张缩略图 + 叠在它上面的三个图标按钮（停悬显示用）
 	struct CellSlot {
 		Ling::Node* thumb{ nullptr };
+		Ling::Node* header{ nullptr };          // 卡片元信息栏：收藏星标只在指针停在这一行时出现
+		Ling::Button* fav{ nullptr };
 		std::vector<Ling::Button*> btns;
 		// 剪切板图片的滚动容器：指针停悬在它上面时，禁用外层网格的滚轮，避免两层同时滚
 		Ling::ScrollerBox* imgScroll{ nullptr };
@@ -114,8 +116,6 @@ private:
 	Ling::Node* filterDim{ nullptr };       // 气泡打开时整页压暗（气泡是它的子节点）
 	Ling::Node* topRowDim{ nullptr };       // 顶行压暗层（排在筛选按钮之前，按钮因此保持高亮）
 	int panelMode{ 0 };                     // 0 首页（搜索+标签）/ 1 时间区间
-	Ling::Node* modal{ nullptr };           // 页内模态（标签编辑）
-	Ling::Node* modalCard{ nullptr };       // 模态里的卡片（点卡片外 = 关闭）
 	HistoryFilter filter;
 	SettingUi::SegmentedPillsRef navPills;  // 顶部导航：全部 / 截图 / 录屏 / 其他 / 剪切板
 	int sourceTab{ 0 };                     // 0 全部 / 1 截图 / 2 录屏 / 3 其他 / 4 剪切板
@@ -153,9 +153,22 @@ private:
 	// 卡片直接复用媒体历史的封面，不再显示文件名。collectItems 时重建。
 	std::unordered_map<std::wstring, std::wstring> ourMediaCover_;
 	std::unordered_map<std::wstring, std::vector<std::wstring>> clipTags_;   // 见 clipTagsOf
+	// —— 剪切板分页（和剪切板浮层同一套 SQL 查询）——
+	// 首屏 1000 条，滚动不够时再取下一页；筛选/搜索/标签/时间都下推到 SQL。
+	std::deque<Setting::ClipboardItem> clipStore_;
+	Setting::ClipboardQuery clipQuery_;
+	std::wstring clipFilterSig_;             // 筛选条件变了就重置分页
+	size_t clipScanOffset_{ 0 };
+	size_t clipTotal_{ 0 };
+	bool clipHasMore_{ false };
+	bool clipPaged_{ false };
+	unsigned long long clipGen_{ 0 };        // 已加载页对应的剪贴板版本（写入后重置分页）
+	void BuildClipQuery();
+	void ResetClipboardPaging();
+	bool LoadClipboardPage();               // 追加一页；返回是否加到了新行
+	bool ClipboardListIncluded() const;     // 当前导航/筛选下要不要并入剪切板
 	std::unique_ptr<Tip> tip;                // 三个图标按钮的停悬提示（系统 tooltip，同截图工具栏）
-	winrt::event_token wheelTok{}, moveTok{}, sizeTok{}, timerTok{}, focusTok{}, mouseDownTok{}, keyTok{}, modalKeyTok{}, cursorTok{}, blurTok{};
-	bool modalKeyBound{ false };
+	winrt::event_token wheelTok{}, moveTok{}, sizeTok{}, timerTok{}, focusTok{}, mouseDownTok{}, keyTok{}, cursorTok{}, blurTok{};
 	// 本次按下正是「点外部收起气泡/弹窗」的那一下：同一次按下里不要再触发下层卡片
 	bool dismissingClick{ false };
 };

@@ -3,7 +3,10 @@
 // 模型包（OcrModelManager）与运行时（OcrRuntimeManager）都从 lw.PPOCR.C 的 GitHub Release
 // 取 zip，流程一样，所以抽到一处。只被 .cpp 包含，且调用方先包含 pch.h。
 #include "../Net/HttpClient.h"
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -27,21 +30,51 @@ namespace OcrPackFetch {
 		return out;
 	}
 
-	// 依次尝试各地址，任一成功即返回
+	// 镜像可能返回 200 + HTML 错误页，或连接中断留下半截文件：两种都解不开，
+	// 先在这里判掉，换下一个镜像。
+	inline bool looksLikeZip(const std::filesystem::path& file)
+	{
+		std::error_code ec;
+		const auto size = std::filesystem::file_size(file, ec);
+		if (ec || size < 1024 * 1024) return false;   // 最小的包也有 7MB，1MB 以下必是错误页
+		std::ifstream in(file, std::ios::binary);
+		if (!in) return false;
+		char sig[4]{};
+		in.read(sig, 4);
+		if (in.gcount() != 4) return false;
+		const bool head = sig[0] == 'P' && sig[1] == 'K'
+			&& ((sig[2] == 3 && sig[3] == 4)    // 普通 zip
+				|| (sig[2] == 5 && sig[3] == 6) // 空 zip
+				|| (sig[2] == 7 && sig[3] == 8)); // 分卷/流式头
+		if (!head) return false;
+		// 再找文件尾的中央目录结束标记（PK\x05\x06），半截下载/被截断的 zip 会缺它
+		const uintmax_t tailLen = (std::min)(size, (uintmax_t)66000);
+		in.seekg(-(std::streamoff)tailLen, std::ios::end);
+		std::string tail((size_t)tailLen, '\0');
+		in.read(tail.data(), (std::streamsize)tail.size());
+		tail.resize((size_t)in.gcount());
+		return tail.find("PK\x05\x06", 0, 4) != std::string::npos;
+	}
+
+	// 依次尝试各地址，任一成功即返回；下到的不是完整 zip 时删掉并换下一个地址。
 	inline bool tryDownload(const std::vector<std::wstring>& urls, const std::filesystem::path& dest,
 		std::function<void(float)> progress)
 	{
 		for (const auto& u : urls) {
-			if (SnowHttp::downloadFile(u, dest, [&](uint64_t got, uint64_t total) {
+			if (!SnowHttp::downloadFile(u, dest, [&](uint64_t got, uint64_t total) {
 				if (progress && total) progress((float)got / (float)total);
 			}))
-				return true;
+				continue;
+			if (looksLikeZip(dest)) return true;
+			std::error_code ec;
+			std::filesystem::remove(dest, ec);
+			if (progress) progress(0.f);
 		}
 		return false;
 	}
 
-	// 隐藏窗口跑一个命令（PowerShell 解压用）
-	inline bool runHidden(const std::wstring& cmdLine)
+	// 隐藏窗口执行命令；到 timeoutMs 直接终止，避免超时后进程仍在后台写文件。
+	inline bool runHidden(const std::wstring& cmdLine, DWORD timeoutMs = 600000)
 	{
 		STARTUPINFOW si{ .cb = sizeof(si) };
 		PROCESS_INFORMATION pi{};
@@ -49,22 +82,55 @@ namespace OcrPackFetch {
 		if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
 			nullptr, nullptr, &si, &pi))
 			return false;
-		WaitForSingleObject(pi.hProcess, 600000);
+		const DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
 		DWORD code = 1;
+		if (wait == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
 		GetExitCodeProcess(pi.hProcess, &code);
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
-		return code == 0;
+		return wait != WAIT_TIMEOUT && code == 0;
 	}
 
-	// 解压 zip 到 dir。注意：Expand-Archive 只识别 .zip 扩展名，调用方落盘时不要改名
+	// PowerShell 单引号字符串里，路径带 ' 时要写成两个单引号（用户名里偶见）
+	inline std::wstring psQuote(std::wstring s)
+	{
+		std::wstring out;
+		out.reserve(s.size() + 8);
+		for (wchar_t c : s) {
+			if (c == L'\'') out += L"''";
+			else out += c;
+		}
+		return out;
+	}
+
+	// 解压 zip 到 dir：优先系统 tar.exe（绝对路径，不依赖 PATH，且比 Expand-Archive 快）；
+	// 不可用再回落 PowerShell，同样用绝对路径（PATH 里可能没有 WindowsPowerShell）。
 	inline bool extractZip(const std::filesystem::path& zip, const std::filesystem::path& dir)
 	{
 		std::error_code ec;
 		std::filesystem::create_directories(dir, ec);
-		std::wstring cmd = L"powershell -NoProfile -Command \"Expand-Archive -LiteralPath '"
-			+ zip.wstring() + L"' -DestinationPath '" + dir.wstring() + L"' -Force\"";
-		return runHidden(cmd);
+
+		wchar_t sys[MAX_PATH]{};
+		const UINT sysLen = GetSystemDirectoryW(sys, MAX_PATH);
+		const std::filesystem::path sysDir = (sysLen > 0) ? std::filesystem::path(sys) : std::filesystem::path{};
+		if (sysDir.empty()) return false;
+
+		auto tar = sysDir / L"tar.exe";
+		if (std::filesystem::is_regular_file(tar, ec)) {
+			std::wstring cmd = L"\"" + tar.wstring() + L"\" -xf \"" + zip.wstring()
+				+ L"\" -C \"" + dir.wstring() + L"\"";
+			if (runHidden(cmd)) return true;
+		}
+
+		// 回落：Expand-Archive（绝对路径调用，路径里的单引号做转义）
+		auto ps = sysDir / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+		if (std::filesystem::is_regular_file(ps, ec)) {
+			std::wstring cmd = L"\"" + ps.wstring() + L"\" -NoProfile -NonInteractive -Command \""
+				L"Expand-Archive -LiteralPath '" + psQuote(zip.wstring()) + L"' -DestinationPath '"
+				+ psQuote(dir.wstring()) + L"' -Force\"";
+			if (runHidden(cmd)) return true;
+		}
+		return false;
 	}
 
 	// 递归找文件名匹配、且路径含 need 的第一个文件（need 为空则不筛选目录）

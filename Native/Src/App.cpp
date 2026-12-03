@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -22,9 +23,18 @@
 #include "Plugin/PluginHost.h"
 #include "SingleInstance.h"
 
+#pragma comment(lib, "winmm.lib")
+
 std::unique_ptr<App> app;
 
 namespace {
+    // 静默截图成功后播放嵌入的快门声；资源缺失时保持静默。
+    void playShutterSound()
+    {
+        PlaySoundW(MAKEINTRESOURCEW(1001), GetModuleHandleW(nullptr),
+            SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
+    }
+
     // —— 贴图 / 贴屏全部关掉后的空闲资源回收 ——
     constexpr int kIdleReleaseDelayMs = 1200;
     // 每安排一次回收就 +1：延迟期间又贴了新东西时，旧的那次自动作废
@@ -270,6 +280,7 @@ void App::captureFullScreenSilent()
 	}
 	auto pixels = ScreenCapture::captureOrGdi(sx, sy, sw, sh);
 	if (pixels.empty()) return;
+	playShutterSound();
 
 	// 文件名与「功能设置 → 文件输出 → 手动保存文件名格式」同一套模板（默认 SnowAir_{{YYYY-MM-DD_HH-mm-ss}}），
 	// 落到 图片\SnowAir 下；扩展名与编码取「保存格式」（PNG/JPEG/WebP/BMP）。
@@ -291,8 +302,8 @@ void App::captureFullScreenSilent()
 }
 
 // 全局热键「截取焦点窗口」：静默模式直接抓当前前台窗口；关闭「静默截图」时改为带窗口选区进入工具栏。
-// 与 captureFullScreenSilent 的差别只在"抓哪块"；文件名统一走「手动保存文件名格式」，
-// 其中 {{FOCUS_WINDOW_APP_NAME}} 会替换成前台应用名。
+// 与 captureFullScreenSilent 的差别只在"抓哪块"；打开「其他功能 → 保存窗口名」后文件名固定为
+// 「焦点窗口_<时间>」，关闭时仍跟「手动保存文件名格式」走。
 void App::captureFocusedWindowSilent()
 {
 	HWND fg = GetForegroundWindow();
@@ -326,24 +337,30 @@ void App::captureFocusedWindowSilent()
 	if (w <= 0 || h <= 0) return;
 	// 「静默截图」关闭：跳过框选，直接把前台窗口区域带进标注工具栏
 	if (!Setting::get()->getSilentCapture()) {
-		WinCap::beginWithRect(rc);
+		WinCap::beginWithRect(rc, true);
 		return;
 	}
 
-	// 应用名要在覆盖/任何窗口出现前取（此刻前台仍是目标窗口）
+	// 应用名要在覆盖/任何窗口出现前取（此刻前台仍是目标窗口）。
+	// 只有「保存窗口名」打开时才用固定名；关闭时仍走「手动保存文件名格式」，
+	// 其中的 {{FOCUS_WINDOW_APP_NAME}} 需要它。
 	std::wstring appName = Util::foregroundAppName();
 	// 截自己的窗口时 foregroundAppName 会返回空（同进程不取名字），文件名占位符补一个
 	if (appName.empty() && ownWindow) appName = L"SnowAir";
 	auto pixels = ScreenCapture::captureOrGdi(rc.left, rc.top, w, h);
 	if (pixels.empty()) return;
+	playShutterSound();
 
-	const std::wstring ext = Util::extensionFromSaveFormat(Setting::get()->getSaveFormat());
-	// 文件名走「手动保存文件名格式」（已并入原焦点窗口格式），仍支持 {{FOCUS_WINDOW_APP_NAME}}
+	// 「保存窗口名」打开：文件名固定「焦点窗口_<时间>」，不读任何文件名设置；
+	// 关闭：沿用「手动保存文件名格式」（默认 SnowAir_<时间>）。
 	// 「仅复制图片」档不落盘
 	const bool saveFile = Setting::get()->getCaptureFinishAction() != 3;
-	const std::wstring path = saveFile ? Util::buildSavePath(
-		Setting::get()->getManualSaveFormat(), Setting::defaultManualSaveFormat(), ext, appName) : std::wstring{};
-	const bool saved = !path.empty() && Util::saveToFile(path, w, h, pixels.data());
+	const std::wstring path = saveFile
+		? (Setting::get()->getSaveWindowName()
+			? Util::saveFocusedWindowCapture(pixels, w, h)
+			: Util::saveCompletedCapture(pixels, w, h, appName))
+		: std::wstring{};
+	const bool saved = !path.empty();
 
 	if (Setting::get()->getCaptureFinishAction() == 1 && saved) Util::addFileToClipboard(path);
 	else if (Setting::get()->getCaptureFinishAction() == 2 && saved) Util::addFileToClipboardCut(path);
@@ -377,6 +394,7 @@ void App::captureLastRegionSilent()
 
 	auto pixels = ScreenCapture::captureOrGdi(rx, ry, rw, rh);
 	if (pixels.empty()) return;
+	playShutterSound();
 
 	// 与区域截图收工一致：按「截图完成执行」三档决定存不存文件、剪贴板放位图还是文件
 	const int action = Setting::get()->getCaptureFinishAction();

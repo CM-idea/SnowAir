@@ -8,6 +8,7 @@
 #include <propsys.h>
 #include <winver.h>
 #include <fstream>
+#include <cstring>
 #include <cwctype>
 #include <cwchar>
 #include "Util.h"
@@ -425,7 +426,7 @@ namespace {
 	}
 
 	// CF_DIB / CF_DIBV5 → BGRA、top-down、行紧凑（步长 = w*4）。
-	// 只认最常见的 24 / 32 位真彩（截图、浏览器、Office、画图都给这两种）。
+	// 只认最常见的 24 / 32 位真彩（截图与常见办公/浏览器程序都给这两种）。
 	bool dibToBgra(HGLOBAL h, int& w, int& hgt, std::vector<BYTE>& out)
 	{
 		if (!h) return false;
@@ -787,9 +788,18 @@ std::vector<BYTE> Util::captureScreen(const int x, const int y, const int w, con
 	std::vector<BYTE> data;
 	if (w <= 0 || h <= 0) return data;
 	HDC hScreen = GetDC(nullptr);
+	if (!hScreen) return data;
 	HDC hDC = CreateCompatibleDC(hScreen);
+	if (!hDC) { ReleaseDC(nullptr, hScreen); return data; }
 	HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, w, h);
+	if (!hBitmap) { DeleteDC(hDC); ReleaseDC(nullptr, hScreen); return data; }
 	auto oldObj = SelectObject(hDC, hBitmap);
+	if (!oldObj || oldObj == HGDI_ERROR) {
+		DeleteObject(hBitmap);
+		DeleteDC(hDC);
+		ReleaseDC(nullptr, hScreen);
+		return data;
+	}
 	BitBlt(hDC, 0, 0, w, h, hScreen, x, y, SRCCOPY);
 	ReleaseDC(nullptr, hScreen);
 	data.resize((size_t)w * 4 * h);
@@ -1187,6 +1197,80 @@ std::pair<int, int> Util::imageSize(const std::wstring& path)
 	return { (int)w, (int)h };
 }
 
+namespace {
+uint32_t be32(const unsigned char* p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+uint32_t le32(const unsigned char* p)
+{
+	return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+bool pngIsAnimated(const std::wstring& path)
+{
+	static const unsigned char kSig[8]{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+	std::ifstream in(path, std::ios::binary);
+	unsigned char sig[8]{};
+	if (!in.read(reinterpret_cast<char*>(sig), 8) || std::memcmp(sig, kSig, 8) != 0)
+		return false;
+	// acTL 必须出现在 IDAT 之前；静态 PNG 读到 IDAT 就可以结束。
+	for (int guard = 0; guard < 64; ++guard) {
+		unsigned char len[4]{}, type[4]{};
+		if (!in.read(reinterpret_cast<char*>(len), 4) ||
+			!in.read(reinterpret_cast<char*>(type), 4))
+			return false;
+		const uint32_t size = be32(len);
+		if (std::memcmp(type, "acTL", 4) == 0) return true;
+		if (std::memcmp(type, "IDAT", 4) == 0 || std::memcmp(type, "IEND", 4) == 0)
+			return false;
+		in.seekg(static_cast<std::streamoff>(size) + 4, std::ios::cur);
+	}
+	return false;
+}
+bool webpIsAnimated(const std::wstring& path)
+{
+	std::ifstream in(path, std::ios::binary);
+	char hdr[12]{};
+	if (!in.read(hdr, 12) || std::memcmp(hdr, "RIFF", 4) != 0 ||
+		std::memcmp(hdr + 8, "WEBP", 4) != 0)
+		return false;
+	for (int guard = 0; guard < 32; ++guard) {
+		char fourcc[4]{};
+		unsigned char len[4]{};
+		if (!in.read(fourcc, 4) || !in.read(reinterpret_cast<char*>(len), 4))
+			return false;
+		const uint32_t size = le32(len);
+		if (std::memcmp(fourcc, "ANIM", 4) == 0) return true;
+		if (std::memcmp(fourcc, "VP8X", 4) == 0) {
+			unsigned char flags = 0;
+			if (!in.read(reinterpret_cast<char*>(&flags), 1)) return false;
+			return (flags & 0x02) != 0;   // VP8X animation flag
+		}
+		if (std::memcmp(fourcc, "VP8 ", 4) == 0 || std::memcmp(fourcc, "VP8L", 4) == 0)
+			return false;
+		in.seekg(static_cast<std::streamoff>(size) + (size & 1), std::ios::cur);
+	}
+	return false;
+}
+}
+
+bool Util::isAnimatedImage(const std::wstring& path)
+{
+	if (path.empty()) return false;
+	std::wstring ext = std::filesystem::path(path).extension().wstring();
+	for (auto& c : ext) c = (wchar_t)towlower(c);
+	if (ext == L".gif") {
+		std::ifstream in(path, std::ios::binary);
+		char hdr[6]{};
+		return in.read(hdr, 6) &&
+			(std::memcmp(hdr, "GIF87a", 6) == 0 || std::memcmp(hdr, "GIF89a", 6) == 0);
+	}
+	if (ext == L".apng") return true;
+	if (ext == L".webp") return webpIsAnimated(path);
+	if (ext == L".png") return pngIsAnimated(path);
+	return false;
+}
+
 std::wstring Util::formatFileSize(uintmax_t bytes)
 {
 	if (bytes < 1024) return std::to_wstring(bytes) + L" B";
@@ -1199,6 +1283,16 @@ std::wstring Util::formatFileSize(uintmax_t bytes)
 	} while (v >= 1024.0 && unit < 3);
 	wchar_t buf[32]{};
 	swprintf_s(buf, L"%.1f %s", v, units[unit]);
+	return buf;
+}
+
+std::wstring Util::formatDuration(int seconds)
+{
+	wchar_t buf[24]{};
+	if (seconds >= 3600)
+		swprintf_s(buf, L"%d:%02d:%02d", seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+	else
+		swprintf_s(buf, L"%02d:%02d", seconds / 60, seconds % 60);
 	return buf;
 }
 
@@ -1899,20 +1993,31 @@ bool Util::moveToRecycleBin(const std::wstring& path)
 	return std::filesystem::remove(path, ec);
 }
 
+namespace {
+std::wstring saveCaptureWithFormat(const std::vector<BYTE>& bgra, const int w, const int h,
+	const std::wstring& format, const std::wstring& fallbackFormat,
+	const std::wstring& focusAppName = L"")
+{
+	if (w <= 0 || h <= 0 || bgra.empty()) return {};
+	auto* s = Setting::get();
+	if (!s) return {};
+	const std::wstring ext = Util::extensionFromSaveFormat(s->getSaveFormat());
+	const std::wstring path = Util::buildSavePath(format, fallbackFormat, ext, focusAppName);
+	if (path.empty()) return {};
+	if (!Util::saveToFile(path, w, h, const_cast<BYTE*>(bgra.data()))) return {};
+	return path;
+}
+}
+
 // 自动落盘（取消退出共用）：用「自动保存文件名格式」+「保存格式」写到截图目录。
 // 返回落盘路径（空 = 失败）。
 std::wstring Util::saveAutoCapture(const std::vector<BYTE>& bgra, const int w, const int h,
 	const std::wstring& focusAppName)
 {
-	if (w <= 0 || h <= 0 || bgra.empty()) return {};
 	auto* s = Setting::get();
 	if (!s) return {};
-	const std::wstring ext = extensionFromSaveFormat(s->getSaveFormat());
-	const std::wstring path = buildSavePath(s->getAutoSaveFormat(), Setting::defaultAutoSaveFormat(),
-		ext, focusAppName);
-	if (path.empty()) return {};
-	if (!saveToFile(path, w, h, const_cast<BYTE*>(bgra.data()))) return {};
-	return path;
+	return saveCaptureWithFormat(bgra, w, h, s->getAutoSaveFormat(),
+		Setting::defaultAutoSaveFormat(), focusAppName);
 }
 
 // 正常完成截图落盘：用「手动保存文件名格式」（和“自动保存”文件名区分开，
@@ -1920,15 +2025,18 @@ std::wstring Util::saveAutoCapture(const std::vector<BYTE>& bgra, const int w, c
 std::wstring Util::saveCompletedCapture(const std::vector<BYTE>& bgra, const int w, const int h,
 	const std::wstring& focusAppName)
 {
-	if (w <= 0 || h <= 0 || bgra.empty()) return {};
 	auto* s = Setting::get();
 	if (!s) return {};
-	const std::wstring ext = extensionFromSaveFormat(s->getSaveFormat());
-	const std::wstring path = buildSavePath(s->getManualSaveFormat(), Setting::defaultManualSaveFormat(),
-		ext, focusAppName);
-	if (path.empty()) return {};
-	if (!saveToFile(path, w, h, const_cast<BYTE*>(bgra.data()))) return {};
-	return path;
+	return saveCaptureWithFormat(bgra, w, h, s->getManualSaveFormat(),
+		Setting::defaultManualSaveFormat(), focusAppName);
+}
+
+// 「截取焦点窗口」（全局热键）落盘：文件名固定「焦点窗口_<时间>」，
+// 不读「手动/自动保存文件名格式」；格式本身没有设置入口，是否使用由「保存窗口名」开关决定。
+std::wstring Util::saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h)
+{
+	const std::wstring format = Setting::focusedWindowSaveFormat();
+	return saveCaptureWithFormat(bgra, w, h, format, format);
 }
 
 // 用户主动退出截图（Esc / 关闭）时按「截图自动保存」静默落盘（不弹对话框、不进剪贴板）。

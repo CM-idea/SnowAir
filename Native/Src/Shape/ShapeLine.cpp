@@ -352,7 +352,7 @@ void ShapeLine::paint(ID2D1DeviceContext* ctx)
 		return;
 	}
 	auto factory = Ling::D2D::get()->d2dFactory.Get();
-	// 荧光笔：以截图位图做 backdrop 做「滤色」混合，文字不会被盖掉；
+	// 荧光笔：以截图位图做背景、荧光色做前景，用「强光」混合；浅色和深色背景都能保留颜色。
 	// 宿主没有 1:1 底图或效果创建失败时返回 false，继续走普通半透明笔迹。
 	if (highlighter && poly.pts.size() >= 2) {
 		D2D1_COLOR_F color = brush ? brush->GetColor() : D2D1::ColorF(D2D1::ColorF::Yellow);

@@ -20,6 +20,8 @@ public:
 	// 嵌入到别的窗口时：鼠标捕获 / IME 用哪个 HWND（默认就是自己的窗口）。
 	// 图片编辑器的标注宿主是一个隐藏窗口，需要把捕获与输入法都交给宿主窗口。
 	virtual HWND annotInputHwnd() const { return hwnd; }
+	// 非文字编辑时关闭截图窗口的输入法，避免 , / . 被输入法截走；进入文字编辑时再恢复。
+	void setAnnotTextImeEnabled(HWND target, bool enabled);
 	// 供嵌入画布把标注画到自己的 D2D 上下文里（坐标系由调用方先设好）
 	void paintAnnotPublic(ID2D1DeviceContext* ctx) { paintShapes(ctx); }
 	// 线上文字「开洞」：用图层遮罩把宿主这条线在洞内的部分剪掉，洞外照常画。
@@ -114,8 +116,8 @@ public:
 	// 滤镜（马赛克/油画）取样用的底图：默认是会话底图 screenImg。
 	// 演示画布选中快照时覆盖为快照的冻结画面（见 WinCap）。
 	virtual ID2D1Bitmap* annotSampleBitmap() const { return screenImg.Get(); }
-	// 荧光笔固定用「滤色」混合：以截图位图做 backdrop，用 ColorMatrix 提亮，
-	// 再用笔迹矩形做遮罩；返回 false 表示宿主/上下文不支持，调用方回退普通半透明笔迹。
+	// 荧光笔固定用「强光」混合：以截图位图做背景、荧光色做前景，用 D2D1Blend 的
+	// HARD_LIGHT 模式合成，再用笔迹矩形做遮罩；返回 false 时回退普通半透明笔迹。
 	bool paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& a, const D2D1_POINT_2F& b,
 		float width, const D2D1_COLOR_F& color);
 	// 当前宿主能否把截图位图当混合 backdrop（长图等底图与标注坐标不是 1:1 时为 false）
@@ -245,8 +247,8 @@ protected:
 	ULONGLONG sizePreviewPulseUntil{ 0 };
 	// 最近一次调整的是形状参数（边数/角数/圆角）还是笔迹粗细
 	bool sizePreviewShape{ false };
-	// 荧光笔滤色混合：一次 paintShapes 内共用的一组效果（进入时重置，避免跨帧持有已销毁上下文的资源）
-	Microsoft::WRL::ComPtr<ID2D1Effect> hiBlendCrop_, hiBlendMatrix_;
+	// 荧光笔强光混合：一次 paintShapes 内共用的一组效果（进入时重置，避免跨帧持有已销毁上下文的资源）
+	Microsoft::WRL::ComPtr<ID2D1Effect> hiBlendCrop_, hiBlendFlood_, hiBlendFloodCrop_, hiBlendEffect_;
 	ID2D1DeviceContext* hiBlendCtx_{ nullptr };
 	// 拖动已有标注：记录编辑前的几何，抬手时补一条撤销步骤
 	ShapeBase* editStepTarget{ nullptr };

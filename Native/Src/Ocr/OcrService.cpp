@@ -5,6 +5,8 @@
 #include "../Setting.h"
 
 #include <vector>
+#include <new>
+#include <exception>
 
 OcrService& OcrService::instance()
 {
@@ -61,7 +63,22 @@ OcrResult OcrService::recognize(int w, int h, const BYTE* bgra)
 
 	OcrResult firstFailure;
 	for (size_t i = 0; i < order.size(); ++i) {
-		OcrResult got = runEngine(order[i], w, h, bgra);
+		OcrResult got;
+		try {
+			got = runEngine(order[i], w, h, bgra);
+		}
+		catch (const std::bad_alloc&) {
+			got.error = L"OCR 内存不足";
+			got.engineUnavailable = true;
+		}
+		catch (const std::exception&) {
+			got.error = L"OCR 引擎运行异常";
+			got.engineUnavailable = true;
+		}
+		catch (...) {
+			got.error = L"OCR 引擎运行异常";
+			got.engineUnavailable = true;
+		}
 		if (got.ok) {
 			got.fellBack = (i > 0);   // 不是首选引擎给的结果
 			return got;

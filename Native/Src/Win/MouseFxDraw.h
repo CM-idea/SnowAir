@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // 「鼠标轨迹效果」里不放大镜的那两种 —— 高亮提醒 / 线条跟随 —— 的录制侧重画。
 //
 // 屏幕上的顺序是：桌面/标注 < 镜头 < 高亮/线条 < 光标 < 单击特效。
@@ -74,6 +74,17 @@ namespace MouseFxDraw
 				reinterpret_cast<void**>(f.d2d.GetAddressOf()))) || !f.d2d) return false;
 		f.ok = true;
 		return true;
+	}
+
+	// 采集线程收尾时提前释放 WIC / D2D 工厂：它们是 thread_local，若等线程退出才由 TLS 析构，
+	// Release COM 会发生在 MFShutdown / CoUninitialize 之后。下次录制按需重建。
+	inline void dispose()
+	{
+		Factories& f = factories();
+		f.wic.Reset();
+		f.d2d.Reset();
+		f.ok = false;
+		f.tried = false;
 	}
 
 	// 生成 top-down、预乘 alpha 的效果层。ox/oy 是它在桌面坐标里的左上角。

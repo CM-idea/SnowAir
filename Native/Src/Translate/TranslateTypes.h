@@ -3,13 +3,16 @@
 #include <vector>
 #include <functional>
 
-// 仅保留非 AI 的翻译引擎：在线免费接口（微软/谷歌/有道/百度）+ 离线 Bergamot。
+// 在线翻译引擎（微软 / 谷歌 / 有道 / 百度 / B站 Index-Translate 的 LLM 接口）
+// + 离线 Bergamot。
 namespace TranslateProvider {
 	inline constexpr const wchar_t* Offline = L"offline";
 	inline constexpr const wchar_t* Microsoft = L"microsoft";
 	inline constexpr const wchar_t* Google = L"google";
 	inline constexpr const wchar_t* Youdao = L"youdao";
 	inline constexpr const wchar_t* Baidu = L"baidu";
+	// Index-Translate（B站官方）免费公网 API（OpenAI 兼容、匿名可用）
+	inline constexpr const wchar_t* Index = L"index";
 }
 
 // 快捷翻译 / 功能设置共用的一组主流语种（按默认展示顺序排列）。

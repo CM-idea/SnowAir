@@ -271,6 +271,9 @@ void ClipTagWindow::closeEditor(bool save, bool restoreFocus)
 {
 	if (!open_ || closing_) return;
 	closing_ = true;
+	// 先让宿主挂上 onBlur 豁免，再切焦点/隐藏窗口；否则面板可能在 SetForegroundWindow
+	// 的同一拍里先收到失焦，把面板也收掉。
+	if (onBeforeClose_) onBeforeClose_();
 	if (save) CommitDraft();
 	const std::vector<std::wstring> result = selected_;
 	const bool hadFocus = hwnd && GetForegroundWindow() == hwnd;

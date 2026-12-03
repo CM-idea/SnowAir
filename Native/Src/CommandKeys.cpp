@@ -105,6 +105,8 @@ namespace
 		{ L"cmd_translate",       kGrpCapture, L"cmdkey.translate",      Scope::Session, Scene::Capture, kCapture, true, false, L"F" },
 		{ L"cmd_scroll_capture",  kGrpCapture, L"cmdkey.scrollCapture",  Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_scroll_pause",    kGrpCapture, L"cmdkey.scrollPause",    Scope::Session, Scene::Capture, kCapture, true, false, L"Space" },
+		{ L"cmd_capture_back",    kGrpCapture, L"cmdkey.captureBack",    Scope::Session, Scene::Capture, kCapture, true, false, L"," },
+		{ L"cmd_capture_forward", kGrpCapture, L"cmdkey.captureForward", Scope::Session, Scene::Capture, kCapture, true, false, L"." },
 
 		// ——— 录屏：录屏会话里的控制 ———
 		// 本组只有「开始/暂停录制」是**临时全局键**：焦点在被录的程序上，窗口内根本收不到，

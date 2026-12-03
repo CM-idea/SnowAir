@@ -1,7 +1,6 @@
 #include "pch.h"
 #include "App.h"
 #include "SelfTest.h"
-
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPTSTR lpCmdLine, _In_ int nCmdShow)
 {
     // 无窗口自检：不初始化 App / 图形设备

@@ -13,7 +13,10 @@
 #include "Setting.h"
 #include "Win/SettingTheme.h"
 #include "Win/MenuTheme.h"
+#include "Tool/DpiUtil.h"
+#include "Tool/ToolbarChrome.h"
 #include "Util.h"
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -65,8 +68,8 @@ namespace {
 	public:
 		TrayMenuWindow() : Ling::WinBase()
 		{
-			dpi = (float)GetDpiForSystem() / 96.f;
-			if (dpi <= 0.f) dpi = 1.f;
+			// 构造时的 dpi 仅作为初始值；实际值在 openAt 中按光标所在显示器确定。
+			// GetDpiForSystem 返回登录时主显示器的 DPI，热插拔后可能不更新，不能用于布局。
 			createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
 		}
 		~TrayMenuWindow() { if (hwnd) close(); }
@@ -83,6 +86,16 @@ namespace {
 
 		void openAt(POINT pt)
 		{
+			// 先移到光标所在显示器并处理 WM_DPICHANGED，再按最终 DPI 算尺寸；
+			// 顺序反了会被系统按建议矩形二次缩放。
+			ToolbarChrome::settleDpiAt(this, pt.x, pt.y);
+			const float targetDpi = DpiUtil::dpiForPoint(pt);
+			if (targetDpi > 0.f && std::fabs(targetDpi - dpi) > 0.01f) {
+				dpi = targetDpi;
+				// 仅修改 dpi 不会重新计算已创建节点的行高、字号与内边距，需要让 body 重新应用一次。
+				body->applyDpiChange();
+			}
+
 			setSize((float)kMenuW, logicalHeight());
 			const int mw = (int)(w + 0.5f);
 			const int mh = (int)(h + 0.5f);
@@ -268,9 +281,9 @@ private:
 
 	void runTrayCommand(UINT cmd)
 	{
-		// 托盘动作会建截图窗口 / 抓屏：先把可能开着的剪切板浮层同步收掉，
-		// 否则它会先被截进画面。
-		WinClipboard::closeIfOpen();
+		// 托盘动作会建截图窗口 / 抓屏：未固定的剪切板浮层先收起，避免被截进画面。
+		// 用户固定过的浮层保留 —— 固定就是"别乱收"，即使截图/录屏也不强制关闭。
+		WinClipboard::closeIfOpenUnlessPinned();
 		// 快捷翻译浮层：抓屏类动作必须收（否则会被截进画面）；打开设置 / 历史 / 目录时，
 		// 用户固定过的面板保留 —— 固定就是"别乱收"。
 		if (cmd == kCmdSettings || cmd == kCmdHistory || cmd == kCmdOpenDir) {

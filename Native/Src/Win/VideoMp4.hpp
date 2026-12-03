@@ -964,6 +964,9 @@ struct DESKTOPCAPTUREPARAMS
     // 真正 WriteSample 成功的视频帧数。一帧都没写就不是有效视频，函数末尾据此报错 ——
     // 循环里所有失败都是 break，跟"用户点停止"走同一个出口，光看返回值分不出这两种情况
     unsigned long long framesWritten = 0;
+    // 采集线程的最终结果。Finalize 失败时即使 framesWritten > 0，文件仍不完整；
+    // stop() 据此不返回该文件。
+    bool Failed = false;
 };
 struct VectorStreamX2 : public IMFByteStream
 {
@@ -1282,11 +1285,24 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
 
 
-        bool Capturing = true;
-        bool CapturingFin1 = false;
-        bool CapturingFin2 = false;
+        // 由采集线程与音频线程共享。使用原子类型避免停止标志的数据竞争，
+        // 并确保循环每次迭代重新读取。
+        std::atomic<bool> Capturing{ true };
+        std::atomic<bool> CapturingFin1{ false };
+        std::atomic<bool> CapturingFin2{ false };
         std::shared_ptr<REBUFFER> AudioDataX;
         std::vector<char> PopBuffer;
+
+        ~AUDIOIN()
+        {
+            // 线程通过 shared_ptr 持有本对象，可能晚于 ains 释放，因此句柄由对象析构时关闭。
+            // 若由 AINRELEASE 超时关闭，仍在 WaitForSingleObject 的线程会使用无效句柄。
+            if (hEv)
+            {
+                CloseHandle(hEv);
+                hEv = 0;
+            }
+        }
 
         size_t AvFrames()
         {
@@ -1302,14 +1318,14 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             rt /= 10000;
             auto ns = (wfx.nSamplesPerSec * rt);
             ns /= 1000;
-            while (Capturing)
+            while (Capturing.load(std::memory_order_relaxed))
             {
                 if (!ren)
                     break;
 
                 Sleep((DWORD)(rt / 2));
 
-                if (!Capturing)
+                if (!Capturing.load(std::memory_order_relaxed))
                     break;
 
                 // 先问渲染缓冲还空着多少，只补空位，避免一次塞满导致累计延迟
@@ -1331,18 +1347,18 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 memset(db, 0,(size_t) bs);
                 ren->ReleaseBuffer((UINT32)numFramesAvailable, 0); //AUDCLNT_BUFFERFLAGS_SILENT
             }
-            CapturingFin2 = true;
+            CapturingFin2.store(true, std::memory_order_relaxed);
         }
 
         void ThreadLoopCapture()
         {
             UINT64 up, uq;
-            while (Capturing)
+            while (Capturing.load(std::memory_order_relaxed))
             {
                 if (hEv)
                     WaitForSingleObject(hEv, INFINITE);
 
-                if (!Capturing)
+                if (!Capturing.load(std::memory_order_relaxed))
                     break;
                 auto hr = cap->GetBuffer(&pData, &framesAvailable, &flags, &up, &uq);
                 if (FAILED(hr))
@@ -1355,7 +1371,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 AudioDataX->PushX((const char*)pData, ThisAudioBytes);
                 cap->ReleaseBuffer(framesAvailable);
             }
-            CapturingFin1 = true;
+            CapturingFin1.store(true, std::memory_order_relaxed);
         }
     };
     // ---------------------- 
@@ -1375,20 +1391,18 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 return;
             for (auto& a : *ains)
             {
-                a->Capturing = false;
+                a->Capturing.store(false, std::memory_order_relaxed);
                 if (a->hEv)
                     SetEvent(a->hEv);
-                for (int i = 0; i < 10; i++)
+                // 等待音频线程退出。即使超时也不关闭句柄或销毁对象：
+                // 线程创建时捕获了 shared_ptr，由最后一个引用负责释放，避免 use-after-free。
+                for (int i = 0; i < 20; i++)
                 {
-                    if (a->CapturingFin1 && a->CapturingFin2)
+                    if (a->CapturingFin1.load(std::memory_order_relaxed)
+                        && a->CapturingFin2.load(std::memory_order_relaxed))
                         break;
-                    Sleep(150);
+                    Sleep(100);
                 }
-                if (a->hEv)
-                    CloseHandle(a->hEv);
-                a->hEv = 0;
-                    
-
             }
         }
 
@@ -1592,7 +1606,6 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             if (!ain->cap)
                 continue;
 
-            AudioEvents.push_back(ain->AudioDataX->Has);
             if (!src.loopback)
             {
                 ain->hEv = CreateEvent(0, 0, 0, 0);
@@ -1623,12 +1636,16 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 hr = ain->ac2->Start();
                 if (FAILED(hr))
                     continue;
-                std::thread(&AUDIOIN::PlaySilence, ain.get(), rt).detach();
             }
-            else
-                ain->CapturingFin2 = true;
-            std::thread(&AUDIOIN::ThreadLoopCapture, ain.get()).detach();
+            // 仅在端点初始化成功后登记事件。若提前登记，初始化失败的端点不会置位事件，
+            // 采集循环会在 WaitForMultipleObjects 中永久阻塞。
+            AudioEvents.push_back(ain->AudioDataX->Has);
             ains.push_back(ain);
+            if (ain->ren)
+                std::thread([ain, rt]() { ain->PlaySilence(rt); }).detach();
+            else
+                ain->CapturingFin2.store(true, std::memory_order_relaxed);
+            std::thread([ain]() { ain->ThreadLoopCapture(); }).detach();
         }
     }
 
@@ -1798,6 +1815,16 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     std::vector<std::vector<float>> v(dp.NCH);
     std::vector<MIXBUFFER<float>> mixv(dp.NCH);
     CursorDraw::Tracker cursorTracker;   // 形状不变时不重复解析光标位图
+    // 音频启用后一直拿不到样本的起点（0 = 这一轮音频是正常的）。见循环里 ThisDurA == 0 的分支。
+    ULONGLONG audioStarvedSince = 0;
+    // 停用音频端点：置停止位并唤醒音频线程，后续只编码视频
+    auto stopAudio = [&]() {
+        for (auto& a : ains)
+        {
+            a->Capturing.store(false, std::memory_order_relaxed);
+            if (a->hEv) SetEvent(a->hEv);
+        }
+    };
     for (;;)
     {
         if (!dp.HasAudio && !dp.Framer)
@@ -1816,9 +1843,36 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
         if (dp.HasAudio)
         {
-            // 等所有音频端点都至少有数据可抓
+            // 等待所有音频端点产生数据，最多 2s。端点可能被移除或驱动停止回调，
+            // 此时对应事件不会置位；超时后停用音频并继续视频编码。
+            // MustEnd 置位时应立即退出等待。
             if (!AudioEvents.empty())
-                WaitForMultipleObjects((DWORD)AudioEvents.size(), AudioEvents.data(), TRUE, INFINITE);
+            {
+                const ULONGLONG waitStart = GetTickCount64();
+                for (;;)
+                {
+                    if (dp.MustEnd) break;
+                    const DWORD wr = WaitForMultipleObjects((DWORD)AudioEvents.size(),
+                        AudioEvents.data(), TRUE, 100);
+                    if (wr == WAIT_FAILED)
+                    {
+                        // 事件句柄失效：停用音频并继续视频编码。
+                        stopAudio();
+                        dp.HasAudio = 0;
+                        break;
+                    }
+                    if (wr != WAIT_TIMEOUT) break;
+                    if (GetTickCount64() - waitStart >= 2000)
+                    {
+                        // 停止音频线程，后续仅编码视频。
+                        stopAudio();
+                        dp.HasAudio = 0;
+                        break;
+                    }
+                }
+            }
+            if (!dp.HasAudio)
+                continue;   // 音频已停用，后续仅编码视频。
 
             size_t AvailableSamples = 0;
             for (auto& ain : ains)
@@ -1925,7 +1979,22 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             ThisDurV = ThisDurA;
 
         if (dp.HasAudio && ThisDurA == 0)
+        {
+            // 音频已启用但本轮没有样本：不能裸 continue，否则会空转占满一个核且一帧都不写。
+            // 每轮 Sleep(1)；连续 2s 无样本则停用音频，仅继续编码视频。
+            if (audioStarvedSince == 0)
+                audioStarvedSince = GetTickCount64();
+            else if (GetTickCount64() - audioStarvedSince >= 2000)
+            {
+                stopAudio();
+                dp.HasAudio = 0;
+                audioStarvedSince = 0;
+            }
+            else
+                Sleep(1);
             continue;
+        }
+        audioStarvedSince = 0;
 
         if (dp.Pause)
             continue;
@@ -2324,12 +2393,15 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             break;
     }
 
-    // 收工：停掉所有音频客户端，线程由 AINRELEASE 负责回收
+    // 停止所有音频客户端，线程由 AINRELEASE 回收。
     for (auto& a6 : ains)
     {
         if (a6->ac)
             a6->ac->Stop();
     }
+
+    // 轨迹效果在采集线程上建的 WIC / D2D 工厂：趁 COM 还活着先放开（见 MouseFxDraw::dispose）
+    MouseFxDraw::dispose();
 
     if (pSinkWriter)
         hr = pSinkWriter->Finalize();

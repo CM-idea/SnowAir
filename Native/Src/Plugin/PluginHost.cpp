@@ -13,10 +13,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <set>
+#include <unordered_map>
 
 namespace {
 
@@ -147,8 +148,24 @@ int clipPath(void*, int index, wchar_t* path, int capacity)
 
 std::vector<Setting::HistoryItem> g_entries;
 std::vector<std::wstring> g_entryTags;
-/* 剪贴板里哪几条是文本：entryText 用它区分「没有正文」和「正文为空」。 */
-std::set<std::wstring> g_clipTextIds;
+/* 剪贴板分页窗口 + id → 条目指针：信封按条取 label/正文时不再复制整份文本。 */
+std::shared_ptr<const std::vector<Setting::ClipboardItem>> g_clipSnapshot;
+/* 分页窗口：打开信封只取第一页（1000 条），插件滚到底再调 LoadMore。
+   库不可用（加密模式）时退回整份快照（g_clipSnapshot）。 */
+std::deque<Setting::ClipboardItem> g_clipPage;
+size_t g_clipOffset = 0;
+size_t g_clipTotal = 0;
+bool g_clipPaged = false;
+bool g_clipPagedMode = false;   // 新插件调用过 ApplyFilter 才启用分页；旧插件保持整份
+bool g_clipMore = false;
+int g_clipKind = 0;              // 0 全部 / 2 文字 / 3 图片 / 4 文件；-1 = 不要剪切板
+std::wstring g_clipTag;
+std::wstring g_clipQuery;
+/* 条目 id → 分页窗口里的条目：entryText 按 id 取正文，不再线性扫 g_entries。 */
+std::unordered_map<std::wstring, const Setting::ClipboardItem*> g_clipById;
+void clipPageReset();
+void clipPageLoadFirst();
+bool clipPageLoadMore();
 bool g_entriesDirty = true;
 
 bool hasExt(const std::wstring& path, std::initializer_list<const wchar_t*> exts)
@@ -248,10 +265,18 @@ int entrySourceOf(const Setting::HistoryItem& it)
     return SNOWAIR_SOURCE_CAPTURE;
 }
 
-std::wstring entryLabelOf(const Setting::HistoryItem& it)
+/* 剪贴板条目的正文按 id 从分页窗口取（g_entries 里不再存正文副本）。 */
+const std::wstring& clipTextOf(const Setting::HistoryItem& it)
+{
+    if (it.source != L"clipboard") return it.text;
+    auto found = g_clipById.find(it.id);
+    return found != g_clipById.end() ? found->second->text : it.text;
+}
+
+std::wstring entryLabelOf(const Setting::HistoryItem& it, const std::wstring& text)
 {
     const int kind = entryKindOf(it);
-    if (kind == SNOWAIR_ENTRY_TEXT) return trimPreview(it.text, 240);
+    if (kind == SNOWAIR_ENTRY_TEXT) return trimPreview(text, 240);
     std::wstring first = it.filePath;
     if (first.empty() && !it.files.empty()) first = it.files.front();
     std::wstring name = fileNameOf(first);
@@ -280,19 +305,18 @@ void ensureEntries()
     g_entriesDirty = false;
     g_entries.clear();
     g_entryTags.clear();
-    g_clipTextIds.clear();
+    g_clipById.clear();
     auto* s = Setting::get();
     if (!s) return;
-    /* 剪贴板列表只读一次盘。以前每条记录都调 entryTagsOf → getClipboardTags(id)，
-       而它内部会把整份 local.json 重新读盘+解析+排序：137 条就是 137 次全量解析，
-       信封面板因此要等几百毫秒才弹出来。 */
-    const auto clips = s->getClipboardItems();
-    std::map<std::wstring, std::wstring> clipTags;
-    for (const auto& c : clips) {
-        clipTags.emplace(c.id, joinTags(c.tags));
-        if (c.type == L"text") g_clipTextIds.insert(c.id);
+    /* 剪贴板只取第一页（分页窗口）；历史条目数量小、整份读。
+       旧插件不会调 ApplyFilter/LoadMore，保持整份快照，避免只看到第一页。 */
+    if (!g_clipPagedMode) {
+        if (!g_clipSnapshot) g_clipSnapshot = s->clipboardSnapshot();
+    } else if (!g_clipPaged && g_clipPage.empty() && !g_clipSnapshot) {
+        clipPageLoadFirst();
     }
-    for (const auto& c : clips) {
+    auto addClip = [&](const Setting::ClipboardItem& c) {
+        g_clipById[c.id] = &c;   // 正文按 id 取，不拷 text
         Setting::HistoryItem it;
         it.id = c.id;
         it.source = L"clipboard";
@@ -305,9 +329,13 @@ void ensureEntries()
             it.height = wh.second;
         }
         it.createdAt = c.createdAt;
-        it.text = c.text;
         it.files = c.files;
         g_entries.push_back(std::move(it));
+    };
+    if (g_clipPaged) {
+        for (const auto& c : g_clipPage) addClip(c);
+    } else if (g_clipSnapshot) {
+        for (const auto& c : *g_clipSnapshot) addClip(c);
     }
     auto history = s->getHistoryItemsForUi(false);
     /* 历史标签同样一次批量取回，不再每条重读索引文件。 */
@@ -329,14 +357,73 @@ void ensureEntries()
     for (const auto& it : g_entries) {
         std::wstring joined;
         if (it.source == L"clipboard") {
-            auto found = clipTags.find(it.id);
-            if (found != clipTags.end()) joined = found->second;
+            auto found = g_clipById.find(it.id);
+            if (found != g_clipById.end()) joined = joinTags(found->second->tags);
         } else {
             auto found = pathTags.find(it.filePath);
             if (found != pathTags.end()) joined = found->second;
         }
         g_entryTags.push_back(std::move(joined));
     }
+}
+
+Setting::ClipboardQuery clipPageQuery()
+{
+    Setting::ClipboardQuery q;
+    q.kind = g_clipKind;
+    q.tag = g_clipTag;
+    q.search = g_clipQuery;
+    return q;
+}
+
+void clipPageReset()
+{
+    g_clipPage.clear();
+    g_clipOffset = 0;
+    g_clipTotal = 0;
+    g_clipPaged = false;
+    g_clipMore = false;
+    g_clipSnapshot.reset();
+    g_entriesDirty = true;
+}
+
+void clipPageLoadFirst()
+{
+    auto* s = Setting::get();
+    if (!s) return;
+    clipPageReset();
+    if (g_clipKind < 0) {   // 截图 / 录屏分类：没有剪切板条目
+        g_clipPaged = true;
+        return;
+    }
+    std::vector<Setting::ClipboardItem> page;
+    size_t raw = 0;
+    if (!s->clipboardDbQueryPage(clipPageQuery(), 0, Setting::kClipboardPageSize, page, &raw)) {
+        // 加密模式 / 库不可用：退回整份快照（行为同旧版）
+        g_clipSnapshot = s->clipboardSnapshot();
+        return;
+    }
+    g_clipPaged = true;
+    for (auto& c : page) g_clipPage.push_back(std::move(c));
+    g_clipOffset = raw;
+    size_t total = 0;
+    s->clipboardDbQueryCount(clipPageQuery(), total);
+    g_clipTotal = total;
+    g_clipMore = g_clipOffset < g_clipTotal;
+}
+
+bool clipPageLoadMore()
+{
+    if (!g_clipPaged || !g_clipMore || g_clipKind < 0) return false;
+    auto* s = Setting::get();
+    if (!s) return false;
+    std::vector<Setting::ClipboardItem> page;
+    size_t raw = 0;
+    if (!s->clipboardDbQueryPage(clipPageQuery(), g_clipOffset, Setting::kClipboardPageSize, page, &raw)) return false;
+    for (auto& c : page) g_clipPage.push_back(std::move(c));
+    g_clipOffset += raw;
+    g_clipMore = g_clipOffset < g_clipTotal;
+    return !page.empty();
 }
 
 int entryCount(void*)
@@ -347,7 +434,7 @@ int entryCount(void*)
 
 void entryRefresh(void*)
 {
-    g_entriesDirty = true;
+    clipPageReset();
 }
 
 int entryGet(void*, int index, SnowAirEntry* out)
@@ -366,11 +453,12 @@ int entryGet(void*, int index, SnowAirEntry* out)
     const bool noteTagged =
         index < static_cast<int>(g_entryTags.size()) &&
         g_entryTags[static_cast<size_t>(index)].find(L"便签") != std::wstring::npos;
-    std::wstring label = entryLabelOf(it);
+    const std::wstring& text = clipTextOf(it);
+    std::wstring label = entryLabelOf(it, text);
     /* SVG 代码在轻雪里是一张图：卡片标题使用 SVG，不要将源码铺开。
        带「便签」标签的记录仍按便签处理，哪怕正文刚好是 SVG。 */
     if (!noteTagged && out->kind == SNOWAIR_ENTRY_TEXT &&
-        it.source == L"clipboard" && Util::isSvgText(it.text)) {
+        it.source == L"clipboard" && Util::isSvgText(text)) {
         label = L"SVG";
     }
     wcsncpy_s(out->label, SNOWAIR_ENTRY_LABEL_MAX, label.c_str(), _TRUNCATE);
@@ -390,8 +478,8 @@ int entryGet(void*, int index, SnowAirEntry* out)
     /* 剪切板里的 SVG 代码：直接用轻雪历史页那份渲染缓存，
        插件拿 thumb 就能当图片画，不再重复实现一套 SVG 渲染。 */
     if (out->kind == SNOWAIR_ENTRY_TEXT && !noteTagged && it.source == L"clipboard" &&
-        Util::isSvgText(it.text)) {
-        const std::wstring svgThumb = Util::svgPreviewPath(it.id, it.text);
+        Util::isSvgText(text)) {
+        const std::wstring svgThumb = Util::svgPreviewPath(it.id, text);
         if (!svgThumb.empty()) {
             thumb = svgThumb;
             const auto [sw, sh] = Util::imageSize(thumb);
@@ -415,11 +503,9 @@ void entryCopy(void*, int index)
     auto* s = Setting::get();
     if (!s) return;
     if (it.source == L"clipboard") {
-        for (const auto& c : s->getClipboardItems()) {
-            if (c.id != it.id) continue;
-            copyClipboardItem(c);
-            break;
-        }
+        // 条目就在当前分页窗口里，直接按 id 取，不再为复制一条把整份历史读进内存
+        auto found = g_clipById.find(it.id);
+        if (found != g_clipById.end()) copyClipboardItem(*found->second);
     } else if (entryKindOf(it) == SNOWAIR_ENTRY_IMAGE && !it.filePath.empty()) {
         auto [w, h, px] = Util::loadImagePixels(it.filePath);
         if (w > 0 && h > 0 && !px.empty()) Util::saveToClipboard(w, h, px.data());
@@ -595,18 +681,17 @@ int entryId(void*, int index, wchar_t* out, int capacity)
 int entryText(void*, const wchar_t* id, wchar_t* out, int capacity)
 {
     if (!id || !*id) return -1;
-    /* 直接查内存快照。旧实现每次都调 getClipboardItems()，
-       等于把整份 local.json 重读一遍再线性找 —— 面板逐条取正文时就是 O(n²)。 */
+    // 正文按 id 从分页窗口取：g_entries 只存索引，不复制正文
     ensureEntries();
-    if (g_clipTextIds.find(id) == g_clipTextIds.end()) return -1;
-    for (const auto& it : g_entries) {
-        if (it.id != id) continue;
-        if (out && capacity > 0) {
-            wcsncpy_s(out, static_cast<size_t>(capacity), it.text.c_str(), _TRUNCATE);
-        }
-        return static_cast<int>(it.text.size());
+    auto found = g_clipById.find(id);
+    if (found == g_clipById.end() || !found->second) return -1;
+    // 非文本条目没有正文；文本条目即使正文为空也返回 0（与旧行为一致）。
+    if (found->second->type != L"text") return -1;
+    const std::wstring& text = found->second->text;
+    if (out && capacity > 0) {
+        wcsncpy_s(out, static_cast<size_t>(capacity), text.c_str(), _TRUNCATE);
     }
-    return -1;
+    return static_cast<int>(text.size());
 }
 
 int entryCreateText(void*, const wchar_t* text, const wchar_t* tags, wchar_t* idOut,
@@ -618,10 +703,11 @@ int entryCreateText(void*, const wchar_t* text, const wchar_t* tags, wchar_t* id
     auto* s = Setting::get();
     if (!s) return 0;
     /* 每条便签都是独立记录：不去重，避免把已有的历史条目改造成便签。 */
+    const unsigned long long generation = s->clipboardGeneration();
     s->addClipboardText(body, false);
-    const auto items = s->getClipboardItems();
-    if (items.empty() || items.front().type != L"text") return 0;
-    const std::wstring id = items.front().id;
+    if (s->clipboardGeneration() == generation) return 0;   // 写入失败
+    const std::wstring id = s->clipboardLatestTextId();
+    if (id.empty()) return 0;
     const auto list = splitTagList(tags);
     if (!list.empty()) s->setClipboardTags(id, list);
     if (idOut && capacity > 0) {
@@ -937,6 +1023,46 @@ extern "C" __declspec(dllexport) int SnowAirEntryPaths(void*, int index, wchar_t
     }
     wcsncpy_s(out, static_cast<size_t>(capacity), joined.c_str(), _TRUNCATE);
     return static_cast<int>(joined.size());
+}
+
+extern "C" __declspec(dllexport) int SnowAirEntryAnimated(void*, int index)
+{
+    ensureEntries();
+    if (index < 0 || index >= static_cast<int>(g_entries.size())) return 0;
+    const auto& it = g_entries[static_cast<size_t>(index)];
+    std::wstring path = it.filePath;
+    if (path.empty() && !it.files.empty()) path = it.files.front();
+    return (!path.empty() && Util::isAnimatedImage(path)) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int SnowAirClipboardApplyFilter(void*, int kind,
+                                                                const wchar_t* tag,
+                                                                const wchar_t* query)
+{
+    g_clipPagedMode = true;   // 新插件显式要分页
+    g_clipKind = kind;
+    g_clipTag = tag ? tag : L"";
+    g_clipQuery = query ? query : L"";
+    clipPageReset();
+    ensureEntries();
+    return static_cast<int>(g_entries.size());
+}
+
+extern "C" __declspec(dllexport) int SnowAirClipboardLoadMore(void*)
+{
+    if (!g_clipPagedMode) return entryCount(nullptr);   // 旧插件：没有分页这回事
+    ensureEntries();
+    if (!clipPageLoadMore()) return static_cast<int>(g_entries.size());
+    g_entriesDirty = true;
+    ensureEntries();
+    return static_cast<int>(g_entries.size());
+}
+
+extern "C" __declspec(dllexport) int SnowAirClipboardHasMore(void*)
+{
+    if (!g_clipPagedMode) return 0;
+    ensureEntries();
+    return g_clipMore ? 1 : 0;
 }
 
 PluginHost& PluginHost::instance()

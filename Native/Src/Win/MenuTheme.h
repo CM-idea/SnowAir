@@ -7,6 +7,9 @@
 
 // 托盘菜单 / 贴图右键菜单共用外观：配色（跟随「软件主题」）+ 常用尺寸。
 // 从 Tray.cpp 抽出，避免两套菜单各自维护一份配色。
+//
+// 尺寸单位为逻辑像素。菜单 DPI 按弹出位置所在显示器计算（GetDpiForSystem 不可靠）：
+// 先 settleDpiAt 处理 WM_DPICHANGED，再算尺寸，避免二次缩放。
 namespace MenuTheme
 {
 	struct Palette { uint32_t bg, border, fg, hover, hoverFg, sep; };

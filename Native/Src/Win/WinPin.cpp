@@ -12,6 +12,7 @@
 #include "WinCap.h"
 #include "ClipPin.h"
 #include "PinMenu.h"
+#include "TopMostGuard.h"
 #include "WinImageEdit.h"
 #include "../Tool/ToolOcr.h"
 #include "../Ocr/OcrService.h"
@@ -470,6 +471,7 @@ void WinPin::setEditing(bool on)
 	if (on == editing) return;
 	if (on && locked) return;
 	if (on && thumbnail) exitThumbnail();
+	if (on) pausePinAnimation();
 	// 编辑按 1:1 坐标落笔；裁剪放大是取景视图，进编辑前回到「直接放大」避免标注错位。
 	if (on && zoomMode != ZoomMode::Direct) {
 		zoomMode = ZoomMode::Direct;
@@ -507,6 +509,7 @@ void WinPin::setEditing(bool on)
 		clearAnnotSelection();
 	}
 	refresh();
+	if (!on) resumePinAnimation();
 }
 
 void WinPin::finishEditing(bool apply)
@@ -594,6 +597,8 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 		return dup;
 	}
 	auto ptr = new WinPin(x, y, w, h, &data);
+	if (!sourcePath.empty() && Util::isAnimatedImage(sourcePath))
+		ptr->loadPinAnimation(sourcePath);
 	ptr->contentHash = hash;
 	std::unique_ptr<WinPin> winPin{ ptr };
 	ptr->createNativeWindow(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP);
@@ -678,6 +683,15 @@ void WinPin::adjustOpacityByWheel(float space)
 void WinPin::onCreated()
 {
 	disableBorderRadius();
+	// 置顶是这张图的不变量，不是建窗时设一次的属性：之后不论是系统壳层、第三方窗口管理器
+	// 还是本进程别的代码想把它移出置顶带，都会在窗口这里被改回去（见 TopMostGuard.h）。
+	// 菜单「取消置顶」后 want() 返回 false，守护自动让路。
+	{
+		TopMostGuard::State guard;
+		guard.want = [this]() { return topMost; };
+		guard.reasserted = [this]() { onTopMostReasserted(); };
+		TopMostGuard::attach(hwnd, std::move(guard));
+	}
 	auto d2d = Ling::D2D::get();
 	canvas = body->makeChild<Ling::Canvas>();
 	canvas->enableSwapChain();
@@ -716,7 +730,8 @@ void WinPin::onCreated()
 	// 必须放在 show() 之后：识别结果浮层是独立置顶窗，若先建它再显示贴图，贴图会压到它上面，
 	// 表现为"自动识别看不出结果，双击缩略图往返一次才出现"。
 	show();
-	if (Setting::get()->getPinAutoOcr()) toggleOcrPanel(false);
+	if (Setting::get()->getPinAutoOcr() && !hasPinAnimation()) toggleOcrPanel(false);
+	if (hasPinAnimation()) startPinAnimationTimer();
 	if (!WinCap::get()) CaptureEsc::claim(hwnd);
 }
 
@@ -1208,6 +1223,13 @@ void WinPin::onTimerCB(UINT id)
 		toolOcr->show();
 		return;
 	}
+	if (id == kPinAnimTimerId) {
+		if (!hasPinAnimation() || pinAnimPaused || editing || thumbnail) return;
+		const size_t next = (pinAnimFrame + 1) % pinAnimation->frames.size();
+		applyPinAnimationFrame(next);
+		setTimer(pinAnimation->frames[next].delayMs, kPinAnimTimerId);
+		return;
+	}
 	annotTimer(id);
 }
 
@@ -1368,8 +1390,11 @@ void WinPin::saveToFile()
 void WinPin::restoreWindowState(HWND foregroundBeforeDialog, const RECT& before)
 {
 	if (hwnd) {
-		SetWindowPos(hwnd, HWND_TOPMOST, before.left, before.top,
-			before.right - before.left, before.bottom - before.top, SWP_NOACTIVATE);
+		// 位置 / 尺寸总是摆回；z 序只在仍置顶时压到顶，避免手动取消置顶的贴图在另存为后又被抬上去。
+		UINT flags = SWP_NOACTIVATE;
+		if (!topMost) flags |= SWP_NOZORDER;
+		SetWindowPos(hwnd, topMost ? HWND_TOPMOST : nullptr, before.left, before.top,
+			before.right - before.left, before.bottom - before.top, flags);
 	}
 	bindToolChrome();
 	if (editing) raiseToolChrome();
@@ -1465,6 +1490,7 @@ void WinPin::enterThumbnail(POINT cursorClientPos)
 	killTimer(102);
 	ocrHiddenByZoom = false;
 	if (toolOcr && toolOcr->hwnd) toolOcr->hide();
+	pausePinAnimation();
 }
 
 void WinPin::exitThumbnail()
@@ -1481,6 +1507,7 @@ void WinPin::exitThumbnail()
 		toolOcr->repaint();
 		toolOcr->show();
 	}
+	resumePinAnimation();
 }
 
 void WinPin::applyTopMost(bool on)
@@ -1489,6 +1516,22 @@ void WinPin::applyTopMost(bool on)
 	SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	refresh();
+}
+
+// 置顶守护把贴图抬回置顶带后，独立的置顶识别浮层会被压在下面。
+// 必须等本次 WM_WINDOWPOSCHANGING 结束再抬，直接在其中 SetWindowPos 会被紧接着的置顶盖回去。
+// 只把浮层句柄带进队列、不带 this：贴图可能在队列执行前已经关掉。
+void WinPin::onTopMostReasserted()
+{
+	if (!toolOcr || !toolOcr->hwnd) return;
+	const HWND ocr = toolOcr->hwnd;
+	auto* lingApp = Ling::App::get();
+	if (!lingApp) return;
+	lingApp->dq.TryEnqueue([ocr]() {
+		if (IsWindow(ocr))
+			SetWindowPos(ocr, HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	});
 }
 
 void WinPin::setFocusMode(bool on)
@@ -1509,11 +1552,13 @@ void WinPin::setFocusMode(bool on)
 void WinPin::setZoomMode(ZoomMode m)
 {
 	if (zoomMode == m) return;
+	if (m == ZoomMode::Crop) pausePinAnimation();
 	zoomMode = m;
 	cropScale = 1.f;
 	cropCenterX = -1.f; cropCenterY = -1.f;
 	// 裁剪放大下没法把识别浮层映射到取景后的画面（整图坐标 ≠ 取景坐标），只能收起。
 	if (m == ZoomMode::Crop && toolOcr) toolOcr.reset();
+	if (m == ZoomMode::Direct) resumePinAnimation();
 	refresh();
 }
 
@@ -1532,6 +1577,7 @@ void WinPin::mirrorImage(bool horizontal) { applyImageTransform(0, horizontal); 
 void WinPin::applyImageTransform(int quarterTurns, bool flipH)
 {
 	if (quarterTurns == 0 && !flipH) return;
+	stopPinAnimation();
 	if (editing) finishEditing(true);
 	std::vector<BYTE> px;
 	D2D1_SIZE_U sz{};
@@ -1599,8 +1645,71 @@ void WinPin::refreshOcrPanel()
 	}
 }
 
+void WinPin::loadPinAnimation(const std::wstring& sourcePath)
+{
+	AnimatedImage::Animation anim;
+	if (!AnimatedImage::Load(sourcePath, anim)) return;
+	if (anim.width != (int)std::lround(w) || anim.height != (int)std::lround(h)) return;
+	pinAnimation = std::make_unique<AnimatedImage::Animation>(std::move(anim));
+	pinAnimFrame = 0;
+	applyPinAnimationFrame(0);
+}
+
+void WinPin::applyPinAnimationFrame(size_t index)
+{
+	if (!hasPinAnimation() || index >= pinAnimation->frames.size()) return;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->deviceContext) return;
+	D2D1_BITMAP_PROPERTIES1 props{};
+	props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+	props.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+	props.dpiX = 96.0f;
+	props.dpiY = 96.0f;
+	const auto& frame = pinAnimation->frames[index];
+	Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp;
+	if (FAILED(d2d->deviceContext->CreateBitmap(D2D1::SizeU((UINT32)pinAnimation->width,
+		(UINT32)pinAnimation->height), frame.bgra.data(), (UINT32)pinAnimation->width * 4,
+		&props, bmp.GetAddressOf())) || !bmp)
+	{
+		return;
+	}
+	screenImg = bmp;
+	pinAnimFrame = index;
+	if (hwnd) refresh();
+}
+
+void WinPin::startPinAnimationTimer()
+{
+	if (!hasPinAnimation() || pinAnimPaused) return;
+	setTimer(pinAnimation->frames[pinAnimFrame].delayMs, kPinAnimTimerId);
+}
+
+void WinPin::pausePinAnimation()
+{
+	if (!hasPinAnimation() || pinAnimPaused) return;
+	pinAnimPaused = true;
+	if (hwnd) killTimer(kPinAnimTimerId);
+}
+
+void WinPin::resumePinAnimation()
+{
+	if (!hasPinAnimation() || !pinAnimPaused) return;
+	if (editing || thumbnail || zoomMode != ZoomMode::Direct) return;
+	pinAnimPaused = false;
+	startPinAnimationTimer();
+}
+
+void WinPin::stopPinAnimation()
+{
+	if (hwnd) killTimer(kPinAnimTimerId);
+	pinAnimation.reset();
+	pinAnimFrame = 0;
+	pinAnimPaused = false;
+}
+
 void WinPin::toggleOcrPanel(bool copyText)
 {
+	if (hasPinAnimation()) return;
 	killTimer(102);
 	ocrHiddenByZoom = false;
 	if (toolOcr) { toolOcr.reset(); refresh(); return; }
@@ -1684,7 +1793,8 @@ void WinPin::showContextMenu(POINT screenPt)
 		Util::addFileToClipboard(path);
 	});
 	add(Lang::get(L"pin.menuSaveAs"), [this]() { saveToFile(); });
-	add(Lang::get(L"pin.menuOcr"), [this]() { toggleOcrPanel(); }, true, toolOcr != nullptr);
+	if (!hasPinAnimation())
+		add(Lang::get(L"pin.menuOcr"), [this]() { toggleOcrPanel(); }, true, toolOcr != nullptr);
 	// 缩略图态不提供识别结果（窗口只有 50px，叠加层没有意义）：整项置灰、不可点
 	items.back().enabled = !thumbnail;
 	sep();

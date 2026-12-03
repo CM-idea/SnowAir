@@ -92,8 +92,6 @@ private:
 	// 把译文本行填进各区域的 displayText 并重算整段文字（不重绘）
 	void applyTranslateLines(const std::vector<std::wstring>& lines);
 	void copyAll();
-	// 文本重排的编辑回退：Ctrl+Z / Ctrl+Y 走本类自己的栈（TextBox 本身没有 undo）
-	void undoRedoReflow(bool redo);
 	// 右上角「对比」：弹出/收起选区原图浮窗
 	void toggleCompare();
 	// 对比浮窗打开时按钮显示选中态（主题强调色）
@@ -144,12 +142,8 @@ private:
 	unsigned buildGen_{ 0 };
 	OcrResult result_;
 	bool translateMode_{ false };
-	// 文本重排：整段结果放进一个普通可编辑文本框（Enter 换行），不再逐框覆盖原位置
+	// 文本重排：按识别行逐行建可编辑文本框，不再逐框覆盖原位置
 	bool reflow_{ false };
-	// 文本重排的编辑历史（每次文字变化记一步，Ctrl+Z/Ctrl+Y 在这里走）
-	std::vector<std::wstring> reflowHistory_;
-	int reflowHistPos_{ -1 };
-	bool reflowHistGuard_{ false };
 	std::wstring banner_;
 	bool bannerError_{ false };
 	Ling::Node* bannerNode{ nullptr };

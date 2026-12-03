@@ -158,7 +158,7 @@ const RECT wa = ToolbarChrome::workAreaNear(tb);
 
 ## 6. 快捷翻译对话框（源：Src\Win\WinSettingQuickTranslate.cpp）
 
-翻译引擎：微软 / 谷歌 / 有道 / 百度 / 离线（Bergamot）。
+翻译引擎：微软 / 谷歌 / 有道 / 百度 / Index-Translate（B站官方免费公网 API）/ 离线（Bergamot）。
 
 - `WinSettingQuickTranslate` 构造 → `host`（flexGrow=1, flexShrink=1, `YGNodeStyleSetMinHeight(0.f)` + `YGNodeSetMinContentHeight(0.f)`）→ `buildTranslateTab(host)`
 - `buildTranslateTab` 主面板布局：`panel`（flexGrow=1, flexShrink=1, Column）→ `topBar`(ctrlH=32) + `msgWrap`（flexGrow=1, flexShrink=1, 解除 min 下限）+ `inputArea`
@@ -176,7 +176,6 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
 - `hideOptionsBox()`：`optionsPopup.reset()`（析构内自动 `close(HWND)` 并移除宿主事件钩子）
 - `host` / `panel` / `msgWrap` / `inputArea` 均解除默认 min 下限（`YGNodeStyleSetMinHeight(no, 0.f)` + `YGNodeSetMinContentHeight(no, 0.f)`），窗口缩小时面板可正常收缩，输入区始终贴底完整可见
 - 翻译历史存于 `Setting` 工具键 `quickTranslate/history`
-
 ## 7. 使用范围（关键文件）
 
 `bindPopup` / `closePopup` / `hasPopup` 的使用文件：

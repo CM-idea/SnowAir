@@ -23,11 +23,55 @@
 #include "../Tool/SerialEmoji.h"
 #include "../Util.h"
 #include <imm.h>
+#include <msctf.h>
 #include <d2d1effects.h>
-#pragma comment(lib, "dxguid.lib")   // 荧光笔混合用的 CLSID_D2D1Crop / ColorMatrix
+#pragma comment(lib, "dxguid.lib")   // 荧光笔混合用的 CLSID_D2D1Crop / Flood / Blend
 #include <cstdio>
 
 using namespace Microsoft::WRL;
+
+namespace {
+	HWND g_annotImeHwnd{ nullptr };
+	HIMC g_annotImeOriginal{ nullptr };
+	bool g_annotImeSaved{ false };
+	ITfThreadMgr* g_tfThreadMgr{ nullptr };
+
+	void ensureTfThreadMgr()
+	{
+		if (g_tfThreadMgr) return;
+		static const GUID clsidTfThreadMgr{
+			0x529a9e6b, 0x6587, 0x4f23, { 0xab, 0x9e, 0x9c, 0x7d, 0x68, 0x3e, 0x3c, 0x50 } };
+		static const GUID iidTfThreadMgr{
+			0xaa80e801, 0x2021, 0x11d2, { 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e } };
+		CoCreateInstance(clsidTfThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+			iidTfThreadMgr, reinterpret_cast<void**>(&g_tfThreadMgr));
+	}
+}
+
+// 截图会话默认关闭窗口输入法；只有进入文字编辑时才把原输入法上下文接回来。
+// 这样 , / . 等单键系统快捷键不会在非文字状态被中文输入法吃掉。
+void AnnotHost::setAnnotTextImeEnabled(HWND target, bool enabled)
+{
+	if (!target) return;
+	if (!g_annotImeSaved || g_annotImeHwnd != target) {
+		g_annotImeHwnd = target;
+		g_annotImeOriginal = ImmAssociateContext(target, nullptr);
+		g_annotImeSaved = true;
+	}
+	ensureTfThreadMgr();
+	if (enabled) {
+		if (g_tfThreadMgr) {
+			TfClientId tid{};
+			g_tfThreadMgr->Activate(&tid);
+		}
+		HIMC ctx = g_annotImeOriginal ? g_annotImeOriginal : ImmCreateContext();
+		ImmAssociateContext(target, ctx);
+	}
+	else {
+		if (g_tfThreadMgr) g_tfThreadMgr->Deactivate();
+		ImmAssociateContext(target, nullptr);
+	}
+}
 
 namespace {
 	// 文本工具下，马赛克这类"整块铺满的背景"不参与命中判定：否则点它会先被当成选中/拖动，
@@ -1044,7 +1088,9 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 	// 每次重新绘制都重建混合效果：画布 ctx 可能来自每帧新建的离屏上下文，
 	// 缓存跨帧会留下已销毁上下文的效果对象
 	hiBlendCrop_.Reset();
-	hiBlendMatrix_.Reset();
+	hiBlendFlood_.Reset();
+	hiBlendFloodCrop_.Reset();
+	hiBlendEffect_.Reset();
 	hiBlendCtx_ = nullptr;
 	dropStaleEditingText();
 	pruneAnnotSelection();
@@ -1483,6 +1529,7 @@ void AnnotHost::requestEditText(ShapeText* shape)
 
 void AnnotHost::beginTextEdit()
 {
+	setAnnotTextImeEnabled(annotInputHwnd(), true);
 	// TSF 输入法（Win11 微软拼音）不一定会发 WM_IME_STARTCOMPOSITION：
 	// 进编辑时先把组字/候选框摆到插入符，别等组字开始才摆。
 	positionImeWindow();
@@ -1492,6 +1539,7 @@ void AnnotHost::beginTextEdit()
 
 void AnnotHost::endTextEdit()
 {
+	setAnnotTextImeEnabled(annotInputHwnd(), false);
 	killTimer(212);
 }
 
@@ -1839,27 +1887,6 @@ namespace {
 	constexpr float kPiPrev = 3.14159265358979323846f;
 }
 
-namespace {
-	// 荧光笔固定用「滤色」：out = 1 - (1-bg)(1-c) = bg × (1-c) + c。
-	// ColorMatrix 的 5x4：out = [R G B A 1] × M，第 5 行是常量项。
-	D2D1_MATRIX_5X4_F highlighterScreenMatrix(const D2D1_COLOR_F& color)
-	{
-		const float r = std::clamp(color.r, 0.f, 1.f);
-		const float g = std::clamp(color.g, 0.f, 1.f);
-		const float b = std::clamp(color.b, 0.f, 1.f);
-		D2D1_MATRIX_5X4_F m{};
-		m._11 = 1.f - r;
-		m._22 = 1.f - g;
-		m._33 = 1.f - b;
-		m._44 = 1.f;
-		// 常量项乘 A：裁剪区外是透明黑（A=0），不能被加成一个"有颜色但透明"的像素
-		m._41 = r;
-		m._42 = g;
-		m._43 = b;
-		return m;
-	}
-}
-
 bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& a,
 	const D2D1_POINT_2F& b, float width, const D2D1_COLOR_F& color)
 {
@@ -1903,24 +1930,36 @@ bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_
 
 	// 效果是设备级资源，用全局设备上下文创建一次（本次 paintShapes 内复用）；
 	// 画布 ctx 可能是每帧新建的离屏 target，绘制时仍用调用方的 ctx。
-	if (!hiBlendCrop_ || !hiBlendMatrix_ || hiBlendCtx_ != ctx) {
+	if (!hiBlendCrop_ || !hiBlendFlood_ || !hiBlendFloodCrop_ || !hiBlendEffect_
+		|| hiBlendCtx_ != ctx) {
 		hiBlendCrop_.Reset();
-		hiBlendMatrix_.Reset();
+		hiBlendFlood_.Reset();
+		hiBlendFloodCrop_.Reset();
+		hiBlendEffect_.Reset();
 		hiBlendCtx_ = nullptr;
 		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1Crop, hiBlendCrop_.GetAddressOf()))
 			|| !hiBlendCrop_) return false;
-		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1ColorMatrix, hiBlendMatrix_.GetAddressOf()))
-			|| !hiBlendMatrix_) {
-			hiBlendCrop_.Reset();
-			return false;
-		}
-		hiBlendMatrix_->SetInputEffect(0, hiBlendCrop_.Get());
+		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1Flood, hiBlendFlood_.GetAddressOf()))
+			|| !hiBlendFlood_) return false;
+		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1Crop, hiBlendFloodCrop_.GetAddressOf()))
+			|| !hiBlendFloodCrop_) return false;
+		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1Blend, hiBlendEffect_.GetAddressOf()))
+			|| !hiBlendEffect_) return false;
+		hiBlendFloodCrop_->SetInputEffect(0, hiBlendFlood_.Get());
+		hiBlendEffect_->SetInputEffect(0, hiBlendCrop_.Get());
+		hiBlendEffect_->SetInputEffect(1, hiBlendFloodCrop_.Get());
+		hiBlendEffect_->SetValue(D2D1_BLEND_PROP_MODE,
+			(UINT32)D2D1_BLEND_MODE_HARD_LIGHT);
 		hiBlendCtx_ = ctx;
 	}
 	hiBlendCrop_->SetInput(0, bg);
 	if (FAILED(hiBlendCrop_->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(cl, ct, cr, cb)))) return false;
-	if (FAILED(hiBlendMatrix_->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-			highlighterScreenMatrix(color)))) return false;
+	if (FAILED(hiBlendFloodCrop_->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(cl, ct, cr, cb)))) return false;
+	const D2D1_COLOR_F fill = D2D1::ColorF(
+		std::clamp(color.r, 0.f, 1.f),
+		std::clamp(color.g, 0.f, 1.f),
+		std::clamp(color.b, 0.f, 1.f), 1.f);
+	if (FAILED(hiBlendFlood_->SetValue(D2D1_FLOOD_PROP_COLOR, fill))) return false;
 
 	// 笔迹矩形做遮罩：荧光笔永远是两点直线、平头，四边形就是它的实际覆盖范围
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry> mask;
@@ -1941,7 +1980,7 @@ bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_
 	ctx->PushLayer(lp, nullptr);
 	// Crop 效果保留源图的坐标原点（裁剪区在哪，输出就在哪），直接在当前变换下画即可；
 	// 不要再用 targetOffset 平移，否则会叠成两次偏移。
-	ctx->DrawImage(hiBlendMatrix_.Get());
+	ctx->DrawImage(hiBlendEffect_.Get());
 	ctx->PopLayer();
 	return true;
 }

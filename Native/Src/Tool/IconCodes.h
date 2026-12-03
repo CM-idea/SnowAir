@@ -101,6 +101,7 @@ namespace Icon
 	inline constexpr const wchar_t* Pen = L"\ue61a";            // 画笔
 	inline constexpr const wchar_t* Highlight = L"\ue603";      // 高亮
 	inline constexpr const wchar_t* Folder = L"\ue61c";         // 文件夹
+	inline constexpr const wchar_t* Open = L"\ue634";           // 打开（光标 1）
 	inline constexpr const wchar_t* RoundCap = L"\ue609";       // 圆头
 
 	// —— 设置页 / 下拉 / 折叠（新字库 e649-e651）——
@@ -161,7 +162,8 @@ namespace Icon
 	// —— 新字库 5228143 增补（e67a、e680-e685）——
 	inline constexpr const wchar_t* Github = L"\ue67b";             // GitHub
 	inline constexpr const wchar_t* Polygon = L"\ue680";            // 多边形
-	inline constexpr const wchar_t* Star = L"\ue681";               // 星形
+	inline constexpr const wchar_t* Star = L"\ue681";               // 星形（轮廓）
+	inline constexpr const wchar_t* Favorite = L"\ue69b";           // 收藏（实心星）
 	inline constexpr const wchar_t* Bubble = L"\ue682";             // 气泡
 	inline constexpr const wchar_t* Bubble2 = L"\ue67a";            // 气泡（另一款）
 	inline constexpr const wchar_t* WaveLine = L"\ue684";           // 波浪线

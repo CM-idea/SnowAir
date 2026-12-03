@@ -1,5 +1,7 @@
 #include "pch.h"
 #include "SelfTest.h"
+#include "Setting.h"
+#include "Util.h"
 #include "BlacklistMatch.h"
 #include "ConfigMerge.h"
 #include "Security/FowStore.h"
@@ -726,6 +728,22 @@ int RunSelfTest()
 		check(FowStore::load(fowPath + L".missing", missing, error) == FowStore::Status::Missing,
 			L"FowStore::load 文件不存在返回 Missing");
 		DeleteFileW(fowPath.c_str());
+	}
+
+	// —— 截取焦点窗口的固定文件名（不提供格式设置）——
+	{
+		const std::wstring fmt = Setting::focusedWindowSaveFormat();
+		check(fmt == L"焦点窗口_{{YYYY-MM-DD_HH-mm-ss}}", L"焦点窗口文件名模板固定");
+		const std::wstring name = Util::previewFileName(fmt, fmt, L"");
+		bool ok = name.rfind(L"焦点窗口_", 0) == 0 && name.size() == 24;
+		if (ok) {
+			auto digit = [&name](size_t i) { return name[i] >= L'0' && name[i] <= L'9'; };
+			ok = digit(5) && digit(6) && digit(7) && digit(8) && name[9] == L'-'
+				&& digit(10) && digit(11) && name[12] == L'-' && digit(13) && digit(14)
+				&& name[15] == L'_' && digit(16) && digit(17) && name[18] == L'-'
+				&& digit(19) && digit(20) && name[21] == L'-' && digit(22) && digit(23);
+		}
+		check(ok, L"焦点窗口文件名 = 焦点窗口_YYYY-MM-DD_HH-mm-ss");
 	}
 
 	if (g_log)

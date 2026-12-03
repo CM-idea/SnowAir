@@ -1,4 +1,4 @@
-﻿{
+{
     "cap": {
         "mark": "Tandai Gambar",
         "long": "Tangkapan Bergulir",
@@ -92,7 +92,7 @@
         "systemKeys": "Tombol Sistem",
         "hotkeysTip": "Klik sisi kanan untuk mulai merekam (maks 3 tombol); lepas untuk simpan. Backspace/Delete hapus, Esc batal",
         "quick": "Terjemah Cepat",
-        "quickDesc": "Terjemahkan teks dengan cepat (Microsoft / Google / Youdao / Baidu / Offline)",
+        "quickDesc": "Terjemahkan teks dengan cepat (Microsoft / Google / Youdao / Baidu / Index Terjemahan / Offline)",
         "history": "Riwayat Tangkapan",
         "historyDesc": "Catatan riwayat, retensi, pembersihan & ekspor",
         "retention": "Masa simpan",
@@ -281,6 +281,7 @@
         "fnTransGoogle": "Google Terjemahan",
         "fnTransYoudao": "Youdao Terjemah",
         "fnTransBaidu": "Baidu Terjemah",
+        "fnTransIndex": "Index Terjemahan",
         "fnTransOffline": "Terjemah Offline",
         "fnDictMode": "Mode kamus",
         "quickNewSession": "Sesi baru saat dibuka",

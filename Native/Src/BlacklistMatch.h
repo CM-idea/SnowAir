@@ -96,7 +96,7 @@ namespace BlacklistMatch {
 		const std::wstring title = normalize(titleRaw);
 		const std::wstring process = normalize(processRaw);
 		const std::wstring description = normalize(descriptionRaw);
-		// 一两个字母的词条（AI、QQ…）在标题里必须整词出现，否则 "email" 会命中 "AI"
+		// 一两个字母的词条（AI、AR…）在标题里必须整词出现，否则 "email" 会命中 "AI"
 		const bool shortAscii = asciiOnly(entry) && entry.size() < 3;
 
 		if (!title.empty()) {

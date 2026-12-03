@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
+#include <memory>
 #include <set>
+#include <unordered_map>
 #include <shlobj.h>
 #include "../ColorText.h"
 #include "../Lang.h"
@@ -517,7 +519,7 @@ namespace {
 	constexpr float kPad = 8.f;
 	constexpr float kThumbH = 104.f;
 	constexpr float kCaptionH = 24.f;
-	// 卡片顶部一行：左图标 / 右「复制」
+	// 卡片顶部一行：类型图标 + 元信息
 	constexpr float kHeaderH = 24.f;
 	constexpr float kHeaderGap = 6.f;
 	// 「复制成功」提示：用窗口定时器收起
@@ -662,6 +664,13 @@ namespace {
 		if (src == L"pin")        return Lang::get(L"setting.historyTabPin");
 		if (src == L"clipboard")  return Lang::get(L"setting.historyTabClipboard");
 		return Lang::get(L"setting.srcCapture");
+	}
+	std::wstring sourceLabel(const Setting::HistoryItem& it)
+	{
+		// 录屏导出成 GIF / 动画 WebP / APNG 时，来源标签改叫「动图录制」
+		if (it.source == L"record" && Util::isAnimatedImage(it.filePath))
+			return Lang::get(L"setting.srcAnimatedRecord");
+		return sourceLabel(it.source);
 	}
 	// 目录扫描出来的「本软件保存的截图」：仍算截图（进全部/截图），不算用户文件
 	bool isUserHistoryFile(const Setting::HistoryItem& it)
@@ -915,19 +924,39 @@ namespace {
 		if (looksLikeLink(s)) return ClipTextKind::Link;
 		return ClipTextKind::Plain;
 	}
+	// 截图历史页和剪切板浮层共用同一套分页窗口：属于剪贴板的条目不再把正文复制进
+	// HistoryItem，需要正文时按 id 从已加载的页取（加密模式/库不可用时才退回整份快照）。
+	std::shared_ptr<const std::vector<Setting::ClipboardItem>> gClipSnap;
+	std::unordered_map<std::wstring, const Setting::ClipboardItem*> gClipById;
+
+	const std::wstring& HistoryTextOf(const Setting::HistoryItem& it)
+	{
+		if (it.source == L"clipboard") {
+			auto found = gClipById.find(it.id);
+			if (found != gClipById.end() && found->second) return found->second->text;
+		}
+		return it.text;
+	}
+
 	// 剪切板条目的类型标签：图片 / 视频 / 文字 / SVG / 文件
 	std::wstring clipTypeTag(const Setting::HistoryItem& it)
 	{
 		if (!it.files.empty()) {
 			if (clipAllDirs(it.files)) return Lang::get(L"setting.tagFolder");
-			if (clipAllFiles(it.files, true)) return Lang::get(L"setting.tagImage");
+			if (clipAllFiles(it.files, true)) {
+				if (!it.files.empty() && Util::isAnimatedImage(it.files.front()))
+					return Lang::get(L"setting.tagAnimated");
+				return Lang::get(L"setting.tagImage");
+			}
 			if (clipAllFiles(it.files, false)) return Lang::get(L"setting.tagVideo");
 			if (clipAllAudio(it.files)) return Lang::get(L"setting.tagMusic");
 			return Lang::get(L"setting.tagFile");
 		}
-		if (!it.filePath.empty()) return Lang::get(L"setting.tagImage");
-		if (Util::isSvgText(it.text)) return L"SVG";
-		const auto kind = clipTextKind(it.text);
+		if (!it.filePath.empty())
+			return Util::isAnimatedImage(it.filePath)
+				? Lang::get(L"setting.tagAnimated") : Lang::get(L"setting.tagImage");
+		if (Util::isSvgText(HistoryTextOf(it))) return L"SVG";
+		const auto kind = clipTextKind(HistoryTextOf(it));
 		if (kind == ClipTextKind::Link) return Lang::get(L"setting.tagLink");
 		if (kind == ClipTextKind::Color) return Lang::get(L"setting.tagColor");
 		return Lang::get(L"setting.tagText");
@@ -977,7 +1006,7 @@ namespace {
 	// 卡片缩略图：SVG 代码渲染成 PNG 缓存（和历史页、插件共用同一份）
 	std::wstring svgPreviewPath(const Setting::HistoryItem& it)
 	{
-		return Util::svgPreviewPath(it.id, it.text);
+		return Util::svgPreviewPath(it.id, HistoryTextOf(it));
 	}
 }
 
@@ -1006,7 +1035,6 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 			sourceTab = idx;
 			shownCount = kBatch;
 			this->closeFilterPanel();
-			this->closeModal();
 			if (blacklistBtn) idx == 5 ? blacklistBtn->show() : blacklistBtn->hide();
 			// 筛选对所有分类通用（剪切板也按时间 / 关键词 / 标签筛）
 			if (filterHost) filterHost->show();
@@ -1248,12 +1276,8 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 					Setting::get()->clearClipboardHistory();
 					break;
 				default:
-					// 全部 / 截图 / 录屏：只删本软件登记过的文件
+					// 全部 / 截图 / 录屏：只删本软件登记过的文件；剪切板、贴图各有独立的清空入口
 					Setting::get()->clearAllHistory(this->sourceTab);
-					if (this->sourceTab == 0) {
-						Setting::get()->clearClipboardHistory();
-						Setting::get()->clearPinHistory();
-					}
 					break;
 				}
 				this->refreshGrid();
@@ -1287,7 +1311,7 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 		});
 	moveTok = win->onMouseMove.add([this, weak](POINT pos) {
 		if (!weak.lock()) return;
-		this->updateHover(pos);     // 停悬才浮出 复制/贴图/删除
+		this->updateHover(pos);     // 停悬时浮出复制/贴屏/打开/删除
 		this->maybeScrollGrew();
 		});
 	sizeTok = win->onSizeChanged.add([this, weak]() {
@@ -1443,7 +1467,8 @@ bool WinSettingHistory::matchFilters(const Setting::HistoryItem& it) const
 			bool hit = false;
 			if (clip) {
 				// SVG 记录只按类型标签「SVG」/ 自定义标签命中，本体代码不参与搜索
-				if (!Util::isSvgText(it.text)) hit = searchHit(searchNormalize(it.text), kw);
+				const std::wstring& body = HistoryTextOf(it);
+				if (!Util::isSvgText(body)) hit = searchHit(searchNormalize(body), kw);
 				for (const auto& f : it.files) {
 					if (hit) break;
 					hit = searchHit(searchNormalize(std::filesystem::path(f).filename().wstring()), kw);
@@ -1456,7 +1481,7 @@ bool WinSettingHistory::matchFilters(const Setting::HistoryItem& it) const
 			if (!hit && !clip && tags.empty()) {
 				const std::wstring chip = isUserHistoryFile(it)
 					? Lang::get(it.source == L"record" ? L"setting.tagVideo" : L"setting.tagImage")
-					: sourceLabel(it.source);
+					: sourceLabel(it);
 				hit = searchHit(searchNormalize(chip), kw);
 			}
 			for (auto& t : tags) {
@@ -2255,8 +2280,21 @@ void WinSettingHistory::rebuildFilterPanel()
 		for (auto& t : Setting::get()->getHistoryTags(it.filePath)) addTag(t);
 	}
 	if (sourceTab == 0 || sourceTab == 5) {
-		for (auto& c : Setting::get()->getClipboardItems())
-			for (auto& t : c.tags) addTag(t);
+		// 标签列表也走 SQL（只读 tags 列），不再为了凑标签把整份剪贴板读进内存
+		auto* setting = Setting::get();
+		std::map<std::wstring, int> clipTagCounts;
+		bool fromDb = false;
+		if (setting && !setting->getClipboardEncrypt())
+			fromDb = setting->clipboardDbTagCounts(clipTagCounts);
+		if (fromDb) {
+			for (const auto& kv : clipTagCounts) addTag(kv.first);
+		} else if (setting) {
+			const auto snap = setting->clipboardSnapshot();
+			if (snap) {
+				for (const auto& c : *snap)
+					for (const auto& t : c.tags) addTag(t);
+			}
+		}
 	}
 	std::sort(tags.begin(), tags.end());
 	// 选中的标签已不存在（文件被删/标签被清空）→ 退回不筛选
@@ -2572,13 +2610,6 @@ void WinSettingHistory::closeTransientUi(POINT pos)
 		if (!inSuggest && !inInput && blacklistSuggest) blacklistSuggest->hide();
 		return;
 	}
-	if (modal) {
-		if (esc || (modalCard && !modalCard->isPosIn(pos))) {
-			if (!esc) dismissingClick = true;
-			closeModal();
-		}
-		return;
-	}
 	if (!filterPanel) return;
 	if (esc) { closeFilterPanel(); return; }
 	// 点面板内部不算点外；点筛选按钮本身交给按钮自己的开关逻辑
@@ -2588,49 +2619,6 @@ void WinSettingHistory::closeTransientUi(POINT pos)
 		dismissingClick = true;
 		closeFilterPanel();
 	}
-}
-
-void WinSettingHistory::closeModal()
-{
-	if (modalKeyBound) {
-		win->onKeyDown.remove(modalKeyTok);
-		modalKeyBound = false;
-	}
-	if (!modal) return;
-	if (modal->parent) modal->parent->removeChild(modal);
-	modal = nullptr;
-	modalCard = nullptr;
-}
-
-Ling::Node* WinSettingHistory::makeModalCard(float width, const std::wstring& title)
-{
-	closeModal();
-	auto* layer = makeChild<Ling::Node>();
-	layer->setPositionType(Ling::Position::Absolute);
-	layer->setPosition(Ling::Edge::Left, 0.f);
-	layer->setPosition(Ling::Edge::Top, 0.f);
-	layer->setPosition(Ling::Edge::Right, 0.f);
-	layer->setPosition(Ling::Edge::Bottom, 0.f);
-	layer->setBg(0x00000059);
-	layer->setJustifyContent(Ling::Justify::Center);
-	layer->setAlignItems(Ling::Align::Center);
-	modal = layer;
-
-	auto* card = layer->makeChild<Ling::Node>();
-	card->setWidth(width);
-	card->setFlexDirection(Ling::FlexDirection::Column);
-	card->setBg(SettingTheme::card);
-	card->setBorder(1.f, SettingTheme::border);
-	card->setBorderRadius(SettingTheme::radiusLg);
-	card->setPadding(18.f, 16.f, 18.f, 16.f);
-	modalCard = card;
-
-	auto* t = card->makeChild<Ling::Label>();
-	t->setText(title);
-	t->setFontSize(SettingTheme::fontBase);
-	t->setColor(SettingTheme::textPrimary);
-	t->setMarginBottom(10.f);
-	return card;
 }
 
 // 编辑某条历史的自定义标签：标签以 chip 形式显示在输入框内；
@@ -2649,76 +2637,89 @@ void WinSettingHistory::showTagDialogFor(const std::wstring& key, std::vector<st
 {
 	(void)key;
 	if (tip) tip->hide();     // 弹窗盖住卡片，先收掉卡片上的停悬提示
+	this->hidePreview();      // 停悬大图是独立置顶窗，不收起会压在新弹窗上面
 	auto tags = std::make_shared<std::vector<std::wstring>>(std::move(initial));
-
-	auto* card = makeModalCard(320.f, Lang::get(L"setting.filterTags"));
-
-	// 输入框外壳：单行流式——标签 chip 与输入框同一行，按宽度自动换行
-	auto* field = card->makeChild<Ling::Node>();
-	field->setFlexDirection(Ling::FlexDirection::Row);
-	field->setFlexWrap(Ling::Wrap::Wrap);
-	field->setAlignItems(Ling::Align::Center);
-	field->setWidthPercent(100.f);
-	field->setBg(SettingTheme::card);
-	field->setBorder(1.f, SettingTheme::input);
-	field->setBorderRadius(SettingTheme::radiusInner);
-	field->setPadding(6.f, 5.f, 6.f, 5.f);
-	field->setMarginBottom(8.f);
-
 	// 光标位置：= 已确认标签的数量（0..size），左侧标签即 Delete 的目标
 	auto sel = std::make_shared<int>((int)tags->size());
 	auto boxPtr = std::make_shared<Ling::TextBox*>(nullptr);
+	// Modal 关闭后，排队中的 rebuild 不能再碰已经销毁的输入框
+	auto alive = std::make_shared<bool>(true);
 	auto rebuild = std::make_shared<std::function<void()>>();
-	*rebuild = [field, tags, sel, boxPtr]() {
-		field->removeAllChildren();
-		for (size_t i = 0; i < tags->size(); ++i) {
-			auto* chip = field->makeChild<Ling::Label>();
-			chip->setText((*tags)[i]);
-			chip->setFontSize(SettingTheme::fontXs);
-			chip->setColor(SettingTheme::textPrimary);
-			// 光标左侧那个标签高亮：Delete 删的就是它
-			chip->setBg((*sel == (int)i + 1) ? SettingTheme::accent : SettingTheme::secondary);
-			chip->setPadding(5.f, 1.f, 5.f, 1.f);
-			chip->setBorderRadius(4.f);
-			chip->setMargin(0.f, 0.f, 4.f, 4.f);
-			chip->setJustifyContent(Ling::Justify::Center);
-			chip->setAlignItems(Ling::Align::Center);
-		}
-		auto* b = field->makeChild<Ling::TextBox>();
-		b->setWidth(96.f);
-		b->setHeight(22.f);
-		b->setBg(0);
-		b->setBorder(0.f, 0);
-		b->setColor(SettingTheme::textPrimary);
-		b->setFontSize(SettingTheme::fontSm);
-		b->setPadding(2.f, 0.f, 2.f, 0.f);
-		b->setVerticalCenter(true);
-		*boxPtr = b;
-		b->focus();
-	};
-	(*rebuild)();
+	auto weakPage = getWeakThis();
 
 	// 延后一拍再重建输入框：避免在按键事件派发中途销毁正在处理按键的 TextBox
-	auto weakPage0 = getWeakThis();
-	auto scheduleRebuild = [rebuild, weakPage0]() {
-		auto run = [rebuild, weakPage0]() { if (weakPage0.lock()) (*rebuild)(); };
+	auto scheduleRebuild = [rebuild, weakPage, alive]() {
+		auto run = [rebuild, weakPage, alive]() {
+			if (!weakPage.lock() || !*alive) return;
+			(*rebuild)();
+		};
 		if (auto* app = Ling::App::get()) app->dq.TryEnqueue(run);
 		else run();
 	};
-	{	// 打开后聚焦输入框
-		auto focusInit = [boxPtr]() { if (boxPtr && *boxPtr) (*boxPtr)->focus(); };
-		if (auto* app = Ling::App::get()) app->dq.TryEnqueue(focusInit);
-		else focusInit();
-	}
+
+	SettingUi::ModalOptions opt;
+	opt.scope = SettingUi::ModalScope::Content;
+	opt.title = Lang::get(L"setting.filterTags");
+	opt.width = 320.f;
+	opt.paddingX = 18.f;
+	opt.paddingY = 16.f;
+	opt.buttonWidth = 72.f;
+	opt.buttonsTop = 10.f;
+	opt.confirmText = Lang::get(L"setting.confirm");
+	opt.cancelText = Lang::get(L"setting.cancel");
+
+	opt.build = [tags, sel, boxPtr, rebuild](Ling::Node* card) {
+		// 输入框外壳：单行流式——标签 chip 与输入框同一行，按宽度自动换行
+		auto* field = card->makeChild<Ling::Node>();
+		field->setFlexDirection(Ling::FlexDirection::Row);
+		field->setFlexWrap(Ling::Wrap::Wrap);
+		field->setAlignItems(Ling::Align::Center);
+		field->setWidthPercent(100.f);
+		field->setBg(SettingTheme::card);
+		field->setBorder(1.f, SettingTheme::input);
+		field->setBorderRadius(SettingTheme::radiusInner);
+		field->setPadding(6.f, 5.f, 6.f, 5.f);
+		field->setMarginBottom(8.f);
+
+		*rebuild = [field, tags, sel, boxPtr]() {
+			field->removeAllChildren();
+			for (size_t i = 0; i < tags->size(); ++i) {
+				auto* chip = field->makeChild<Ling::Label>();
+				chip->setText((*tags)[i]);
+				chip->setFontSize(SettingTheme::fontXs);
+				chip->setColor(SettingTheme::textPrimary);
+				// 光标左侧那个标签高亮：Delete 删的就是它
+				chip->setBg((*sel == (int)i + 1) ? SettingTheme::accent : SettingTheme::secondary);
+				chip->setPadding(5.f, 1.f, 5.f, 1.f);
+				chip->setBorderRadius(4.f);
+				chip->setMargin(0.f, 0.f, 4.f, 4.f);
+				chip->setJustifyContent(Ling::Justify::Center);
+				chip->setAlignItems(Ling::Align::Center);
+			}
+			auto* b = field->makeChild<Ling::TextBox>();
+			b->setWidth(96.f);
+			b->setHeight(22.f);
+			b->setBg(0);
+			b->setBorder(0.f, 0);
+			b->setColor(SettingTheme::textPrimary);
+			b->setFontSize(SettingTheme::fontSm);
+			b->setPadding(2.f, 0.f, 2.f, 0.f);
+			b->setVerticalCenter(true);
+			*boxPtr = b;
+			b->focus();
+		};
+		(*rebuild)();
+	};
+
+	opt.onShown = [boxPtr]() {
+		if (boxPtr && *boxPtr) (*boxPtr)->focus();
+	};
 
 	// 空格 → 生成标签；←/→ 在标签间移动光标；退格/Delete（输入框为空）删光标前一个标签
-	auto weakPage = getWeakThis();
-	Ling::Node* owner = modal;
-	modalKeyTok = win->onKeyDown.add([this, weakPage, owner, tags, sel, boxPtr, scheduleRebuild](UINT key) {
-		if (!weakPage.lock()) return;
-		if (this->modal != owner) return;   // 弹窗已被 Esc 关掉，控件已销毁
+	opt.onKey = [weakPage, alive, tags, sel, boxPtr, scheduleRebuild](UINT key) -> bool {
+		if (!weakPage.lock() || !*alive) return false;
 		auto* box = *boxPtr;
-		if (!box) return;
+		if (!box) return false;
 		const bool textEmpty = box->getText().empty();
 		if (key == VK_SPACE) {
 			std::wstring t = box->getText();
@@ -2733,65 +2734,58 @@ void WinSettingHistory::showTagDialogFor(const std::wstring& key, std::vector<st
 				}
 			}
 			scheduleRebuild();
+			return true;
 		}
-		else if (key == VK_LEFT) {
-			if (!textEmpty || *sel <= 0) return;
+		if (key == VK_LEFT) {
+			if (!textEmpty || *sel <= 0) return false;
 			--(*sel);
 			scheduleRebuild();
+			return true;
 		}
-		else if (key == VK_RIGHT) {
-			if (!textEmpty || *sel >= (int)tags->size()) return;
+		if (key == VK_RIGHT) {
+			if (!textEmpty || *sel >= (int)tags->size()) return false;
 			++(*sel);
 			scheduleRebuild();
+			return true;
 		}
-		else if (key == VK_BACK || key == VK_DELETE) {
-			if (!textEmpty || *sel <= 0) return;   // 还有文字：正常删字符
+		if (key == VK_BACK || key == VK_DELETE) {
+			if (!textEmpty || *sel <= 0) return false;   // 还有文字：正常删字符
 			tags->erase(tags->begin() + (*sel - 1));
 			--(*sel);
 			scheduleRebuild();
+			return true;
 		}
-	});
-	modalKeyBound = true;
+		return false;
+	};
 
-	auto* row = card->makeChild<Ling::Node>();
-	row->setFlexDirection(Ling::FlexDirection::Row);
-	row->setWidthPercent(100.f);
-	row->setJustifyContent(Ling::Justify::End);
-	row->setAlignItems(Ling::Align::Center);
-	row->setMarginTop(10.f);
-	auto weak = getWeakThis();
-	auto deferClose = [this, weak]() {
-		auto run = [this, weak]() { if (weak.lock()) this->closeModal(); };
-		if (auto* app = Ling::App::get()) app->dq.TryEnqueue(run);
-		else run();
+	opt.onResult = [this, weakPage, alive, boxPtr, tags, save = std::move(save)](bool ok) {
+		*alive = false;   // 关闭后停止所有排队中的 rebuild
+		if (!weakPage.lock() || !ok) return;
+
+		// 还没按空格的那段文字也算一个标签
+		std::wstring pending = boxPtr && *boxPtr ? (*boxPtr)->getText() : L"";
+		while (!pending.empty() && iswspace(pending.back())) pending.pop_back();
+		while (!pending.empty() && iswspace(pending.front())) pending.erase(pending.begin());
+		std::vector<std::wstring> out = *tags;
+		if (!pending.empty()) {
+			bool dup = false;
+			for (auto& e : out) if (_wcsicmp(e.c_str(), pending.c_str()) == 0) { dup = true; break; }
+			if (!dup) out.push_back(pending);
+		}
+		if (save) save(out);
+		this->forceGridRebuild = true;   // 标签变了：卡片必须整体重建才看得到
+		this->refreshGrid();
 	};
-	auto deferCloseAndRefresh = [this, weak]() {
-		auto run = [this, weak]() {
-			if (!weak.lock()) return;
-			this->forceGridRebuild = true;   // 标签变了：卡片必须整体重建才看得到
-			this->closeModal();
-			this->refreshGrid();
-		};
-		if (auto* app = Ling::App::get()) app->dq.TryEnqueue(run);
-		else run();
+
+	// 延后一拍再开：本函数从标签 chip 的 onClick（宿主 onMouseDown 派发中）同步进来，
+	// 当场挂页内 Modal 会在同一次事件的后半程被当成「点空白」收起。
+	auto host = win;
+	auto openModal = [weakPage, host, opt = std::move(opt)]() mutable {
+		if (!weakPage.lock()) return;
+		SettingUi::Modal::open(host, std::move(opt));
 	};
-	SettingUi::btnOutline(row, Lang::get(L"setting.cancel"), deferClose, 72.f)
-		->setMarginRight(8.f);
-	SettingUi::btnPrimary(row, Lang::get(L"setting.confirm"),
-		[boxPtr, tags, save = std::move(save), deferCloseAndRefresh]() {
-			// 还没按空格的那段文字也算一个标签
-			std::wstring pending = boxPtr && *boxPtr ? (*boxPtr)->getText() : L"";
-			while (!pending.empty() && iswspace(pending.back())) pending.pop_back();
-			while (!pending.empty() && iswspace(pending.front())) pending.erase(pending.begin());
-			std::vector<std::wstring> out = *tags;
-			if (!pending.empty()) {
-				bool dup = false;
-				for (auto& e : out) if (_wcsicmp(e.c_str(), pending.c_str()) == 0) { dup = true; break; }
-				if (!dup) out.push_back(pending);
-			}
-			if (save) save(out);
-			deferCloseAndRefresh();
-		}, 72.f);
+	if (auto* app = Ling::App::get()) app->dq.TryEnqueue(openModal);
+	else openModal();
 }
 
 std::vector<std::wstring> WinSettingHistory::clipTagsOf(const std::wstring& id) const
@@ -2819,8 +2813,9 @@ std::vector<Setting::HistoryItem> WinSettingHistory::collectItems(bool forceResc
 		ourMediaCover_[std::move(key)] = cover;
 	}
 	// 「全部」和「剪切板」页要把剪切板条目并进来（「全部」里是否显示由 matchSourceTab 决定）
-	if (sourceTab == 0 || sourceTab == 5) {
-		for (auto& c : Setting::get()->getClipboardItems()) {
+	if (ClipboardListIncluded()) {
+		auto addClip = [&](const Setting::ClipboardItem& c) {
+			gClipById[c.id] = &c;
 			clipTags_.emplace(c.id, c.tags);   // 卡片与筛选都用这份，避免逐条重读 local.json
 			Setting::HistoryItem it;
 			it.id = c.id;
@@ -2834,15 +2829,91 @@ std::vector<Setting::HistoryItem> WinSettingHistory::collectItems(bool forceResc
 				if (wh.first > 0) { it.width = wh.first; it.height = wh.second; }
 			}
 			it.createdAt = c.createdAt;
-			it.text = c.text;
+			// 不拷 c.text：正文由 HistoryTextOf(it) 按 id 取
 			it.files = c.files;
 			list.push_back(std::move(it));
+		};
+		if (clipPaged_) {
+			// 分页模式：只处理已加载的页；Entry/正文按 id 指向 clipStore_（deque 地址稳定）
+			gClipSnap.reset();
+			gClipById.clear();
+			gClipById.reserve(clipStore_.size());
+			for (const auto& c : clipStore_) addClip(c);
+		} else {
+			// 加密模式 / 库打不开：退回整份共享快照
+			gClipSnap = Setting::get()->clipboardSnapshot();
+			gClipById.clear();
+			if (gClipSnap) {
+				gClipById.reserve(gClipSnap->size());
+				for (const auto& c : *gClipSnap) addClip(c);
+			}
 		}
 		std::sort(list.begin(), list.end(), [](const Setting::HistoryItem& a, const Setting::HistoryItem& b) {
 			return a.createdAt > b.createdAt;
 		});
 	}
 	return list;
+}
+
+bool WinSettingHistory::ClipboardListIncluded() const
+{
+	// 「全部」默认不掺剪切板，只有选了自定义标签才带进来（保持原语义）；「剪切板」页全都要
+	if (sourceTab == 5) return true;
+	return sourceTab == 0 && !filter.tag.empty();
+}
+
+void WinSettingHistory::ResetClipboardPaging()
+{
+	clipStore_.clear();
+	clipScanOffset_ = 0;
+	clipTotal_ = 0;
+	clipHasMore_ = false;
+	clipPaged_ = false;
+}
+
+void WinSettingHistory::BuildClipQuery()
+{
+	clipQuery_ = Setting::ClipboardQuery{};
+	clipQuery_.tag = filter.tag;
+	clipQuery_.search = filter.keyword;
+	const long long now = nowMs();
+	if (filter.timeMode == 1) {
+		clipQuery_.createdAfter = now - 7LL * 24 * 3600 * 1000;
+	} else if (filter.timeMode == 2) {
+		clipQuery_.createdAfter = now - 30LL * 24 * 3600 * 1000;
+	} else if (filter.timeMode == 4) {
+		time_t tt = (time_t)(now / 1000);
+		struct tm t{};
+		localtime_s(&t, &tt);
+		t.tm_hour = 0;
+		t.tm_min = 0;
+		t.tm_sec = 0;
+		clipQuery_.createdAfter = (long long)mktime(&t) * 1000;
+	} else if (filter.timeMode == 3) {
+		clipQuery_.createdAfter = filter.rangeStart;
+		clipQuery_.createdBefore = filter.rangeEnd;
+	}
+}
+
+bool WinSettingHistory::LoadClipboardPage()
+{
+	auto* setting = Setting::get();
+	if (!setting) return false;
+	BuildClipQuery();
+	std::vector<Setting::ClipboardItem> page;
+	size_t raw = 0;
+	if (!setting->clipboardDbQueryPage(clipQuery_, clipScanOffset_, Setting::kClipboardPageSize, page, &raw)) {
+		clipPaged_ = false;
+		return false;
+	}
+	clipPaged_ = true;
+	for (auto& it : page) clipStore_.push_back(std::move(it));
+	clipScanOffset_ += raw;
+	size_t total = 0;
+	setting->clipboardDbQueryCount(clipQuery_, total);
+	clipTotal_ = total;
+	clipHasMore_ = clipScanOffset_ < clipTotal_;
+	return !page.empty() || clipHasMore_;
 }
 
 void WinSettingHistory::refreshGrid(bool forceRescan)
@@ -2852,6 +2923,34 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		Setting::get()->pruneExpiredHistory();
 		Setting::get()->pruneOrphanThumbCache();
 	}
+
+	// 筛选条件变了（导航/时间/标签/关键词）：剪切板分页从第一页重新来；
+	// 剪贴板数据本身变了（删除/置顶/新复制）也要重取，否则窗口里还是旧顺序/旧条目。
+	if (auto* setting = Setting::get()) {
+		if (setting->clipboardGeneration() != clipGen_) {
+			clipGen_ = setting->clipboardGeneration();
+			ResetClipboardPaging();
+		}
+	}
+	{
+		const std::wstring sig = std::to_wstring(sourceTab) + L"|"
+			+ std::to_wstring(filter.timeMode) + L"|"
+			+ std::to_wstring(filter.rangeStart) + L"|"
+			+ std::to_wstring(filter.rangeEnd) + L"|"
+			+ filter.tag + L"|" + filter.keyword;
+		if (sig != clipFilterSig_) {
+			clipFilterSig_ = sig;
+			ResetClipboardPaging();
+		}
+	}
+	// 先保证已加载的剪切板行数够这次要渲染的条数（首屏 1000，滚动时按页补）
+	if (ClipboardListIncluded()) {
+		if (clipStore_.empty() && !clipPaged_) LoadClipboardPage();
+		while (clipPaged_ && clipHasMore_ && clipStore_.size() < static_cast<size_t>(shownCount)) {
+			if (!LoadClipboardPage()) break;
+		}
+	}
+
 	auto all = collectItems(forceRescan);
 
 	// 按当前筛选过滤（导航 + 时间 + 标签 + 关键词）
@@ -2859,7 +2958,17 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 	for (const auto& it : all) {
 		if (matchFilters(it)) items.push_back(it);
 	}
-	const int total = (int)items.size();
+	// 计数：分页时用 SQL 总数（而不是已加载条数）+ 命中的历史条目数
+	int total = (int)items.size();
+	if (clipPaged_ && ClipboardListIncluded()) {
+		int historyMatched = 0;
+		for (const auto& it : items) if (it.source != L"clipboard") ++historyMatched;
+		total = (int)clipTotal_ + historyMatched;
+	}
+	// 这次要渲染的条数超过已加载的：补一页再重建
+	if (shownCount > (int)items.size() && clipHasMore_) {
+		if (LoadClipboardPage()) return refreshGrid(false);
+	}
 
 	// 计数（右下「历史条目：%1」，随导航/筛选变化）
 	if (countLabel) {
@@ -2950,15 +3059,17 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		// 中间那颗按钮也从「贴图」换成「在资源管理器里定位」——贴图对视频没有意义。
 		// 剪切板条目：位图/图片文件用图片缩略图，文字铺文字，视频/其它文件显示图标+文件名。
 		const bool isMedia = (it.source == L"record");
+		const bool animatedMedia = isMedia && Util::isAnimatedImage(it.filePath);
 		const bool clip = (it.source == L"clipboard");
 		const bool clipFiles = clip && !it.files.empty();
 		const bool clipImageBitmap = clip && !clipFiles && !it.filePath.empty();
 		const bool clipText = clip && !clipFiles && !clipImageBitmap;
+		const std::wstring& clipBody = HistoryTextOf(it);
 		// 剪切板里的 SVG 代码：当图片处理（卡片渲染预览、贴图也贴成图）
-		const bool clipSvg = clipText && Util::isSvgText(it.text);
+		const bool clipSvg = clipText && Util::isSvgText(clipBody);
 		const bool clipImageKind = clip && (clipImageBitmap || (clipFiles && clipAllFiles(it.files, true)));
 		// 文字里识别为链接的条目：额外提供「打开」（默认浏览器）
-		const bool clipLink = clipText && clipTextKind(it.text) == ClipTextKind::Link;
+		const bool clipLink = clipText && clipTextKind(clipBody) == ClipTextKind::Link;
 
 		// 元信息（顶部行显示）：时间/日期 · 尺寸 · 大小
 		wchar_t whenBuf[32]{};
@@ -2976,13 +3087,8 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			wcsftime(whenBuf, 32, L"%Y-%m-%d", &t);
 		std::wstring metaText = std::wstring(whenBuf);
 		// 录屏条目补上时长（修复前登记的旧条目没有这个字段，dur=0 时不显示）
-		if (isMedia && it.durationSec > 0) {
-			const int sec = it.durationSec;
-			wchar_t dur[24]{};
-			if (sec >= 3600) swprintf_s(dur, L"%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60);
-			else swprintf_s(dur, L"%02d:%02d", sec / 60, sec % 60);
-			metaText += L" · " + std::wstring(dur);
-		}
+		if (isMedia && it.durationSec > 0)
+			metaText += L" · " + Util::formatDuration(it.durationSec);
 		if (it.width > 0 && it.height > 0)
 			metaText += L" · " + std::to_wstring(it.width) + L"×" + std::to_wstring(it.height);
 		// 单个视频/其它文件：额外显示文件大小；图片、文件夹、多文件不显示
@@ -3006,7 +3112,8 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		cell->setBorderRadius(SettingTheme::radiusLg);
 		cell->setPadding(kPad, kPad, kPad, kPad);
 
-		// 顶部行：左边类型图标 + 元信息（时间/日期 · 尺寸 · 大小）；剪切板条目右侧再放「复制」
+		// 顶部行：左边类型图标 + 元信息（时间/日期 · 尺寸 · 大小），右侧是收藏星标；
+		// 复制 / 贴屏 / 打开 / 删除仍放在缩略图上。
 		Ling::Node* headerRow = cell->makeChild<Ling::Node>();
 		headerRow->setWidthPercent(100.f);
 		headerRow->setHeight(kHeaderH);
@@ -3022,7 +3129,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			const wchar_t* headGlyph = Icon::Plugin;
 			if (clipSvg) headGlyph = Icon::ImageBackground;
 			else if (clipText) {
-				const auto kind = clipTextKind(it.text);
+				const auto kind = clipTextKind(clipBody);
 				if (kind == ClipTextKind::Link) headGlyph = Icon::ClipLink;
 				else if (kind == ClipTextKind::Color) headGlyph = Icon::Appearance;
 				else headGlyph = Icon::Ocr;   // 纯文字
@@ -3037,7 +3144,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			headIcon->setText(headGlyph);
 			headIcon->setFontFamily(Icon::Family);
 			headIcon->setFontSize(16.f);
-			headIcon->setColor(SettingTheme::textMuted);   // 与「复制」按钮文字同色，避免过亮
+			headIcon->setColor(SettingTheme::textMuted);   // 与操作按钮图标同色，避免过亮
 			headIcon->setFlexShrink(0.f);
 		}
 
@@ -3054,7 +3161,39 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		headSpacer->setFlexGrow(1.f);
 		headSpacer->setFlexShrink(1.f);
 
-		// 缩略图容器：右下角叠 贴图/打开/删除 图标按钮
+		// 收藏：右上角星标，只有指针停在元信息栏时才显示。
+		Ling::Button* favBtn = nullptr;
+		{
+			const bool favorite = Setting::get()->isFavoriteItem(it);
+			constexpr uint32_t kFavoriteGold = 0xF5A623FFu;
+			favBtn = headerRow->makeChild<Ling::Button>();
+			favBtn->setText(Icon::Favorite);
+			favBtn->setFontFamily(Icon::Family);
+			favBtn->setFontSize(14.f);
+			favBtn->setColor(favorite ? kFavoriteGold : SettingTheme::textMuted);
+			favBtn->setHoverColor(favorite ? 0xFFC24BFFu : SettingTheme::textPrimary);
+			favBtn->setBg(SettingTheme::secondary);   // 与标签 chip 一致的默认底色
+			favBtn->setHoverBg(SettingTheme::accent);
+			favBtn->setSize(20.f, 20.f);
+			favBtn->setPadding(0.f, 0.f, 0.f, 0.f);
+			favBtn->setBorderRadius(4.f);
+			favBtn->setBorder(0.f, 0);
+			favBtn->setMarginLeft(4.f);
+			favBtn->setFlexShrink(0.f);
+			favBtn->setJustifyContent(Ling::Justify::Center);
+			favBtn->setAlignItems(Ling::Align::Center);
+			favBtn->onClick.add([favBtn, item = it, kFavoriteGold](Ling::Button*) {
+				auto* s = Setting::get();
+				if (!s) return;
+				const bool on = !s->isFavoriteItem(item);
+				s->setItemFavorite(item, on);
+				favBtn->setColor(on ? kFavoriteGold : SettingTheme::textMuted);
+				favBtn->setHoverColor(on ? 0xFFC24BFFu : SettingTheme::textPrimary);
+			});
+			if (tip) tip->bind(favBtn, Lang::get(L"setting.favorite"));
+		}
+
+		// 缩略图容器：右下角停悬时浮出 复制/贴屏/打开/删除 图标按钮
 		auto* thumbHost = cell->makeChild<Ling::Node>();
 		thumbHost->setWidthPercent(100.f);
 		// 顶部多一行，内容区相应减高：整张卡高度保持一致
@@ -3133,14 +3272,14 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		}
 		else if (clipText) {
 			uint32_t rgb{};
-			const bool colorEntry = clipTextKind(it.text, &rgb) == ClipTextKind::Color;
+			const bool colorEntry = clipTextKind(clipBody, &rgb) == ClipTextKind::Color;
 			if (colorEntry) {
 				// 色值条目：整个缩略图区域铺色，文字叠在上面；不画底部遮挡块。
 				// 能解析成色值的正文本身就只有几个字符（#RGB / #RRGGBB / rgb(...)），
 				// 这里只按「前 64 个字符」读，避免为了一个短色值去扫几 MB 的正文。
 				std::wstring colorText;
-				for (size_t i = 0; i < it.text.size() && colorText.size() < 64; ++i) {
-					const wchar_t c = it.text[i];
+				for (size_t i = 0; i < clipBody.size() && colorText.size() < 64; ++i) {
+					const wchar_t c = clipBody[i];
 					colorText.push_back((c == L'\r' || c == L'\n' || c == L'\t') ? L' ' : c);
 				}
 				while (!colorText.empty() && colorText.front() == L' ') colorText.erase(colorText.begin());
@@ -3179,7 +3318,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 				bodyBox->setPadding(8.f, 4.f, 8.f, 4.f);
 				bodyBox->setColor(SettingTheme::textPrimary);
 				bodyBox->setFontSize(SettingTheme::fontSm);
-				bodyBox->setBody(it.text);
+				bodyBox->setBody(clipBody);
 				const uint32_t maskColor = SettingTheme::isDark() ? 0x111111FFu : SettingTheme::secondary;
 				auto* mask = thumbHost->makeChild<Ling::Node>();
 				mask->setPositionType(Ling::Position::Absolute);
@@ -3245,7 +3384,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 
 		const std::wstring id = it.id;
 		const std::wstring filePath = it.filePath;
-		const std::wstring clipTextData = it.text;
+		const std::wstring clipTextData = HistoryTextOf(it);
 		const std::vector<std::wstring> clipFileList = it.files;
 		auto* delBtn = mkIconBtn(thumbHost, Icon::Remove, 6.f, true,
 			[this, id, clip]() {
@@ -3280,18 +3419,19 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 						ClipPin::showFiles(clipFileList);
 					}
 				})
-			: (isMedia
+			: ((isMedia && !animatedMedia)
 				? mkIconBtn(thumbHost, Icon::Folder, 38.f, false, [this, filePath]() {
 					if (this->overlayOpen()) return;
 					revealInExplorer(filePath);
 					})
-				: mkIconBtn(thumbHost, Icon::Pin, 38.f, false, [this, id]() {
+				: mkIconBtn(thumbHost, Icon::Pin, 38.f, false, [this, id, filePath, animatedMedia]() {
 					if (this->overlayOpen()) return;
-					Util::pinHistoryFile(id);
+					if (animatedMedia) pinImageFile(filePath);
+					else Util::pinHistoryFile(id);
 					}));
 		// 「打开」：文字没有可打开的内容（链接除外）；图片用系统看图工具，文件用默认程序
 		auto* openBtn = (clip && (!clipText || clipLink))
-			? mkIconBtn(thumbHost, Icon::Folder, 70.f, false,
+			? mkIconBtn(thumbHost, Icon::Open, 102.f, false,
 				[clipLink, clipTextData, filePath, clipFileList]() {
 					if (clipLink) {
 						// 链接：交给系统默认浏览器
@@ -3304,7 +3444,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 						ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 				})
 			: nullptr;
-		// 复制动作：剪切板条目用顶部常驻胶囊，其余分类沿用停悬显示的图标按钮
+		// 复制动作：所有卡片统一使用停悬图标按钮
 		auto copyAction = [this, clip, clipText, clipImageBitmap, clipTextData, filePath, clipFileList, id, thumbHost]() {
 			if (this->overlayOpen()) return;
 			if (!clip) Util::copyHistoryFileToClipboard(id);
@@ -3322,36 +3462,21 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			// 先亮「复制成功」，过一会儿再把该条动画式地提到最前面
 			if (clip) this->scheduleReorderToTop(id);
 		};
-		Ling::Button* copyBtn = nullptr;
-		if (clip) {
-			copyBtn = headerRow->makeChild<Ling::Button>();
-			// 与顶部「筛选」按钮同一套外观：描边 + 同色文字 + 同样的停悬底色
-			copyBtn->setText(Lang::get(L"setting.copy"));
-			copyBtn->setFontSize(SettingTheme::fontXs);
-			copyBtn->setColor(SettingTheme::textMuted);
-			copyBtn->setHoverColor(SettingTheme::textPrimary);
-			copyBtn->setBg(SettingTheme::card);
-			copyBtn->setHoverBg(SettingTheme::accent);
-			copyBtn->setHeight(22.f);
-			copyBtn->setPadding(8.f, 0.f, 8.f, 0.f);
-			copyBtn->setBorderRadius(SettingTheme::radiusCtl);
-			copyBtn->setBorder(1.f, SettingTheme::border);
-			copyBtn->setFlexShrink(0.f);
-			copyBtn->setJustifyContent(Ling::Justify::Center);
-			copyBtn->setAlignItems(Ling::Align::Center);
-			copyBtn->onClick.add([copyAction](Ling::Button*) { copyAction(); });
-		}
-		else {
-			copyBtn = mkIconBtn(thumbHost, Icon::Copy, 70.f, false, copyAction);
-		}
+		// 四个按钮从左到右：打开 / 复制 / 贴屏 / 删除；
+		// 没有「打开」时，复制排在最左，和截图卡片的三个按钮一致。
+		auto* copyBtn = mkIconBtn(thumbHost, Icon::Copy, 70.f, false, copyAction);
 		// 其余按钮默认收起，停悬到这张缩略图上才浮出
 		pinBtn->setVisible(false); delBtn->setVisible(false);   // 只切可见性：绝对定位浮层不参与排版
+		copyBtn->setVisible(false);
 		if (openBtn) openBtn->setVisible(false);
 		std::vector<Ling::Button*> btnList{ pinBtn, delBtn };
 		if (openBtn) btnList.push_back(openBtn);
-		if (!clip) { copyBtn->setVisible(false); btnList.push_back(copyBtn); }
+		btnList.push_back(copyBtn);
 		CellSlot slot;
 		slot.thumb = thumbHost;
+		slot.header = headerRow;
+		slot.fav = favBtn;
+		favBtn->setVisible(false);   // 初始隐藏但不写 display；悬停元信息栏时只切可见性
 		slot.btns = std::move(btnList);
 		slot.imgScroll = imgScroll;
 		slot.textScroll = textScroll;
@@ -3364,7 +3489,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		}
 		// 剪切板文字卡：停悬显示全文；剪切板里的文件 / 文件夹停悬显示「图标 + 名字 + 来源」
 		if (clipText) {
-			slot.previewText = it.text;
+			slot.previewText = HistoryTextOf(it);
 		}
 		else if (clip && clipFiles && !clipImageKind) {
 			slot.previewFiles = it.files;
@@ -3372,7 +3497,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		cells.push_back(std::move(slot));
 		if (tip) {
 			// 剪切板条目可能贴出文字 / 图片 / 文件等多种格式，统一叫「贴屏」
-			const wchar_t* pinTipKey = (!clip && isMedia) ? L"setting.revealFile"
+			const wchar_t* pinTipKey = (!clip && isMedia && !animatedMedia) ? L"setting.revealFile"
 				: (clip ? L"setting.pinScreen" : L"setting.pin");
 			tip->bind(copyBtn, Lang::get(L"setting.copy"));
 			tip->bind(pinBtn, Lang::get(pinTipKey));
@@ -3403,7 +3528,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		if (chips.empty()) {
 			chips.push_back({ isUserHistoryFile(it)
 				? Lang::get(isMedia ? L"setting.tagVideo" : L"setting.tagImage")
-				: sourceLabel(it.source), false });
+				: sourceLabel(it), false });
 		}
 		auto openTagEditor = [this, clip, id = it.id, item = it]() {
 			if (this->overlayOpen()) return;
@@ -3449,8 +3574,6 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		addTag->setHoverBg(SettingTheme::accent);
 		addTag->setWidth(16.f);
 		addTag->setHeight(16.f);
-		/* 在上一版基础上往下 0.5px：底部留 1px，内容区中心上移 0.5px。 */
-		addTag->setPadding(0.f, 0.f, 0.f, 1.f);
 		addTag->setBorderRadius(4.f);
 		addTag->setBorder(0.f, 0);
 		addTag->setMarginLeft(4.f);
@@ -3503,7 +3626,11 @@ void WinSettingHistory::fillCheck()
 	int total = 0;
 	for (const auto& it : all)
 		if (matchFilters(it)) ++total;
-	if (total <= shownCount) return;
+	if (total <= shownCount) {
+		// 已建的格子还没盖满视口、但库里还有下一页：取一页再来
+		if (clipHasMore_ && LoadClipboardPage()) { refreshGrid(false); return; }
+		return;
+	}
 
 	// 判据用「自己算得出来的几何」，不依赖刚重建、还没重排的 content 高度：
 	// 已渲染内容是否盖住「当前滚动位置 + 一屏 + 一行余量」，盖住就停。
@@ -3528,7 +3655,7 @@ void WinSettingHistory::maybeScrollGrew()
 	scheduleFillCheck();
 }
 
-// 停悬到哪张缩略图上，就浮出哪张的 复制/贴图/删除；其余全部收起
+// 停悬到哪张缩略图上，就浮出哪张的 复制/贴屏/打开/删除（收藏星标在元信息栏）；其余全部收起
 void WinSettingHistory::updateHover(POINT pos)
 {
 	// 气泡 / 弹窗盖住卡片时，卡片不再响应停悬（隐藏浮出的图标按钮）
@@ -3545,6 +3672,10 @@ void WinSettingHistory::updateHover(POINT pos)
 		for (auto* b : c.btns) {
 			if (!b) continue;
 			b->setVisible(inside);      // 纯可见性开关：不写 display、不触发整窗重排
+		}
+		if (c.fav) {
+			const bool overHeader = !blocked && c.header && c.header->isPosIn(pos);
+			c.fav->setVisible(overHeader);
 		}
 		if (!blocked && c.imgScroll && c.imgScroll->isPosInContent(pos)
 			&& c.imgScroll->getMaxScrollY() > 0.f)

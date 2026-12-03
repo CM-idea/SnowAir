@@ -87,7 +87,7 @@ void OcrRuntimeManager::download(OcrPackVariant v,
 		if (!OcrPackFetch::tryDownload(OcrPackFetch::githubMirrors(kNativeUrl), zip,
 			[&](float p) { if (progress) progress(p * 0.7f); })) {
 			std::filesystem::remove_all(tmp, ec);
-			if (done) done(false, L"PP-OCRv6 运行时下载失败，请检查网络后重试");
+			if (done) done(false, L"PP-OCRv6 运行时下载失败（可能网络被拦截或镜像返回错误页），请稍后重试");
 			return;
 		}
 		auto extract = tmp / L"x";

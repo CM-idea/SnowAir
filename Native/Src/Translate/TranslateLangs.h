@@ -91,6 +91,15 @@ namespace TranslateLangs {
 			auto d = detect(text);
 			if (!d.empty()) src = d;
 		}
+		// 用户显式指定的源语与原文明显对不上时，按检测结果纠正源语。
+		// 语向是「快捷翻译」和截图翻译共用的：设成"中文→英文"之后拿一张英文截图来翻，
+		// 请求就是 zh→en，引擎把英文原样还回来 —— 表现成"点了翻译还是英文"。
+		// 判据用脚本占比（不是"见一个字母就算"）：该语言的脚本几乎不出现（<15%）才算对不上，
+		// 中英混排、专有名词、代码片段都不会被误纠正。
+		else if (countScripts(text).letters() >= 8 && langShare(src, text) < 0.15f) {
+			const std::wstring d = detect(text);
+			if (!d.empty()) src = d;
+		}
 		// 仍为 auto（未能识别语种）：不切换目标，交由在线引擎自动识别
 		if (src.empty() || _wcsicmp(src.c_str(), L"auto") == 0) return;
 		// 源与目标撞车（默认 auto→en 遇到英文即 en→en）：只有当整段"确实基本就是目标语"时才换向，

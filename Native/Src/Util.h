@@ -18,7 +18,7 @@ struct CodeHit
 class Util
 {
 public:
-	// 同时写入 CF_DIBV5（Office / 微信 / WPS 这类原生程序认）和 "PNG" 注册格式
+	// 同时写入 CF_DIBV5（原生办公程序认）和 "PNG" 注册格式
 	//（浏览器 / Electron 程序认），两份都带 alpha
 	static void saveToClipboard(const int w, const int h, BYTE* data);
 	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效，PNG 忽略）；
@@ -60,8 +60,12 @@ public:
 	static std::tuple<int, int, std::vector<BYTE>> loadImagePixels(const std::wstring& path);
 	// 只读图片头拿像素尺寸（不解码像素；失败返回 {0,0}）—— 停悬大图预览按宽高比定窗口用
 	static std::pair<int, int> imageSize(const std::wstring& path);
+	// 是否为动图文件（GIF / 动画 WebP / APNG）。只读文件头，不加载像素。
+	static bool isAnimatedImage(const std::wstring& path);
 	// 字节数 → "12.3 MB"（<1 KB 给 "512 B"）。文件大小为 0 时给 "0 B"。
 	static std::wstring formatFileSize(uintmax_t bytes);
+	// 时长（秒）→ "mm:ss"，超过 1 小时 "h:mm:ss"
+	static std::wstring formatDuration(int seconds);
 	// 视频元信息：宽 / 高（像素）与时长（秒）。走 Windows 属性系统，和资源管理器「详细信息」
 	// 同源；读不到的字段留 0。结果按路径缓存，同一个文件不会问第二次。
 	struct MediaInfo { int width{ 0 }; int height{ 0 }; int durationSec{ 0 }; };
@@ -163,6 +167,9 @@ public:
 	// 正常完成截图落盘：用「手动保存文件名格式」+「保存格式」写到截图目录
 	static std::wstring saveCompletedCapture(const std::vector<BYTE>& bgra, const int w, const int h,
 		const std::wstring& focusAppName = L"");
+	// 「截取焦点窗口」（全局热键）落盘：文件名固定为「焦点窗口_<时间>」（格式不可设置，
+	// 由「保存窗口名」开关决定是否使用），扩展名取「保存格式」写到截图目录
+	static std::wstring saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h);
 	// 用户主动退出截图时按「截图自动保存」开关决定是否落盘（不弹对话框、不进剪贴板）
 	static std::wstring quietSaveCapture(const std::vector<BYTE>& bgra, const int w, const int h,
 		const std::wstring& focusAppName = L"");

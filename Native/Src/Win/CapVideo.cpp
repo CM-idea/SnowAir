@@ -21,7 +21,7 @@ using namespace Microsoft::WRL;
 
 namespace {
     // 录制临时文件名直接用「视频文件名格式」的末段。
-    // 录完点 ✓ 是把**这个临时文件**放进剪贴板，QQ/微信会原样带上文件名 ——
+    // 录完点 ✓ 是把**这个临时文件**放进剪贴板，聊天软件会原样带上文件名 ——
     // 以前固定叫 temp.mp4 / temp.gif，粘贴出去就是 "temp"；现在和设置里看到的名字一致。
     std::wstring recordTempPath(const std::wstring& ext)
     {
@@ -336,6 +336,7 @@ std::vector<RECT> CapVideo::reachableMonitors(const RECT& targetDesk)
 
 // 只查一次：MFT 列表在一次会话里不会变，重复探测只是白花时间（magic static 自带线程安全）。
 // MFTEnumEx 要求 MF 平台已启动 —— 采集线程里本来就 MFStartup 过，这里再起一次只是加引用计数。
+// 结果只用于设置页标注 H.265 是否可用，不再参与自动档的编码器选择。
 bool CapVideo::hasHevcEncoder()
 {
     static const bool available = []() {
@@ -356,9 +357,8 @@ bool CapVideo::hasHevcEncoder()
     return available;
 }
 
-// 本机有没有 HEVC **解码器**。自动模式只在「能编 + 能播」时才优先 HEVC：
-// Win11 LTSC / 精简系统 / 没装「HEVC 视频扩展」的机器没有解码器，文件本身是好的，
-// 播放器解不出来才变成绿屏 + 花屏，所以缺解码器就退回 H.264。
+// 本机有没有 HEVC **解码器**：只用于设置页给「仅 H.265」标注“无法播放”。
+// 0.1.29 起自动档固定 H.264，不再用这个结果做自动回退。
 bool CapVideo::hasHevcDecoder()
 {
     static const bool available = []() {
@@ -488,23 +488,9 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     // 麦克风：设置为「关闭」时，无视工具条上的麦克风开关
     const bool mic = useMic && st->getRecordMic() != 1;
     VideoMp4::setAudio(mp4Param.get(), useSpeaker, mic);
-    // 编码器偏好：0 自动（本机既能编也能播 H.265 时优先 H.265，否则 H.264）/ 1 仅 H.264 / 2 仅 H.265
-    std::vector<GUID> codecs;
-    switch (st->getVideoEncoder()) {
-    case 1: codecs = { MFVideoFormat_H264 }; break;
-    case 2: codecs = { MFVideoFormat_HEVC }; break;
-    // 自动：优先体积小的 HEVC，但只在「本机既能编、也能播」时才用。
-    // 只查解码器不够：没有 HEVC 编码器的机器连录都录不出来（v0.1.14 的老问题）；
-    // 只查编码器也不够：Win11 LTSC / 精简系统 / 没装「HEVC 视频扩展」的机器解不出来，
-    // 录完自己打开就是绿屏花屏。两个都满足才用 HEVC，否则直接 H.264。
-    // 注意：这只保证本机可播；文件发给没装 HEVC 解码器的机器仍可能绿屏，
-    // 所以 H.265 始终保留手动选项，自动模式下 HEVC 编码失败也会退回 H.264。
-    default:
-        codecs = (hasHevcEncoder() && hasHevcDecoder())
-            ? std::vector<GUID>{ MFVideoFormat_HEVC, MFVideoFormat_H264 }
-            : std::vector<GUID>{ MFVideoFormat_H264 };
-        break;
-    }
+    // 编码器偏好：0 自动 / 1 仅 H.264 都走 H.264（兼容性优先）；2 仅 H.265。
+    const bool hevcOnly = st->getVideoEncoder() == 2;
+    const GUID codec = hevcOnly ? MFVideoFormat_HEVC : MFVideoFormat_H264;
     // 文案在这里先取出来按值带进线程：langObj 是 WinRT 对象，不往采集线程里带
     auto errTitle = Lang::get(L"about.sysTip");
     auto hevcText = Lang::get(L"video.hevcUnavailable");
@@ -513,17 +499,20 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     auto encText = Lang::get(L"video.recordFailedEncoder");
     auto otherText = Lang::get(L"video.recordFailedOther");
     // 用户明确只选 H.265：失败时值得单独说明（本机缺少该编码器），避免其面对
-    // 笼统的「录屏失败」去猜。自动模式退到 H.264 属于设计行为，不打扰。
-    const bool hevcOnly = codecs.size() == 1 && codecs[0] == MFVideoFormat_HEVC;
-    captureThread = std::jthread([this, errTitle, hevcText, hevcOnly, codecs,
+    // 笼统的「录屏失败」去猜。自动 / H.264 档不提示，属于设计行为。
+    captureThread = std::jthread([this, errTitle, hevcText, hevcOnly, codec,
         capText, fileText, encText, otherText](std::stop_token st2) {
-        HRESULT hr = MFStartup(MF_VERSION);
-        if (FAILED(hr)) {
+        // COM 与 Media Foundation 的初始化/清理顺序必须相反：
+        // 初始化先 CoInitializeEx 后 MFStartup，退出先 MFShutdown 后 CoUninitialize。
+        // 否则 MF 的清理线程可能在 COM 已反初始化后访问 COM 状态。
+        const HRESULT coHr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+        if (FAILED(coHr)) {
             showRecordError(otherText, errTitle);
             return;
         }
-        hr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+        HRESULT hr = MFStartup(MF_VERSION);
         if (FAILED(hr)) {
+            if (coHr == S_OK) CoUninitialize();
             showRecordError(otherText, errTitle);
             return;
         }
@@ -538,13 +527,11 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
         // 桌面复制在所有候选上都立不住（混合显卡 / 虚拟显示器 / 远程桌面 / 驱动限制）时，
         // 整体改用 GDI 抓屏接着录 —— 不要再把用户赶去「系统图形设置」里改省电模式。
         bool gdiOnly = false;
-        // 编码格式也得按可用性退让。HEVC 文件小得多，但它的编码器不是每台机器都有 ——
-        // 有的只带解码，有的靠显卡的硬件 MFT 而显卡没有。缺了的时候 AddStream 照样成功
-        //（那一步只是记下输出类型），要到 SetInputMediaType 解析编码器时才失败(-10)。
-        // 退回 H.264：它从 Win7 起就带软件编码器，没有装不上的道理，代价是同画质下文件更大
-        for (auto codec : codecs) {
-            mp4Param->VIDEO_ENCODING_FORMAT = codec;
-            code = -2;
+        // 编码器只按设置选一次（自动 / H.264 -> H.264，仅 H.265 -> HEVC）。
+        // 这里不再有“换编码器重试”：自动档 0.1.29 起固定用兼容性最好的 H.264。
+        mp4Param->VIDEO_ENCODING_FORMAT = codec;
+        code = -2;
+        do {
             if (!gdiOnly) {
                 if (targets.empty()) {
                     mp4Param->ad = nullptr;
@@ -574,9 +561,10 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
                 mp4Param->GdiFallback = false;
                 if (mp4Param->MustEnd) break;
             }
-            // 只有这两个码是"这台机器认不了这个编码器"，换编码器才有意义
-            if (code != -5 && code != -10) break;
-        }
+        } while (false);
+        // Finalize 失败时，即使已写入部分帧，输出文件也不完整。将结果回传给 stop()，
+        // 避免保存流程使用无效文件。
+        mp4Param->Failed = (code != 0);
         // 用户主动取消（✕ / Esc / 退出）：这段录制本来就要丢弃，收尾失败（例如一帧都没写，
         // Finalize 会失败）不必再弹「录屏失败」—— 取消后弹报错既没用又吓人。
         // 只有"录制自己挂了"（没人点停止）才需要把失败原因告诉用户。
@@ -593,8 +581,8 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
             text += L"\n\n(错误码 " + std::to_wstring(code) + L")";
             showRecordError(text, errTitle);
         }
-        CoUninitialize();
         MFShutdown();
+        if (coHr == S_OK) CoUninitialize();
     });
 
 
@@ -705,14 +693,13 @@ std::wstring CapVideo::stop(bool hideHost, bool userAbort)
     if (captureThread.joinable()) {
         captureThread.join();
     }
-    // 刚开录就点了停止，一帧都没采到 —— 这时 Finalize 出来的是个 0 字节的空壳。
-    // 别拿它去走存盘流程（那会白弹一次保存框，存出来还是个打不开的文件），
-    // 直接删掉、回空路径，让整个流程无声收场
-    if (mp4Param && mp4Param->framesWritten == 0) {
+    // 未写入任何帧时，Finalize 可能生成 0 字节文件，不进入保存流程。
+    // Finalize/WriteSample 失败时，即使已写入部分帧，MP4 仍不完整，同样删除。
+    if (mp4Param && (mp4Param->framesWritten == 0 || mp4Param->Failed)) {
         DeleteFile(filePath.data());
         filePath.clear();
     }
-    // 参数置空即"已停止"，stopIfRecording / dispose 再进来时不会重复 join
+    // 清空参数表示已停止；stopIfRecording / dispose 再次调用时不会重复 join。
     mp4Param.reset();
     gifParam.reset();
     return filePath;

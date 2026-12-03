@@ -17,6 +17,8 @@
 #include "SettingWidgets.h"
 #include "WinClipboard.h"
 #include "WinQuickTranslate.h"
+#include "WinPin.h"        // applyPinAwareTopmost：判断当前有没有贴图
+#include "ClipPin.h"       // 同上（贴屏）
 
 // 子页面头文件（集中 include，避免 WinSetting.h 膨胀）
 #include "WinSettingHotkeys.h"
@@ -68,6 +70,10 @@ WinSetting::WinSetting() : Ling::WinBase()
 	//   - 自带可拖动标题栏 + 最小/最大化/关闭 3 个系统按钮
 	//   - 关闭按钮悬停自动使用 Windows 默认红色背景，无需自绘
 	// 分层窗口走重定向表面，DirectComposition 的内容不会显示，不能用 WS_EX_LAYERED
+	// 贴图 / 贴屏是 WS_EX_TOPMOST，普通设置页会被它们盖住（连同下拉 / 弹层）。
+	// 设置页获焦时临时置顶、失焦退回普通层，只改自身 z 序，不动贴图状态。
+	onFocus.add([this]() { applyPinAwareTopmost(true); });
+	onBlur.add([this]() { applyPinAwareTopmost(false); });
 	createNativeWindow(
 		NULL,
 		WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
@@ -76,6 +82,8 @@ WinSetting::WinSetting() : Ling::WinBase()
 
 WinSetting::~WinSetting()
 {
+	// 页内 Modal 挂在宿主节点上（Window 作用域才是独立置顶窗）；宿主销毁前先静默收掉，避免留下孤儿遮罩。
+	SettingUi::Modal::dismissFor(this);
 	// 注销「?」气泡：SettingUi 里存的是裸指针，窗口销毁后必须清掉，避免悬垂引用
 	SettingUi::attachHelpTip(nullptr);
 }
@@ -87,8 +95,8 @@ void WinSetting::init()
 
 void WinSetting::init(int pageIndex)
 {
-	// 设置窗不抢在剪切板浮层下面：先同步收掉可能开着的 Alt+V 浮层
-	WinClipboard::closeIfOpen();
+	// 未固定的剪切板浮层先收起；固定过的保留。
+	WinClipboard::closeIfOpenUnlessPinned();
 	// 快捷翻译是独立面板：用户点了「窗口固定」就让它留在设置窗上方，不再强制收起
 	WinQuickTranslate::closeIfOpenUnlessPinned();
 	if (!winSetting || !winSetting->hwnd || !IsWindow(winSetting->hwnd))
@@ -99,6 +107,22 @@ void WinSetting::init(int pageIndex)
 	// 新建和已存在都抢一次前台焦点（不置顶）
 	winSetting->bringToForeground();
 	winSetting->showPage(pageIndex);
+}
+
+D2D1_RECT_F WinSetting::modalContentRect()
+{
+	if (!winSetting || !winSetting->body) return D2D1::RectF(0, 0, 0, 0);
+	Ling::Node* anchor = winSetting->cardNode ? winSetting->cardNode : winSetting->content;
+	if (!anchor) return D2D1::RectF(0, 0, 0, 0);
+	// Node::layout 已经把祖先的 x/y 累加进 x/y（见 Ling::Node::layout），这里不能再沿
+	// parent 链求和，否则会把 sideNav/rightArea 的偏移重复加一遍，遮罩整体右移。
+	return D2D1::RectF(anchor->x, anchor->y, anchor->x + anchor->w, anchor->y + anchor->h);
+}
+
+Ling::Node* WinSetting::modalContentHost()
+{
+	if (!winSetting || !winSetting->body) return nullptr;
+	return winSetting->cardNode ? winSetting->cardNode : winSetting->content;
 }
 
 void WinSetting::toggle()
@@ -118,6 +142,16 @@ void WinSetting::togglePage(int pageIndex)
 		return;
 	}
 	init(pageIndex);
+}
+
+// 设置页在被使用时要压在贴图（含贴屏）上面，否则贴图会盖住内容、下拉和弹层。
+// 只在真的有贴图时才升置顶：不开贴图的用户，设置页保持普通窗口（不额外压别的软件）。
+void WinSetting::applyPinAwareTopmost(bool on)
+{
+	if (!hwnd) return;
+	if (on && !WinPin::hasWindow() && !ClipPin::hasAny()) return;
+	SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 // 打开设置时切到前台并获得焦点：最小化则还原；SetForegroundWindow 被前台锁拒绝时，
@@ -499,6 +533,10 @@ void WinSetting::showPage(int index)
 void WinSetting::loadPage(int index)
 {
 	if (!content) return;
+
+	// 切页前先静默收掉页内 Modal（自定义标签 / 回溯次数等）：它挂在旧页的状态上，
+	// 不能跟着旧页一起被销毁；菜单点击切页时也走这里。
+	SettingUi::Modal::dismissFor(this);
 
 	// 若上一页是「直挂视口容器」的页（QuickTranslate / History / Plugins / About）：它们不经 contentScroll，
 	// 切走前必须先把 contentScroll 恢复显示、并把页面从 cardNode 摘除，

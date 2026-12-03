@@ -179,7 +179,7 @@ namespace
 
 	// 给前台程序补一次 Ctrl+C：只在 UIA 读不到选区、且前台不是终端时用。
 	// 注意：调用前必须确认没有任何修饰键按着 —— 否则 Alt+C 会变成 Ctrl+Alt+C，
-	// 被 QQ 这类把「长截图」绑在 Ctrl+Alt+C 上的程序当成自己的全局热键。
+	// 被某些把「长截图」绑在 Ctrl+Alt+C 上的聊天软件当成自己的全局热键。
 	void SendCtrlC()
 	{
 		if (AnyHotkeyModifierDown()) return;
@@ -937,7 +937,7 @@ void WinQuickTranslate::StepCaptureFallback()
 		{
 			modsUpAt_ = 0;
 			// 用户一直按着 Alt/Ctrl：宁可放弃本次兜底，也绝不能在修饰键还按着时补 Ctrl+C，
-			// 否则 Alt+C 会变成 Ctrl+Alt+C —— 正好是 QQ「长截图」的全局热键。
+			// 否则 Alt+C 会变成 Ctrl+Alt+C —— 正好撞上聊天软件「长截图」的全局热键。
 			if (now - captureStart_ > kCaptureMaxWaitMs)
 			{
 				captureStage_ = CaptureStage::None;

@@ -2,6 +2,12 @@
 #include "FreeWebTranslate.h"
 #include "../Net/HttpClient.h"
 #include <cstring>
+#include <cstdio>
+#include <cstddef>
+#include <cwctype>
+#include <algorithm>
+#include <map>
+#include <vector>
 #include <thread>
 #include <mutex>
 #include <wincrypt.h>
@@ -465,7 +471,229 @@ TranslateResult baiduTranslate(const TranslateRequest& req)
 	return r;
 }
 
+// ============ Index-Translate（B站官方）：免费公网 API（OpenAI 兼容，无需 Key） ============
+// https://github.com/bilibili/Index-Translate —— 公网接口 https://index-translate.bilibili.com/v1
+// 匿名即可调用（README 说 API Key 随意填），文本走 /chat/completions；同一接口还支持
+// image_url 多模态，这里只做文本（截图翻译本身已经先 OCR 出文本了）。
+//
+// 模型选 2B：官方免费样例是 35B-A3B，但 2B 也在这个公网接口上（/v1/models 可查），
+// 实测 12 行界面文本 2B 约 1.8s、35B 要 8~10s。截图翻译一次要翻十几行，等 10 秒
+// 不能接受，所以默认用 2B；要更高文风质量可在 kIndexModel 换成 9B / 35B（代价是慢）。
+//
+// 网关（openresty）对**非流式**请求 30 秒断开：正文一到一千多字就可能回 504。
+// 因此单次请求正文压在 kIndexChunkChars 以内，超长文本在这里切块依次翻译、再拼回去。
+constexpr const wchar_t* kIndexUrl = L"https://index-translate.bilibili.com/v1/chat/completions";
+constexpr const wchar_t* kIndexModel = L"Index-Translate-2B";
+constexpr size_t kIndexChunkChars = 500;
+
+// JSON 字符串转义（提示词里可能有引号、反斜杠、换行）
+std::string jsonEscape(const std::wstring& s)
+{
+	const std::string u = wToUtf8(s);
+	std::string out;
+	out.reserve(u.size() + 32);
+	for (unsigned char c : u) {
+		switch (c) {
+		case '"':  out += "\\\""; break;
+		case '\\': out += "\\\\"; break;
+		case '\n': out += "\\n";  break;
+		case '\r': out += "\\r";  break;
+		case '\t': out += "\\t";  break;
+		case '\b': out += "\\b";  break;
+		case '\f': out += "\\f";  break;
+		default:
+			if (c < 0x20) {
+				char buf[8]{};
+				snprintf(buf, sizeof(buf), "\\u%04x", c);
+				out += buf;
+			}
+			else out += (char)c;
+		}
+	}
+	return out;
+}
+
+std::wstring trimWs(std::wstring s)
+{
+	size_t b = 0, e = s.size();
+	while (b < e && iswspace(s[b])) ++b;
+	while (e > b && iswspace(s[e - 1])) --e;
+	return s.substr(b, e - b);
+}
+
+// app 语种码 → 提示词里的中文语种名（Index-Translate 的提示词按语言名理解目标语）
+std::wstring indexLangName(const std::wstring& lang)
+{
+	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return {};
+	const std::wstring k = normalizeLang(lang);
+	if (_wcsicmp(k.c_str(), L"zh-CN") == 0) return L"简体中文";
+	if (_wcsicmp(k.c_str(), L"zh-TW") == 0) return L"繁体中文";
+	static const struct { const wchar_t* code; const wchar_t* name; } kNames[] = {
+		{ L"en", L"英语" }, { L"ja", L"日语" }, { L"ko", L"韩语" }, { L"ru", L"俄语" },
+		{ L"fr", L"法语" }, { L"de", L"德语" }, { L"es", L"西班牙语" }, { L"pt", L"葡萄牙语" },
+		{ L"it", L"意大利语" }, { L"ar", L"阿拉伯语" }, { L"th", L"泰语" }, { L"vi", L"越南语" },
+		{ L"id", L"印尼语" }, { L"ms", L"马来语" }, { L"tr", L"土耳其语" }, { L"nl", L"荷兰语" },
+		{ L"pl", L"波兰语" }, { L"uk", L"乌克兰语" }, { L"fa", L"波斯语" }, { L"hi", L"印地语" },
+	};
+	for (auto& n : kNames)
+		if (_wcsicmp(k.c_str(), n.code) == 0) return n.name;
+	return k;   // 不认识的代码原样写进提示词，模型多半也能认
+}
+
+std::wstring indexPrompt(const TranslateRequest& req, const std::wstring& text)
+{
+	const std::wstring tgt = indexLangName(req.targetLang);
+	const std::wstring src = indexLangName(req.sourceLang);
+	const std::wstring alt = (tgt == L"简体中文" || tgt == L"繁体中文") ? L"英语" : L"简体中文";
+	std::wstring head;
+	if (src.empty()) {
+		// 源语种未知时让模型自己换向：输入本来就是目标语（如英文设成英文）时别原样返回
+		head = L"请将以下文本翻译为" + tgt + L"；如果原文已经是" + tgt + L"，就翻译成" + alt;
+	}
+	else if (_wcsicmp(src.c_str(), tgt.c_str()) == 0) {
+		// 显式设成同语种（en→en）也按对侧翻，和 OCR 那条路的换向规则一致
+		head = L"请将以下" + src + L"文本翻译成" + alt;
+	}
+	else {
+		head = L"请将以下" + src + L"文本翻译为" + tgt;
+	}
+	// 多行（截图翻译按行批量送）必须锁行数，否则回来行数对不上，调用方只能逐行重翻
+	if (text.find(L'\n') != std::wstring::npos)
+		head += L"。逐行翻译，严格保持原来的行数与顺序，一行对一行，只输出译文，不要合并或拆分。";
+	else
+		head += L"，直接输出翻译结果，不要进行任何解释。";
+	return head + L"\n\n" + text;
+}
+
+struct IndexChunk {
+	std::wstring text;
+	std::wstring sep;   // 这一段翻完接在后面的分隔符（换行切开就补回换行）
+};
+
+// 长文本切块：优先在换行处切（保住行结构），其次在句末标点后切，都不行才硬切。
+std::vector<IndexChunk> splitIndexText(const std::wstring& text, size_t maxChars)
+{
+	std::vector<IndexChunk> out;
+	size_t start = 0;
+	while (start < text.size()) {
+		if (text.size() - start <= maxChars) {
+			out.push_back({ text.substr(start), {} });
+			break;
+		}
+		const size_t limit = start + maxChars;
+		const size_t nl = text.rfind(L'\n', limit - 1);
+		if (nl != std::wstring::npos && nl >= start + maxChars / 4) {
+			out.push_back({ text.substr(start, nl - start), L"\n" });
+			start = nl + 1;
+			continue;
+		}
+		size_t cut = std::wstring::npos;
+		for (size_t i = limit; i > start + maxChars / 4; --i) {
+			const wchar_t c = text[i - 1];
+			if (c == L'。' || c == L'！' || c == L'？' || c == L'；'
+				|| c == L'.' || c == L'!' || c == L'?' || c == L';') {
+				cut = i;
+				break;
+			}
+		}
+		if (cut == std::wstring::npos) cut = limit;
+		out.push_back({ text.substr(start, cut - start), {} });
+		start = cut;
+	}
+	return out;
+}
+
+bool parseIndexReply(const std::string& body, std::wstring& out, std::wstring& err)
+{
+	try {
+		auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(body));
+		if (obj.HasKey(L"error")) {
+			auto e = obj.GetNamedObject(L"error", nullptr);
+			std::wstring m = e ? e.GetNamedString(L"message", L"").c_str() : L"";
+			err = m.empty() ? L"哔哩哔哩翻译服务返回错误" : m;
+			return false;
+		}
+		if (!obj.HasKey(L"choices")) { err = L"哔哩哔哩翻译返回格式异常"; return false; }
+		auto choices = obj.GetNamedArray(L"choices", nullptr);
+		if (!choices || choices.Size() == 0) { err = L"哔哩哔哩翻译返回空结果"; return false; }
+		auto msg = choices.GetObjectAt(0).GetNamedObject(L"message", nullptr);
+		if (!msg) { err = L"哔哩哔哩翻译返回格式异常"; return false; }
+		std::wstring text = msg.GetNamedString(L"content", L"").c_str();
+		// 服务端没关思考时，content 前面可能带一段 <think>…</think>
+		const size_t p = text.find(L"</think>");
+		if (p != std::wstring::npos) text = text.substr(p + 8);
+		text = trimWs(std::move(text));
+		if (text.empty()) { err = L"哔哩哔哩翻译返回空结果"; return false; }
+		out = std::move(text);
+		return true;
+	}
+	catch (...) {
+		err = L"哔哩哔哩翻译返回格式异常";
+		return false;
+	}
+}
+
+std::wstring indexHttpError(const SnowHttp::Response& resp)
+{
+	std::wstring msg;
+	if (resp.status == 429) msg = L"哔哩哔哩翻译请求过于频繁，请稍后再试";
+	else if (resp.status == 504) msg = L"哔哩哔哩翻译超时（文本过长或服务繁忙）";
+	else if (resp.status) msg = L"哔哩哔哩翻译服务暂时不可用（HTTP " + std::to_wstring(resp.status) + L"）";
+	else msg = resp.error.empty() ? L"哔哩哔哩翻译请求失败" : resp.error;
+	// 错误响应通常是 JSON：{"error":{"message":"…"}}，有可读消息就用它
+	if (!resp.body.empty() && resp.body.front() == '{') {
+		try {
+			auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(resp.body));
+			if (obj.HasKey(L"error")) {
+				auto e = obj.GetNamedObject(L"error", nullptr);
+				std::wstring m = e ? e.GetNamedString(L"message", L"").c_str() : L"";
+				if (!m.empty()) msg = m;
+			}
+		}
+		catch (...) {}
+	}
+	return msg;
+}
+
+TranslateResult indexTranslate(const TranslateRequest& req)
+{
+	TranslateResult r;
+	r.providerUsed = TranslateProvider::Index;
+
+	const std::wstring text = trimWs(req.text);
+	if (text.empty()) { r.ok = true; return r; }
+
+	std::wstring out;
+	for (auto& chunk : splitIndexText(text, kIndexChunkChars)) {
+		const std::wstring prompt = indexPrompt(req, chunk.text);
+		const int maxTokens = (int)std::min<size_t>(4096, chunk.text.size() * 3 + 128);
+		const std::string body = std::string("{\"model\":\"") + wToUtf8(kIndexModel)
+			+ "\",\"messages\":[{\"role\":\"user\",\"content\":\"" + jsonEscape(prompt) + "\"}]"
+			+ ",\"temperature\":0,\"max_tokens\":" + std::to_string(maxTokens)
+			+ ",\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+		std::map<std::wstring, std::wstring> headers;
+		headers[L"Accept"] = L"application/json";
+		auto resp = SnowHttp::post(kIndexUrl, body, L"application/json", headers);
+		if (!resp.ok) {
+			r.error = indexHttpError(resp);
+			return r;
+		}
+		std::wstring piece, err;
+		if (!parseIndexReply(resp.body, piece, err)) {
+			r.error = std::move(err);
+			return r;
+		}
+		out += piece;
+		out += chunk.sep;
+	}
+	r.text = std::move(out);
+	r.ok = !r.text.empty();
+	if (!r.ok) r.error = L"哔哩哔哩翻译返回空结果";
+	return r;
+}
+
 } // namespace
+
 
 void translate(const TranslateRequest& req, TranslateCallback cb)
 {
@@ -476,6 +704,7 @@ void translate(const TranslateRequest& req, TranslateCallback cb)
 		if (p == TranslateProvider::Google) r = googleTranslate(req);
 		else if (p == TranslateProvider::Youdao) r = youdaoTranslate(req);
 		else if (p == TranslateProvider::Baidu) r = baiduTranslate(req);
+		else if (p == TranslateProvider::Index) r = indexTranslate(req);
 		else r = microsoftTranslate(req);
 		if (cb) cb(r);
 	}).detach();

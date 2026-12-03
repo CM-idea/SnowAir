@@ -162,39 +162,97 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushBg;
 };
 
-// ─── ConfirmDialog：确认弹窗（压暗底 + 居中卡片 +
-//   「取消 / 确定」；配色走本工程主题）────────────────────────────
-//   独立顶层窗口：几何 == 宿主窗口客户区（不含边框），因此天然盖住宿主、也把点击挡在弹窗外
-//   （宿主上的按钮不会跟着被点到）。异步接口：确定/取消后回调（true=确定）。
+// ─── Modal：统一模态遮罩 ──────────────────────────────────────────────
+//   两种作用域（设置页 = 菜单区 + 内容区）：
+//     Window  —— 独立顶层窗口，覆盖宿主客户区（菜单 + 内容），由系统做命中测试；
+//     Content —— 挂在宿主内容卡片里的页内遮罩，配合宿主输入门消费点击，
+//                宿主保持激活（标题栏不变灰），左侧菜单保持可点。
+//   点卡片外 / Esc = 取消；点卡片内交给卡片控件。同一时刻只允许一个 Modal。
+enum class ModalScope { Window, Content };
+
+struct ModalOptions {
+    ModalScope scope{ ModalScope::Window };
+    std::wstring title;                    // 空则不画标题
+    std::wstring message;                  // 空则不画正文
+    std::wstring confirmText;              // 空 = 默认「确定」
+    std::wstring cancelText;               // 空 = 不显示取消按钮（只提示 / 只确认）
+    float width{ 320.f };
+    float paddingX{ 20.f }, paddingY{ 18.f };
+    float buttonWidth{ 80.f };
+    float buttonsTop{ 18.f };
+    bool blurBackdrop{ false };            // true：抓宿主截图做毛玻璃底；false：纯压暗
+    bool confirmOnEnter{ false };
+    // 是否从屏幕捕获/录屏里排除。确认框保持 true；设置页内容弹窗允许被截进去。
+    bool excludeFromCapture{ false };
+    // 自定义内容：在标题/正文之后、按钮行之前挂到 card。card 由 Modal 创建。
+    std::function<void(Ling::Node* card)> build;
+    // 显示并拿到焦点后回调（通常用来 focus 自定义输入框）。
+    std::function<void()> onShown;
+    // 关闭后回调，true=确定，false=取消（含 Esc / 点空白 / 失焦）。
+    std::function<void(bool)> onResult;
+    // 自定义按键处理：返回 true 表示已消费；Esc 仍由 Modal 统一处理。
+    std::function<bool(UINT)> onKey;
+    // 内部标记：ConfirmDialog::isOpen 只认确认框，不认内容弹窗。
+    bool confirmDialogKind{ false };
+};
+
+class Modal : public Ling::WinBase {
+public:
+    // host 必须有效；已有 Modal 打开时返回 nullptr（调用方按"未打开"处理）。
+    static Modal* open(Ling::WinBase* host, ModalOptions options);
+    static bool isOpen();
+    static bool isOpenFor(Ling::WinBase* host);
+    static bool isConfirmDialogOpen();
+    // 静默关闭：不触发 onResult。切页 / 窗口销毁时用。
+    static void dismissFor(Ling::WinBase* host);
+private:
+    Modal(Ling::WinBase* host, ModalOptions options);
+    ~Modal();
+    void place();
+    void prepareBackdrop();
+    void requestConfirm();
+    void requestCancel();
+    void finish(bool ok, bool notify);
+    void removeHostHooks();
+    bool hitCard(POINT pos) const;
+    bool hitContentArea(POINT pos) const;
+    // Content 作用域：页内遮罩（宿主保持激活，不抢标题栏）；Window 作用域：独立窗口。
+    void buildContentLayer();
+    void updateInputBlocker();
+    void teardownContent();
+    Ling::Node* buildCard(Ling::Node* root, float radius);
+protected:
+    void onCreated() override;
+    void layout() override;
+private:
+    Ling::WinBase* host_{ nullptr };
+    ModalOptions options_;
+    Ling::Node* card_{ nullptr };
+    Ling::Node* layer_{ nullptr };   // Content 作用域的页内遮罩根节点
+    std::weak_ptr<bool> layerAlive_{};   // 宿主先销毁时防止 teardown 回访悬垂 layer
+    Ling::Canvas* blurCanvas_{ nullptr };
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> blurBmp_;
+    bool done_{ false };
+    // Content：结果回调要等宿主鼠标/键盘事件派发结束再执行（回调可能重建页面），
+    // 但此时 layer/输入框还必须活着，所以由 teardown 先回调、再移除 layer。
+    bool resultPending_{ false };
+    bool resultOk_{ false };
+    winrt::event_token downTok_{}, keyTok_{}, blurTok_{}, winDestroyTok_{};
+    winrt::event_token hostDownTok_{}, hostKeyTok_{}, hostBlurTok_{};
+    winrt::event_token hostMoveTok_{}, hostSizeTok_{}, hostDpiTok_{}, hostDestroyTok_{};
+    static Modal* s_open;
+};
+
+// ─── ConfirmDialog：确认弹窗（Modal 的 Window 作用域预设）──────────────
+//   保留原静态 API 与外观（毛玻璃 + 压暗 + 居中卡片）；内部走统一 Modal。
 //   同一时刻只允许一个；Esc / 点卡片外的压暗区域 = 取消。
-class ConfirmDialog : public Ling::WinBase {
+class ConfirmDialog {
 public:
     static void ask(Ling::WinBase* host, const std::wstring& message,
         std::function<void(bool)> onResult,
         std::wstring confirmText = L"", std::wstring cancelText = L"",
         bool noticeOnly = false);   // noticeOnly = 只提示：不显示「取消」，只有一个确定按钮
     static bool isOpen();
-    ~ConfirmDialog();
-protected:
-    void onCreated() override;
-    void layout() override;
-private:
-    ConfirmDialog(Ling::WinBase* host, std::wstring message,
-        std::wstring confirmText, std::wstring cancelText, std::function<void(bool)> onResult);
-    void placeOverHost();
-    // 抓宿主客户区 → 降采样再放大 = 廉价模糊，作为压暗底的「毛玻璃」背景
-    void prepareBackdrop();
-    void finish(bool ok);
-private:
-    Ling::WinBase* host{ nullptr };
-    std::wstring message, confirmText, cancelText;
-    std::function<void(bool)> onResult;
-    Ling::Node* card{ nullptr };
-    Ling::Canvas* blurCanvas{ nullptr };                       // 自绘模糊背景
-    Microsoft::WRL::ComPtr<ID2D1Bitmap1> blurBmp;
-    bool done{ false };
-    winrt::event_token downTok{}, keyTok{}, blurTok{}, hostDestroyTok{};
-    static ConfirmDialog* s_open;
 };
 
 // ─── 挂接裸节点（等价于 makeChild<T> 的后半段）。
@@ -271,6 +329,8 @@ OptionRowRef optionRow(Ling::Node* parent,
 //   最后调用 SettingUi::grid2Cells(g)。grid 为 Column，grid2Cells 把子行按两两一组塞进
 //   独立 Row，行内两列用 flexGrow(1)+widthPercent(0) 严格等分剩余空间，右列右缘恰好贴
 //   行右缘，因此双栏总占宽（两列 + 列间距）与单栏 100% 宽度精确一致。
+//   ★ 落单的最后一项会被 flexGrow 拉满整行。只放一个控件时不要用它：按「识别模型 →
+//     模型规格」那套写法，用 halfRow + halfCol(..., false) 让它只占单栏（半栏）宽度。
 Ling::Node* grid2(Ling::Node* parent);
 void grid2Cells(Ling::Node* grid);
 
@@ -344,7 +404,10 @@ Ling::Button* selectDdl(Ling::Node* parent,
     int current,
     std::function<void(int, const std::wstring&)> onChange,
     bool compact = false,
-    const std::vector<std::wstring>& hints = {});
+    const std::vector<std::wstring>& hints = {},
+    const std::wstring& displayOverride = L"");
+void setSelectDdlDisplay(Ling::Button* ddl, const std::wstring& text);
+void setSelectDdlCurrent(Ling::Button* ddl, int current);
 
 // 方形图标下拉：外观同 Outline 按钮，只显示一个图标；点击弹出选项列表
 Ling::Button* selectDdlIcon(Ling::Node* parent,

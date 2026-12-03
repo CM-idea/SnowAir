@@ -10,11 +10,36 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <intrin.h>
 
 namespace {
 
 // 识别置信度下限：低于它的行整行丢弃（对齐 PP-OCR 官方后处理的 drop_score=0.5）
 constexpr float kMinScore = 0.5f;
+
+// 输出容量上限：运行时返回的容量/行数来自外部 DLL，不能直接当作可信值使用。
+constexpr uint32_t kMaxLineCapacity = 8192;
+constexpr uint64_t kMaxTextCapacity = 16ull * 1024 * 1024;
+constexpr size_t kMaxImagePixels = 64ull * 1024 * 1024;
+constexpr float kMaxOcrCoordinate = 1.0e6f;
+
+// 离线运行时的 x64 DET 后端要求 AVX2 + FMA。缺少这些指令集的 CPU/虚拟机上
+// 执行会触发非法指令，必须在加载 DLL 和推理之前检查。
+bool cpuSupportsPpOcr()
+{
+    int regs[4]{};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1u << 27)) != 0;
+    const bool avx = (regs[2] & (1u << 28)) != 0;
+    const bool fma = (regs[2] & (1u << 12)) != 0;
+    if (!osxsave || !avx || !fma) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ull) != 0x6ull) return false;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1u << 5)) != 0;   // AVX2
+}
 
 // 引擎与 DLL 都是进程级单例：OCR 会在后台线程被调用，故全程加锁
 std::mutex g_mtx;
@@ -170,7 +195,9 @@ bool loadModule(std::wstring& err)
 	}
 	HMODULE mod = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 	if (!mod) {
-		err = L"lw_ppocr_c.dll 加载失败（可能缺少同目录的运行库）";
+		const DWORD loadError = GetLastError();
+		err = L"lw_ppocr_c.dll 加载失败（错误码 " + std::to_wstring(loadError)
+			+ L"，可能缺少 Universal C Runtime 或同目录运行库）";
 		return false;
 	}
 	auto sym = [mod](const char* name) { return GetProcAddress(mod, name); };
@@ -246,9 +273,10 @@ bool ensureEngine(std::wstring& err)
 
 	lw_ocr_info info;
 	g_api.infoInit(&info);
-	if (g_api.getInfo(g_ocr, &info) != LW_STATUS_OK || info.max_line_capacity == 0
-		|| info.max_text_capacity == 0) {
-		err = L"PP-OCRv6 无法获取输出容量";
+	if (g_api.getInfo(g_ocr, &info) != LW_STATUS_OK
+		|| info.max_line_capacity == 0 || info.max_line_capacity > kMaxLineCapacity
+		|| info.max_text_capacity == 0 || info.max_text_capacity > kMaxTextCapacity) {
+		err = L"PP-OCRv6 输出容量无效";
 		g_api.free_(g_ocr);
 		g_ocr = nullptr;
 		return false;
@@ -276,6 +304,11 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 	r.engineUsed = OcrEngineKind::PpOcrV6;
 	if (w <= 0 || h <= 0 || !bgra) {
 		r.error = L"图片为空";
+		return r;
+	}
+	if (!cpuSupportsPpOcr()) {
+		r.error = L"当前 CPU 不支持 AVX2/FMA，离线 OCR 无法运行；请改用系统 OCR 或更换运行环境";
+		r.engineUnavailable = true;
 		return r;
 	}
 
@@ -309,6 +342,11 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 		std::wstring& error) -> std::vector<RawLine> {
 		std::vector<RawLine> out;
 		const size_t pixels = (size_t)sw * (size_t)sh;
+		if (sw <= 0 || sh <= 0 || pixels > kMaxImagePixels) {
+			error = L"PP-OCRv6 输入尺寸超出限制";
+			engineFailed = true;
+			return {};
+		}
 		g_bgr.resize(pixels * 3);
 		for (size_t i = 0; i < pixels; ++i) {
 			g_bgr[i * 3 + 0] = src[i * 4 + 0];
@@ -333,12 +371,20 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 			// 容量不够（比如行数比预估多）：按报出来的需求扩一次再跑
 			if (res.required_line_capacity > g_lines.size()
 				|| res.required_text_capacity > g_text.size()) {
-				if (attempt == 0) {
+				if (attempt == 0
+					&& res.required_line_capacity <= kMaxLineCapacity
+					&& res.required_text_capacity <= kMaxTextCapacity) {
 					g_lines.resize(res.required_line_capacity);
 					g_text.resize((size_t)res.required_text_capacity);
 					continue;
 				}
 				error = L"PP-OCRv6 结果超出容量上限";
+				engineFailed = true;
+				return {};
+			}
+			// 运行时返回的行数不能超过实际提供的数组容量。
+			if (res.line_count > g_lines.size()) {
+				error = L"PP-OCRv6 返回的行数超出容量";
 				engineFailed = true;
 				return {};
 			}
@@ -353,11 +399,18 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 				// 四点四边形 → 包围盒（调用方按 x/y/w/h 排版）
 				const float xs[4]{ ln.box.x1, ln.box.x2, ln.box.x3, ln.box.x4 };
 				const float ys[4]{ ln.box.y1, ln.box.y2, ln.box.y3, ln.box.y4 };
+				bool finite = true;
+				for (int k = 0; k < 4; ++k) {
+					if (!std::isfinite(xs[k]) || !std::isfinite(ys[k])) { finite = false; break; }
+				}
+				if (!finite) continue;
 				float minX = xs[0], maxX = xs[0], minY = ys[0], maxY = ys[0];
 				for (int k = 1; k < 4; ++k) {
 					minX = std::min(minX, xs[k]); maxX = std::max(maxX, xs[k]);
 					minY = std::min(minY, ys[k]); maxY = std::max(maxY, ys[k]);
 				}
+				if (minX < -kMaxOcrCoordinate || minY < -kMaxOcrCoordinate
+					|| maxX > kMaxOcrCoordinate || maxY > kMaxOcrCoordinate) continue;
 				// 规范四点顺序：从「和最小」的角出发，保持屏幕顺时针，得到
 				// 左上→右上→右下→左下。再按上下两条边求文字方向，方向朝左时整体翻转 180°，
 				// 让 angle 落在 ±90° 内；倾斜超过 1.5° 且是横排长框才按斜排处理。

@@ -402,6 +402,8 @@ namespace VideoGif {
         DeleteDC(hMemDC);
         ReleaseDC(nullptr, hScreenDC);
         factory->Release();
+        // 轨迹效果层的 WIC / D2D 工厂要在 CoUninitialize 之前放开（见 MouseFxDraw::dispose）
+        MouseFxDraw::dispose();
         CoUninitialize();
     }
     // =============================================================
@@ -608,5 +610,8 @@ namespace VideoGif {
         if (param->format == 1) createWebp(param);
         else if (param->format == 2) createApng(param);
         else createGifInternal(param);
+        // 收工：把采集线程上为轨迹效果建的 COM 对象放开。
+        // APNG 已在 createApng 的 CoUninitialize 前释放过，这里不再重复调用。
+        if (param->format != 2) MouseFxDraw::dispose();
     }
 }

@@ -248,7 +248,7 @@ public:
 	bool isPenDash{ false }, isPenSoft{ false }, isPenFade{ false };
 	// 荧光笔：与普通画笔共用同一个粗细滑条（显示 4 时实际 28）、半透明
 	bool isPenMarker{ false };
-	int penMarkerOpacity{ 35 };   // 荧光笔不透明度（10–100）
+	int penMarkerOpacity{ 30 };   // 荧光笔不透明度（10–100）
 	bool isLineTransparent{ false }, isTextBold{ false }, isTextItalic{ false };
 	bool isMosaicBlur{ false };
 	bool isPatinaGreen{ true }, isPatinaWatermark{ true };

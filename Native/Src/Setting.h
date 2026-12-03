@@ -3,6 +3,11 @@
 #include <filesystem>
 #include <functional>
 #include <atomic>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
 #include <winrt/Windows.Data.Json.h>
 using namespace winrt::Windows::Data::Json;
 
@@ -60,7 +65,7 @@ public:
 	// 完整版退出后调 setHotkeysYielded(false) 取回。
 	void setHotkeysYielded(bool yielded);
 	void purgeRemovedAiSettings();
-	// 启动时清理旧程序 ScreenCapture 留下的历史键位（`cap`，现用 id 为 capture）；见 Setting.cpp
+	// 启动时清理旧版本留下的历史键位（`cap`，现用 id 为 capture）；见 Setting.cpp
 	void purgeLegacyShortcutKeys();
 	bool getToolFlag(const std::wstring& tool, const std::wstring& key, bool def);
 	void setToolFlag(const std::wstring& tool, const std::wstring& key, bool val);
@@ -111,6 +116,9 @@ public:
 	// 「快捷键提示」：工具栏停悬文字后追加当前键位（"矩形" → "矩形（1）"）。默认关闭
 	bool getHotkeyTip();
 	void setHotkeyTip(bool on);
+	// 「全屏参考线」：开启后截图时的十字光标换成贯穿全屏的十字细线（0.5px）。默认关闭
+	bool getCaptureGuideLines();
+	void setCaptureGuideLines(bool on);
 
 	bool getFindWindowElements();
 	void setFindWindowElements(bool on);
@@ -183,6 +191,10 @@ public:
 	void setLastArrowHead(int v);
 	bool getAutoSaveAfterCapture();
 	void setAutoSaveAfterCapture(bool on);
+	// 「保存窗口名」：截取焦点窗口时用固定「焦点窗口_<时间>」文件名（默认关闭）。
+	// 关闭时焦点窗口截图仍按「手动保存文件名格式」命名。
+	bool getSaveWindowName();
+	void setSaveWindowName(bool on);
 	std::wstring getSaveFormat();
 	void setSaveFormat(const std::wstring& v);
 	// 截图完成时做什么：0 保存并复制图片 / 1 保存并复制文件 / 2 仅复制图片（不落盘）
@@ -281,8 +293,19 @@ public:
 	static std::wstring defaultManualSaveFormat();
 	static std::wstring defaultAutoSaveFormat();
 	static std::wstring defaultVideoRecordFormat();
+	// 「截取焦点窗口」的固定文件名格式：格式本身没有设置项，改不了，
+	// 只在「其他功能 → 保存窗口名」打开时使用，内容固定为「焦点窗口_<时间>」。
+	static std::wstring focusedWindowSaveFormat();
 	int getHistoryRetentionDays();
 	void setHistoryRetentionDays(int days);
+	// 剪切板记录保留天数：-1 = 永久保留（默认），其它为 7 / 30 / 60 天。
+	int getClipboardRetentionDays();
+	void setClipboardRetentionDays(int days);
+	void pruneExpiredClipboard();
+	// 截图回溯深度：0 无 / 3 / 5 / 10 / 自定义 1-9999 / -1 不限制。
+	// 表示当前截图之外还能向前回溯的条数。
+	int getCaptureTrailDepth();
+	void setCaptureTrailDepth(int depth);
 	// 「停用截图历史」：开启后设置中心不再显示「截图历史」菜单（不影响已生成的文件与索引）
 	bool getDisableCaptureHistory();
 	void setDisableCaptureHistory(bool on);
@@ -375,6 +398,9 @@ public:
 	// 所有可用标签（去重 + 字典序，只保留文件仍存在的条目）
 	std::vector<std::wstring> getAllHistoryTags();
 	void pruneExpiredHistory();
+	// 收藏：收藏项不参与保留天数清理，也不参与「清空」。
+	bool isFavoriteItem(const HistoryItem& item);
+	void setItemFavorite(const HistoryItem& item, bool on);
 	// 视频/录屏文件已删除（或历史条目已删）时，清掉 ThumbCache 里对应的封面缓存。
 	void pruneOrphanThumbCache();
 	// deleteFile=false：只删历史记录/索引，不动磁盘上的文件（设置页单条删除用）；
@@ -404,6 +430,55 @@ public:
 	std::filesystem::path getRackQuickDir();
 	std::filesystem::path getIconCacheDir();
 	std::vector<ClipboardItem> getClipboardItems();
+	// 最新一条文字条目的 id（取缓存第一行，不复制整份列表；新建便签后取 id 用）
+	std::wstring clipboardLatestTextId();
+	// 整份只读快照：分页/插件分页不能覆盖时（加密模式、库不可用、旧调用方）才用；
+	// 正常路径下浮层/信封/历史页都走 ClipboardQuery 按页取，不再整份加载。
+	std::shared_ptr<const std::vector<ClipboardItem>> clipboardSnapshot();
+	// 剪贴板数据版本：每次写入 +1（历史页/信封用它判断分页窗口是否过期）
+	unsigned long long clipboardGeneration() const { return clipboardGeneration_; }
+	// —— 剪贴板 SQLite 存储（未开启「剪贴板加密」时使用）——
+	// 一条记录一行：复制只 INSERT/UPDATE 一行，不再整份重写 local.json；
+	// 库文件 clipboard.db 与 local.json 同目录，退出时 checkpoint 回单文件。
+	//
+	// 列表按页查（见 ClipboardQuery）：浮层/历史页/信封都只读第一页，滚到底再取下一页，
+	// 搜索/分类/标签都在 SQL 里过滤，不需要把全部行读进内存。
+	struct ClipboardQuery
+	{
+		int kind{ 0 };                    // 0 全部 / 2 文字 / 3 图片 / 4 文件
+		std::wstring tag;                 // 自定义分类名
+		bool favoritesOnly{ false };
+		std::vector<std::wstring> favoriteIds;   // 收藏分类用的条目 id
+		std::wstring search;              // 关键词（空 = 不过滤）
+		long long createdAfter{ 0 };      // 只取这个时间之后（ms；0 = 不限）
+		long long createdBefore{ 0 };     // 只取这个时间之前（ms；0 = 不限）
+	};
+	// 每页条数：浮层 / 历史页 / 信封共用（滚动到底再取下一页）
+	static constexpr size_t kClipboardPageSize{ 1000 };
+	bool clipboardDbQueryCount(const ClipboardQuery& query, size_t& total);
+	bool clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, size_t limit,
+		std::vector<ClipboardItem>& out, size_t* rawCount = nullptr);
+	bool clipboardDbAllIds(std::set<std::wstring>& out);
+	// 所有标签 → 条目数（只读 tags 列，不读正文；标签筛选面板用）
+	bool clipboardDbTagCounts(std::map<std::wstring, int>& out);
+	// 「收藏」分类：把收藏里的剪贴板条目 id 找出来（存在历史索引里）
+	std::vector<std::wstring> getFavoriteClipboardIds();
+	std::filesystem::path getClipboardDbPath();
+	bool openClipboardDb(std::wstring* error);
+	void closeClipboardDb();
+	bool clipboardDbReady();
+	bool clipboardDbLoadAll(std::vector<ClipboardItem>& out);
+	bool clipboardDbLoadIntoCache();
+	bool clipboardDbUpsert(const ClipboardItem& item);
+	bool clipboardDbDelete(const std::wstring& id);
+	bool clipboardDbApplyDiff(const std::vector<ClipboardItem>& items);
+	bool clipboardDbReplaceAll(const std::vector<ClipboardItem>& items);
+	bool clipboardDbHasMarker();
+	void clipboardDbSetMarker();
+	void clipboardDbMigrateFromLocalJson();
+	void clipboardDbFinishWrite();
+	void clipDbCloseAndRemove();
+	bool clipboardDbTryImportFromJson(std::vector<ClipboardItem>& out);
 	std::vector<std::wstring> getClipboardTags(const std::wstring& id);
 	// 插件本地数据（local.json）：key 用点分路径，如 "rack.items"，值为 JSON 对象。
 	std::wstring getLocalDataText(const std::wstring& key);
@@ -468,13 +543,35 @@ private:
 	bool clipboardCacheValid_{ false };
 	unsigned long long clipboardCacheStamp_{ 0 };
 	std::vector<ClipboardItem> clipboardCacheItems_;
+	// 旧路径（local.json 的 clipboard 节）同样缓存，键为文件「修改时间 + 大小」。
+	bool legacyClipboardCacheValid_{ false };
+	unsigned long long legacyClipboardStamp_{ 0 };
+	// 共享快照（见 clipboardSnapshot）：generation 每次数据变化 +1。
+	std::shared_ptr<const std::vector<ClipboardItem>> clipboardSnapshot_;
+	unsigned long long clipboardGeneration_{ 0 };
+	unsigned long long clipboardSnapshotGeneration_{ ~0ull };
+	// SQLite 剪贴板库（未加密模式）；加密模式仍走 local.fow，两者互斥
+	void* clipboardDb_{ nullptr };
+	bool clipboardDbLoaded_{ false };
+	// 打开库时文件是否已经存在：只有「库文件整个不见了」才从备份救数据；
+	// 用户主动清空后的空库不能被恢复逻辑重新灌回旧条目。
+	bool clipboardDbExisted_{ false };
 	bool localJsonClipboardStripped_{ false };
+	// local.json 读取缓存（见 loadLocalData）：剪贴板历史很大时，一次刷新会重复取标签/分区，
+	// 每次都整文件解析会让「呼出剪贴板」变成秒级。用「修改时间 + 大小」做键。
+	bool localDataCacheValid_{ false };
+	unsigned long long localDataCacheStamp_{ 0 };
+	JsonObject localDataCache_;   // 注意：WinRT JsonObject 是引用语义，写盘成功后整份替换
 	JsonObject loadHistoryStore();
 	bool saveHistoryStore(const JsonObject& store);
 	// 把 BGRA 缩到 ≤512 px 写进 ThumbCache\<id>.png（失败静默）
 	void writeHistoryThumb(const std::wstring& id, int w, int h, const BYTE* bgra);
 	// 历史页目录扫描缓存：鼠标移动/滚动会频繁取列表，不能每次都遍历目录
 	std::vector<HistoryItem> historyUiCache_;
+	std::vector<std::wstring> favoriteCache_;
+	bool favoriteCacheLoaded_{ false };
+	// 首次访问收藏时从历史索引加载 favoriteCache_
+	void ensureFavoriteCache();
 	unsigned long long historyUiCacheAt_{ 0 };
 	bool historyUiCacheDirty_{ true };
 	// —— 全局热键 ——

@@ -4,6 +4,7 @@
 #include <dwrite_3.h>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -42,6 +43,9 @@ public:
 
 	// save=true：草稿写回（回调 onSave）；false：丢弃。restoreFocus：焦点还给打开前的窗口。
 	void closeEditor(bool save, bool restoreFocus = true);
+	// 在 closeEditor 真正切换焦点之前调用一次：宿主用它给面板加一个短暂的
+	// onBlur 豁免，避免「关弹窗」把面板本身也一起关掉。
+	void setOnBeforeClose(std::function<void()> cb) { onBeforeClose_ = std::move(cb); }
 
 protected:
 	void onCreated() override;
@@ -87,6 +91,7 @@ private:
 
 	std::function<void(const std::vector<std::wstring>&)> onSave_;
 	std::function<void()> onClosed_;
+	std::function<void()> onBeforeClose_;
 
 	RECT panelRect_{};
 	HWND prevForeground_{ nullptr };

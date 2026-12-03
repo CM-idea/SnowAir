@@ -361,6 +361,8 @@ namespace {
 	// 静默截图关闭时的一次性预置选区（屏幕坐标），由 initNow 消费。
 	bool g_pendingRectValid = false;
 	RECT g_pendingRect{};
+	// 预置选区是否来自「截取焦点窗口」热键（决定这次会话的落盘文件名）
+	bool g_pendingFocusWindow = false;
 }
 
 WinCap::WinCap() : AnnotHost()
@@ -462,6 +464,7 @@ void WinCap::init(StartMode mode)
     // 双击托盘图标会连着来两下，已经开着就不再建第二个
     if (winCap) {
         g_pendingRectValid = false;
+        g_pendingFocusWindow = false;
         return;
     }
 
@@ -523,7 +526,9 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
     // 预置选区：跳过框选，直接进入 Adjust 并显示工具栏
     bool hasPreset = false;
     if (mode == StartMode::Normal && g_pendingRectValid) {
+        const bool fromFocusWindow = g_pendingFocusWindow;
         g_pendingRectValid = false;
+        g_pendingFocusWindow = false;
         const auto clampf = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
         const D2D1_RECT_F rect = D2D1::RectF(
             clampf((float)(g_pendingRect.left - ptr->x), 0.f, ptr->w),
@@ -533,6 +538,7 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
         if (rect.right > rect.left && rect.bottom > rect.top) {
             ptr->stage = CapStage::Adjust;
             ptr->cutMask->maskRect = rect;
+            ptr->focusWindowCapture_ = fromFocusWindow;
             hasPreset = true;
         }
     }
@@ -547,6 +553,10 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
         ptr->cutMask->showBorder = false;
         ptr->cutMask->showHandles = false;
         ptr->cutMask->hideLabel = true;
+    }
+    if (mode == StartMode::Normal) {
+        // 手动框选，以及关闭静默截图后的全屏 / 重复 / 焦点窗口，都进回溯栈。
+        ptr->captureTrailEligible_ = true;
     }
     ptr->createNativeWindow(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_POPUP);
     if (mode == StartMode::Demo) {
@@ -601,11 +611,12 @@ void WinCap::beginDemoCanvas()
     // 临时全局键的镜像在 initNow() 的演示分支里做：会话没真正建起来时不能去改钩子上的绑定
 }
 
-void WinCap::beginWithRect(const RECT& screenRect)
+void WinCap::beginWithRect(const RECT& screenRect, bool focusWindow)
 {
     if (winCap) return;
     g_pendingRect = screenRect;
     g_pendingRectValid = true;
+    g_pendingFocusWindow = focusWindow;
     init(StartMode::Normal);
 }
 
@@ -2129,6 +2140,7 @@ void WinCap::onCreated()
     else if (!hideScreenImg) {
         App::get()->takeScreenShot((int)x, (int)y, (int)w, (int)h, &screenImg);
     }
+    if (captureTrailEligible_) initCaptureTrail();
     pendingGrab_.reset();
     // 「显示光标」快照：必须在窗口显示前抓，否则抓到的是覆盖窗自己的光标
     captureCursorSnapshot();
@@ -2154,6 +2166,7 @@ void WinCap::onCreated()
     // Ctrl+C（取色）/ 方向键 / Enter 这些窗口内按键全都送不到这里。
     takeForegroundFocus();
     CaptureEsc::claim(hwnd);
+    setAnnotTextImeEnabled(hwnd, false);
     // 窗口已经能收鼠标了：把空窗期被盾牌吃掉的那一下按下补进来（还按着就接着拖）
     CaptureShield::drain(hwnd);
 }
@@ -2216,6 +2229,8 @@ void WinCap::layout()
 		cutMask->showBorder = true;
         cutMask->paint(ctx, !predim);
     }
+    // 「全屏参考线」：盖在压暗层与选区描边之上、放大镜之下（放大镜后画，避免被细线穿过）
+    paintGuideLines(ctx);
     if (capLong) capLong->paint(ctx);
     if (stage == CapStage::Long && (annotLive || hasAnnotShapes()) && capLong) {
         D2D1_MATRIX_3X2_F oldXform{};
@@ -2538,7 +2553,8 @@ BOOL WinCap::setCursor()
 		return TRUE;
 	}
 	if (stage == CapStage::Select) {
-		SetCursor(LoadCursor(nullptr, IDC_CROSS));
+		// 「全屏参考线」开着：十字光标由贯穿全屏的十字细线代替，系统光标不再显示
+		SetCursor(guideLinesOn() ? nullptr : LoadCursor(nullptr, IDC_CROSS));
 		return TRUE;
 	}
 	if (stage == CapStage::Long && capLong) {
@@ -2896,6 +2912,8 @@ bool WinCap::commandFromChord(const std::wstring& chord)
 bool WinCap::runCommand(const std::wstring& id)
 {
 	if (editingText) return false;
+	if (id == L"cmd_capture_back") return navigateCaptureTrail(-1);
+	if (id == L"cmd_capture_forward") return navigateCaptureTrail(1);
 	// 码卡片开着时：「完成 / 复制」= 复制二维码结果并收工（Enter、Ctrl+C、工具栏 ✓ 都走这里）；
 	// 其余命令照常执行，但先把卡片收掉。
 	if (qrCardOpen()) {
@@ -4077,6 +4095,8 @@ void WinCap::onClosed()
 {
     if (isClosed) return;
     isClosed = true;
+    setAnnotTextImeEnabled(hwnd, true);
+    captureTrailSessionClosed();
     RemoveWindowSubclass(hwnd, &WinCap::keySubclassProc, 1);
     deferExitAfterRightUp = false;
     CaptureEsc::release(hwnd);
@@ -4681,6 +4701,96 @@ void WinCap::onGlobalMouseDown(WPARAM msg, POINT screenPt)
 	refresh();
 }
 
+// 「全屏参考线」在框选阶段的开关：只有截图框选（Select）时十字光标会被细线替代。
+// 框选完成后（Adjust）光标是箭头/缩放箭头，线只在拖边/拖角时按需补画，见 paintGuideLines。
+// 长截图、录屏、演示画布各有自己的交互（选区锁定、录制画面、白板），一律不画。
+bool WinCap::guideLinesOn() const
+{
+	auto* s = Setting::get();
+	if (!s || !s->getCaptureGuideLines()) return false;
+	if (demoMode) return false;
+	return stage == CapStage::Select;
+}
+
+// 「全屏参考线」：贯穿整个覆盖窗的十字细线，框选阶段替代十字光标；
+// Adjust 阶段只在拖边/拖角时贴着被拖的边绘制，整体拖动不画。
+// 线宽 0.5 逻辑像素 + 半像素偏移，避免抗锯齿把线糊成 2px。
+void WinCap::paintGuideLines(ID2D1DeviceContext* ctx)
+{
+	if (!ctx) return;
+	auto* s = Setting::get();
+	if (!s || !s->getCaptureGuideLines() || demoMode) return;
+
+	bool vertical = false;
+	bool horizontal = false;
+	float gx = 0.f;
+	float gy = 0.f;
+	if (stage == CapStage::Select) {
+		// 框选中：两条线都画，交点就是正在拖的那个角
+		POINT cur{};
+		if (!GetCursorPos(&cur)) return;
+		ScreenToClient(hwnd, &cur);
+		if (cur.x < 0 || cur.y < 0 || cur.x >(int)w || cur.y >(int)h) return;
+		vertical = horizontal = true;
+		gx = (float)cur.x + 0.5f;
+		gy = (float)cur.y + 0.5f;
+	}
+	else if (stage == CapStage::Adjust && isPress && cutMask && cutMask->isResizingEdge()) {
+		// 框选完成后：只在拖边/拖角时画，并且线要**贴在那条边/那个角上**，
+		// 不是跟着光标走 —— 命中带有十几像素宽，按下去时光标可能离边还有几个像素。
+		const auto& r = cutMask->maskRect;
+		const float left = std::floor(r.left) + 0.5f;
+		const float right = std::floor(r.right) + 0.5f;
+		const float top = std::floor(r.top) + 0.5f;
+		const float bottom = std::floor(r.bottom) + 0.5f;
+		switch (cutMask->adjustingHit()) {
+		case MaskHit::Left:
+			vertical = true; gx = left;
+			break;
+		case MaskHit::Right:
+			vertical = true; gx = right;
+			break;
+		case MaskHit::Top:
+			horizontal = true; gy = top;
+			break;
+		case MaskHit::Bottom:
+			horizontal = true; gy = bottom;
+			break;
+		case MaskHit::TopLeft:
+			vertical = horizontal = true; gx = left; gy = top;
+			break;
+		case MaskHit::TopRight:
+			vertical = horizontal = true; gx = right; gy = top;
+			break;
+		case MaskHit::BottomLeft:
+			vertical = horizontal = true; gx = left; gy = bottom;
+			break;
+		case MaskHit::BottomRight:
+			vertical = horizontal = true; gx = right; gy = bottom;
+			break;
+		default:
+			break;
+		}
+	}
+	if (!vertical && !horizontal) return;
+
+	if (!guideBrush_) {
+		auto* d2d = Ling::D2D::get();
+		if (!d2d || !d2d->deviceContext) return;
+		d2d->deviceContext->CreateSolidColorBrush(
+			Ling::Color(ToolbarTheme::selection).getD2DColor(), guideBrush_.GetAddressOf());
+		if (!guideBrush_) return;
+		// 比选区描边淡一些：细线是辅助，不该抢画面
+		guideBrush_->SetOpacity(0.8f);
+	}
+	const float d = dpi > 0.f ? dpi : 1.f;
+	const float lineW = 0.5f * d;
+	if (vertical)
+		ctx->DrawLine(D2D1::Point2F(gx, 0.f), D2D1::Point2F(gx, (float)h), guideBrush_.Get(), lineW);
+	if (horizontal)
+		ctx->DrawLine(D2D1::Point2F(0.f, gy), D2D1::Point2F((float)w, gy), guideBrush_.Get(), lineW);
+}
+
 // 轨迹/波纹共用一支笔刷：色号只在设置里改，颜色变了才重建。
 ID2D1SolidColorBrush* WinCap::ensureMouseFxBrush()
 {
@@ -5282,6 +5392,7 @@ void WinCap::beginVideoCapture()
 void WinCap::startLong()
 {
     if (stage != CapStage::Adjust || !cutMask->hasRect()) return;
+    captureTrailAbandon();
     stage = CapStage::Long;
     enterLiveStage();
     ensureNoMousePierce(); // 长截图全程不允许鼠标穿透
@@ -5300,6 +5411,7 @@ void WinCap::startLong()
 void WinCap::startVideo()
 {
     if (stage != CapStage::Adjust || !cutMask || !cutMask->hasRect()) return;
+    captureTrailAbandon();
 
     if (annotLive) {
         annotLive = false;
@@ -5844,12 +5956,75 @@ namespace {
 				}
 				merged[i].para = para;
 			}
-			// 段首圆点标记：翻译时把它从文本里摘掉，排版时再统一补 —— 否则有的条目
-			// 被引擎保留、有的被吞掉，译文左端就参差（用户看到的就是这个）
-			for (size_t i = 0; i < merged.size(); ++i) {
-				const bool head = (i == 0) || merged[i].para != merged[i - 1].para;
-				if (head) merged[i].bullet = startsWithBullet(merged[i].text);
+		}
+
+		// —— 斜排行：按旋转坐标排成阅读顺序 ——
+		// 轴对齐段落归并会被斜排的包围盒骗到（角度一撑，上下相邻的行也"重叠"），所以上面
+		// 刻意让斜排逐行独立。这里只按（法线 v、基线 u）排序，每行仍各自成段；不做并段，
+		// 否则一行一段的译文会被合成一长句、行宽重新计算后反而对不上原文。
+		{
+			struct RotLine {
+				size_t idx{ 0 };
+				float u0{ 0.f }, v{ 0.f };
+			};
+			auto geomOf = [](const OcrRegion& r, RotLine& g) {
+				float px[4], py[4];
+				for (int k = 0; k < 4; ++k) { px[k] = r.quadX[k]; py[k] = r.quadY[k]; }
+				const float dx = (px[1] - px[0]) + (px[2] - px[3]);
+				const float dy = (py[1] - py[0]) + (py[2] - py[3]);
+				const float rad = std::atan2(dy, dx);
+				const float cs = std::cos(rad), sn = std::sin(rad);
+				float minU = 1e9f, minV = 1e9f, maxV = -1e9f;
+				for (int k = 0; k < 4; ++k) {
+					const float u = px[k] * cs + py[k] * sn;
+					const float v = -px[k] * sn + py[k] * cs;
+					minU = std::min(minU, u);
+					minV = std::min(minV, v); maxV = std::max(maxV, v);
+				}
+				g.u0 = minU; g.v = (minV + maxV) * 0.5f;
+			};
+			size_t run = 0;
+			while (run < merged.size()) {
+				if (!merged[run].rotated || merged[run].vertical) { ++run; continue; }
+				size_t end = run + 1;
+				while (end < merged.size() && merged[end].rotated && !merged[end].vertical) ++end;
+				std::vector<RotLine> rows;
+				rows.reserve(end - run);
+				for (size_t k = run; k < end; ++k) {
+					RotLine g;
+					g.idx = k;
+					geomOf(merged[k], g);
+					rows.push_back(g);
+				}
+				std::stable_sort(rows.begin(), rows.end(), [](const RotLine& a, const RotLine& b) {
+					if (std::fabs(a.v - b.v) > 0.01f) return a.v < b.v;
+					return a.u0 < b.u0;
+				});
+				// 斜排按 **OCR 行** 一行一块：保留识别出来的换行，不把相邻两行并成一句。
+				// 排序只为了阅读顺序（法线 v、基线 u），段号逐个独立。
+				std::vector<OcrRegion> sorted;
+				sorted.reserve(rows.size());
+				for (size_t k = 0; k < rows.size(); ++k) {
+					OcrRegion& r = merged[rows[k].idx];
+					r.para = -(int)(k + 1);   // 临时键：负值不和横排段号冲突
+					sorted.push_back(std::move(r));
+				}
+				for (size_t k = 0; k < sorted.size(); ++k) merged[run + k] = std::move(sorted[k]);
+				run = end;
 			}
+			// 按最终顺序重排段号：横排沿用原段号，斜排用上面的临时键
+			int para = -1;
+			int lastKey = -1000000000;
+			for (auto& r : merged) {
+				if (r.para != lastKey) { ++para; lastKey = r.para; }
+				r.para = para;
+			}
+		}
+		// 段首圆点标记：翻译时把它从文本里摘掉，排版时再统一补 —— 否则有的条目
+		// 被引擎保留、有的被吞掉，译文左端就参差（用户看到的就是这个）
+		for (size_t i = 0; i < merged.size(); ++i) {
+			const bool head = (i == 0) || merged[i].para != merged[i - 1].para;
+			merged[i].bullet = head && startsWithBullet(merged[i].text);
 		}
 
 		// 忽略纯符号/图标：整行没有一个字母、数字或方块字（只有 • → × □ ★ 这类）就不是文字，
@@ -5891,7 +6066,17 @@ OcrResult splitParagraphsByInk(OcrResult r, const std::vector<BYTE>& px, int w, 
 	float minL = 1e9f, maxR = -1e9f;
 	for (size_t i = 0; i < n; ++i) {
 		const auto& rr = r.regions[i];
-		ink[i] = ocr::ocrInkHeight(px, w, h, rr.x, rr.y, rr.w, rr.h);
+		if (rr.rotated) {
+			// 斜排的包围盒被角度撑高，按它量"墨迹高"会把正文误判成标题；
+			// 用四点里的真实行厚换算（与叠加层同一口径）。
+			const float h1 = std::hypot(rr.quadX[3] - rr.quadX[0], rr.quadY[3] - rr.quadY[0]);
+			const float h2 = std::hypot(rr.quadX[2] - rr.quadX[1], rr.quadY[2] - rr.quadY[1]);
+			const float thick = (h1 + h2) * 0.5f;
+			ink[i] = (std::isfinite(thick) && thick > 1.f) ? thick * 0.72f : 0.f;
+		}
+		else {
+			ink[i] = ocr::ocrInkHeight(px, w, h, rr.x, rr.y, rr.w, rr.h);
+		}
 		minL = std::min(minL, rr.x);
 		maxR = std::max(maxR, rr.x + rr.w);
 	}
@@ -5909,13 +6094,18 @@ OcrResult splitParagraphsByInk(OcrResult r, const std::vector<BYTE>& px, int w, 
 	std::vector<char> heading(n, 0);
 	for (size_t i = 0; i < n; ++i) {
 		const bool head = (i == 0) || r.regions[i].para != r.regions[i - 1].para;
-		heading[i] = head && ink[i] >= 3.f && bodyInk >= 3.f
+		const bool inkHeading = ink[i] >= 3.f && bodyInk >= 3.f
 			&& ink[i] >= bodyInk * 1.35f && r.regions[i].w <= blockW * 0.7f;
+		heading[i] = head && inkHeading;
 	}
+	// 重编号前先把原段号留一份：下面会就地改写 para，用改写后的值比较会让
+	// "一次拆分"级联成"后面每行都拆"（诗的每一行都被拆成独立段，译文互相压住）。
+	std::vector<int> origPara(n);
+	for (size_t i = 0; i < n; ++i) origPara[i] = r.regions[i].para;
 	int para = 0;
 	for (size_t i = 0; i < n; ++i) {
 		if (i > 0) {
-			bool same = r.regions[i].para == r.regions[i - 1].para;
+			bool same = origPara[i] == origPara[i - 1];
 			if (same && heading[i] != heading[i - 1]) same = false;   // 字身突变 = 标题/正文交界
 			if (!same) ++para;
 		}
@@ -5947,6 +6137,15 @@ void WinCap::startOcrInternal(bool translateMode)
 		toolOcr->setElementBlock(selectionFromElement_);
 		toolOcr->createNativeWindow(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP);
 		SetWindowLongPtr(toolOcr->hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(hwnd));
+		// 点浮层文字会让它激活、顶到工具栏上面；获得焦点后立刻把工具栏/属性栏提回来。
+		{
+			HWND h = hwnd;
+			toolOcr->onFocus.add([h]() {
+				auto* cap = WinCap::get();
+				if (!cap || cap->hwnd != h) return;
+				cap->raiseToolsAboveOcr();
+			});
+		}
 		// 双击译文/识别文字 = 「完成」；拖选后 Ctrl+C = 只复制选中片段并退出。
 		// 浮层是独立置顶窗口，这两下本来只会被它吃成选区，截图窗永远收不到 —— 表现为"双击后没法粘贴"。
 		// 回调只投递到 UI 队列（收工会销毁本会话），返回后不再碰 this。
@@ -6012,7 +6211,6 @@ void WinCap::startOcrInternal(bool translateMode)
 		req.sourceLang = Setting::get()->getTranslateSourceLang();
 		req.targetLang = Setting::get()->getTranslateTargetLang();
 		const std::wstring trKey = translateCacheKey(req);
-
 		// 选区没动 + 识别出来的文字一致 + 服务/方向一致 → 直接复用上次译文：
 		// 识别与翻译请求都省掉（框选没动，结果必然一样）。这种情况不播任何动效，直接出结果。
 		if (cached) {
@@ -6040,6 +6238,15 @@ void WinCap::startOcrInternal(bool translateMode)
 			// 后台线程里会碰 WinRT（系统 OCR），先初始化 apartment；已初始化会抛，忽略即可
 			try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
 
+			// 回 UI 线程干活（截图会话可能已经结束 → 用 host 校验；识别缓存只在这边写，避免跨线程）
+			auto toUi = [host](std::function<void(WinCap&)> fn) {
+				Ling::App::get()->dq.TryEnqueue([host, fn]() {
+					auto* cap = WinCap::get();
+					if (!cap || cap->hwnd != host) return;
+					fn(*cap);
+				});
+			};
+
 			const OcrResult raw = cached ? cachedResult
 				: OcrService::instance().recognize(cw, ch, ocrPixels.data());
 			const OcrResult merged = splitParagraphsByInk(
@@ -6065,15 +6272,6 @@ void WinCap::startOcrInternal(bool translateMode)
 				}
 				else appendFragment(segments.back(), reg.text);
 			}
-
-			// 回 UI 线程干活（截图会话可能已经结束 → 用 host 校验；识别缓存只在这边写，避免跨线程）
-			auto toUi = [host](std::function<void(WinCap&)> fn) {
-				Ling::App::get()->dq.TryEnqueue([host, fn]() {
-					auto* cap = WinCap::get();
-					if (!cap || cap->hwnd != host) return;
-					fn(*cap);
-				});
-			};
 
 			// 识别一完成就先按识别到的行循环扫框（不显示文字/译文）：翻译可能要等几秒，
 			// 这段时间不能空着 —— 扫框就是等待提示；译文到了由扫框接内容淡入（finishOcrTranslate）。
@@ -6208,6 +6406,22 @@ void WinCap::syncOcrPanel()
 {
 	if (!toolOcr || !cutMask || !cutMask->hasRect() || !toolOcr->hwnd) return;
 	toolOcr->syncToMask(cutMask->maskRect, x, y);
+	// 浮层每次贴回选区后都重新压到工具栏下面（Windows 的 TOPMOST 顺序会随激活变化）
+	raiseToolsAboveOcr();
+}
+
+void WinCap::raiseToolsAboveOcr()
+{
+	// 浮层与本窗口、工具栏都是 TOPMOST；浮层后建，默认会压在工具栏上。
+	// 这里把工具栏/属性栏重新提到 TOPMOST 最前：点浮层里的文字后会触发一次
+	// （见 makePanel 的 onFocus），拖选区/重排属性栏时也会走 syncOcrPanel。
+	auto bring = [](HWND h) {
+		if (h && IsWindow(h) && IsWindowVisible(h))
+			SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	};
+	if (toolSub) bring(toolSub->hwnd);
+	if (toolCap) bring(toolCap->hwnd);
 }
 
 void WinCap::clearOcrPanel()
@@ -6489,6 +6703,12 @@ void WinCap::rememberLastRegion()
     Setting::get()->setLastCaptureRect(rx, ry, rw, rh);
 }
 
+bool WinCap::useFocusedWindowSaveName() const
+{
+    auto* s = Setting::get();
+    return focusWindowCapture_ && s && s->getSaveWindowName();
+}
+
 void WinCap::saveToFile(bool keepOpen)
 {
     std::vector<BYTE> pixels;
@@ -6502,12 +6722,15 @@ void WinCap::saveToFile(bool keepOpen)
     };
     setToolTopmost(false);
     // 「保存格式」决定对话框里默认选中的类型（换类型就地改文件名扩展名）；
-    // 文件名一律走「手动保存文件名格式」的末段 ——
-    // 点选窗口元素也算普通框选（历史上的「焦点窗口」只留给全局热键那条路径）。
+    // 「截取焦点窗口」且开着「保存窗口名」时会话固定「焦点窗口_<时间>」，其余一律走
+    // 「手动保存文件名格式」的末段 —— 点选窗口元素也算普通框选（历史上的「焦点窗口」
+    // 只留给全局热键那条路径）。
     // 起始目录固定「桌面」——手动保存与「截图文件路径」解耦，后者只作用于自动/静默落盘
+    const bool useFocusName = useFocusedWindowSaveName();
     const std::wstring saveExt = Util::extensionFromSaveFormat(Setting::get()->getSaveFormat());
-    const std::wstring defFmt = Setting::get()->getManualSaveFormat();
-    const std::wstring defFallback = Setting::defaultManualSaveFormat();
+    const std::wstring defFmt = useFocusName ? Setting::focusedWindowSaveFormat()
+                                             : Setting::get()->getManualSaveFormat();
+    const std::wstring defFallback = useFocusName ? defFmt : Setting::defaultManualSaveFormat();
     std::wstring defName = Util::previewFileName(defFmt, defFallback, focusAppName_);
     if (auto slash = defName.find_last_of(L'/'); slash != std::wstring::npos) defName = defName.substr(slash + 1);
     auto path = Util::getImageSaveFilePath(hwnd, saveExt, defName, Util::lastSaveDir(false));
@@ -6518,6 +6741,7 @@ void WinCap::saveToFile(bool keepOpen)
     if (Util::saveToFile(path, cw, ch, pixels.data())) {
         Util::rememberSaveDir(false, path);
         Setting::get()->addHistoryFile(path, cw, ch, L"capture", &pixels);
+        commitCaptureTrail();
         if (!keepOpen) close();
     }
     else {
@@ -6544,11 +6768,14 @@ void WinCap::copyToClipboard(bool keepOpen)
     const bool copyAsFile = action == 1;
     const bool cutFile = action == 2;
     std::wstring saved;
-    if (!keepOpen && saveFile) saved = Util::saveCompletedCapture(pixels, cw, ch, focusAppName_);
+    if (!keepOpen && saveFile)
+        saved = useFocusedWindowSaveName() ? Util::saveFocusedWindowCapture(pixels, cw, ch)
+                                           : Util::saveCompletedCapture(pixels, cw, ch, focusAppName_);
     if (!saved.empty() && copyAsFile) Util::addFileToClipboard(saved);
     else if (!saved.empty() && cutFile) Util::addFileToClipboardCut(saved);
     else Util::saveToClipboard(cw, ch, pixels.data());
     if (!saved.empty()) st->addHistoryFile(saved, cw, ch, L"capture", &pixels);
+    commitCaptureTrail();
     if (!keepOpen) close();
 }
 
@@ -6577,6 +6804,7 @@ void WinCap::closeByUser()
         capVideo->discard();
     }
     auto* s = Setting::get();
+    bool savedOk = false;
     if (s && s->getAutoSaveAfterCapture() && !demoMode && stage == CapStage::Adjust) {
         std::vector<BYTE> pixels;
         int cw{ 0 }, ch{ 0 };
@@ -6584,13 +6812,22 @@ void WinCap::closeByUser()
             // 「仅复制图片」时，ESC/关闭也把图放进剪贴板（不落盘）；其余档照旧静默存盘
             if (s->getCaptureFinishAction() == 3) {
                 Util::saveToClipboard(cw, ch, pixels.data());
+                savedOk = true;
             }
             else {
-                const auto path = Util::quietSaveCapture(pixels, cw, ch, focusAppName_);
-                if (!path.empty()) s->addHistoryFile(path, cw, ch, L"autosave", &pixels);
+                // 焦点窗口会话 + 开着「保存窗口名」：固定「焦点窗口_<时间>」；
+                // 否则照旧走「自动保存文件名格式」
+                const auto path = useFocusedWindowSaveName()
+                    ? Util::saveFocusedWindowCapture(pixels, cw, ch)
+                    : Util::quietSaveCapture(pixels, cw, ch, focusAppName_);
+                if (!path.empty()) {
+                    s->addHistoryFile(path, cw, ch, L"autosave", &pixels);
+                    savedOk = true;
+                }
             }
         }
     }
+    if (savedOk) commitCaptureTrail();
     close();
 }
 

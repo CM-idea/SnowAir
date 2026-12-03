@@ -2211,7 +2211,7 @@ void ToolSub::resetStyleToDefaults()
 	// 荧光笔透明度也要回到「初始属性」，否则关闭工具再打开会沿用上一次的临时值
 	{
 		const int markerOp = designInt(ToolKey::Marker, DesignKey::Opacity, -1);
-		penMarkerOpacity = markerOp >= 0 ? std::clamp(markerOp, 10, 100) : 35;
+		penMarkerOpacity = markerOp >= 0 ? std::clamp(markerOp, 10, 100) : 30;
 	}
 	const int tf = designInt(ToolKey::Text, DesignKey::Form, 0);
 	isTextBold = (tf & 1) != 0;

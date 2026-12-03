@@ -4,6 +4,7 @@
 #include <dwrite_3.h>
 #include <wincodec.h>
 #include <memory>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,7 +38,6 @@ public:
 
 	// 全局热键入口：已打开就关掉，否则以鼠标为中心展开
 	static void toggle();
-	static void closeIfOpen();
 	static void closeIfOpenUnlessPinned();
 	static bool isOpen();
 
@@ -62,12 +62,15 @@ private:
 	// —— 数据 ——
 	void ReloadItems();
 	void RebuildShown();
-	void RemeasureRowHeights();
 	bool MatchesFilter(const Entry& item) const;
-	bool MatchesQuery(const Entry& item) const;
+	bool MatchesQuery(const Entry& item, const std::wstring& needleLower) const;
 	bool CopyItem(const Entry& item);
 	bool PinItem(const Entry& item);
 	bool CopyShown(int shownIndex);
+	// 单击卡片内容输出（复制/粘贴）后：先让绿描边提示完整显示，再收起面板。
+	// 固定面板（pinned_）不参与这个自动关闭。
+	void ScheduleOutputClose();
+	void CancelOutputClose();
 	void PasteShown(int shownIndex);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
 	float ColorLineFlashFactor() const;   // 色值行文字变绿的强度 0..1
@@ -75,6 +78,10 @@ private:
 	void PasteSelected();
 	void DeleteShown(int shownIndex);
 	int MeasurePreviewLines(const std::wstring& text, float* outHeight = nullptr);
+	// 估算正文行数（不建 DWrite layout）：打开面板时给所有卡一个高度，实测只做可见行。
+	int EstimatePreviewLines(const std::wstring& text) const;
+	// 可见行的正文实测并回填（含后续行 top 的前缀和修正），返回修正后的卡高。
+	float MeasureVisibleRow(int shownIndex);
 	float CardHeightLogical(const Entry& item, float textContentH) const;
 	float ContentHeightLogical() const;
 	int RowAt(POINT pos) const;
@@ -89,6 +96,9 @@ private:
 
 	// —— 分类设置（漏斗图标）——
 	void BuildCategories();
+	// 首个可见分类 = 默认分类；任何排序/隐藏后都保证至少有一个可见分类。
+	int FirstVisibleCategory() const;
+	void EnsureVisibleCategory();
 	void LoadCategoryPrefs();
 	void SaveCategoryPrefs();
 	void SyncCustomCategories();
@@ -124,6 +134,10 @@ private:
 	// 「新建分类 / 重命名分类」仍然是小号的输入模态，留在面板内。
 	void OpenTagEditor(int shownIndex);
 	void CloseTagEditor(bool save, bool restoreFocus = true);
+	// 统一「临时层」判断与关闭：标签编辑窗 / 分类弹窗 / 标签菜单 / 筛选卡片。
+	// 面板内点击只收临时层；面板外未固定时一起收面板，固定时只收临时层。
+	bool HasTransientUi() const;
+	bool DismissTransientUi();
 	bool TagEditorOpen() const;
 	void OpenCategoryModal();
 	void CloseModal(bool save);
@@ -198,17 +212,54 @@ private:
 	struct Entry
 	{
 		Setting::HistoryItem item;
-		std::wstring kind;        // screenshot / text / image / files
-		std::wstring typeTag;     // 截图 / 文字 / 图片 / 文件
-		std::wstring imagePath;   // 图片/截图缩略图
+		// 剪贴板条目指向 clipStore_ 里已加载的那一页（deque：追加时地址稳定）：
+		// 正文/文件列表不再逐条复制。指向的历史条目为 nullptr。
+		const Setting::ClipboardItem* clip{ nullptr };
+		std::wstring kind;        // screenshot / text / image / files / record
+		std::wstring typeTag;     // 截图 / 文字 / 图片 / 文件 / 屏幕录制
+		std::wstring imagePath;   // 图片/截图/录屏缩略图
+		std::wstring meta;        // 录屏/视频：1920×1080 · 00:32
 		std::vector<std::wstring> tags;
 		bool clipboard{ false };  // true: 标签/删除走 getClipboard*；false: 走 getHistory*
 		// 纯色值条目：卡片按「贴屏」的色值卡样式画（色块 + HEX/RGB 两行）
 		bool isColor{ false };
 		uint32_t colorRgb{ 0 };
 		bool colorRgbFirst{ false };   // 原文是 rgb(...) 就把 RGB 放上面
+		// 正文实测高度（逻辑像素，-1 = 还没量）。打开面板时只估算，滚动到可见再实测并回填。
+		float measuredH{ -1.f };
+
+		const std::wstring& body() const { return clip ? clip->text : item.text; }
 	};
 	std::vector<Entry> items_;
+	// 已加载的剪切板页（deque：Entry.clip 指向的元素地址在追加时保持稳定）。
+	// 打开面板只加载第一页；滚动到底再取下一页，搜索/分类/标签都在 SQL 里过滤。
+	std::deque<Setting::ClipboardItem> clipStore_;
+	std::vector<Entry> historyEntries_;      // 历史条目（数量小，整份常驻）
+	std::unordered_map<std::wstring, std::wstring> sourceByPath_;   // 历史路径 → 来源（文件卡标签用）
+	Setting::ClipboardQuery clipQuery_;
+	size_t clipTotal_{ 0 };        // 当前筛选/搜索下 SQL 里的总条数
+	size_t clipScanOffset_{ 0 };   // 已从库里扫过的行数（含被丢弃的失效条目）
+	size_t totalShown_{ 0 };       // 右下角「共 N 条」：SQL 总数 + 命中的历史条目数
+	bool clipPaged_{ false };      // true = SQL 分页；false = 加密/库不可用时的整份回退
+	bool clipHasMore_{ false };
+	bool clipLoading_{ false };
+	bool clipboardCategoryEmpty_{ false };   // 当前分类只有历史条目（截图/录屏/贴图/其他）
+
+	struct TagCache
+	{
+		std::wstring image, text, file, video, color;
+		std::unordered_map<std::wstring, std::wstring> bySource;
+	};
+	Entry MakeClipboardEntry(const Setting::ClipboardItem& c, TagCache& tags);
+	Entry MakeHistoryEntry(const Setting::HistoryItem& h,
+		const std::vector<std::wstring>& itemTags, TagCache& tags);
+	TagCache MakeTagCache() const;
+	const std::wstring& SourceTagOf(TagCache& tags, const std::wstring& src) const;
+	void BuildClipboardQuery();
+	void ReloadClipboardPage();
+	void RebuildEntries();
+	void MaybeLoadMore();
+	void RefreshForQueryChange();
 
 	struct Category
 	{
@@ -231,7 +282,7 @@ private:
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
 	int copiedShown_{ -1 };           // 刚复制过的行（绿描边，1.2s 后清掉）
-	int hoverAction_{ 0 };            // 0 无 / 1 复制 / 2 置顶 / 3 删除
+	int hoverAction_{ 0 };            // 0 无 / 1 复制 / 2 收藏 / 3 置顶 / 4 删除
 	int hoverChip_{ -1 };
 	// 分类胶囊横向滚动（「全部」固定不动，其余可滚）
 	float chipScroll_{ 0.f };
@@ -280,6 +331,12 @@ private:
 	bool pinned_{ false };
 	bool closeQueued_{ false };
 	bool activated_{ false };
+	// 点卡片内容输出后，宿主焦点会立刻还给上一个窗口；这段时间不要让 onBlur
+	// 抢先 RequestClose，等绿描边提示走完再由定时器收面板。
+	bool suppressBlurClose_{ false };
+	// 点标签编辑窗外面只收弹窗时，目标窗口会激活、面板紧接着失焦；给这段切换一个
+	// 极短的 onBlur 豁免，避免面板跟着被收掉。
+	ULONGLONG suppressBlurUntil_{ 0 };
 	HWND prevForeground_{ nullptr };
 	bool consumedKey_[256]{};
 
@@ -345,7 +402,7 @@ private:
 	ULONGLONG colorFlashStart_{ 0 }; // 色值行文字开始变绿的时间
 
 	std::vector<D2D1_RECT_F> rowPlusRects_;
-	D2D1_RECT_F actionRects_[3]{};
+	D2D1_RECT_F actionRects_[4]{};
 	// 滚动条（轨道用于命中，滑块用于绘制/拖拽）
 	D2D1_RECT_F scrollTrackRect_{};
 	D2D1_RECT_F scrollThumbRect_{};

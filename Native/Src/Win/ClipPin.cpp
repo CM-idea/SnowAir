@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ClipPin.h"
+#include "TopMostGuard.h"
 #include "../ColorText.h"
 #include "PinMenu.h"
 #include "WinPin.h"                 // 条目「贴图」：把图片贴成一张普通贴图
@@ -87,14 +88,6 @@ namespace {
 		return l.rfind(L"http://", 0) == 0 || l.rfind(L"https://", 0) == 0
 			|| l.rfind(L"ftp://", 0) == 0 || l.rfind(L"file://", 0) == 0;
 	}
-	// 时长（秒）→ "00:12" / "1:02:33"
-	std::wstring formatDuration(int sec)
-	{
-		if (sec < 0) sec = 0;
-		const int h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
-		return h > 0 ? wfmt(L"%d:%02d:%02d", h, m, s) : wfmt(L"%02d:%02d", m, s);
-	}
-
 	// 条目第二行：只拼拿得到的字段（尺寸 / 时长 / 大小），拿不到的整段省略
 	std::wstring rowMetaText(const std::wstring& path, bool image, bool video)
 	{
@@ -107,7 +100,7 @@ namespace {
 			// 视频宽高 / 时长走系统属性系统（和资源管理器「详细信息」同源），读不到就只留大小
 			const auto mi = Util::mediaInfo(path);
 			if (mi.width > 0 && mi.height > 0) parts.push_back(wfmt(L"%d×%d", mi.width, mi.height));
-			if (mi.durationSec > 0) parts.push_back(formatDuration(mi.durationSec));
+			if (mi.durationSec > 0) parts.push_back(Util::formatDuration(mi.durationSec));
 		}
 		std::error_code ec;
 		const auto bytes = std::filesystem::file_size(path, ec);
@@ -270,6 +263,13 @@ void ClipPin::showFilesAt(const std::vector<std::wstring>& files, POINT topLeft)
 
 void ClipPin::onCreated()
 {
+	// 贴屏和贴图是同一套「置顶」语义：同样交给置顶守护（见 TopMostGuard.h），
+	// 外力把 WS_EX_TOPMOST 抹掉时会被改回去，菜单「取消置顶」后自动让路。
+	{
+		TopMostGuard::State guard;
+		guard.want = [this]() { return topMost_; };
+		TopMostGuard::attach(hwnd, std::move(guard));
+	}
 	body->setBg(SettingTheme::card);
 	// 外框不在这里画死：默认无边框，打开「显示边框」才按「软件外观 > 贴图边框」的样式描边
 	body->setBorder(0.f, 0);

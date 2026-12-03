@@ -36,6 +36,10 @@
 #include <set>
 #include <cwctype>
 #include <sddl.h>   // ConvertSidToStringSidW
+// 剪贴板改用 SQLite 存储：用系统自带的 winsqlite3.dll（Win10 1709+ 随机提供），
+// 不额外带 DLL，exe 仍是单文件。库文件 clipboard.db 与 local.json 同目录。
+#include <winsqlite/winsqlite3.h>
+#pragma comment(lib, "winsqlite3.lib")
 
 namespace {
     std::unique_ptr<Setting> setting;
@@ -908,21 +912,25 @@ void Setting::init()
     setting->migrateCacheDirs();
     // 启动时清理旧版本遗留的 AI 配置（AI 对话 / AI 视觉 OCR / AI 翻译）
     setting->purgeRemovedAiSettings();
-    // 启动时清理旧程序（ScreenCapture）留下的历史键位
+    // 启动时清理旧版本留下的历史键位
     setting->purgeLegacyShortcutKeys();
     // 视频/录屏文件已经不在了：对应的封面缓存也不再保留
     setting->pruneOrphanThumbCache();
     // 按「文件保留天数」清理过期历史：之前只在改设置或打开历史页时才跑，
     // 用户设成 1 天后隔天启动程序，旧文件还留在盘里（本次修复）。
     setting->pruneExpiredHistory();
-    // 旧数据里同内容的剪贴板条目收敛成一条
+    // 加密模式（local.fow）下把旧数据里同内容的剪贴板条目收敛成一条；
+    // 默认 SQLite 路径在写入时已按内容指纹去重，函数内会直接返回。
     setting->dedupeClipboardItems();
+    // 按「剪切板记录保留天数」清理过期条目（默认永久）
+    setting->pruneExpiredClipboard();
     installClipboardWatch();
 }
 
 void Setting::dispose()
 {
     uninstallClipboardWatch();
+    if (setting) setting->closeClipboardDb();   // checkout WAL，退出后只剩单个 clipboard.db
     setting.reset();
 }
 
@@ -1118,7 +1126,7 @@ void Setting::purgeRemovedAiSettings()
     if (changed) save();
 }
 
-// 旧程序 ScreenCapture（本工程前身）写入 shortcutKey 的历史键位只有一条 `cap`（区域截图，
+// 本工程前身写入 shortcutKey 的历史键位只有一条 `cap`（区域截图，
 // 默认 Ctrl+Alt+A）。现用 id 为 capture（见 kHotkeys），`cap` 不在表内、永不会被注册，
 // 启动时删除，避免残留随 config.json 长期留存。
 void Setting::purgeLegacyShortcutKeys()
@@ -2013,6 +2021,8 @@ bool Setting::getFeatureTips() { return featBool(L"featureTips", true); }
 void Setting::setFeatureTips(bool on) { setFeatBool(L"featureTips", on); }
 bool Setting::getHotkeyTip() { return featBool(L"hotkeyTip", false); }
 void Setting::setHotkeyTip(bool on) { setFeatBool(L"hotkeyTip", on); }
+bool Setting::getCaptureGuideLines() { return featBool(L"captureGuideLines", false); }
+void Setting::setCaptureGuideLines(bool on) { setFeatBool(L"captureGuideLines", on); }
 
 bool Setting::getFindWindowElements() { return featBool(L"findWindowElements", true); }
 void Setting::setFindWindowElements(bool on) { setFeatBool(L"findWindowElements", on); }
@@ -2218,6 +2228,8 @@ int Setting::getLastArrowHead() { return featInt(L"lastArrowHead", 0); }
 void Setting::setLastArrowHead(int v) { setFeatInt(L"lastArrowHead", v); }
 bool Setting::getAutoSaveAfterCapture() { return featBool(L"autoSaveAfterCapture", false); }
 void Setting::setAutoSaveAfterCapture(bool on) { setFeatBool(L"autoSaveAfterCapture", on); }
+bool Setting::getSaveWindowName() { return featBool(L"saveWindowName", false); }
+void Setting::setSaveWindowName(bool on) { setFeatBool(L"saveWindowName", on); }
 std::wstring Setting::getSaveFormat() { return featStr(L"saveFormat", L"PNG (*.png)"); }
 void Setting::setSaveFormat(const std::wstring& v) { setFeatStr(L"saveFormat", v); }
 int Setting::getCaptureFinishAction()
@@ -2266,7 +2278,7 @@ void Setting::restoreFunctionRecordDefaults()
 	setRecordMic(0);
 	setVideoEncoder(0);
 	setEncodeSpeed(1);
-	setHwAccel(true);
+	setHwAccel(false);
 	setHideToolbarInRecord(true);
 	setKeyOverlayPos(kKeyOverlayNone);
 	setSelFollowMouse(false);
@@ -2305,7 +2317,7 @@ void Setting::restoreFunctionTranslateDefaults()
 	setQuickTranslateNewSession(false);
 }
 
-// 其他功能：功能提示开、快捷键提示关、记忆工具样式关、悬停预览关、静默截图开
+// 其他功能：功能提示开、快捷键提示关、记忆工具样式关、悬停预览关、静默截图开、保存窗口名关
 void Setting::restoreFunctionOtherDefaults()
 {
 	setFeatureTips(true);
@@ -2315,6 +2327,8 @@ void Setting::restoreFunctionOtherDefaults()
 	setSilentCapture(true);
 	setCaptureToolbarAlign(0);
 	setPauseHotkeysFullscreen(false);
+	setClipboardRetentionDays(-1);
+	setSaveWindowName(false);
 }
 
 // —— 与上面的 restore* 成对：判断该子页是否**仍是出厂值**（供「恢复默认」按钮置灰）——
@@ -2338,7 +2352,7 @@ bool Setting::functionRecordAtDefaults()
 {
 	return getVideoQuality() == 4 && getVideoFps() == 0 && getGifQuality() == 1
 		&& getGifFps() == 1 && getGifFormat() == 0 && getRecordMic() == 0
-		&& getVideoEncoder() == 0 && getEncodeSpeed() == 1 && getHwAccel()
+		&& getVideoEncoder() == 0 && getEncodeSpeed() == 1 && !getHwAccel()
 		&& getHideToolbarInRecord() && getKeyOverlayPos() == kKeyOverlayNone && !getSelFollowMouse()
 		&& !getRecordToolbarPeek() && !getRecordDefaultPierce()
 		&& getMouseTrailEffect() == kMouseTrailNone
@@ -2367,9 +2381,10 @@ bool Setting::functionTranslateAtDefaults()
 bool Setting::functionOtherAtDefaults()
 {
 	return getFeatureTips() && !getHotkeyTip()
-		&& !getRememberToolStyle() && !getHoverPreview()
+		&& !getRememberToolStyle() && !getHoverPreview() && !getCaptureGuideLines()
 		&& getSilentCapture() && getCaptureToolbarAlign() == 0
-		&& !getPauseHotkeysFullscreen();
+		&& !getPauseHotkeysFullscreen() && getClipboardRetentionDays() == -1
+		&& !getSaveWindowName();
 }
 
 int Setting::getVideoQuality() { return featInt(L"videoQuality", 4); }
@@ -2388,7 +2403,7 @@ int Setting::getVideoEncoder() { return featInt(L"videoEncoder", 0); }
 void Setting::setVideoEncoder(int v) { setFeatInt(L"videoEncoder", v); }
 int Setting::getEncodeSpeed() { return featInt(L"encodeSpeed", 1); }
 void Setting::setEncodeSpeed(int v) { setFeatInt(L"encodeSpeed", v); }
-bool Setting::getHwAccel() { return featBool(L"hwAccel", true); }
+bool Setting::getHwAccel() { return featBool(L"hwAccel", false); }
 void Setting::setHwAccel(bool on) { setFeatBool(L"hwAccel", on); }
 bool Setting::getHideToolbarInRecord() { return featBool(L"hideToolbarInRecord", true); }
 void Setting::setHideToolbarInRecord(bool on) { setFeatBool(L"hideToolbarInRecord", on); }
@@ -2467,6 +2482,8 @@ void Setting::setMouseHighlightColor(UINT32 rgba)
 std::wstring Setting::defaultManualSaveFormat() { return L"SnowAir_{{YYYY-MM-DD_HH-mm-ss}}"; }
 std::wstring Setting::defaultAutoSaveFormat() { return L"SnowAir_auto_{{YYYY-MM-DD_HH-mm-ss}}"; }
 std::wstring Setting::defaultVideoRecordFormat() { return L"SnowAir_Video_{{YYYY-MM-DD_HH-mm-ss}}"; }
+// 格式本身刻意不提供 get/set：焦点窗口截图的名字固定，只由「保存窗口名」开关决定用不用。
+std::wstring Setting::focusedWindowSaveFormat() { return L"焦点窗口_{{YYYY-MM-DD_HH-mm-ss}}"; }
 
 std::wstring Setting::getManualSaveFormat() { return featStr(L"manualSaveFormat", L""); }
 void Setting::setManualSaveFormat(const std::wstring& v) { setFeatStr(L"manualSaveFormat", v); }
@@ -2482,6 +2499,24 @@ void Setting::setRecordDir(const std::wstring& v) { setFeatStr(L"recordDir", v);
 
 int Setting::getHistoryRetentionDays() { return featInt(L"historyRetentionDays", -1); }
 void Setting::setHistoryRetentionDays(int days) { setFeatInt(L"historyRetentionDays", days); }
+int Setting::getClipboardRetentionDays() { return featInt(L"clipboardRetentionDays", -1); }
+void Setting::setClipboardRetentionDays(int days)
+{
+	if (days != 7 && days != 30 && days != 60) days = -1;
+	setFeatInt(L"clipboardRetentionDays", days);
+	pruneExpiredClipboard();
+}
+int Setting::getCaptureTrailDepth()
+{
+    // 0 = 无；1-9999 = 自定义保留数量；-1 = 不限制。
+    // 1 与 0 一样没有可回溯的历史，但保留用户输入值，避免自定义框里填 1 被读回 0。
+    return featInt(L"captureTrailDepth", 0);
+}
+void Setting::setCaptureTrailDepth(int depth)
+{
+    if (depth != -1 && depth != 0 && (depth < 1 || depth > 9999)) depth = 0;
+    setFeatInt(L"captureTrailDepth", depth);
+}
 bool Setting::getDisableCaptureHistory() { return featBool(L"disableCaptureHistory", false); }
 void Setting::setDisableCaptureHistory(bool on) { setFeatBool(L"disableCaptureHistory", on); }
 int Setting::getAppTheme() { return featInt(L"appTheme", 0); }
@@ -3086,7 +3121,7 @@ UINT32 Setting::getTrayCustomColor()
     auto f = featuresObj();
     if (!f.HasKey(L"trayCustomColor")
         || f.GetNamedValue(L"trayCustomColor").ValueType() != JsonValueType::Number)
-        return 0x34C759FF;   // 默认主题绿
+        return 0x34C759FF; // 默认主题绿
     return static_cast<UINT32>(f.GetNamedValue(L"trayCustomColor").GetNumber());
 }
 void Setting::setTrayCustomColor(UINT32 rgba)
@@ -3172,25 +3207,72 @@ std::filesystem::path Setting::getLocalDataPath()
     return dir;
 }
 
+namespace {
+    // 「修改时间 + 大小」戳，用来判断读取缓存是否还新鲜。
+    // 返回 0 = 取不到（文件不存在 / 没权限），此时不走缓存。
+    unsigned long long fileStamp(const std::filesystem::path& file)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) return 0;
+        const unsigned long long ticks =
+            (static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32)
+            | fad.ftLastWriteTime.dwLowDateTime;
+        const unsigned long long size =
+            (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        return (ticks * 1315423911ull) ^ size;
+    }
+}
+
+// local.json 的读取缓存：按「修改时间 + 大小」判断是否过期，本进程写盘后同步更新，
+// 避免历史页 / 剪贴板浮层一次刷新反复解析整份文件。
 JsonObject Setting::loadLocalData()
 {
     std::lock_guard<std::recursive_mutex> lock(localDataMutex());
     const auto path = getLocalDataPath();
+    const unsigned long long stamp = fileStamp(path);
+    if (localDataCacheValid_ && stamp != 0 && localDataCacheStamp_ == stamp)
+        return localDataCache_;
+
     std::wstring text;
-    if (!readConfigContent(path, text) || isBlankConfig(text)) return JsonObject{};
+    if (!readConfigContent(path, text) || isBlankConfig(text))
+    {
+        // 读不出来（被占用 / 没权限）不能写缓存：下次调用还要再试一次。
+        return JsonObject{};
+    }
     JsonObject obj{ nullptr };
-    if (JsonObject::TryParse(text, obj)) return obj;
+    if (JsonObject::TryParse(text, obj))
+    {
+        localDataCache_ = obj;
+        localDataCacheStamp_ = stamp;
+        localDataCacheValid_ = stamp != 0;
+        return obj;
+    }
     // 文件损坏：备份为 .bad，本次按空数据读取；后续写入会重建文件
     std::error_code ec;
     std::filesystem::copy_file(path, siblingOf(path, L".bad"),
         std::filesystem::copy_options::overwrite_existing, ec);
+    localDataCache_ = JsonObject{ nullptr };
+    localDataCacheStamp_ = stamp;
+    localDataCacheValid_ = stamp != 0;
     return JsonObject{};
 }
 
 bool Setting::saveLocalData(const JsonObject& data)
 {
     std::lock_guard<std::recursive_mutex> lock(localDataMutex());
-    return writeConfigAtomic(getLocalDataPath(), std::wstring{ data.Stringify() });
+    const auto path = getLocalDataPath();
+    if (!writeConfigAtomic(path, std::wstring{ data.Stringify() }))
+    {
+        // 写失败：内存里可能已经被改过（读-改-写），缓存不能留这份未落盘的结果
+        localDataCache_ = JsonObject{ nullptr };
+        localDataCacheStamp_ = 0;
+        localDataCacheValid_ = false;
+        return false;
+    }
+    localDataCache_ = data;
+    localDataCacheStamp_ = fileStamp(path);
+    localDataCacheValid_ = localDataCacheStamp_ != 0;
+    return true;
 }
 
 std::wstring Setting::getLocalStateString(const wchar_t* key)
@@ -3532,6 +3614,62 @@ namespace {
 
 // 历史页用：索引 + 扫描「截图文件路径 / 录屏文件路径」里已有的媒体文件。
 // 这些文件没走过登记流程（如旧版本、手动拷进来的）也照样显示，保证“可见即所得”。
+// ================ 历史收藏 ================
+namespace {
+std::wstring favoriteKeyForItem(const Setting::HistoryItem& it)
+{
+    if (it.source == L"clipboard") return L"clipboard:" + it.id;
+    if (!it.filePath.empty()) return L"file:" + historyPathKey(it.filePath);
+    return L"history:" + it.id;
+}
+std::wstring favoriteKeyForPath(const std::wstring& path)
+{
+    return L"file:" + historyPathKey(path);
+}
+std::vector<std::wstring> favoriteKeysFromStore(const JsonObject& store)
+{
+    std::vector<std::wstring> keys;
+    if (!store.HasKey(L"favorites") || store.GetNamedValue(L"favorites").ValueType() != JsonValueType::Array)
+        return keys;
+    const auto arr = store.GetNamedArray(L"favorites");
+    for (uint32_t i = 0; i < arr.Size(); ++i) {
+        const auto v = arr.GetAt(i);
+        if (v.ValueType() == JsonValueType::String) keys.emplace_back(v.GetString().c_str());
+    }
+    return keys;
+}
+bool favoriteKeysContain(const std::vector<std::wstring>& keys, const std::wstring& key)
+{
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+}
+
+void Setting::ensureFavoriteCache()
+{
+    if (favoriteCacheLoaded_) return;
+    favoriteCache_ = favoriteKeysFromStore(loadHistoryStore());
+    favoriteCacheLoaded_ = true;
+}
+
+bool Setting::isFavoriteItem(const HistoryItem& item)
+{
+    ensureFavoriteCache();
+    return favoriteKeysContain(favoriteCache_, favoriteKeyForItem(item));
+}
+
+void Setting::setItemFavorite(const HistoryItem& item, bool on)
+{
+    ensureFavoriteCache();
+    const auto key = favoriteKeyForItem(item);
+    favoriteCache_.erase(std::remove(favoriteCache_.begin(), favoriteCache_.end(), key), favoriteCache_.end());
+    if (on) favoriteCache_.push_back(key);
+    auto store = loadHistoryStore();
+    JsonArray arr;
+    for (const auto& k : favoriteCache_) arr.Append(JsonValue::CreateStringValue(k.c_str()));
+    store.SetNamedValue(L"favorites", arr);
+    saveHistoryStore(store);
+}
+
 bool Setting::isOwnHistoryFile(const std::wstring& filePath)
 {
     if (filePath.empty()) return false;
@@ -3888,9 +4026,11 @@ std::wstring Setting::addPinHistory(const std::wstring& sourcePath, int width, i
 void Setting::clearPinHistory()
 {
     historyUiCacheDirty_ = true;
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
     JsonArray arr;
     for (auto& it : getHistoryItems()) {
         if (it.source != L"pin") { arr.Append(historyItemToJson(it)); continue; }
+        if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) { arr.Append(historyItemToJson(it)); continue; }
         // 只删 PinHistory 缓存；引用截图/剪贴板等源文件的记录只删记录，不动原图
         std::error_code ec;
         if (isPinHistoryFile(it.filePath))
@@ -3927,6 +4067,7 @@ bool isCachePath(const std::wstring& path)
            isUnderDir(file, s->getCacheRoot() / L"Thumb") ||
            isUnderDir(file, s->getCacheRoot() / L"RackQuick") ||
            isUnderDir(file, s->getCacheRoot() / L"IconCache") ||
+           isUnderDir(file, s->getCacheRoot() / L"CaptureTrail") ||
            isUnderDir(file, data / L"Clipboard") || isUnderDir(file, data / L"ThumbCache") ||
            isUnderDir(file, data / L"RackQuick") || isUnderDir(file, data / L"IconCache") ||
            isPinHistoryFile(file);
@@ -3953,11 +4094,12 @@ void Setting::pruneExpiredHistory()
     long long cutoff = nowMs - static_cast<long long>(days) * 24LL * 3600LL * 1000LL;
 
     historyUiCacheDirty_ = true;
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
     auto list = getHistoryItems();
     std::vector<HistoryItem> keep;
     for (auto& it : list) {
-        // 超过保留天数的截图与录屏都会清理
-        if (it.createdAt >= cutoff) {
+        // 收藏项永不按天数清理
+        if (it.createdAt >= cutoff || favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) {
             keep.push_back(it);
             continue;
         }
@@ -3984,6 +4126,7 @@ void Setting::pruneExpiredHistory()
             if (!historyExtMatch(path, { L"png", L"jpg", L"jpeg", L"webp", L"bmp", L"avif", L"jxl",
                                          L"mp4", L"gif", L"apng" })) continue;
             if (!isOwnHistoryFile(path)) continue;
+            if (favoriteKeysContain(favoriteKeys, favoriteKeyForPath(path))) continue;
             if (historyFileTimeMs(it->path()) >= cutoff) continue;
             deleteHistoryFile(path);
         }
@@ -4000,6 +4143,44 @@ void Setting::pruneExpiredHistory()
     saveHistoryStore(store);
 }
 
+// 剪切板记录按保留天数清理：默认 -1 永久保留；收藏项永不清理。
+// 只删本软件缓存目录里的图片/文件，不碰用户自己的文件。
+void Setting::pruneExpiredClipboard()
+{
+    const int days = getClipboardRetentionDays();
+    if (days < 0) return;
+    if (clipboardStoreUnreadable()) return;
+
+    const auto now = std::chrono::system_clock::now();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count();
+    const long long cutoff = nowMs - static_cast<long long>(days) * 24LL * 3600LL * 1000LL;
+
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
+
+    auto items = getClipboardItems();
+    if (items.empty()) return;
+    std::vector<ClipboardItem> keep;
+    keep.reserve(items.size());
+    bool changed = false;
+    for (auto& it : items) {
+        if (it.createdAt >= cutoff || favoriteKeysContain(favoriteKeys, L"clipboard:" + it.id)) {
+            keep.push_back(std::move(it));
+            continue;
+        }
+        changed = true;
+        std::error_code ec;
+        if (it.type == L"image" && !it.filePath.empty()) {
+            std::filesystem::remove(it.filePath, ec);
+        } else if (it.type == L"files") {
+            for (const auto& f : it.files)
+                if (isCachePath(f)) std::filesystem::remove(f, ec);
+        }
+        std::filesystem::remove(getHistoryThumbDir() / (it.id + L".png"), ec);
+    }
+    if (changed) writeClipboardItems(keep);
+}
+
 void Setting::pruneOrphanThumbCache()
 {
     // 剪切板数据读不出来时 getClipboardItems() 返回空，会把所有剪贴板缩略图/预览当孤儿删掉；
@@ -4014,7 +4195,16 @@ void Setting::pruneOrphanThumbCache()
     // 用 set 比对，避免 O(缩略图 × 条目) 的线性查找。
     std::set<std::wstring> keep;
     for (const auto& it : getHistoryItems()) keep.insert(it.id + L".png");
-    for (const auto& c : getClipboardItems()) keep.insert(c.id + L".png");
+    // SQLite 模式只取 id（不把几万条正文读进内存）；加密模式仍走整份列表
+    std::set<std::wstring> clipIds;
+    if (!getClipboardEncrypt() && clipboardDbAllIds(clipIds)) {
+        for (const auto& id : clipIds) keep.insert(id + L".png");
+    } else {
+        for (const auto& c : getClipboardItems()) {
+            keep.insert(c.id + L".png");
+            clipIds.insert(c.id);
+        }
+    }
 
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
@@ -4029,8 +4219,10 @@ void Setting::pruneOrphanThumbCache()
     // 清空/删除条目后可能留下孤儿文件，这里一并按"还有没有条目引用"清掉。
     auto clipDir = getClipboardDir();
     if (!std::filesystem::is_directory(clipDir, ec)) return;
-    std::set<std::wstring> clipIds;
-    for (const auto& c : getClipboardItems()) clipIds.insert(c.id);
+    if (clipIds.empty() && (getClipboardEncrypt() || clipboardDb_ == nullptr)) {
+        // 加密模式或 SQLite 库不可用时，按空集合清理会误删全部缓存，直接跳过。
+        return;
+    }
     for (const auto& entry : std::filesystem::directory_iterator(clipDir, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
         const std::wstring name = entry.path().filename().wstring();
@@ -4049,9 +4241,11 @@ void Setting::removeHistoryItem(const std::wstring& id, bool deleteFile)
     auto list = getHistoryItems();
     std::vector<HistoryItem> keep;
     bool found = false;
+    HistoryItem removed;
     for (auto& it : list) {
         if (it.id == id) {
             found = true;
+            removed = it;
             // 历史即真实文件：deleteFile=true 时删条目就删文件（缓存直接删，用户文件走回收站）。
             // 贴图记录：只删 PinHistory 缓存，不动截图/剪贴板等源文件。
             std::error_code ec;
@@ -4080,15 +4274,28 @@ void Setting::removeHistoryItem(const std::wstring& id, bool deleteFile)
     auto store = loadHistoryStore();
     store.SetNamedValue(L"items", arr);
     saveHistoryStore(store);
+
+    // 手动删除后，条目不再存在；收藏 key 一并清掉，避免以后同 id/路径再次出现时被误判为收藏。
+    if (found) {
+        setItemFavorite(removed, false);
+    } else {
+        HistoryItem scanned;
+        scanned.id = id;
+        scanned.filePath = id;
+        scanned.source = L"capture";
+        setItemFavorite(scanned, false);
+    }
 }
 
 void Setting::clearAllHistory(int sourceTab)
 {
     historyUiCacheDirty_ = true;
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
     // 只清「本软件登记过」的历史文件：索引条目的 id 是 h<时间>-<序号>，
     // 目录扫描出来的外部文件 id 就是路径本身，这类文件不删除、也不影响登记表。
     auto list = getHistoryItemsForUi(true);
     for (auto& it : list) {
+        if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) continue;   // 收藏项清空时也保留
         if (it.id == it.filePath) continue;   // 目录里用户自己放的文件，跳过
         if (it.source == L"pin") continue;    // 贴图记录只记引用；由 clearPinHistory 单独清
         const bool isRecord = (it.source == L"record");
@@ -4102,6 +4309,10 @@ void Setting::clearAllHistory(int sourceTab)
     JsonArray arr;
     for (auto& it : getHistoryItems()) {
         if (it.source == L"pin") {
+            arr.Append(historyItemToJson(it));
+            continue;
+        }
+        if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) {
             arr.Append(historyItemToJson(it));
             continue;
         }
@@ -4119,9 +4330,11 @@ void Setting::clearAllHistory(int sourceTab)
 void Setting::clearOtherFiles()
 {
     historyUiCacheDirty_ = true;
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
     auto list = getHistoryItemsForUi(true);
     for (auto& it : list) {
         if (it.id != it.filePath) continue;
+        if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) continue;
         deleteHistoryFile(it.filePath);
     }
     historyUiCacheDirty_ = true;
@@ -4139,6 +4352,28 @@ namespace {
         unsigned h = 2166136261u;
         for (BYTE b : data) { h ^= b; h *= 16777619u; }
         return h;
+    }
+
+    // 图片/文件路径失效、空文本就不显示（JSON 与 SQLite 两条读取路径共用同一判定）
+    bool clipboardItemUsable(const Setting::ClipboardItem& it)
+    {
+        if (it.type == L"image") {
+            std::error_code ec;
+            if (it.filePath.empty() || !std::filesystem::exists(it.filePath, ec)) return false;
+        }
+        else if (it.type == L"files") {
+            if (it.files.empty()) return false;
+            bool anyExists = false;
+            for (const auto& f : it.files) {
+                std::error_code ec;
+                if (std::filesystem::exists(f, ec)) { anyExists = true; break; }
+            }
+            if (!anyExists) return false;
+        }
+        else if (it.type == L"text" && it.text.empty()) {
+            return false;
+        }
+        return true;
     }
 
     std::vector<Setting::ClipboardItem> clipboardItemsFromArray(const JsonArray& arr)
@@ -4173,27 +4408,636 @@ namespace {
                     }
                 }
             }
-            if (it.type == L"image") {
-                std::error_code ec;
-                if (it.filePath.empty() || !std::filesystem::exists(it.filePath, ec)) continue;
-            }
-            if (it.type == L"files") {
-                if (it.files.empty()) continue;
-                // 文件条目只保存路径，不复制内容：源文件全部不存在时（例如聊天软件临时文件被清理），
-                // 与图片条目一致，不再显示这条失效记录；文件恢复后会自动重新出现。
-                bool anyExists = false;
-                for (const auto& f : it.files) {
-                    std::error_code ec;
-                    if (std::filesystem::exists(f, ec)) { anyExists = true; break; }
-                }
-                if (!anyExists) continue;
-            }
-            if (it.type == L"text" && it.text.empty()) continue;
+            if (!clipboardItemUsable(it)) continue;
             out.push_back(std::move(it));
         }
         return out;
     }
 
+}
+
+// ============================================================================
+// 剪贴板 SQLite 存储（未开启「剪贴板加密」时使用）：一条记录一行，复制只 INSERT/UPDATE 一行；
+// 浮层 / 历史页 / 信封按页查询（ClipboardQuery），不再整份加载。
+// 加密开关打开时仍走 local.fow（隐私优先），两条路径互斥。
+// ============================================================================
+
+namespace {
+    // 归一化正文（定义在文件后面；SQLite 这边补文本指纹时要用）
+    std::wstring normalizedClipboardText(const std::wstring& text);
+
+    constexpr const char* kClipboardDbSchema =
+        "CREATE TABLE IF NOT EXISTS items("
+        " id TEXT PRIMARY KEY NOT NULL,"
+        " type TEXT NOT NULL DEFAULT 'text',"
+        " text TEXT,"
+        " filePath TEXT,"
+        " width INTEGER NOT NULL DEFAULT 0,"
+        " height INTEGER NOT NULL DEFAULT 0,"
+        " createdAt INTEGER NOT NULL DEFAULT 0,"
+        " hash INTEGER NOT NULL DEFAULT 0,"
+        " tags TEXT,"
+        " files TEXT);"
+        "CREATE INDEX IF NOT EXISTS idx_clip_created ON items(createdAt);"
+        "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v TEXT);";
+
+    std::wstring dbWide(const void* text)
+    {
+        if (!text) return {};
+        const auto* s = static_cast<const wchar_t*>(text);
+        return std::wstring{ s };
+    }
+
+    std::wstring dbLastError(sqlite3* db)
+    {
+        return db ? dbWide(sqlite3_errmsg16(db)) : L"db is null";
+    }
+
+    bool dbExec(sqlite3* db, const char* sql, std::wstring* error)
+    {
+        if (!db) return false;
+        char* message = nullptr;
+        const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &message);
+        if (rc == SQLITE_OK) return true;
+        if (error) *error = message ? dbWide(message) : dbLastError(db);
+        if (message) sqlite3_free(message);
+        return false;
+    }
+
+    // tags / files 用 '\n' 拼成一列（路径与标签里不会有换行）
+    std::wstring dbJoinLines(const std::vector<std::wstring>& values)
+    {
+        std::wstring out;
+        for (const auto& v : values) {
+            if (v.empty()) continue;
+            if (!out.empty()) out.push_back(L'\n');
+            out += v;
+        }
+        return out;
+    }
+
+    std::vector<std::wstring> dbSplitLines(const std::wstring& text)
+    {
+        std::vector<std::wstring> out;
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t pos = text.find(L'\n', start);
+            const size_t end = pos == std::wstring::npos ? text.size() : pos;
+            if (end > start) out.push_back(text.substr(start, end - start));
+            if (pos == std::wstring::npos) break;
+            start = pos + 1;
+        }
+        return out;
+    }
+
+    // 文本内容指纹（FNV-1a 32）：去重时先比指纹，命中再比全文
+    unsigned dbTextHashOf(const std::wstring& text)
+    {
+        unsigned hash = 2166136261u;
+        for (wchar_t c : text) {
+            hash ^= static_cast<unsigned>(c);
+            hash *= 16777619u;
+        }
+        return hash;
+    }
+
+    bool dbItemEquals(const Setting::ClipboardItem& a, const Setting::ClipboardItem& b)
+    {
+        if (a.id != b.id || a.type != b.type || a.createdAt != b.createdAt ||
+            a.width != b.width || a.height != b.height || a.hash != b.hash ||
+            a.filePath != b.filePath || a.files != b.files || a.tags != b.tags ||
+            a.text.size() != b.text.size())
+            return false;
+        return a.text.empty() ||
+               std::memcmp(a.text.data(), b.text.data(), a.text.size() * sizeof(wchar_t)) == 0;
+    }
+
+    constexpr int kColId = 0, kColType = 1, kColText = 2, kColPath = 3, kColWidth = 4,
+                  kColHeight = 5, kColCreated = 6, kColHash = 7, kColTags = 8, kColFiles = 9;
+
+    void dbReadItem(sqlite3_stmt* st, Setting::ClipboardItem& it)
+    {
+        it.id = dbWide(sqlite3_column_text16(st, kColId));
+        it.type = dbWide(sqlite3_column_text16(st, kColType));
+        it.text = dbWide(sqlite3_column_text16(st, kColText));
+        it.filePath = dbWide(sqlite3_column_text16(st, kColPath));
+        it.width = sqlite3_column_int(st, kColWidth);
+        it.height = sqlite3_column_int(st, kColHeight);
+        it.createdAt = sqlite3_column_int64(st, kColCreated);
+        it.hash = static_cast<unsigned>(sqlite3_column_int64(st, kColHash));
+        it.tags = dbSplitLines(dbWide(sqlite3_column_text16(st, kColTags)));
+        it.files = dbSplitLines(dbWide(sqlite3_column_text16(st, kColFiles)));
+    }
+
+    void dbBindItem(sqlite3_stmt* st, const Setting::ClipboardItem& it)
+    {
+        const std::wstring tags = dbJoinLines(it.tags);
+        const std::wstring files = dbJoinLines(it.files);
+        const auto bindText = [&](int index, const std::wstring& value) {
+            sqlite3_bind_text16(st, index, value.c_str(),
+                static_cast<int>(value.size() * sizeof(wchar_t)), SQLITE_TRANSIENT);
+        };
+        bindText(1, it.id);
+        bindText(2, it.type);
+        bindText(3, it.text);
+        bindText(4, it.filePath);
+        sqlite3_bind_int(st, 5, it.width);
+        sqlite3_bind_int(st, 6, it.height);
+        sqlite3_bind_int64(st, 7, it.createdAt);
+        sqlite3_bind_int64(st, 8, static_cast<sqlite3_int64>(it.hash));
+        bindText(9, tags);
+        bindText(10, files);
+    }
+}
+
+std::filesystem::path Setting::getClipboardDbPath()
+{
+    auto file = dataPath;
+    file.append(L"clipboard.db");
+    return file;
+}
+
+bool Setting::openClipboardDb(std::wstring* error)
+{
+    if (clipboardDb_) return true;
+    const auto file = getClipboardDbPath();
+    std::error_code ec;
+    if (!file.parent_path().empty()) std::filesystem::create_directories(file.parent_path(), ec);
+    clipboardDbExisted_ = std::filesystem::exists(file, ec);
+
+    sqlite3* db = nullptr;
+    const std::string path = toUtf8(file.wstring());
+    if (sqlite3_open_v2(path.c_str(), &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            nullptr) != SQLITE_OK) {
+        if (error) *error = dbLastError(db);
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    // WAL：复制只写一行、提交快；退出时 checkpoint(TRUNCATE) 收回成单个 db 文件
+    dbExec(db, "PRAGMA journal_mode=WAL;", nullptr);
+    dbExec(db, "PRAGMA synchronous=NORMAL;", nullptr);
+    if (!dbExec(db, kClipboardDbSchema, error)) {
+        sqlite3_close(db);
+        return false;
+    }
+    clipboardDb_ = db;
+    return true;
+}
+
+void Setting::closeClipboardDb()
+{
+    if (!clipboardDb_) return;
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    // 退出时把 WAL 合并回主文件：平时是 db + 两个临时文件，关掉后只剩一个 db
+    sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    clipboardDb_ = nullptr;
+    clipboardDbLoaded_ = false;
+}
+
+bool Setting::clipboardDbReady()
+{
+    if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
+    if (!clipboardDbHasMarker()) clipboardDbMigrateFromLocalJson();
+    return clipboardDb_ != nullptr;
+}
+
+bool Setting::clipboardDbHasMarker()
+{
+    if (!clipboardDb_) return false;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_),
+            "SELECT 1 FROM meta WHERE k='migrated' LIMIT 1;", -1, &st, nullptr) != SQLITE_OK)
+        return false;
+    const bool found = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return found;
+}
+
+void Setting::clipboardDbSetMarker()
+{
+    if (!clipboardDb_) return;
+    dbExec(static_cast<sqlite3*>(clipboardDb_),
+        "INSERT OR REPLACE INTO meta(k,v) VALUES('migrated','1');", nullptr);
+}
+
+// 第一次启用 SQLite：把 local.json 里旧的 clipboard 节搬进库，然后从 local.json 删掉
+// （先备份一份，出问题可以整体回退）。搬完写 meta.migrated，避免重复导入。
+void Setting::clipboardDbMigrateFromLocalJson()
+{
+    if (!clipboardDb_ || clipboardDbHasMarker()) return;
+    if (getClipboardEncrypt()) {   // 加密模式仍以 local.fow 为准，不迁移
+        clipboardDbSetMarker();
+        return;
+    }
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    int count = 0;
+    {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM items;", -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) count = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+        }
+    }
+    std::vector<ClipboardItem> items;
+    if (count == 0) {
+        auto data = loadLocalData();
+        if (data.HasKey(L"clipboard") &&
+            data.GetNamedValue(L"clipboard").ValueType() == JsonValueType::Object) {
+            auto store = data.GetNamedObject(L"clipboard");
+            if (store.HasKey(L"items") &&
+                store.GetNamedValue(L"items").ValueType() == JsonValueType::Array)
+                items = clipboardItemsFromArray(store.GetNamedArray(L"items"));
+        }
+        if (!items.empty() && !clipboardDbReplaceAll(items)) {
+            OutputDebugStringW(L"[SnowAir] clipboard.db migration failed; keep local.json\n");
+            return;   // 失败不写 marker，下次启动再试
+        }
+    }
+    clipboardDbSetMarker();
+
+    auto data = loadLocalData();
+    if (data.HasKey(L"clipboard")) {
+        const auto local = getLocalDataPath();
+        std::error_code ec;
+        std::filesystem::copy_file(local, local.wstring() + L".bak-clipdb",
+            std::filesystem::copy_options::overwrite_existing, ec);
+        data.Remove(L"clipboard");
+        saveLocalData(data);
+    }
+}
+
+bool Setting::clipboardDbLoadAll(std::vector<ClipboardItem>& out)
+{
+    out.clear();
+    if (!clipboardDb_) return false;
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    sqlite3_stmt* st = nullptr;
+    const char* sql =
+        "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files"
+        " FROM items ORDER BY createdAt DESC, rowid DESC;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        ClipboardItem it;
+        dbReadItem(st, it);
+        if (!clipboardItemUsable(it)) continue;
+        out.push_back(std::move(it));
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+// 把 % _ \ 转义掉，供 LIKE ... ESCAPE '\' 用
+static std::wstring dbLikeEscape(const std::wstring& text)
+{
+    std::wstring out;
+    out.reserve(text.size() + 8);
+    for (wchar_t c : text) {
+        if (c == L'\\' || c == L'%' || c == L'_') out.push_back(L'\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+// 拼 WHERE 子句，参数按出现顺序 push 到 params（只用 ?，按位置绑定）
+static std::wstring dbWhereClause(const Setting::ClipboardQuery& query,
+                                  std::vector<std::wstring>& params)
+{
+    std::vector<std::wstring> conds;
+    if (query.kind == 2) conds.push_back(L"type='text'");
+    else if (query.kind == 3) conds.push_back(L"type='image'");
+    else if (query.kind == 4) conds.push_back(L"type='files'");
+
+    if (query.favoritesOnly) {
+        if (query.favoriteIds.empty()) {
+            conds.push_back(L"0");
+        } else {
+            std::wstring in = L"id IN (";
+            for (size_t i = 0; i < query.favoriteIds.size(); ++i) {
+                if (i) in += L',';
+                in += L'?';
+                params.push_back(query.favoriteIds[i]);
+            }
+            in += L')';
+            conds.push_back(std::move(in));
+        }
+    }
+    if (!query.tag.empty()) {
+        conds.push_back(L"(char(10)||tags||char(10)) LIKE ? ESCAPE '\\'");
+        params.push_back(L"%\n" + dbLikeEscape(query.tag) + L"\n%");
+    }
+    if (!query.search.empty()) {
+        const std::wstring pattern = L"%" + dbLikeEscape(query.search) + L"%";
+        conds.push_back(L"(text LIKE ? ESCAPE '\\' OR filePath LIKE ? ESCAPE '\\'"
+                        L" OR files LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')");
+        for (int i = 0; i < 4; ++i) params.push_back(pattern);
+    }
+    if (query.createdAfter > 0)
+        conds.push_back(L"createdAt >= " + std::to_wstring(query.createdAfter));
+    if (query.createdBefore > 0)
+        conds.push_back(L"createdAt <= " + std::to_wstring(query.createdBefore));
+    if (conds.empty()) return L"";
+    std::wstring out = L" WHERE ";
+    for (size_t i = 0; i < conds.size(); ++i) {
+        if (i) out += L" AND ";
+        out += conds[i];
+    }
+    return out;
+}
+
+static void dbBindParams(sqlite3_stmt* st, const std::vector<std::wstring>& params)
+{
+    for (size_t i = 0; i < params.size(); ++i) {
+        const std::wstring& value = params[i];
+        sqlite3_bind_text16(st, static_cast<int>(i + 1), value.c_str(),
+            static_cast<int>(value.size() * sizeof(wchar_t)), SQLITE_TRANSIENT);
+    }
+}
+
+bool Setting::clipboardDbQueryCount(const ClipboardQuery& query, size_t& total)
+{
+    total = 0;
+    if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
+    std::vector<std::wstring> params;
+    const std::wstring sql = L"SELECT COUNT(*) FROM items" + dbWhereClause(query, params) + L";";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), toUtf8(sql).c_str(), -1, &st,
+            nullptr) != SQLITE_OK)
+        return false;
+    dbBindParams(st, params);
+    if (sqlite3_step(st) == SQLITE_ROW) total = static_cast<size_t>(sqlite3_column_int64(st, 0));
+    sqlite3_finalize(st);
+    return true;
+}
+
+bool Setting::clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, size_t limit,
+                                   std::vector<ClipboardItem>& out, size_t* rawCount)
+{
+    out.clear();
+    if (rawCount) *rawCount = 0;
+    if (limit == 0) return true;
+    if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
+    std::vector<std::wstring> params;
+    std::wstring sql =
+        L"SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files FROM items" +
+        dbWhereClause(query, params) + L" ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), toUtf8(sql).c_str(), -1, &st,
+            nullptr) != SQLITE_OK)
+        return false;
+    dbBindParams(st, params);
+    sqlite3_bind_int64(st, static_cast<int>(params.size() + 1),
+        static_cast<sqlite3_int64>(limit));
+    sqlite3_bind_int64(st, static_cast<int>(params.size() + 2),
+        static_cast<sqlite3_int64>(offset));
+    size_t raw = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        ++raw;
+        ClipboardItem it;
+        dbReadItem(st, it);
+        if (!clipboardItemUsable(it)) continue;
+        out.push_back(std::move(it));
+    }
+    sqlite3_finalize(st);
+    if (rawCount) *rawCount = raw;
+    return true;
+}
+
+bool Setting::clipboardDbAllIds(std::set<std::wstring>& out)
+{
+    out.clear();
+    if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), "SELECT id FROM items;", -1,
+            &st, nullptr) != SQLITE_OK)
+        return false;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const wchar_t* id = static_cast<const wchar_t*>(sqlite3_column_text16(st, 0));
+        if (id && *id) out.insert(id);
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+bool Setting::clipboardDbTagCounts(std::map<std::wstring, int>& out)
+{
+    out.clear();
+    if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
+    sqlite3_stmt* st = nullptr;
+    const char* sql = "SELECT tags FROM items WHERE tags IS NOT NULL AND tags<>'';";
+    if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), sql, -1, &st, nullptr) != SQLITE_OK)
+        return false;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const std::wstring tags = dbWide(sqlite3_column_text16(st, 0));
+        std::set<std::wstring> unique;
+        for (auto& tag : dbSplitLines(tags)) {
+            if (!tag.empty()) unique.insert(std::move(tag));
+        }
+        for (const auto& tag : unique) ++out[tag];
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+std::vector<std::wstring> Setting::getFavoriteClipboardIds()
+{
+    ensureFavoriteCache();
+    std::vector<std::wstring> out;
+    for (const auto& key : favoriteCache_) {
+        if (key.rfind(L"clipboard:", 0) == 0)
+            out.push_back(key.substr(10));
+    }
+    return out;
+}
+
+bool Setting::clipboardDbLoadIntoCache()
+{
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    if (clipboardDbLoaded_) return true;
+    if (!clipboardDbReady()) return false;
+    std::vector<ClipboardItem> items;
+    if (!clipboardDbLoadAll(items)) return false;
+    // 库文件整个不见了（误删 / 换机器只带回 local.json）：从 local.json 或迁移备份救一次。
+    // 注意只在「文件原本不存在」时做，用户主动清空后的空库不能被旧备份灌回来。
+    if (items.empty() && !clipboardDbExisted_) {
+        clipboardDbTryImportFromJson(items);
+        clipboardDbExisted_ = true;
+    }
+    // 老数据的文本条目没有指纹：补一次（只在内存里，下次被“上移”时随行写回）
+    for (auto& it : items) {
+        if (it.type == L"text" && it.hash == 0)
+            it.hash = dbTextHashOf(normalizedClipboardText(it.text));
+    }
+    clipboardCacheItems_ = std::move(items);
+    clipboardDbLoaded_ = true;
+    return true;
+}
+
+bool Setting::clipboardDbUpsert(const ClipboardItem& item)
+{
+    if (!clipboardDb_) return false;
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    sqlite3_stmt* st = nullptr;
+    const char* sql =
+        "INSERT OR REPLACE INTO items"
+        " (id,type,text,filePath,width,height,createdAt,hash,tags,files)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    dbBindItem(st, item);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+bool Setting::clipboardDbDelete(const std::wstring& id)
+{
+    if (!clipboardDb_ || id.empty()) return false;
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "DELETE FROM items WHERE id=?1;", -1, &st, nullptr) != SQLITE_OK)
+        return false;
+    const std::wstring value = id;
+    sqlite3_bind_text16(st, 1, value.c_str(),
+        static_cast<int>(value.size() * sizeof(wchar_t)), SQLITE_TRANSIENT);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+bool Setting::clipboardDbReplaceAll(const std::vector<ClipboardItem>& items)
+{
+    if (!clipboardDb_) return false;
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    if (!dbExec(db, "BEGIN IMMEDIATE;", nullptr)) return false;
+    bool ok = dbExec(db, "DELETE FROM items;", nullptr);
+    sqlite3_stmt* st = nullptr;
+    if (ok && sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO items"
+            " (id,type,text,filePath,width,height,createdAt,hash,tags,files)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);",
+            -1, &st, nullptr) == SQLITE_OK) {
+        for (const auto& it : items) {
+            sqlite3_reset(st);
+            sqlite3_clear_bindings(st);
+            dbBindItem(st, it);
+            if (sqlite3_step(st) != SQLITE_DONE) { ok = false; break; }
+        }
+        sqlite3_finalize(st);
+    }
+    else if (ok) {
+        ok = false;
+    }
+    if (ok) ok = dbExec(db, "COMMIT;", nullptr);
+    if (!ok) dbExec(db, "ROLLBACK;", nullptr);
+    return ok;
+}
+
+// 切到加密存储（local.fow）后，把 SQLite 库整个丢掉：既避免过期数据，也少一份明文副本
+void Setting::clipDbCloseAndRemove()
+{
+    closeClipboardDb();
+    std::error_code ec;
+    const auto db = getClipboardDbPath();
+    std::filesystem::remove(db, ec);
+    std::filesystem::remove(db.wstring() + L"-wal", ec);
+    std::filesystem::remove(db.wstring() + L"-shm", ec);
+    clipboardDbLoaded_ = false;
+}
+
+// 把「内存里的新列表」和「上一次的列表」做差，只写变化的行。
+// 大多数调用只有一行变化（新增/上移/改标签），所以写盘成本与总条数无关。
+bool Setting::clipboardDbApplyDiff(const std::vector<ClipboardItem>& items)
+{
+    std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+    if (!clipboardDbLoadIntoCache()) return false;
+    const auto& old = clipboardCacheItems_;
+
+    std::unordered_map<std::wstring, const ClipboardItem*> oldById;
+    oldById.reserve(old.size());
+    for (const auto& it : old) oldById.emplace(it.id, &it);
+
+    std::vector<const ClipboardItem*> puts;
+    puts.reserve(8);
+    for (const auto& it : items) {
+        auto found = oldById.find(it.id);
+        if (found == oldById.end() || !dbItemEquals(*found->second, it))
+            puts.push_back(&it);
+        if (found != oldById.end()) oldById.erase(found);
+    }
+
+    if (puts.empty() && oldById.empty()) return true;
+
+    auto* db = static_cast<sqlite3*>(clipboardDb_);
+    if (!dbExec(db, "BEGIN IMMEDIATE;", nullptr)) return false;
+    bool ok = true;
+    for (const auto* it : puts) {
+        if (!clipboardDbUpsert(*it)) { ok = false; break; }
+    }
+    if (ok) {
+        for (const auto& kv : oldById) {
+            if (!clipboardDbDelete(kv.first)) { ok = false; break; }
+        }
+    }
+    if (ok) ok = dbExec(db, "COMMIT;", nullptr);
+    if (!ok) {
+        dbExec(db, "ROLLBACK;", nullptr);
+        return false;
+    }
+    return true;
+}
+
+// 单条写入完成后：缓存已经在调用方手里更新过，这里只做快照失效与通知。
+void Setting::clipboardDbFinishWrite()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        ++clipboardGeneration_;
+        clipboardSnapshot_.reset();
+        clipboardSnapshotGeneration_ = ~0ull;
+    }
+    if (clipboardChanged) clipboardChanged();
+}
+
+// 库空了但磁盘上还有旧数据（用户误删 clipboard.db、或只带回了 local.json）：
+// 从 local.json 或迁移备份 local.json.bak-clipdb 里把 clipboard 节读回来。
+bool Setting::clipboardDbTryImportFromJson(std::vector<ClipboardItem>& out)
+{
+    auto readFrom = [](const std::filesystem::path& file) {
+        std::vector<Setting::ClipboardItem> items;
+        std::ifstream in{ file, std::ios::binary };
+        if (!in) return items;
+        std::string bytes{ std::istreambuf_iterator<char>{ in }, std::istreambuf_iterator<char>{} };
+        const std::wstring text = Ling::Util::readTextFromBytes(bytes.data(), bytes.size());
+        JsonObject root{ nullptr };
+        if (text.empty() || !JsonObject::TryParse(text, root) || !root) return items;
+        if (!root.HasKey(L"clipboard") ||
+            root.GetNamedValue(L"clipboard").ValueType() != JsonValueType::Object)
+            return items;
+        auto store = root.GetNamedObject(L"clipboard");
+        if (!store.HasKey(L"items") ||
+            store.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
+            return items;
+        return clipboardItemsFromArray(store.GetNamedArray(L"items"));
+    };
+
+    out = readFrom(getLocalDataPath());
+    if (out.empty())
+        out = readFrom(getLocalDataPath().wstring() + L".bak-clipdb");
+    if (out.empty()) return false;
+    if (!clipboardDbReplaceAll(out)) {
+        out.clear();
+        return false;
+    }
+    clipboardDbSetMarker();
+    // local.json 里若还留着 clipboard 节，搬进库后删掉，避免 base 文件又变大
+    auto data = loadLocalData();
+    if (data.HasKey(L"clipboard")) {
+        data.Remove(L"clipboard");
+        saveLocalData(data);
+    }
+    return true;
 }
 
 std::filesystem::path Setting::getClipboardDir()
@@ -4238,20 +5082,6 @@ std::filesystem::path Setting::getIconCacheDir()
 }
 
 namespace {
-    // local.fow 的「修改时间 + 大小」戳：判断读取缓存是否还新鲜。
-    // 返回 0 = 取不到（文件不存在 / 没权限），此时不走缓存。
-    unsigned long long fowFreshStamp(const std::filesystem::path& file)
-    {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) return 0;
-        const unsigned long long ticks =
-            (static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32)
-            | fad.ftLastWriteTime.dwLowDateTime;
-        const unsigned long long size =
-            (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        return (ticks * 1315423911ull) ^ size;
-    }
-
     void sortClipboardItems(std::vector<Setting::ClipboardItem>& items)
     {
         std::sort(items.begin(), items.end(),
@@ -4261,13 +5091,37 @@ namespace {
     }
 }
 
+std::wstring Setting::clipboardLatestTextId()
+{
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (!clipboardDbLoadIntoCache() || clipboardCacheItems_.empty()) return {};
+        const auto& front = clipboardCacheItems_.front();
+        return front.type == L"text" ? front.id : std::wstring{};
+    }
+    // 加密模式：条目较少，仍整份读取。
+    auto items = getClipboardItems();
+    if (items.empty() || items.front().type != L"text") return {};
+    return items.front().id;
+}
+
 std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
 {
+    // 未加密：SQLite 存储（一条记录一行）。整份读取只留给旧接口/快照回退；
+    // 浮层、历史页、信封都走 clipboardDbQueryPage 按页取。
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache()) return clipboardCacheItems_;
+        // 库打不开（磁盘/权限异常）就退回旧的 local.json 读取路径，至少还能用
+    }
+
     const auto fow = getClipboardStorePath();
     std::error_code ec;
     if (std::filesystem::exists(fow, ec))
     {
-        const unsigned long long stamp = fowFreshStamp(fow);
+        const unsigned long long stamp = fileStamp(fow);
         {
             std::lock_guard<std::recursive_mutex> lock(localDataMutex());
             if (clipboardCacheValid_ && stamp != 0 && clipboardCacheStamp_ == stamp)
@@ -4284,7 +5138,7 @@ std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
         if (loadClipboardFromFow(items, error))
         {
             sortClipboardItems(items);
-            const unsigned long long after = fowFreshStamp(fow);
+            const unsigned long long after = fileStamp(fow);
             {
                 std::lock_guard<std::recursive_mutex> lock(localDataMutex());
                 // 读的过程中文件又变了：本次结果照常返回，但不写进缓存
@@ -4293,6 +5147,7 @@ std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
                     clipboardCacheItems_ = items;
                     clipboardCacheStamp_ = stamp;
                     clipboardCacheValid_ = true;
+                    ++clipboardGeneration_;   // 共享快照随之作废
                 }
                 clipboardUnreadable_.store(false);
             }
@@ -4305,25 +5160,60 @@ std::vector<Setting::ClipboardItem> Setting::getClipboardItems()
             clipboardCacheValid_ = false;
             clipboardCacheStamp_ = 0;
             clipboardCacheItems_.clear();
+            ++clipboardGeneration_;
         }
         clipboardUnreadable_.store(true);
         return {};
     }
 
-    // 没有 local.fow：旧格式，剪切板节还在 local.json 里
-    invalidateClipboardCache();
+    // 没有 local.fow：旧格式，剪切板节还在 local.json 里。
+    // 按 local.json 的「修改时间 + 大小」缓存，与 fow 路径一样只读一次。
     clipboardUnreadable_.store(false);
+    const auto local = getLocalDataPath();
+    const unsigned long long stamp = fileStamp(local);
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (legacyClipboardCacheValid_ && stamp != 0 && legacyClipboardStamp_ == stamp)
+            return clipboardCacheItems_;
+    }
 
     std::vector<ClipboardItem> out;
     auto data = loadLocalData();
-    if (!data.HasKey(L"clipboard") || data.GetNamedValue(L"clipboard").ValueType() != JsonValueType::Object)
-        return out;
-    auto store = data.GetNamedObject(L"clipboard");
-    if (!store.HasKey(L"items") || store.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
-        return out;
-    out = clipboardItemsFromArray(store.GetNamedArray(L"items"));
+    if (data.HasKey(L"clipboard") && data.GetNamedValue(L"clipboard").ValueType() == JsonValueType::Object)
+    {
+        auto store = data.GetNamedObject(L"clipboard");
+        if (store.HasKey(L"items") && store.GetNamedValue(L"items").ValueType() == JsonValueType::Array)
+            out = clipboardItemsFromArray(store.GetNamedArray(L"items"));
+    }
     sortClipboardItems(out);
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        clipboardCacheItems_ = out;
+        legacyClipboardStamp_ = stamp;
+        legacyClipboardCacheValid_ = stamp != 0;
+        clipboardCacheValid_ = false;   // fow 缓存与 legacy 缓存互斥
+        ++clipboardGeneration_;
+    }
     return out;
+}
+
+std::shared_ptr<const std::vector<Setting::ClipboardItem>> Setting::clipboardSnapshot()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardSnapshot_ && clipboardSnapshotGeneration_ == clipboardGeneration_)
+            return clipboardSnapshot_;
+    }
+    // getClipboardItems() 内部有缓存：正常情况下这里只是取一份现成的列表。
+    auto items = std::make_shared<const std::vector<ClipboardItem>>(getClipboardItems());
+    unsigned long long generation = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        generation = clipboardGeneration_;
+        clipboardSnapshot_ = items;
+        clipboardSnapshotGeneration_ = generation;
+    }
+    return items;
 }
 
 std::vector<std::wstring> Setting::getClipboardTags(const std::wstring& id)
@@ -4338,6 +5228,21 @@ std::vector<std::wstring> Setting::getClipboardTags(const std::wstring& id)
 void Setting::setClipboardTags(const std::wstring& id, const std::vector<std::wstring>& tags)
 {
     if (id.empty()) return;
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            for (auto& it : clipboardCacheItems_) {
+                if (it.id != id) continue;
+                it.tags = tags;
+                clipboardDbUpsert(it);
+                clipboardDbFinishWrite();
+                return;
+            }
+            return;
+        }
+    }
     auto items = getClipboardItems();
     for (auto& it : items) {
         if (it.id != id) continue;
@@ -4396,6 +5301,12 @@ void Setting::invalidateClipboardCache()
     clipboardCacheValid_ = false;
     clipboardCacheStamp_ = 0;
     clipboardCacheItems_.clear();
+    legacyClipboardCacheValid_ = false;
+    legacyClipboardStamp_ = 0;
+    clipboardDbLoaded_ = false;   // SQLite 模式下下次重新从库加载
+    ++clipboardGeneration_;
+    clipboardSnapshot_.reset();
+    clipboardSnapshotGeneration_ = ~0ull;
 }
 
 // 旧路径：剪切板节写在 local.json 里（未开启独立存储时）
@@ -4409,7 +5320,16 @@ bool Setting::writeClipboardToLocalJson(const std::vector<ClipboardItem>& items)
     std::lock_guard<std::recursive_mutex> lock(localDataMutex());
     auto data = loadLocalData();
     data.SetNamedValue(L"clipboard", clipboard);
-    return saveLocalData(data);
+    if (!saveLocalData(data)) return false;
+    // 写盘成功：直接换成本次写入的数据，省掉「写完整段再解析一遍」
+    std::vector<ClipboardItem> sorted = items;
+    sortClipboardItems(sorted);
+    clipboardCacheItems_ = std::move(sorted);
+    legacyClipboardStamp_ = fileStamp(getLocalDataPath());
+    legacyClipboardCacheValid_ = legacyClipboardStamp_ != 0;
+    clipboardCacheValid_ = false;
+    ++clipboardGeneration_;
+    return true;
 }
 
 // 独立存储路径：整个剪切板节写进 local.fow
@@ -4426,8 +5346,10 @@ bool Setting::writeClipboardToFow(const std::vector<ClipboardItem>& items, std::
     std::vector<ClipboardItem> sorted = items;
     sortClipboardItems(sorted);
     clipboardCacheItems_ = std::move(sorted);
-    clipboardCacheStamp_ = fowFreshStamp(file);
+    clipboardCacheStamp_ = fileStamp(file);
     clipboardCacheValid_ = clipboardCacheStamp_ != 0;
+    legacyClipboardCacheValid_ = false;
+    ++clipboardGeneration_;
     clipboardUnreadable_.store(false);
     return true;
 }
@@ -4492,6 +5414,8 @@ bool Setting::moveClipboardStore(bool toFow, std::wstring& error)
             }
             localJsonClipboardStripped_ = true;
             setFeatBool(L"clipboardEncrypt", true);
+            // 改用 local.fow：SQLite 库里的副本不再需要（留着会在切回明文时变成过期数据）
+            clipDbCloseAndRemove();
             return true;
         }
 
@@ -4532,6 +5456,8 @@ bool Setting::moveClipboardStore(bool toFow, std::wstring& error)
         }
 
         setFeatBool(L"clipboardEncrypt", true);
+        // 改用 local.fow：SQLite 库里的副本不再需要
+        clipDbCloseAndRemove();
         return true;
     }
 
@@ -4563,6 +5489,22 @@ bool Setting::moveClipboardStore(bool toFow, std::wstring& error)
         error = L"remove local.fow failed";
         return false;
     }
+    // 明文模式改用 SQLite：把刚写回的条目搬进 clipboard.db，再从 local.json 里移除；
+    // 搬不进去就保留其中的 clipboard 节（旧路径仍可读）。
+    if (openClipboardDb(nullptr))
+    {
+        if (clipboardDbReplaceAll(items))
+        {
+            clipboardDbSetMarker();
+            auto data = loadLocalData();
+            if (data.HasKey(L"clipboard"))
+            {
+                data.Remove(L"clipboard");
+                saveLocalData(data);
+            }
+        }
+    }
+    clipboardDbLoaded_ = false;
     invalidateClipboardCache();
     clipboardUnreadable_.store(false);
     setFeatBool(L"clipboardEncrypt", false);
@@ -4629,9 +5571,32 @@ bool Setting::writeClipboardItemsToFile(const std::vector<ClipboardItem>& items)
 
 void Setting::writeClipboardItems(std::vector<ClipboardItem>& items)
 {
-    if (!writeClipboardItemsToFile(items)) {
-        OutputDebugStringW(L"[SnowAir] failed to write local.json (clipboard)\n");
+    bool ok = false;
+    bool viaDb = false;
+    if (getClipboardEncrypt()) {
+        ok = writeClipboardItemsToFile(items);   // 加密模式：整份写 local.fow（隐私优先）
+    } else {
+        // 未加密：只把变化的行写进 clipboard.db（一条或几条），不再整份重写 local.json
+        if (clipboardDbLoadIntoCache()) {
+            ok = clipboardDbApplyDiff(items);
+            viaDb = true;
+        }
+        if (!ok) ok = writeClipboardItemsToFile(items);   // 库不可用时退回 local.json
+    }
+    if (!ok) {
+        OutputDebugStringW(L"[SnowAir] failed to write clipboard items\n");
         return;   // 写入失败时不通知界面刷新，避免显示未持久化的内容
+    }
+    {
+        // 数据已经落盘：缓存换成这份列表，共享快照作废，下一次 clipboardSnapshot() 重建。
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (viaDb) {
+            clipboardCacheItems_ = std::move(items);
+            clipboardDbLoaded_ = true;
+        }
+        ++clipboardGeneration_;
+        clipboardSnapshot_.reset();
+        clipboardSnapshotGeneration_ = ~0ull;
     }
     if (clipboardChanged) clipboardChanged();
 }
@@ -4720,6 +5685,42 @@ namespace {
         }
         return -1;
     }
+
+    std::wstring newClipboardId(long long nowMs)
+    {
+        static unsigned long long seq = 0;
+        return wfmt(L"c%lld-%d", nowMs, (int)++seq);
+    }
+
+    // 去重内容键：每条只归一化一次，用哈希表 O(1) 查表；
+    // 键命中后再用 sameClipboardContent 全文比较防碰撞。
+    void clipboardContentKeys(const Setting::ClipboardItem& it, std::vector<std::wstring>& out)
+    {
+        out.clear();
+        if (it.type == L"text") {
+            const std::wstring normalized = normalizedClipboardText(it.text);
+            unsigned long long hash = 1469598103934665603ull;   // FNV-1a 64
+            for (wchar_t c : normalized) {
+                hash ^= static_cast<unsigned long long>(c);
+                hash *= 1099511628211ull;
+            }
+            out.push_back(L"t|" + std::to_wstring(normalized.size()) + L"|" + std::to_wstring(hash));
+            return;
+        }
+        if (it.type == L"image") {
+            out.push_back(L"i|" + std::to_wstring(it.hash) + L"|" + std::to_wstring(it.width)
+                + L"x" + std::to_wstring(it.height));
+            // 同一张图被外部程序当文件复制时会记成 files：路径键让两种类型能对上
+            if (!it.filePath.empty()) out.push_back(L"p|" + normalizedClipboardPath(it.filePath));
+            return;
+        }
+        if (it.type == L"files") {
+            if (it.files.size() == 1) out.push_back(L"p|" + normalizedClipboardPath(it.files.front()));
+            else out.push_back(L"f|" + clipboardFilesKey(it.files));
+            return;
+        }
+        out.push_back(L"x|" + it.id);
+    }
 }
 
 void Setting::addClipboardText(const std::wstring& text, bool dedup)
@@ -4728,6 +5729,45 @@ void Setting::addClipboardText(const std::wstring& text, bool dedup)
     // 去掉末尾的 \0 / 空白换行，避免把同一个内容记成不同条目
     while (!s.empty() && (s.back() == L'\0' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
     if (s.empty()) return;
+
+    // 未加密：在内存列表上「上移或插入一条」，只写这一行到 clipboard.db。
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            const auto nowMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const std::wstring key = normalizedClipboardText(s);
+            const unsigned hash = dbTextHashOf(key);
+            if (dedup) {
+                const int dup = promoteClipboardItem(items, nowMs, [&](const ClipboardItem& it) {
+                    return it.type == L"text" && it.hash == hash
+                        && normalizedClipboardText(it.text) == key;
+                });
+                if (dup >= 0) {
+                    items.front().createdAt = nowMs;
+                    items.front().hash = hash;
+                    clipboardDbUpsert(items.front());
+                    clipboardDbFinishWrite();
+                    return;
+                }
+            }
+            ClipboardItem it;
+            it.id = newClipboardId(nowMs);
+            it.type = L"text";
+            it.text = std::move(s);
+            it.createdAt = nowMs;
+            it.hash = hash;
+            items.insert(items.begin(), std::move(it));
+            clipboardDbUpsert(items.front());
+            clipboardDbFinishWrite();
+            return;
+        }
+        // 库打不开：退回旧的整份写路径
+    }
+
     auto items = getClipboardItems();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -4743,9 +5783,8 @@ void Setting::addClipboardText(const std::wstring& text, bool dedup)
         }
     }
 
-    static unsigned long long seq = 0;
     ClipboardItem it;
-    it.id = wfmt(L"c%lld-%d", (long long)nowMs, (int)++seq);
+    it.id = newClipboardId((long long)nowMs);
     it.type = L"text";
     it.text = std::move(s);
     it.createdAt = (long long)nowMs;
@@ -4758,6 +5797,31 @@ bool Setting::setClipboardText(const std::wstring& id, const std::wstring& text)
     if (id.empty()) return false;
     std::wstring s = text;
     while (!s.empty() && (s.back() == L'\0' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].id != id) continue;
+                if (items[i].type != L"text") return false;
+                auto hit = std::move(items[i]);
+                items.erase(items.begin() + (std::ptrdiff_t)i);
+                hit.text = std::move(s);
+                hit.createdAt = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                hit.hash = dbTextHashOf(normalizedClipboardText(hit.text));
+                items.insert(items.begin(), std::move(hit));
+                clipboardDbUpsert(items.front());
+                clipboardDbFinishWrite();
+                return true;
+            }
+            return false;
+        }
+    }
+
     auto items = getClipboardItems();
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].id != id) continue;
@@ -4778,6 +5842,42 @@ void Setting::addClipboardImage(int w, int h, const std::vector<BYTE>& bgra)
 {
     if (w <= 0 || h <= 0 || bgra.size() < (size_t)w * 4u * h) return;
     const unsigned hash = clipboardHash(bgra);
+
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            const auto nowMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const int dup = promoteClipboardItem(items, nowMs, [&](const ClipboardItem& it) {
+                return it.type == L"image" && it.hash == hash && it.width == w && it.height == h;
+            });
+            if (dup >= 0) {
+                items.front().createdAt = nowMs;
+                clipboardDbUpsert(items.front());
+                clipboardDbFinishWrite();
+                return;
+            }
+            ClipboardItem it;
+            it.id = newClipboardId(nowMs);
+            it.type = L"image";
+            it.filePath = (getClipboardDir() / (it.id + L".png")).wstring();
+            it.width = w;
+            it.height = h;
+            it.createdAt = nowMs;
+            it.hash = hash;
+            std::vector<BYTE> copy = bgra;   // saveToFile 要非 const 指针
+            if (!Util::saveToFile(it.filePath, w, h, copy.data())) return;
+            writeHistoryThumb(it.id, w, h, copy.data());
+            items.insert(items.begin(), std::move(it));
+            clipboardDbUpsert(items.front());
+            clipboardDbFinishWrite();
+            return;
+        }
+    }
+
     auto items = getClipboardItems();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -4790,16 +5890,14 @@ void Setting::addClipboardImage(int w, int h, const std::vector<BYTE>& bgra)
         return;
     }
 
-    static unsigned long long seq = 0;
     ClipboardItem it;
-    it.id = wfmt(L"c%lld-%d", (long long)nowMs, (int)++seq);
+    it.id = newClipboardId((long long)nowMs);
     it.type = L"image";
     it.filePath = (getClipboardDir() / (it.id + L".png")).wstring();
     it.width = w;
     it.height = h;
     it.createdAt = (long long)nowMs;
     it.hash = hash;
-    if (it.filePath.empty()) return;
     std::vector<BYTE> copy = bgra;   // saveToFile 要非 const 指针
     if (!Util::saveToFile(it.filePath, w, h, copy.data())) return;
     writeHistoryThumb(it.id, w, h, copy.data());   // 历史页用的小图
@@ -4811,11 +5909,41 @@ void Setting::addClipboardFiles(const std::vector<std::wstring>& files)
 {
     if (files.empty()) return;
     const std::wstring filesKey = clipboardFilesKey(files);
-    unsigned hash = 2166136261u;
-    for (wchar_t c : filesKey) {
-        hash ^= (unsigned)c;
-        hash *= 16777619u;
+    const unsigned hash = dbTextHashOf(filesKey);
+
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            const auto nowMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            ClipboardItem probe;
+            probe.type = L"files";
+            probe.files = files;
+            const int dup = promoteClipboardItem(items, nowMs, [&](const ClipboardItem& it) {
+                return sameClipboardContent(it, probe);
+            });
+            if (dup >= 0) {
+                items.front().createdAt = nowMs;
+                clipboardDbUpsert(items.front());
+                clipboardDbFinishWrite();
+                return;
+            }
+            ClipboardItem it;
+            it.id = newClipboardId(nowMs);
+            it.type = L"files";
+            it.files = files;
+            it.createdAt = nowMs;
+            it.hash = hash;
+            items.insert(items.begin(), std::move(it));
+            clipboardDbUpsert(items.front());
+            clipboardDbFinishWrite();
+            return;
+        }
     }
+
     auto items = getClipboardItems();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -4831,9 +5959,8 @@ void Setting::addClipboardFiles(const std::vector<std::wstring>& files)
         return;
     }
 
-    static unsigned long long seq = 0;
     ClipboardItem it;
-    it.id = wfmt(L"c%lld-%d", (long long)nowMs, (int)++seq);
+    it.id = newClipboardId((long long)nowMs);
     it.type = L"files";
     it.files = files;
     it.createdAt = (long long)nowMs;
@@ -4844,19 +5971,35 @@ void Setting::addClipboardFiles(const std::vector<std::wstring>& files)
 
 void Setting::dedupeClipboardItems()
 {
+    // SQLite 模式：每次复制（addClipboardText/Image/Files）已经按内容指纹去重，
+    // 启动时不再把全部正文读进内存做一遍 O(n) 扫描（几万条时这一遍就是几百毫秒）。
+    if (!getClipboardEncrypt()) return;
+
     auto items = getClipboardItems();
     std::vector<ClipboardItem> out;
+    // 内容键 → out 里已保留条目的下标。每条只归一化一次，查表 O(1)；
+    // 键命中后再做一次完整比较，避免指纹碰撞把不同内容合并掉。
+    std::unordered_map<std::wstring, std::vector<size_t>> index;
+    std::vector<std::wstring> keys;
     bool changed = false;
     for (auto& it : items) {
+        clipboardContentKeys(it, keys);
         size_t duplicate = static_cast<size_t>(-1);
-        for (size_t i = 0; i < out.size(); ++i) {
-            if (sameClipboardContent(out[i], it)) {
-                duplicate = i;
-                break;
+        for (const auto& key : keys) {
+            auto found = index.find(key);
+            if (found == index.end()) continue;
+            for (size_t pos : found->second) {
+                if (sameClipboardContent(out[pos], it)) {
+                    duplicate = pos;
+                    break;
+                }
             }
+            if (duplicate != static_cast<size_t>(-1)) break;
         }
         if (duplicate == static_cast<size_t>(-1)) {
+            const size_t pos = out.size();
             out.push_back(std::move(it));
+            for (const auto& key : keys) index[key].push_back(pos);
             continue;
         }
 
@@ -4891,6 +6034,36 @@ void Setting::dedupeClipboardItems()
 
 void Setting::removeClipboardItem(const std::wstring& id)
 {
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].id != id) continue;
+                std::error_code ec;
+                if (items[i].type == L"image" && !items[i].filePath.empty()) {
+                    std::filesystem::remove(items[i].filePath, ec);
+                }
+                else if (items[i].type == L"files") {
+                    for (const auto& f : items[i].files) {
+                        if (isCachePath(f)) std::filesystem::remove(f, ec);
+                    }
+                }
+                items.erase(items.begin() + (std::ptrdiff_t)i);
+                clipboardDbDelete(id);
+                clipboardDbFinishWrite();
+                HistoryItem removedRef;
+                removedRef.id = id;
+                removedRef.source = L"clipboard";
+                setItemFavorite(removedRef, false);
+                return;
+            }
+            return;
+        }
+    }
+
     auto items = getClipboardItems();
     std::vector<ClipboardItem> keep;
     for (auto& it : items) {
@@ -4908,10 +6081,36 @@ void Setting::removeClipboardItem(const std::wstring& id)
         keep.push_back(std::move(it));
     }
     writeClipboardItems(keep);
+    HistoryItem removedRef;
+    removedRef.id = id;
+    removedRef.source = L"clipboard";
+    setItemFavorite(removedRef, false);
 }
 
 bool Setting::touchClipboardItem(const std::wstring& id)
 {
+    if (!getClipboardEncrypt())
+    {
+        std::lock_guard<std::recursive_mutex> lock(localDataMutex());
+        if (clipboardDbLoadIntoCache())
+        {
+            auto& items = clipboardCacheItems_;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].id != id) continue;
+                if (i == 0) return false;   // 已经在最前面
+                auto hit = std::move(items[i]);
+                items.erase(items.begin() + (std::ptrdiff_t)i);
+                hit.createdAt = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                items.insert(items.begin(), std::move(hit));
+                clipboardDbUpsert(items.front());
+                clipboardDbFinishWrite();
+                return true;
+            }
+            return false;
+        }
+    }
+
     auto items = getClipboardItems();
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].id != id) continue;
@@ -4929,8 +6128,11 @@ bool Setting::touchClipboardItem(const std::wstring& id)
 
 void Setting::clearClipboardHistory()
 {
+    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
     auto items = getClipboardItems();
+    std::vector<ClipboardItem> kept;
     for (auto& it : items) {
+        if (favoriteKeysContain(favoriteKeys, L"clipboard:" + it.id)) { kept.push_back(it); continue; }
         std::error_code ec;
         if (it.type == L"image" && !it.filePath.empty()) {
             std::filesystem::remove(it.filePath, ec);
@@ -4947,8 +6149,7 @@ void Setting::clearClipboardHistory()
         invalidateClipboardCache();
         clipboardUnreadable_.store(false);
     }
-    std::vector<ClipboardItem> empty;
-    writeClipboardItems(empty);
+    writeClipboardItems(kept);
 
     // 条目清空后，缓存目录里可能还留着早先删除/去重时变成孤儿的原图或 SVG 预览；
     // 这里立刻按"还有没有条目引用"清一遍，避免用户点了「清除全部」目录里仍有文件。

@@ -1,4 +1,4 @@
-﻿{
+{
   "cap": {
     "mark": "圖像標籤",
     "long": "抓長圖",
@@ -98,7 +98,7 @@
     "systemKeys": "系統按鍵",
     "hotkeysTip": "點擊右側開始錄製，最多三鍵組合；鬆開即保存。Backspace 或 Delete 清除，Esc 取消",
     "quick": "快捷翻譯",
-    "quickDesc": "輸入文字即可快速翻譯（微軟 / Google / 有道 / 百度 / 離線）",
+    "quickDesc": "輸入文字即可快速翻譯（微軟 / Google / 有道 / 百度 / 嗶哩嗶哩 / 離線）",
     "history": "截圖歷史",
     "historyDesc": "歷史記錄、保留策略、清理與匯出",
     "retention": "歷史保留時間",
@@ -313,6 +313,7 @@
     "fnTransGoogle": "谷歌翻譯",
     "fnTransYoudao": "有道翻譯",
     "fnTransBaidu": "百度翻譯",
+    "fnTransIndex": "嗶哩嗶哩",
     "fnTransOffline": "離線翻譯",
     "fnDictMode": "字典模式",
     "quickNewSession": "每次開啟新建會話",

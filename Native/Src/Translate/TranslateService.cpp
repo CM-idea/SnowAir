@@ -38,7 +38,7 @@ std::wstring TranslateService::resolveProvider(const std::wstring& preferred)
 	return p;
 }
 
-// 服务链：用户选的服务优先；其后按「有道 > 百度 > 微软 > 谷歌 > 离线」回退。
+// 服务链：用户选的服务优先；其后按「有道 > 百度 > Index > 微软 > 谷歌 > 离线」回退。
 std::vector<std::wstring> TranslateService::providerChain(const std::wstring& preferred,
 	const std::wstring& sourceLang, const std::wstring& targetLang)
 {
@@ -56,6 +56,7 @@ std::vector<std::wstring> TranslateService::providerChain(const std::wstring& pr
 	push(first);
 	push(TranslateProvider::Youdao);
 	push(TranslateProvider::Baidu);
+	push(TranslateProvider::Index);
 	push(TranslateProvider::Microsoft);
 	push(TranslateProvider::Google);
 	if (BergamotEngine::isAvailable()) push(TranslateProvider::Offline);

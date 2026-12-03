@@ -25,6 +25,10 @@ public:
 	static void togglePage(int pageIndex);
 	// 按「停用截图历史」开关同步侧栏「截图历史」菜单显隐（设置里切换后立即生效）
 	static void applyHistoryMenuVisibility();
+	// 当前内容区在窗口客户区中的矩形；设置页模态遮罩用它精确覆盖内容区。
+	static D2D1_RECT_F modalContentRect();
+	// 内容卡片的节点：页内 Content 模态直接挂在它下面（随卡片布局/裁剪）。
+	static Ling::Node* modalContentHost();
 private:
 	WinSetting();
 	void initMenuItems(Ling::Node* menuBox);
@@ -35,6 +39,8 @@ private:
 	void scheduleLoadPage(int index);
 	void showPage(int index);   // 切到指定页（已打开时也生效）
 	void bringToForeground();   // 打开时切前台并获得焦点（不置顶）
+	// 设置页被使用时压在贴图 / 贴屏之上（失焦退回普通层）；只影响设置页自己的 z 序
+	void applyPinAwareTopmost(bool on);
 	LRESULT onHitTest(const POINT pos) override;
 private:
 	std::vector<Ling::Button*> menus;

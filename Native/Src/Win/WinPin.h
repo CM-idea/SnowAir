@@ -1,6 +1,7 @@
 #pragma once
 #include "AnnotHost.h"
 #include "PinShake.h"
+#include "../Image/AnimatedImage.h"
 
 class ShapeText;
 class ToolOcr;
@@ -104,6 +105,8 @@ private:
 	void exitThumbnail();                          // 退出缩略图
 	float effectiveOpacity() const;                // 画面层不透明度（悬停按 100%）
 	void applyTopMost(bool on);
+	// 被「置顶守护」拦下一次降级后，把压在贴图上面的识别浮层重新抬回来（见 TopMostGuard.h）
+	void onTopMostReasserted();
 	void setFocusMode(bool on);
 	void rotateImage90(bool clockwise);
 	void mirrorImage(bool horizontal);
@@ -116,6 +119,14 @@ private:
 	// 逐帧重建太贵（每个文本框一套 swap chain），滚轮缩放和拖边框改尺寸都走这里。
 	void deferOcrRelayout();
 	void toggleOcrPanel(bool copyText = true);
+	// —— 动图贴图（GIF / 动画 WebP / APNG）——
+	void loadPinAnimation(const std::wstring& sourcePath);
+	void applyPinAnimationFrame(size_t index);
+	void startPinAnimationTimer();
+	void pausePinAnimation();
+	void resumePinAnimation();
+	void stopPinAnimation();
+	bool hasPinAnimation() const { return pinAnimation && pinAnimation->valid(); }
 	// 在所有开着的贴图里找同一张图（尺寸 + 像素指纹都相同、且还没被标注过）：
 	// 命中就返回它，调用方不再新建窗口。
 	static WinPin* findDuplicate(int w, int h, uint64_t hash);
@@ -134,6 +145,10 @@ private:
 	bool isClosed{ false };
 	bool dpiChanged{ false };
 	bool editing{ false };
+	std::unique_ptr<AnimatedImage::Animation> pinAnimation;
+	size_t pinAnimFrame{ 0 };
+	bool pinAnimPaused{ false };
+	static constexpr UINT kPinAnimTimerId{ 104 };
 	bool locked{ false };
 	bool borderVisible{ true }; // 对齐当前始终画绿边；可用工具栏开关关闭
 	bool hoverChromeVisible{ false };
