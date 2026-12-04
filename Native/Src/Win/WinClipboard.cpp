@@ -1024,36 +1024,7 @@ void WinClipboard::onCreated()
 			if (managerDragging_)
 			{
 				MoveManagerGhost(pos);
-				const bool hidden = PtInRectF(hiddenCardRect_, pos)
-					|| pos.y >= hiddenCardRect_.top;
-				int best = -1;
-				float bestDist = 1e30f;
-				bool after = false;
-				for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
-				{
-					const int index = managerChipIndices_[k];
-					if (index == managerDrag_) continue;
-					if (index < 0 || index >= static_cast<int>(categories_.size())) continue;
-					if (categories_[static_cast<size_t>(index)].hidden != hidden) continue;
-					const auto& r = managerChipRects_[k];
-					const float cx = (r.left + r.right) * 0.5f;
-					const float cy = (r.top + r.bottom) * 0.5f;
-					const float d = (pos.x - cx) * (pos.x - cx) + (pos.y - cy) * (pos.y - cy);
-					if (d < bestDist)
-					{
-						bestDist = d;
-						best = index;
-						after = pos.x > cx;
-					}
-				}
-				if (best != managerDrop_ || after != managerDropAfter_
-					|| hidden != managerDropHidden_)
-				{
-					managerDrop_ = best;
-					managerDropAfter_ = after;
-					managerDropHidden_ = hidden;
-					refresh();
-				}
+				UpdateManagerDrop(pos);
 			}
 			return;
 		}
@@ -1062,7 +1033,7 @@ void WinClipboard::onCreated()
 	UpdateHoverPreview();
 	});
 
-	onMouseUp.add([this](POINT, bool)
+	onMouseUp.add([this](POINT pos, bool)
 	{
 		if (chipDragActive_)
 		{
@@ -1090,8 +1061,13 @@ void WinClipboard::onCreated()
 		}
 		if (managerDrag_ >= 0)
 		{
-			if (managerDragging_) MoveCategory(managerDrag_, managerDrop_, managerDropAfter_,
-				managerDropHidden_);
+			if (managerDragging_)
+			{
+				// 松开这一拍按当前光标重算落点：快速拖拽时最后一个 WM_MOUSEMOVE
+				// 可能还停在原来的分区（隐藏/可见），导致拖到上层却仍按隐藏保存。
+				UpdateManagerDrop(pos);
+				MoveCategory(managerDrag_, managerDrop_, managerDropAfter_, managerDropHidden_);
+			}
 			ClearManagerDrag();
 			ReleaseCapture();
 			refresh();
@@ -2483,16 +2459,29 @@ void WinClipboard::LoadCategoryPrefs()
 				}
 			}
 
+			// hidden 是完整快照：配置里只要有这个键，就先按“全部可见”重建，
+			// 再只把列出的分类设为隐藏。否则从隐藏栏拖出来的「收藏 / 录屏 / 其他 / 贴图」
+			// 会因为 BuildCategories 的默认 hidden 而再次消失。
+			const bool hasHiddenPref = obj.HasKey(L"hidden");
+			if (hasHiddenPref)
+			{
+				for (auto& category : categories_) category.hidden = false;
+			}
 			const std::wstring hidden{ obj.GetNamedString(L"hidden", L"") };
 			for (const auto& part : Ling::Util::splitStr(hidden, L','))
 			{
 				if (part.empty()) continue;
 				int builtin = -2;   // -2 = 自定义分类名
+				// 必须覆盖 CategoryKey() 的所有内置键；漏一个就会被当成自定义名字，
+				// 匹配不到分类，重新加载时该分类会变成可见。
 				if (part == L"all") builtin = 0;
 				else if (part == L"screenshot") builtin = 1;
 				else if (part == L"text") builtin = 2;
 				else if (part == L"image") builtin = 3;
 				else if (part == L"files") builtin = 4;
+				else if (part == L"record") builtin = 5;
+				else if (part == L"other") builtin = 6;
+				else if (part == L"pin") builtin = 7;
 				else if (part == L"favorite") builtin = 8;
 				for (auto& category : categories_)
 				{
@@ -2520,6 +2509,8 @@ void WinClipboard::LoadCategoryPrefs()
 			if (fav != categories_.end())
 			{
 				Category movedFav = *fav;
+				// 旧配置没有 favorite 键：按旧版默认放回隐藏组，避免升级后突然出现在顶栏。
+				movedFav.hidden = true;
 				categories_.erase(fav);
 				auto firstHidden = std::find_if(categories_.begin(), categories_.end(),
 					[](const Category& c) { return c.hidden; });
@@ -2648,6 +2639,41 @@ void WinClipboard::HideManagerGhost()
 	managerGhostW_ = 0.f;
 }
 
+void WinClipboard::UpdateManagerDrop(POINT pos)
+{
+	if (managerDrag_ < 0) return;
+	const bool hidden = PtInRectF(hiddenCardRect_, pos)
+		|| pos.y >= hiddenCardRect_.top;
+	int best = -1;
+	float bestDist = 1e30f;
+	bool after = false;
+	for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+	{
+		const int index = managerChipIndices_[k];
+		if (index == managerDrag_) continue;
+		if (index < 0 || index >= static_cast<int>(categories_.size())) continue;
+		if (categories_[static_cast<size_t>(index)].hidden != hidden) continue;
+		const auto& r = managerChipRects_[k];
+		const float cx = (r.left + r.right) * 0.5f;
+		const float cy = (r.top + r.bottom) * 0.5f;
+		const float d = (pos.x - cx) * (pos.x - cx) + (pos.y - cy) * (pos.y - cy);
+		if (d < bestDist)
+		{
+			bestDist = d;
+			best = index;
+			after = pos.x > cx;
+		}
+	}
+	if (best != managerDrop_ || after != managerDropAfter_
+		|| hidden != managerDropHidden_)
+	{
+		managerDrop_ = best;
+		managerDropAfter_ = after;
+		managerDropHidden_ = hidden;
+		refresh();
+	}
+}
+
 void WinClipboard::MoveCategory(int from, int dropIndex, bool dropAfter, bool dropHidden)
 {
 	if (from < 0 || from >= static_cast<int>(categories_.size())) return;
@@ -2657,8 +2683,13 @@ void WinClipboard::MoveCategory(int from, int dropIndex, bool dropAfter, bool dr
 	const std::wstring dropName = (dropIndex >= 0 && dropIndex < static_cast<int>(categories_.size()))
 		? categories_[static_cast<size_t>(dropIndex)].name : std::wstring{};
 	Category moved = categories_[static_cast<size_t>(from)];
+	// 落点所在分类的分区才是最终分区：拖到可见分类旁就一定是可见，
+	// 不能沿用拖拽过程中可能过期的 dropHidden。
+	bool targetHidden = dropHidden;
+	if (dropIndex >= 0 && dropIndex < static_cast<int>(categories_.size()))
+		targetHidden = categories_[static_cast<size_t>(dropIndex)].hidden;
 	// 「全部」可以调整位置，但不允许拖进隐藏栏，保证「全部内容」视图始终可用。
-	if (moved.builtin == 0 && dropHidden) return;
+	if (moved.builtin == 0 && targetHidden) return;
 	categories_.erase(categories_.begin() + from);
 
 	int insert = static_cast<int>(categories_.size());
@@ -2672,7 +2703,7 @@ void WinClipboard::MoveCategory(int from, int dropIndex, bool dropAfter, bool dr
 		}
 	}
 	insert = std::clamp(insert, 0, static_cast<int>(categories_.size()));
-	moved.hidden = dropHidden;
+	moved.hidden = targetHidden;
 	categories_.insert(categories_.begin() + insert, moved);
 
 	EnsureVisibleCategory();

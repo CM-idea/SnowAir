@@ -123,6 +123,9 @@ private:
 	int ManagerChipAt(POINT pos) const;
 	bool IsAddCategoryAt(POINT pos) const;
 	bool ManagerDeleteAt(int index, POINT pos) const;
+	// 按当前鼠标位置重算分类拖拽的落点/分区；mouse move 与 mouse up 共用，
+	// 避免快速拖拽松开时用的是上一次移动留下的旧落点。
+	void UpdateManagerDrop(POINT pos);
 	void MoveCategory(int from, int dropIndex, bool dropAfter, bool dropHidden);
 	void ClearManagerDrag();
 	void ShowManagerGhost(int categoryIndex, POINT pos);
