@@ -5,6 +5,7 @@
 
 class ShapeText;
 class ToolOcr;
+struct OcrResult;
 // 桌面钉图：AnnotHost 标注 + 拖移/缩放。框选阶段标注在 WinCap 上，不再 lockToCap。
 // 非编辑态悬停显示锁/编辑/关闭；编辑态用精简 ToolCap（确认保留矢量 / 取消回滚本轮）。
 // 另含：右键菜单、双击缩略图、滚轮/拖边缩放、不透明度、变换、专注/置顶、识别文字。
@@ -118,7 +119,11 @@ private:
 	// 叠层跟着窗口重新对齐：先收起，停手 200ms 后按新尺寸重建（复用定时器 102）。
 	// 逐帧重建太贵（每个文本框一套 swap chain），滚轮缩放和拖边框改尺寸都走这里。
 	void deferOcrRelayout();
-	void toggleOcrPanel(bool copyText = true);
+	void toggleOcrPanel();
+	// 后台识别完成回主线程：gen 对不上（又点了一次 / 贴图已关）就整条丢弃。
+	void applyOcrResult(unsigned gen, OcrResult result, std::vector<BYTE> px, int w, int h);
+	// 识别期间贴图可能被关掉：后台线程只带 HWND 回来，按句柄找回对象，拿不到就丢弃
+	static WinPin* findByHwnd(HWND h);
 	// —— 动图贴图（GIF / 动画 WebP / APNG）——
 	void loadPinAnimation(const std::wstring& sourcePath);
 	void applyPinAnimationFrame(size_t index);
@@ -173,6 +178,9 @@ private:
 	float cropCenterX{ -1.f }, cropCenterY{ -1.f };
 	// 缩放中识别结果被暂时收起（只隐藏不销毁），停手后由定时器恢复（见 onTimerCB 的 102）
 	bool ocrHiddenByZoom{ false };
+	// 后台识别：ocrPending_ = 有一次识别在跑；ocrGen_ 换代让在途结果作废（取消 / 关窗）
+	bool ocrPending_{ false };
+	unsigned ocrGen_{ 0 };
 	// —— 外观/状态 ——
 	int opacityPercent{ 100 };
 	int tipKind{ 0 };                 // 左下角胶囊内容：0 缩放百分比 / 1 透明度

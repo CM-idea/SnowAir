@@ -39,6 +39,9 @@ namespace {
 		return order;
 	}
 
+	// 原生引擎的 SEH 隔离放在引擎内部（LwPpOcrEngine::callNativeRun，持锁函数的下层）：
+	// SEH 不会展开中间帧，放在这一层会让引擎的互斥量析构不到、永久卡住。这里只管
+	// C++ 侧的异常（内存不足等），见下面 recognize 里的 try/catch。
 	OcrResult runEngine(OcrEngineKind kind, int w, int h, const BYTE* bgra)
 	{
 		return kind == OcrEngineKind::PpOcrV6

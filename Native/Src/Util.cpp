@@ -16,6 +16,7 @@
 #include "Lang.h"
 #include "Setting.h"
 #include "Setting.h"
+#include "ColorText.h"
 #include "Win/WinPin.h"
 #include "ReadBarcode.h"
 
@@ -1271,6 +1272,15 @@ bool Util::isAnimatedImage(const std::wstring& path)
 	return false;
 }
 
+bool Util::isImagePath(const std::wstring& path)
+{
+	if (path.empty()) return false;
+	std::wstring ext = std::filesystem::path(path).extension().wstring();
+	for (auto& c : ext) c = (wchar_t)towlower(c);
+	return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp"
+		|| ext == L".gif" || ext == L".webp";
+}
+
 std::wstring Util::formatFileSize(uintmax_t bytes)
 {
 	if (bytes < 1024) return std::to_wstring(bytes) + L" B";
@@ -1538,6 +1548,41 @@ bool Util::isSvgText(const std::wstring& text)
 	if (open == std::wstring::npos) return false;          // 允许前面有 <?xml …?> / 注释
 	if (low.find(L"</svg", open) != std::wstring::npos) return true;
 	return low.find(L"/>", open) != std::wstring::npos;     // 兼容自闭合的 <svg … />
+}
+
+namespace
+{
+	// 整段恰好是一条链接：前缀是 http(s)/ftp/file，且不含空白（多行正文、句子都不算）。
+	bool looksLikeLinkText(const std::wstring& trimmed)
+	{
+		if (trimmed.empty()) return false;
+		auto hasPrefix = [&](const wchar_t* prefix)
+		{
+			size_t i = 0;
+			for (; prefix[i]; ++i)
+			{
+				if (i >= trimmed.size()) return false;
+				if (towlower(trimmed[i]) != static_cast<wint_t>(prefix[i])) return false;
+			}
+			return true;
+		};
+		if (!hasPrefix(L"http://") && !hasPrefix(L"https://")
+			&& !hasPrefix(L"ftp://") && !hasPrefix(L"file://"))
+			return false;
+		for (wchar_t c : trimmed)
+			if (iswspace(c)) return false;
+		return true;
+	}
+}
+
+Util::TextKind Util::clipboardTextKind(const std::wstring& text)
+{
+	const std::wstring trimmed = ColorText::Trim(text);
+	// 色值都很短：长文本没必要跑一遍解析
+	if (!trimmed.empty() && trimmed.size() <= 64 && ColorText::ParseToken(trimmed))
+		return TextKind::Color;
+	if (looksLikeLinkText(trimmed)) return TextKind::Link;
+	return TextKind::Plain;
 }
 
 bool Util::renderSvgText(const std::wstring& svg, int maxDim, int& w, int& h, std::vector<BYTE>& pixels)
@@ -1961,6 +2006,7 @@ Util::WindowIdentity Util::windowIdentity(HWND hwnd)
 	if (!pid || pid == GetCurrentProcessId()) return info;
 	const std::wstring path = processImagePath(pid);
 	if (path.empty()) return info;
+	info.imagePath = path;
 	info.process = std::filesystem::path(path).stem().wstring();
 	info.description = exeDisplayName(path);
 	return info;
@@ -2049,3 +2095,85 @@ std::wstring Util::quietSaveCapture(const std::vector<BYTE>& bgra, const int w, 
 }
 
 
+
+// ================ 文字 / 底色可读性 ================
+// OCR 按原文颜色重绘时必须回答两件事：底色是什么、字色在它上面看不看得清。
+// 以前字色只按「文字自身的亮度」二值化（亮度 < 210 就当深色字），深色主题里的中灰字
+// 因此被画成近黑、落在深色底块上完全看不见。方向必须由**底色**决定。
+namespace {
+	float srgbChannelToLinear(int c)
+	{
+		const float s = (float)c / 255.f;
+		return (s <= 0.03928f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+	}
+
+	void unpackRgba(uint32_t c, int& r, int& g, int& b)
+	{
+		r = (int)((c >> 24) & 0xFF);
+		g = (int)((c >> 16) & 0xFF);
+		b = (int)((c >> 8) & 0xFF);
+	}
+
+	uint32_t packRgba(int r, int g, int b)
+	{
+		return ((uint32_t)std::clamp(r, 0, 255) << 24)
+			| ((uint32_t)std::clamp(g, 0, 255) << 16)
+			| ((uint32_t)std::clamp(b, 0, 255) << 8) | 0xFFu;
+	}
+}
+
+float Util::relativeLuminance(uint32_t rgba)
+{
+	int r = 0, g = 0, b = 0;
+	unpackRgba(rgba, r, g, b);
+	return 0.2126f * srgbChannelToLinear(r)
+		+ 0.7152f * srgbChannelToLinear(g)
+		+ 0.0722f * srgbChannelToLinear(b);
+}
+
+float Util::contrastRatio(uint32_t a, uint32_t b)
+{
+	const float la = relativeLuminance(a);
+	const float lb = relativeLuminance(b);
+	return ((std::max)(la, lb) + 0.05f) / ((std::min)(la, lb) + 0.05f);
+}
+
+uint32_t Util::readableTextColor(uint32_t bg, uint32_t fg, float minRatio)
+{
+	const uint32_t bgOpaque = (bg & 0xFFFFFF00u) | 0xFFu;
+	const uint32_t fgOpaque = (fg & 0xFFFFFF00u) | 0xFFu;
+
+	// 黑白方向按「哪一头和底色反差更大」定，而不是按固定的亮度阈值：
+	// 中灰底（相对亮度 0.2~0.45）上按阈值会选白字，实际白字的对比度反而不如黑字。
+	const bool useWhite = contrastRatio(0xFFFFFFFFu, bgOpaque)
+		>= contrastRatio(0x000000FFu, bgOpaque);
+	const uint32_t snap = useWhite ? 0xF2F5F7FFu : 0x14181CFFu;
+
+	int r = 0, g = 0, b = 0;
+	unpackRgba(fgOpaque, r, g, b);
+	const int mx = (std::max)({ r, g, b });
+	const int mn = (std::min)({ r, g, b });
+	const bool chromatic = mx > 0 && (float)(mx - mn) / (float)mx > 0.35f;
+
+	if (!chromatic) {
+		// 中性文字：本来就够清楚就保留原色（别把正文的灰阶层次全抹成纯黑/纯白）；
+		// 不够清楚才吸附到与底色反差更大的那一头（深底近白、浅底近黑）。
+		if (contrastRatio(fgOpaque, bgOpaque) >= 4.5f) return fgOpaque;
+		return snap;
+	}
+
+	if (contrastRatio(fgOpaque, bgOpaque) >= minRatio) return fgOpaque;
+
+	// 彩色文字（标题/链接）：对比不足时沿同一色相朝反差更大的一头走，保住"这是蓝的/红的"，
+	// 而不是直接退成黑白。
+	const int target = useWhite ? 255 : 0;
+	for (int k = 1; k <= 12; ++k) {
+		const float t = (float)k / 12.f;
+		const uint32_t cand = packRgba(
+			(int)std::lround(r + (target - r) * t),
+			(int)std::lround(g + (target - g) * t),
+			(int)std::lround(b + (target - b) * t));
+		if (contrastRatio(cand, bgOpaque) >= minRatio) return cand;
+	}
+	return snap;
+}

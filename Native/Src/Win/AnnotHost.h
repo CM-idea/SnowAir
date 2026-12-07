@@ -1,5 +1,6 @@
 #pragma once
 #include <include/Ling.h>
+#include <imm.h>
 
 class ToolCap;
 class ToolSub;
@@ -22,6 +23,8 @@ public:
 	virtual HWND annotInputHwnd() const { return hwnd; }
 	// 非文字编辑时关闭截图窗口的输入法，避免 , / . 被输入法截走；进入文字编辑时再恢复。
 	void setAnnotTextImeEnabled(HWND target, bool enabled);
+	// 会话收工：把输入法还回窗口并清掉本宿主的状态（窗口销毁前调用，不进入编辑态）
+	void restoreAnnotTextIme();
 	// 供嵌入画布把标注画到自己的 D2D 上下文里（坐标系由调用方先设好）
 	void paintAnnotPublic(ID2D1DeviceContext* ctx) { paintShapes(ctx); }
 	// 线上文字「开洞」：用图层遮罩把宿主这条线在洞内的部分剪掉，洞外照常画。
@@ -310,4 +313,11 @@ protected:
 	Microsoft::WRL::ComPtr<ID2D1StrokeStyle> groupDashStyle;
 	std::wstring forcedToolId;
 	bool mainToolUserPlaced{ false };
+	// —— 会话内输入法（见 setAnnotTextImeEnabled）——
+	// 每个宿主只记自己那个窗口的上下文：WinCap / WinPin / 图片编辑器各有各的窗口，
+	// 共用一个进程级 HIMC 会在切换宿主时把别人的上下文弄丢（表现就是"打不了中文"）。
+	HWND imeTarget_{ nullptr };
+	HIMC imeContext_{ nullptr };
+	bool imeDetached_{ false };   // 上下文是否已被我们从窗口上摘下来（摘过才需要接回去）
+	bool imeEditing_{ false };    // 当前是否处于文字编辑（用来判断什么时候记录用户的开/关选择）
 };

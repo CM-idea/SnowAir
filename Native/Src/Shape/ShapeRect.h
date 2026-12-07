@@ -5,6 +5,8 @@
 class ShapeRect : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 6;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	// 形态：矩形 / 多边形 / 星形（椭圆走 ShapeEllipse）。多边形/星形共用这套框选/旋转交互
 	enum Kind { Rect = 0, Polygon = 1, Star = 2 };
 	ShapeRect(AnnotHost* win, int kind = Rect, int sides = 0);

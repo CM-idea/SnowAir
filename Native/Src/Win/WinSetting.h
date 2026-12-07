@@ -15,6 +15,8 @@ class WinSettingAbout;
 class WinSetting :public Ling::WinBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 1;
+	virtual uint64_t typeMask() const override { return kTag | Ling::WinBase::kTag; }
 	~WinSetting();
 	static void init();
 	// 打开设置中心并切到指定菜单页（0 全局热键 / 1 快捷翻译 / 2 系统按键 / 3 外观 / 4 功能 / 5 截图历史 / 6 插件 / 7 关于）

@@ -108,6 +108,9 @@ public:
 	bool colorPanelAnchoredToNested() const { return colorParentOverride_; }
 	// 二级栏互斥：新二级栏打开前，先收起颜色面板
 	void closeColorPopup();
+	// 取消选中标注时把「边数/角数」这类二级属性栏一并收起：
+	// 否则取消选中后那条角数滑条还挂在属性栏上，和"属性栏跟选中走"的预期不符。
+	void closeNestedPopup();
 	float getSliderVal() const;
 	float setShapeSliderVal(const std::wstring& tool, float px);
 	static constexpr float mainGap{ 2.f };
@@ -276,6 +279,19 @@ private:
 	void closeColorPanel();
 	void closeNestedPanel();
 	void initSlider();
+	// 默认形态是多边形/星形时，主栏里的「边数/角数」滑条（挂在宽度滑条前面）
+	void initSidesSlider(bool star);
+	// 当前形态是否支持这条边数/角数滑条（只有默认形态本身支持）
+	bool sidesSliderActive() const;
+	// 不支持时把边数/角数滑条置灰（悬停也不出提示/预览）
+	void refreshSidesSliderStyle();
+	// 把边数/角数滑条同步到当前 polygonSides / starPoints（样式回退、二次选中标注时调）
+	void syncSidesSlider();
+	// 荧光笔是默认形态时，主栏里的「颜色透明度」滑条
+	void initMarkerOpacitySlider();
+	bool markerOpacityActive() const;
+	void refreshMarkerOpacityStyle();
+	void syncMarkerOpacitySlider();
 	void updateSliderValueLabel();
 	void loadStrokeSlider(const std::wstring& toolId);
 	std::wstring getSliderTipKey() const;
@@ -332,6 +348,20 @@ private:
 	std::unique_ptr<ToolNestedPanel> nestedPanel;
 	Ling::Slider* slider{ nullptr };
 	Ling::Label* sliderValue{ nullptr };
+	// 多边形 / 星形是默认形态时，属性栏在主滑条前再放一条「边数 / 角数」滑条：
+	// 默认形态的按钮不再出现在属性栏里，没有它就没有入口调边数/角数。
+	Ling::Slider* sidesSlider{ nullptr };
+	Ling::Label* sidesValue{ nullptr };
+	bool sidesSliderStar{ false };
+	bool sidesHover{ false };
+	bool suppressSidesSlider{ false };
+	bool hasSidesSliderBar{ false };
+	// 荧光笔是默认形态时：主栏额外的「颜色透明度」滑条（替代被省略的荧光笔形态按钮）
+	Ling::Slider* markerOpacitySlider{ nullptr };
+	Ling::Label* markerOpacityValue{ nullptr };
+	bool markerOpacityHover{ false };
+	bool suppressMarkerOpacity{ false };
+	bool hasMarkerOpacityBar{ false };
 	// —— 文字描边 ——
 	Ling::Button* strokeBtn{ nullptr };
 	UINT strokeColorIndex{ 5 };            // 默认白色（调色板第 6 项）

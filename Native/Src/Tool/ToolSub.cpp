@@ -92,8 +92,15 @@ namespace {
 	int rememberInt(const wchar_t* tool, const wchar_t* key, int def)
 	{
 		auto* s = Setting::get();
-		if (!s || !s->getRememberToolStyle()) return def;
-		return s->getToolLastInt(tool, key, def);
+		// 开启「记忆工具样式」且存过 → 上次实际用过的值优先。
+		if (s && s->getRememberToolStyle()) {
+			const int v = s->getToolLastInt(tool, key, kNoLast);
+			if (v != kNoLast) return v;
+		}
+		// 没开启记忆 / 记忆里没存过 → 回落到「初始属性」，都没配才用内置默认。
+		// （只回落 def 会让「初始属性」在记忆关闭时彻底失效：图标按初始属性换，
+		//   落笔却还是内置默认，两者对不上。）
+		return designInt(tool, key, def);
 	}
 	void saveLastInt(const wchar_t* tool, const wchar_t* key, int v)
 	{
@@ -170,11 +177,11 @@ ToolSub::ToolSub(AnnotHost* win) : ToolbarWindow(), win(win)
 {
 	dpi = win->dpi;
 	const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
-	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 39.f : 42.f);
+	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 38.f : 42.f);
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	ToolbarTheme::iconSize = btnSize * 0.5f;
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	g_toolSubs.push_back(this);
@@ -223,20 +230,47 @@ void ToolSub::onCreated()
 	initChrome(ToolbarTheme::propPad, ToolbarTheme::propPad, pad.top, pad.bottom,
 		Ling::FlexDirection::Row);
 	onMouseMove.add([this](POINT pos) {
-		if (!slider) return;
-		const bool onSlider = slider->isPosIn(pos)
-			|| (sliderValue && sliderValue->isPosIn(pos));
-		if (onSlider != sliderHover) {
-			sliderHover = onSlider;
-			if (onSlider) {
+		// 当前形态不支持边数/角数时（矩形/椭圆/另一种形态）：置灰，悬停也不出提示/预览
+		const bool onSides = sidesSliderActive()
+			&& (sidesSlider->isPosIn(pos) || (sidesValue && sidesValue->isPosIn(pos)));
+		// 荧光笔始终不是当前形态时：透明度滑条置灰，悬停无提示/预览
+		const bool onMarker = markerOpacityActive()
+			&& (markerOpacitySlider->isPosIn(pos)
+				|| (markerOpacityValue && markerOpacityValue->isPosIn(pos)));
+		const bool onWidth = slider
+			&& (slider->isPosIn(pos) || (sliderValue && sliderValue->isPosIn(pos)));
+		const bool wasHovering = sidesHover || sliderHover || markerOpacityHover;
+		if (onSides != sidesHover) {
+			sidesHover = onSides;
+			if (onSides) {
+				tip->showAbove(sidesSlider,
+					Lang::get(sidesSliderStar ? L"tool.starPoints" : L"tool.polygonSides"));
+				// 边数/角数改的是形状本身：画布上显示形状预览
+				if (!win->sizePreviewSuppressed()) win->setSizePreviewHold(true, true);
+			}
+		}
+		if (onMarker != markerOpacityHover) {
+			markerOpacityHover = onMarker;
+			if (onMarker) {
+				tip->showAbove(markerOpacitySlider, Lang::get(L"tool.markerOpacity"));
+				setPenOpacityPreview(true);
+			}
+			else {
+				setPenOpacityPreview(false);
+			}
+		}
+		if (onWidth != sliderHover) {
+			sliderHover = onWidth;
+			if (onWidth) {
 				tip->showAbove(slider, Lang::get(getSliderTipKey()));
 				// 二次选中本工具的标注时，改的就是它本身，不再画独立的画布预览
 				if (!win->sizePreviewSuppressed()) win->setSizePreviewHold(true, false);
 			}
-			else {
-				tip->hide();
-				win->setSizePreviewHold(false);
-			}
+		}
+		if (wasHovering && !onSides && !onWidth && !onMarker) {
+			tip->hide();
+			win->setSizePreviewHold(false);
+			setPenOpacityPreview(false);
 		}
 	});
 	// 属性栏自己拿到滚轮时（它可能持有键盘焦点）：停在序号输入框上就加减序号
@@ -260,7 +294,7 @@ void ToolSub::onCreated()
 	});
 	onMouseMove.add([this](POINT pos) {
 		if (!snapDragging || !snapScroll) return;
-		auto* cap = dynamic_cast<WinCap*>(win);
+		auto* cap = castAs<WinCap>(win);
 		if (!cap) return;
 		// 超过 4px 才算拖动，否则仍按点击处理
 		const int dx = std::abs(pos.x - snapPressPos.x);
@@ -296,7 +330,7 @@ void ToolSub::onCreated()
 		snapDropSlot = -1;
 		if (snapGhost) snapGhost->hide();
 		ReleaseCapture();
-		auto* cap = dynamic_cast<WinCap*>(win);
+		auto* cap = castAs<WinCap>(win);
 		if (isRight || idx < 0 || !cap) { refresh(); return; }
 		if (moved && slot >= 0) {
 			// 插入位置 → 目标下标：从前往后拖要减去自身占位
@@ -328,6 +362,17 @@ void ToolSub::beginTool(const std::wstring& id)
 	strokeBtn = nullptr;
 	slider = nullptr;
 	sliderValue = nullptr;
+	sidesSlider = nullptr;
+	sidesValue = nullptr;
+	sidesSliderStar = false;
+	sidesHover = false;
+	suppressSidesSlider = false;
+	hasSidesSliderBar = false;
+	markerOpacitySlider = nullptr;
+	markerOpacityValue = nullptr;
+	markerOpacityHover = false;
+	suppressMarkerOpacity = false;
+	hasMarkerOpacityBar = false;
 	wmTextBox = nullptr;
 	numberInput = nullptr;
 	noTailBtn = nullptr;
@@ -455,12 +500,13 @@ void ToolSub::showRectTools()
 	if (curToolId == L"rect" && hasTools) return;
 	beginTool(L"rect");
 	// 初始属性：默认形态（0 矩形 / 1 椭圆 / 2 多边形 / 3 星形）+ 边数 / 角数。
-	// 开启「记忆工具样式」时优先用上次的形态
-	int defaultForm = 0;
+	// defaultForm 只认「初始属性」：它决定工具栏图标、属性栏形态顺序、以及属性栏里
+	// 哪一款不再重复。「记忆工具样式」不参与默认形态/顺序，只决定下面默认选中哪一款。
+	const int defaultForm = std::clamp(designInt(ToolKey::Rect, DesignKey::Form, 0), 0, 3);
 	{
-		const int form = rememberInt(ToolKey::Rect, DesignKey::Form, -1);
-		if (form >= 0) {
-			defaultForm = std::clamp(form, 0, 3);
+		// 当前形态：记忆 > 初始属性。落在属性栏里的那款按钮会亮起/选中
+		const int form = rememberInt(ToolKey::Rect, DesignKey::Form, defaultForm);
+		if (form >= 0 && form <= 3) {
 			isEllipse = (form == 1);
 			rectKind = (form == 2) ? PolygonShape : (form == 3) ? StarShape : RectShape;
 		}
@@ -469,10 +515,28 @@ void ToolSub::showRectTools()
 		const int pts = rememberInt(ToolKey::Rect, DesignKey::Points, -1);
 		if (pts >= 0) starPoints = std::clamp(pts, 3, 20);
 	}
+	// 默认形态是多边形（2）/星形（3）时：它的按钮不会出现在属性栏里，
+	// 主栏要额外放一条「边数/角数」滑条，否则没有入口调边数/角数。
+	hasSidesSliderBar = (defaultForm == 2 || defaultForm == 3);
 	if (isRectFill && isRectDash) isRectDash = false;
 	initSize(7, true);   // 三个形态 + 透明度 | 填充 | 虚线 | 圆角
-	// 多边形 / 星形：点开 = 选中并弹出"边数/角数"滑条；再点同一个 = 回矩形
-	auto mkShapeKindBtn = [this](const wchar_t* icon, const wchar_t* tipKey, int kind) {
+	// 右键「取消当前形态」或形态按钮再点一次：回到初始属性里的默认形态，并写回记忆，
+	// 这样取消后下一次打开工具也停在默认形态（记忆只影响默认选中，不参与取消目标）
+	auto resetRectFormToDefault = [this, defaultForm] {
+		isEllipse = (defaultForm == 1);
+		rectKind = (defaultForm == 2) ? PolygonShape : (defaultForm == 3) ? StarShape : RectShape;
+		saveLastInt(ToolKey::Rect, DesignKey::Form, defaultForm);
+	};
+	// 形态复位时连它的「边数/角数」二级栏一起收：右键层级退出只重置了形态，
+	// 二级栏还挂着的话要再按一次右键才消失（第二次是"退出工具"顺带收掉的）。
+	auto resetRectFormAndPanel = [this, resetRectFormToDefault] {
+		resetRectFormToDefault();
+		if (nestedPanel && nestedPanel->isOpen()
+			&& nestedPanel->kind() == ToolNestedPanel::Kind::ShapeSides)
+			closeNestedPanel();
+	};
+	// 多边形 / 星形：点开 = 选中并弹出"边数/角数"滑条；再点同一个 = 回默认形态
+	auto mkShapeKindBtn = [this, resetRectFormToDefault, resetRectFormAndPanel](const wchar_t* icon, const wchar_t* tipKey, int kind) {
 		auto b = contentNode->makeChild<Ling::Button>();
 		b->setText(icon);
 		styleToolbarBtn(b);
@@ -480,17 +544,14 @@ void ToolSub::showRectTools()
 		b->setFontSize(ToolbarTheme::iconSize);
 		applyToggleStyle(b, rectKind == kind && !isEllipse);
 		tip->bind(b, Lang::get(tipKey));
-		b->onClick.add([this, kind](Ling::Button* btn) {
+		b->onClick.add([this, kind, resetRectFormToDefault](Ling::Button* btn) {
 			closeColorPanel();
 			const bool star = (kind == StarShape);
-			// 再点同一个形态：收起它自己的二级栏，但形态保持选中；
+			// 再点同一个形态：收起它自己的二级栏并取消该形态，回到初始属性的默认形态；
 			// 点的是另一个已选形态（或当前开着别的二级栏）：切回该形态并打开它的二级栏。
 			if (nestedPanel && nestedPanel->shapeSidesFor(star)) {
-				// 再点同一个形态 = 收起它的二级栏，并回到矩形；圆角等其它选中态不受影响
 				closeNestedPanel();
-				isEllipse = false;
-				rectKind = RectShape;
-				saveLastInt(ToolKey::Rect, DesignKey::Form, 0);
+				resetRectFormToDefault();
 				refreshRectKindBtns();
 				win->onToolStyleChanged();
 				return;
@@ -505,11 +566,8 @@ void ToolSub::showRectTools()
 			nestedPanel->openShapeSides(workAreaRect(), btn, star);
 			win->onToolStyleChanged();
 		});
-		registerStyleToggle([this, kind] { return !isEllipse && rectKind == kind; }, [this] {
-			const int f = designInt(ToolKey::Rect, DesignKey::Form, 0);
-			isEllipse = (f == 1);
-			rectKind = (f == 2) ? PolygonShape : (f == 3 ? StarShape : RectShape);
-		});
+		registerStyleToggle([this, kind] { return !isEllipse && rectKind == kind; },
+			[resetRectFormAndPanel] { resetRectFormAndPanel(); });
 		return b;
 	};
 	// 形态顺序跟随「初始属性」；默认形态已在工具栏，属性栏里不再重复
@@ -517,25 +575,26 @@ void ToolSub::showRectTools()
 		if (c.value == 1) {
 			ellipseBtn = makeToggleBtn(c.glyph ? c.glyph : Icon::Ellipse,
 				&isEllipse, c.tipKey ? c.tipKey : L"tool.ellipse", L"ellipse");
-			ellipseBtn->onClick.add([this](Ling::Button*) {
+			ellipseBtn->onClick.add([this, resetRectFormToDefault](Ling::Button*) {
 				if (isEllipse) {
-					// 椭圆与多边形/星形互斥
+					// 刚打开椭圆：与多边形/星形互斥
 					rectKind = RectShape;
-					refreshRectKindBtns();
 					if (nestedPanel && nestedPanel->isOpen()
 						&& nestedPanel->kind() == ToolNestedPanel::Kind::ShapeSides)
 						closeNestedPanel();
 				}
-				// 记忆工具样式：记住当前形态（椭圆 = 1）
+				else {
+					// 再点一次椭圆 = 取消，回到初始属性的默认形态
+					resetRectFormToDefault();
+				}
+				// 记忆工具样式：记住当前形态
 				saveLastInt(ToolKey::Rect, DesignKey::Form,
 					isEllipse ? 1 : (rectKind == PolygonShape ? 2 : rectKind == StarShape ? 3 : 0));
+				refreshRectKindBtns();
 				refreshNestedTrigger();
 			});
-			registerStyleToggle([this] { return isEllipse; }, [this] {
-				const int f = designInt(ToolKey::Rect, DesignKey::Form, 0);
-				isEllipse = (f == 1);
-				rectKind = (f == 2) ? PolygonShape : (f == 3 ? StarShape : RectShape);
-			});
+			registerStyleToggle([this] { return isEllipse; },
+				[resetRectFormAndPanel] { resetRectFormAndPanel(); });
 		}
 		else if (c.value == 2 || c.value == 3) {
 			auto* b = mkShapeKindBtn(c.glyph ? c.glyph : Icon::Polygon,
@@ -551,11 +610,18 @@ void ToolSub::showRectTools()
 			rectBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(rectBtn, !isEllipse && rectKind == RectShape);
 			tip->bind(rectBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.rectDefault"));
-			rectBtn->onClick.add([this](Ling::Button*) {
+			rectBtn->onClick.add([this, resetRectFormToDefault](Ling::Button*) {
 				closeColorPanel();
-				isEllipse = false;
-				rectKind = RectShape;
-				saveLastInt(ToolKey::Rect, DesignKey::Form, 0);   // 记忆工具样式：回矩形
+				// 再点一次矩形 = 取消，回到初始属性的默认形态
+				if (!isEllipse && rectKind == RectShape) {
+					resetRectFormToDefault();
+				}
+				else {
+					isEllipse = false;
+					rectKind = RectShape;
+				}
+				saveLastInt(ToolKey::Rect, DesignKey::Form,
+					isEllipse ? 1 : (rectKind == PolygonShape ? 2 : rectKind == StarShape ? 3 : 0));
 				refreshRectKindBtns();
 				refreshNestedTrigger();
 				if (nestedPanel && nestedPanel->isOpen()
@@ -563,11 +629,8 @@ void ToolSub::showRectTools()
 					closeNestedPanel();
 				win->onToolStyleChanged();
 			});
-			registerStyleToggle([this] { return !isEllipse && rectKind == RectShape; }, [this] {
-				const int f = designInt(ToolKey::Rect, DesignKey::Form, 0);
-				isEllipse = (f == 1);
-				rectKind = (f == 2) ? PolygonShape : (f == 3 ? StarShape : RectShape);
-			});
+			registerStyleToggle([this] { return !isEllipse && rectKind == RectShape; },
+				[resetRectFormAndPanel] { resetRectFormAndPanel(); });
 		}
 	}
 	// 星形右侧：整体不透明度（与贴图/水印同一套滑条气泡）
@@ -584,6 +647,8 @@ void ToolSub::showRectTools()
 	});
 	makeRectStyleBtns();
 	initColorTrigger();
+	// 先挂「边数/角数」，再挂「粗细」：属性栏里从左到右是边数/角数 → 粗细
+	if (hasSidesSliderBar) initSidesSlider(defaultForm == 3);
 	initSlider();
 }
 
@@ -593,6 +658,7 @@ void ToolSub::refreshRectKindBtns()
 	if (polyBtn) applyToggleStyle(polyBtn, rectKind == PolygonShape && !isEllipse);
 	if (starBtn) applyToggleStyle(starBtn, rectKind == StarShape && !isEllipse);
 	refreshRoundBtnStyle();
+	refreshSidesSliderStyle();   // 切到不支持边数/角数的形态时，主栏滑条置灰
 }
 
 // 圆角按钮：椭圆没有圆角 → 置灰（点了也不响应）；矩形/多边形/星形按是否开着圆角高亮
@@ -612,7 +678,7 @@ void ToolSub::refreshRoundBtnStyle()
 // 滑条实时作用于：优先当前选中的同形态标注，否则作用于刚画完的标注
 void ToolSub::applyShapeSidesLive(bool star, int sides)
 {
-	auto* r = dynamic_cast<ShapeRect*>(win->liveStyleShape());
+	auto* r = castAs<ShapeRect>(win->liveStyleShape());
 	if (!r) return;
 	if (r->kind() != (star ? ShapeRect::Star : ShapeRect::Polygon)) return;
 	r->setSides(sides);
@@ -621,7 +687,7 @@ void ToolSub::applyShapeSidesLive(bool star, int sides)
 // 圆角滑条：实时作用于选中的或刚画完的矩形/多边形/星形
 void ToolSub::applyCornerRadiusLive()
 {
-	auto* r = dynamic_cast<ShapeRect*>(win->liveStyleShape());
+	auto* r = castAs<ShapeRect>(win->liveStyleShape());
 	if (!r) return;
 	r->setCornerRadius(cornerRadius);   // 0–100
 }
@@ -642,7 +708,7 @@ void ToolSub::applyLiveHighlighterStyle()
 	if (!win || win->shapeHover) return;
 	// 只补「刚画完、还没选中」的那条：让拖透明度时上一笔荧光笔当场跟着变（最直观的预览）。
 	// 有选中的标注时一律走 onToolStyleChanged，避免顺手改到旁边那条旧荧光笔。
-	auto* live = dynamic_cast<ShapeLine*>(win->liveStyleShape());
+	auto* live = castAs<ShapeLine>(win->liveStyleShape());
 	if (!live || !live->isHighlighter()) return;
 	live->applyStyle();
 }
@@ -651,7 +717,7 @@ void ToolSub::setPenOpacityPreview(bool on)
 {
 	if (!win) return;
 	// 有本体（选中/刚画完的荧光笔）时，变化直接出现在本体上，不再叠一条独立的笔迹预览
-	auto* live = dynamic_cast<ShapeLine*>(win->liveStyleShape());
+	auto* live = castAs<ShapeLine>(win->liveStyleShape());
 	const bool liveHighlighter = live && live->isHighlighter();
 	win->setSizePreviewHold(on && !liveHighlighter, false);
 }
@@ -676,8 +742,10 @@ void ToolSub::showArrowTools()
 		if (dw > 0) sliderVal = std::clamp((float)dw, sliderMin, sliderMax);
 	}
 	// 被提为工具栏默认形态的那一款已从属性栏移走（工具栏按钮就是它），其余形态按
-	// 「初始属性」里配置的顺序排列；基础箭头不在默认位时自然留在属性栏里
-	const int defaultHead = arrowDesign ? arrowHead : (int)ArrowDefault;
+	// 「初始属性」里配置的顺序排列；基础箭头不在默认位时自然留在属性栏里。
+	// defaultHead 只认初始属性：记忆只决定当前选中哪一款箭头（arrowHead），不改默认形态/顺序
+	const int defaultHead = std::clamp(designInt(ToolKey::Arrow, DesignKey::Head, (int)ArrowDefault),
+		(int)ArrowDefault, (int)ArrowFun);
 	initSize(7, true); // 4 个箭头样式 + 线段 + 虚线 + 圆头，再加色块与滑条
 	// 线段：临时开关（与箭头样式互斥；切走工具后回到箭头）
 	lineBtn = contentNode->makeChild<Ling::Button>();
@@ -767,20 +835,26 @@ void ToolSub::showLineTools(int forceKind)
 	isArrowFill = true;
 	isLine = true;
 	loadStrokeSlider(L"arrow");
-	// 初始属性：标注默认形态是「尺寸」；旧配置里的 0（直线）按尺寸处理
+	// 初始属性：标注默认形态是「尺寸」；旧配置里的 0（直线）按尺寸处理。
+	// defaultLine 只认初始属性（决定工具栏图标、属性栏顺序、属性栏里不重复的那款）；
+	// 记忆只决定打开工具时默认选中哪一个形态。
 	int defaultLine = LineDimension;
-	lineKind = LineDimension;
+	{
+		const int d = designInt(ToolKey::Line, DesignKey::Form, LineDimension);
+		if (d == LineBubble || d == LineBurst || d == LineAngle || d == LineWave || d == LineDimension)
+			defaultLine = d;
+	}
+	lineKind = defaultLine;
 	if (forceKind >= 0) {
 		// 独立「尺寸」主按钮：形态固定为尺寸，不受上次记忆影响
 		lineKind = forceKind;
 		defaultLine = forceKind;
 	}
 	else {
-		const int form = rememberInt(ToolKey::Line, DesignKey::Form, -1);
+		const int form = rememberInt(ToolKey::Line, DesignKey::Form, defaultLine);
 		if (form == LineBubble || form == LineBurst || form == LineAngle
 			|| form == LineWave || form == LineDimension) {
 			lineKind = form;
-			defaultLine = form;
 		}
 		const int lw = designInt(ToolKey::Line, DesignKey::Width, -1);
 		if (lw >= 0 && !rememberToolStyle()) sliderVal = std::clamp((float)lw, sliderMin, sliderMax);
@@ -807,8 +881,9 @@ void ToolSub::showLineTools(int forceKind)
 			win->onToolStyleChanged();
 		});
 		lineKindBtns.push_back({ b, kind });
-		registerStyleToggle([this, kind] { return lineKind == kind; }, [this] {
-			lineKind = designInt(ToolKey::Line, DesignKey::Form, LineDimension);
+		registerStyleToggle([this, kind] { return lineKind == kind; }, [this, defaultLine] {
+			lineKind = defaultLine;
+			saveLastInt(ToolKey::Line, DesignKey::Form, lineKind);
 		});
 		return b;
 	};
@@ -876,25 +951,28 @@ void ToolSub::showPenTools()
 	}
 	// 渐隐画笔属性栏只有「颜色 + 粗细滑条 + 数值」；渐隐画笔是全屏画布的
 	// 专属工具，截图/贴图工具栏不再提供入口，所以画笔属性栏也不放渐隐开关。
-	// 默认形态是荧光笔时，属性栏里仍保留它的形态按钮（透明度入口只属于荧光笔）。
-	initSize(isPenFade ? 0 : (defaultPen == 3 ? 4 : 3), true);
+	// 默认形态是荧光笔时：不重复它的形态按钮，改为在粗细滑条前加一条「颜色透明度」滑条。
+	hasMarkerOpacityBar = (!isPenFade && defaultPen == 3);
+	initSize(isPenFade ? 0 : 3, true);
 
 	if (!isPenFade) {
 	auto refreshPenForms = [this]() {
 		if (penBaseBtn) applyToggleStyle(penBaseBtn, !isPenMarker && !isPenSoft);
 		if (markerBtn) applyToggleStyle(markerBtn, isPenMarker);
 		if (softBtn) applyToggleStyle(softBtn, isPenSoft);
+		refreshMarkerOpacityStyle();
+		syncMarkerOpacitySlider();
 	};
-	// 形态顺序跟随「初始属性」；默认形态已在工具栏，属性栏里不再重复。
-	// 荧光笔例外：它的「颜色透明度」入口就是它的形态按钮，默认形态是荧光笔时也要保留。
+	// 回到「初始属性」里配置的默认画笔形态（常规 / 软笔 / 荧光笔）
+	auto applyDefaultPenForm = [this, defaultPen]() {
+		isPenFade = false;
+		isPenDash = false;
+		if (defaultPen == 3) { applyPenMarkerState(true); return; }
+		isPenMarker = false;
+		isPenSoft = (defaultPen == 1);
+	};
+	// 形态顺序跟随「初始属性」；默认形态已在工具栏，属性栏里不再重复
 	auto penForms = orderedFormsFor(L"pen", defaultPen);
-	if (defaultPen == 3) {
-		if (const auto* def = ToolInitial::find(L"pen"); def && def->forms) {
-			for (const auto& f : *def->forms) {
-				if (f.value == 3) { penForms.insert(penForms.begin(), f); break; }
-			}
-		}
-	}
 	for (const auto& c : penForms) {
 		if (c.value == 3) {
 			// 荧光笔：与普通画笔一致，只是更宽、半透明；单击打开「颜色透明度」二级气泡
@@ -934,9 +1012,13 @@ void ToolSub::showPenTools()
 			softBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(softBtn, isPenSoft);
 			tip->bind(softBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.softPen"));
-			softBtn->onClick.add([this, refreshPenForms](Ling::Button*) {
-				isPenSoft = !isPenSoft;
+			softBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm](Ling::Button*) {
 				if (isPenSoft) {
+					// 再点一次 = 回到初始属性里的默认形态（默认是荧光笔时回到荧光笔）
+					applyDefaultPenForm();
+				}
+				else {
+					isPenSoft = true;
 					isPenFade = false;
 					isPenDash = false;
 					if (dashBtn) applyToggleStyle(dashBtn, false);
@@ -957,12 +1039,19 @@ void ToolSub::showPenTools()
 			penBaseBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(penBaseBtn, !isPenMarker && !isPenSoft);
 			tip->bind(penBaseBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.penDefault"));
-			penBaseBtn->onClick.add([this, refreshPenForms](Ling::Button*) {
-				isPenFade = false;
-				isPenMarker = false;
-				isPenSoft = false;
-				isPenDash = false;
-				if (dashBtn) applyToggleStyle(dashBtn, false);
+			penBaseBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm](Ling::Button*) {
+				if (!isPenMarker && !isPenSoft) {
+					// 已经是常规画笔：再点一次回到初始属性里的默认形态
+					applyDefaultPenForm();
+				}
+				else {
+					isPenFade = false;
+					isPenMarker = false;
+					isPenSoft = false;
+					isPenDash = false;
+					if (dashBtn) applyToggleStyle(dashBtn, false);
+					applyPenMarkerState(false);
+				}
 				refreshPenForms();
 				updateDashAvailability();
 				if (nestedPanel && nestedPanel->isOpen()
@@ -999,6 +1088,8 @@ void ToolSub::showPenTools()
 	}   // !isPenFade
 
 	initColorTrigger();
+	// 荧光笔默认：先挂「颜色透明度」，再挂「粗细」
+	if (hasMarkerOpacityBar) initMarkerOpacitySlider();
 	initSlider();
 }
 
@@ -1008,13 +1099,18 @@ void ToolSub::showNumberTools()
 	const bool fresh = (curToolId != L"number" || !hasTools);
 	beginTool(L"number");
 	isNumberFill = true;
-	// 初始属性：默认序号类型（0 数字 / 1 字母 / 2 Emoji）；记忆开关开启时用上次的类型
+	// 初始属性：默认序号类型（0 数字 / 1 字母 / 2 Emoji）。
+	// defaultNum 只认初始属性（决定工具栏图标、属性栏顺序、属性栏里不重复的那款）；
+	// 「记忆工具样式」只决定打开工具时默认选中哪一种。
 	int defaultNum = NumberDigit;
 	{
-		const int form = rememberInt(ToolKey::Number, DesignKey::Form, -1);
+		const int form = designInt(ToolKey::Number, DesignKey::Form, NumberDigit);
 		if (form >= NumberDigit && form <= NumberEmoji) defaultNum = form;
 	}
-	if (fresh) numberStyle = defaultNum;
+	if (fresh) {
+		const int last = rememberInt(ToolKey::Number, DesignKey::Form, defaultNum);
+		numberStyle = (last >= NumberDigit && last <= NumberEmoji) ? last : defaultNum;
+	}
 	if (numberStyle < NumberDigit || numberStyle > NumberEmoji) numberStyle = NumberDigit;
 	if (serialEmoji.empty()) serialEmoji = SerialEmoji::Default;
 
@@ -1338,7 +1434,7 @@ void ToolSub::showBoardTools()
 	beginTool(L"board");
 	// 4 个动作 + 7 个常驻色块；没有滑条，宽度把 initSize 预留给滑条的那段扣掉
 	initSize(4 + 7, false, false, -PropSlider::rowLogicW());
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 
 	auto makeIcon = [&](const wchar_t* code, const std::wstring& text,
 		std::function<void()> act) {
@@ -1444,7 +1540,7 @@ void ToolSub::showDemoRecTools()
 	// 7 个图标按钮 + 一个定宽时间标签（把 initSize 预留的滑条宽度扣掉再补标签宽）
 	initSize(7, false, false, timerW - PropSlider::rowLogicW());
 	win->setMainBarAnchorId(L"extra");
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 
 	auto makeIcon = [&](const wchar_t* code, const std::wstring& text,
 		std::function<void()> act) {
@@ -1500,7 +1596,7 @@ void ToolSub::showDemoRecTools()
 void ToolSub::refreshDemoRecState()
 {
 	if (curToolId != L"demo-rec" || !hasTools) return;
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	const bool running = cap->demoRecRunning();
 	const bool paused = cap->demoRecPaused();
@@ -1562,14 +1658,14 @@ void ToolSub::refreshDemoRecState()
 
 void ToolSub::setBoardOpacity(int percent)
 {
-	if (auto* cap = dynamic_cast<WinCap*>(win)) cap->demoBoardSetOpacity(percent);
+	if (auto* cap = castAs<WinCap>(win)) cap->demoBoardSetOpacity(percent);
 	refreshBoardState();
 }
 
 // ---------------- 演示画布：快照属性栏 ----------------
 void ToolSub::showDemoSnapshotTools()
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	beginTool(L"demo-snapshot");
 	curToolId = L"demo-snapshot";
@@ -1599,19 +1695,19 @@ void ToolSub::showDemoSnapshotTools()
 	};
 	auto* createBtn = mk(Icon::CreateSnapshot, L"snapshot.create");
 	createBtn->onClick.add([this](Ling::Button*) {
-		if (auto* c = dynamic_cast<WinCap*>(win)) c->createDemoSnapshot();
+		if (auto* c = castAs<WinCap>(win)) c->createDemoSnapshot();
 	});
 	auto* spacer = row->makeChild<Ling::Node>();
 	spacer->setFlexGrow(1.f);
 	spacer->setHeight(btnSize);
 	snapDeleteBtn = mk(Icon::Remove, L"snapshot.delete");
 	snapDeleteBtn->onClick.add([this](Ling::Button*) {
-		auto* c = dynamic_cast<WinCap*>(win);
+		auto* c = castAs<WinCap>(win);
 		if (c && c->demoSnapshotSelected() >= 0) c->deleteDemoSnapshot();
 	});
 	snapSaveBtn = mk(Icon::Save, L"snapshot.saveAs");
 	snapSaveBtn->onClick.add([this](Ling::Button*) {
-		auto* c = dynamic_cast<WinCap*>(win);
+		auto* c = castAs<WinCap>(win);
 		if (c && c->demoSnapshotCount() > 0) c->saveDemoSnapshots();
 	});
 
@@ -1644,7 +1740,7 @@ void ToolSub::refreshDemoSnapshot()
 	if (snapRefreshing_) return;
 	snapRefreshing_ = true;
 	struct Guard { bool& f; ~Guard() { f = false; } } guard{ snapRefreshing_ };
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	// 重建网格等于换掉鼠标下的控件：先收掉悬停提示，否则点缩略图时会冒出「创建快照」
 	if (tip) tip->hide();
@@ -1725,7 +1821,7 @@ void ToolSub::refreshDemoSnapshot()
 
 void ToolSub::updateSnapshotButtons()
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	const bool hasSel = cap->demoSnapshotSelected() >= 0;
 	const bool hasAny = cap->demoSnapshotCount() > 0;
@@ -1741,7 +1837,7 @@ void ToolSub::updateSnapshotButtons()
 
 void ToolSub::paintSnapshotThumbs()
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap || !snapCanvas || !snapCanvas->visual.IsVisible()) return;
 	auto ctx = snapCanvas->startPaint();
 	if (!ctx) return;
@@ -1834,7 +1930,7 @@ void ToolSub::paintSnapshotThumbs()
 
 void ToolSub::paintSnapshotGhost()
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap || !snapGhost || !snapGhost->visual.IsVisible()) return;
 	auto ctx = snapGhost->startPaint();
 	if (!ctx) return;
@@ -1874,7 +1970,7 @@ void ToolSub::paintSnapshotGhost()
 
 int ToolSub::snapSlotAt(POINT pos) const
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap || !snapCanvas || !snapScroll) return -1;
 	const int n = cap->demoSnapshotCount();
 	if (n <= 0) return 0;
@@ -1896,7 +1992,7 @@ int ToolSub::snapSlotAt(POINT pos) const
 
 int ToolSub::snapIndexAt(POINT pos) const
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap || !snapScroll || !snapCanvas) return -1;
 	if (!snapScroll->isPosIn(pos)) return -1;
 	// 节点坐标是窗口绝对物理像素（Node::layout 逐层累加），滚动只平移视觉、不改布局，
@@ -1919,7 +2015,7 @@ int ToolSub::snapIndexAt(POINT pos) const
 
 void ToolSub::refreshBoardState()
 {
-	auto* cap = dynamic_cast<WinCap*>(win);
+	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	const bool ppt = cap->demoBoardPpt();
 	// 当前背景是图片/PPT 时：「选择背景」按钮保持选中，7 个色块全部取消选中
@@ -2163,6 +2259,11 @@ void ToolSub::closeColorPanel()
 void ToolSub::closeColorPopup()
 {
 	closeColorPanel();
+}
+
+void ToolSub::closeNestedPopup()
+{
+	closeNestedPanel();
 }
 
 void ToolSub::updateTextStrokeControls()
@@ -2715,6 +2816,9 @@ void ToolSub::refreshStyleToggles()
 	refreshArrowHeadBtns();
 	refreshNumberStyleBtns();
 	refreshNestedTrigger();
+	syncSidesSlider();   // 二次选中标注 / 样式回退后，边数/角数滑条跟着当前状态
+	refreshMarkerOpacityStyle();
+	syncMarkerOpacitySlider();   // 荧光笔透明度滑条跟着当前状态
 	updateDashAvailability();
 }
 
@@ -2984,7 +3088,8 @@ void ToolSub::makeNumberStyleBtns()
 	numberInput = nullptr;
 	int defaultNum = NumberDigit;
 	{
-		const int form = rememberInt(ToolKey::Number, DesignKey::Form, -1);
+		// 默认形态只认初始属性；记忆只决定当前选中（numberStyle 由 showNumberTools 载入）
+		const int form = designInt(ToolKey::Number, DesignKey::Form, NumberDigit);
 		if (form >= NumberDigit && form <= NumberEmoji) defaultNum = form;
 	}
 	// 再点同一项回到默认形态
@@ -3004,7 +3109,10 @@ void ToolSub::makeNumberStyleBtns()
 		numberStyleBtns.push_back(btn);
 		numberStyleVals.push_back(style);
 		registerStyleToggle([this, style] { return numberStyle == style; },
-			[this, defaultNum] { numberStyle = defaultNum; });
+			[this, defaultNum] {
+				numberStyle = defaultNum;
+				saveLastInt(ToolKey::Number, DesignKey::Form, numberStyle);
+			});
 	};
 
 	// 形态顺序跟随「初始属性」；默认形态已在工具栏，属性栏里不再重复
@@ -3079,7 +3187,7 @@ int ToolSub::autoNextNumber(int style) const
 	int maxVal{ 0 };
 	if (!win->history) return 1;
 	for (auto& shape : win->history->shapes) {
-		auto* number = dynamic_cast<ShapeNumber*>(shape.get());
+		auto* number = castAs<ShapeNumber>(shape.get());
 		if (number && !number->isUndo && number->style() == style && number->numberVal() > maxVal)
 			maxVal = number->numberVal();
 	}
@@ -3243,7 +3351,7 @@ void ToolSub::applyNumberInputEdited()
 
 	// 二次选中序号标注：输入框改的是这个标注本身，不改变"下一次落笔"的序号
 	if (numberShowsSelected_) {
-		if (auto* num = dynamic_cast<ShapeNumber*>(win->shapeHover)) {
+		if (auto* num = castAs<ShapeNumber>(win->shapeHover)) {
 			num->setDisplayLabel(text);
 			selectedNumberLabel_ = num->displayLabel();
 			numberInput->setWidth(measureNumberInputW(selectedNumberLabel_));
@@ -3425,7 +3533,10 @@ void ToolSub::makeArrowHeadBtn(const wchar_t* icon, int style, const wchar_t* ti
 	btn->setFontSize(ToolbarTheme::iconSize);
 	tip->bind(btn, Lang::get(tipKey));
 	btn->onClick.add([this, style](Ling::Button*) {
-		arrowHead = (arrowHead == style) ? ArrowDefault : style;
+		// 再点同一个箭头 = 取消，回到初始属性里的默认箭头形态
+		const int defaultHead = std::clamp(designInt(ToolKey::Arrow, DesignKey::Head, (int)ArrowDefault),
+			(int)ArrowDefault, (int)ArrowFun);
+		arrowHead = (arrowHead == style) ? defaultHead : style;
 		isLine = false;   // 选任一箭头样式 = 退出「线段」模式
 		// 记忆工具样式：记住这次选的箭头形态（工具栏与「记忆工具样式」共用一份）
 		if (Setting::get()->getRememberToolStyle()) {
@@ -3436,7 +3547,12 @@ void ToolSub::makeArrowHeadBtn(const wchar_t* icon, int style, const wchar_t* ti
 		win->onToolStyleChanged();
 	});
 	registerStyleToggle([this, style] { return !isLine && arrowHead == style; }, [this] {
-		arrowHead = designInt(ToolKey::Arrow, DesignKey::Head, ArrowDefault);
+		const int head = std::clamp(designInt(ToolKey::Arrow, DesignKey::Head, (int)ArrowDefault),
+			(int)ArrowDefault, (int)ArrowFun);
+		arrowHead = head;
+		// 取消后写回记忆：下一次打开工具仍停在默认箭头
+		if (auto* s = Setting::get(); s && s->getRememberToolStyle()) s->setLastArrowHead(head);
+		saveLastInt(ToolKey::Arrow, DesignKey::Head, head);
 	});
 	arrowHeadBtns.push_back(btn);
 	arrowHeadStyles.push_back(style);
@@ -3504,6 +3620,115 @@ void ToolSub::initSlider()
 		});
 	slider = pair.slider;
 	sliderValue = pair.value;
+}
+
+// 默认形态是多边形/星形时，主栏里的第二条滑条：边数 / 角数。
+// 默认形态的按钮不在属性栏里，没有它就没有入口改边数/角数。
+void ToolSub::initSidesSlider(bool star)
+{
+	auto pair = PropSlider::mount(contentNode, 3.f, 20.f,
+		star ? (float)starPoints : (float)polygonSides,
+		[this, star](float nv) {
+			if (suppressSidesSlider) return;
+			// 当前形态不支持边数/角数（矩形/椭圆/另一种多边形）：不生效，滑块弹回原位
+			if (!sidesSliderActive()) { syncSidesSlider(); return; }
+			const int v = std::clamp((int)std::lround(nv), 3, 20);
+			if (star) starPoints = v;
+			else polygonSides = v;
+			rememberShapeSides(star, v);   // 记忆工具样式：边数 / 角数
+			applyShapeSidesLive(star, v);  // 选中的同形态形状实时变
+			notifyStyleChanged();
+			pulseShapePreview();           // 画布上的形状预览也跟着刷新
+		});
+	sidesSlider = pair.slider;
+	sidesValue = pair.value;
+	sidesSliderStar = star;
+	refreshSidesSliderStyle();
+}
+
+// 边数/角数只属于默认形态本身：切到矩形 / 椭圆 / 另一个多边形形态时都不支持
+bool ToolSub::sidesSliderActive() const
+{
+	if (!sidesSlider || isEllipse) return false;
+	return sidesSliderStar ? (rectKind == StarShape) : (rectKind == PolygonShape);
+}
+
+void ToolSub::refreshSidesSliderStyle()
+{
+	if (!sidesSlider) return;
+	const bool on = sidesSliderActive();
+	const UINT32 disabled = Icon::ColorDisabled;
+	const UINT32 disabledTrack = (disabled & 0xFFFFFF00u) | 0x33u;   // 更淡的底轨，滑块仍可辨认
+	sidesSlider->setTrackColor(on ? ToolbarTheme::sliderTrack : disabledTrack);
+	sidesSlider->setFillColor(on ? ToolbarTheme::sliderFill : disabledTrack);
+	sidesSlider->setThumbColor(on ? ToolbarTheme::sliderThumb : disabled);
+	sidesSlider->setHoverThumbColor(on ? ToolbarTheme::sliderThumb : disabled);
+	if (sidesValue) sidesValue->setColor(on ? Icon::ColorNormal : disabled);
+	// 置灰时如果提示/预览正开着（例如刚切形态），一并收掉
+	if (!on && sidesHover) {
+		sidesHover = false;
+		tip->hide();
+		win->setSizePreviewHold(false);
+	}
+}
+
+// 二次选中标注 / 样式回退后，把主栏的边数/角数滑条拉回当前工具状态
+void ToolSub::syncSidesSlider()
+{
+	if (!sidesSlider) return;
+	suppressSidesSlider = true;
+	sidesSlider->setValue((float)(sidesSliderStar ? starPoints : polygonSides));
+	suppressSidesSlider = false;
+}
+
+// 荧光笔是默认形态时，主栏里的「颜色透明度」滑条：替代被省略的荧光笔形态按钮
+void ToolSub::initMarkerOpacitySlider()
+{
+	auto pair = PropSlider::mount(contentNode, 10.f, 100.f, (float)penMarkerOpacity,
+		[this](float nv) {
+			if (suppressMarkerOpacity) return;
+			// 当前不是荧光笔：滑条已置灰，拖动不生效
+			if (!markerOpacityActive()) { syncMarkerOpacitySlider(); return; }
+			penMarkerOpacity = std::clamp((int)std::lround(nv), 10, 100);
+			// 选中/刚画完的荧光笔本体立即跟着变；没有本体时画一条半透明笔迹预览
+			applyLiveHighlighterStyle();
+			notifyStyleChanged();
+			setPenOpacityPreview(true);
+		});
+	markerOpacitySlider = pair.slider;
+	markerOpacityValue = pair.value;
+	refreshMarkerOpacityStyle();
+}
+
+bool ToolSub::markerOpacityActive() const
+{
+	return markerOpacitySlider && isPenMarker && !isPenSoft;
+}
+
+void ToolSub::refreshMarkerOpacityStyle()
+{
+	if (!markerOpacitySlider) return;
+	const bool on = markerOpacityActive();
+	const UINT32 disabled = Icon::ColorDisabled;
+	const UINT32 disabledTrack = (disabled & 0xFFFFFF00u) | 0x33u;
+	markerOpacitySlider->setTrackColor(on ? ToolbarTheme::sliderTrack : disabledTrack);
+	markerOpacitySlider->setFillColor(on ? ToolbarTheme::sliderFill : disabledTrack);
+	markerOpacitySlider->setThumbColor(on ? ToolbarTheme::sliderThumb : disabled);
+	markerOpacitySlider->setHoverThumbColor(on ? ToolbarTheme::sliderThumb : disabled);
+	if (markerOpacityValue) markerOpacityValue->setColor(on ? Icon::ColorNormal : disabled);
+	if (!on && markerOpacityHover) {
+		markerOpacityHover = false;
+		tip->hide();
+		setPenOpacityPreview(false);
+	}
+}
+
+void ToolSub::syncMarkerOpacitySlider()
+{
+	if (!markerOpacitySlider) return;
+	suppressMarkerOpacity = true;
+	markerOpacitySlider->setValue((float)penMarkerOpacity);
+	suppressMarkerOpacity = false;
 }
 
 bool ToolSub::adjustPrimarySize(int dir)
@@ -3610,11 +3835,11 @@ void ToolSub::initSize(int btnCount, bool withColors, bool centerOnBtn, float ex
 	sizeWithColors = withColors;
 	sizeExtraW = extraLogicW;
 	const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
-	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 39.f : 42.f);
+	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 38.f : 42.f);
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	ToolbarTheme::iconSize = btnSize * 0.5f;
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	const int nIcons = btnCount + (withColors ? 1 : 0);
@@ -3622,7 +3847,7 @@ void ToolSub::initSize(int btnCount, bool withColors, bool centerOnBtn, float ex
 	auto pxW = toPx(ToolbarTheme::propPad) * 2.f
 		+ toPx(iconSlot) * nIcons
 		+ toPx(sizeExtraW)
-		+ toPx(PropSlider::rowLogicW())
+		+ toPx(PropSlider::rowLogicW() * ((hasSidesSliderBar || hasMarkerOpacityBar) ? 2.f : 1.f))
 		+ toPx(ToolbarTheme::shadowPad) * 2.f;
 	setSize(pxW / dpi, getDesiredHeight() / dpi);
 }
@@ -3639,11 +3864,11 @@ void ToolSub::refreshSize()
 void ToolSub::applyToolbarSize()
 {
 	const int mode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
-	btnSize = (mode == 0) ? 48.f : (mode == 2 ? 39.f : 42.f);
+	btnSize = (mode == 0) ? 48.f : (mode == 2 ? 38.f : 42.f);
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (mode == 0) ? 24.f : (mode == 2 ? 21.f : 22.f);
+	ToolbarTheme::iconSize = btnSize * 0.5f;
 	ToolbarTheme::propPad = (mode == 0) ? 12.f : (mode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (mode == 0) ? 18.f : (mode == 2 ? 14.f : 16.f);
 	if (contentNode) {
@@ -3815,7 +4040,7 @@ void ToolSub::setTopmost(bool on)
 WinCap* ToolSub::maskHost() const
 {
 	// 属性栏的宿主可能是 WinCap（截图/长图）或 WinPin（钉图）
-	return dynamic_cast<WinCap*>(win);
+	return castAs<WinCap>(win);
 }
 
 void ToolSub::hideExtraHoverTips()
@@ -3895,7 +4120,7 @@ void ToolSub::updatePosition(const RECT& workArea)
 	// 这里再算一次"翻到主栏上方"的落点，两个落点里挑与选区重叠面积更小的那个。
 	RECT avoid{};
 	bool hasAvoid = false;
-	if (auto* cap = dynamic_cast<WinCap*>(win)) {
+	if (auto* cap = castAs<WinCap>(win)) {
 		if (cap->hwnd && cap->cutMask && cap->cutMask->hasRect()) {
 			POINT tl{ (LONG)cap->cutMask->maskRect.left, (LONG)cap->cutMask->maskRect.top };
 			POINT br{ (LONG)cap->cutMask->maskRect.right, (LONG)cap->cutMask->maskRect.bottom };

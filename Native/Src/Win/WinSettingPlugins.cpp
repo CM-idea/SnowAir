@@ -627,7 +627,7 @@ void WinSettingPlugins::build()
 		sel->setFlexShrink(0.f);
 		sel->setBorder(0.f, 0);
 		for (auto& c : sel->children) {
-			if (auto* lab = dynamic_cast<Ling::Label*>(c.get())) {
+			if (auto* lab = castAs<Ling::Label>(c.get())) {
 				lab->setColor(SettingTheme::textSecondary);
 				break;
 			}
@@ -664,7 +664,7 @@ void WinSettingPlugins::build()
 		sel->setBorder(0.f, 0);            // 无边框
 		// 值文字改灰（值 Label 是按钮的第一个 Label 子节点，内部 Text 不是 Label）
 		for (auto& c : sel->children) {
-			if (auto* lab = dynamic_cast<Ling::Label*>(c.get())) {
+			if (auto* lab = castAs<Ling::Label>(c.get())) {
 				lab->setColor(SettingTheme::textSecondary);
 				break;
 			}

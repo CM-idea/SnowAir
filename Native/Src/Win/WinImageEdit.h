@@ -19,6 +19,8 @@ class ShapeBase;
 class WinImageEdit : public Ling::WinBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 2;
+	virtual uint64_t typeMask() const override { return kTag | Ling::WinBase::kTag; }
     enum class Mode { Collage = 0, DocMerge = 1 };
 
     ~WinImageEdit();

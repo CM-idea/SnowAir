@@ -23,52 +23,89 @@
 #include "../Tool/SerialEmoji.h"
 #include "../Util.h"
 #include <imm.h>
-#include <msctf.h>
 #include <d2d1effects.h>
 #pragma comment(lib, "dxguid.lib")   // 荧光笔混合用的 CLSID_D2D1Crop / Flood / Blend
 #include <cstdio>
 
 using namespace Microsoft::WRL;
 
+// 截图会话默认把输入法从窗口上摘掉；只有进入文字编辑时才接回来。
+// 这样 , / . 等单键系统快捷键不会在非文字状态被中文输入法吃掉。
+//
+// 上下文按宿主（=窗口）各自保管，不放在进程级的全局变量里：WinCap / WinPin / 图片编辑器
+// 的标注宿主是不同窗口，共用一份 "上次摘下来的 HIMC" 时，换一个宿主就会把前一个窗口的
+// 上下文覆盖掉，接回去的是别人（或新建的）上下文 —— 表现就是文字工具里只能打英文，
+// 而且 Shift / Ctrl+空格 也换不回来（议题 #186）。
+//
+// 另外不再去 Activate/Deactivate 线程级的 ITfThreadMgr：那会把整个 UI 线程的 TSF 关掉，
+// 截图窗里所有输入法开关键随之失效。摘/接窗口上下文本身已经足够屏蔽单键快捷键。
 namespace {
-	HWND g_annotImeHwnd{ nullptr };
-	HIMC g_annotImeOriginal{ nullptr };
-	bool g_annotImeSaved{ false };
-	ITfThreadMgr* g_tfThreadMgr{ nullptr };
-
-	void ensureTfThreadMgr()
-	{
-		if (g_tfThreadMgr) return;
-		static const GUID clsidTfThreadMgr{
-			0x529a9e6b, 0x6587, 0x4f23, { 0xab, 0x9e, 0x9c, 0x7d, 0x68, 0x3e, 0x3c, 0x50 } };
-		static const GUID iidTfThreadMgr{
-			0xaa80e801, 0x2021, 0x11d2, { 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e } };
-		CoCreateInstance(clsidTfThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
-			iidTfThreadMgr, reinterpret_cast<void**>(&g_tfThreadMgr));
-	}
+	// 「中文 / 英文」是用户偏好，跨会话记忆（每次截图会话新建宿主，按宿主存会每次退回英文）。
+	// 只有上下文（HIMC）必须每个窗口各管一份 —— 那是窗口级资源，不能共用。
+	bool g_imePreferOpen{ true };
 }
 
-// 截图会话默认关闭窗口输入法；只有进入文字编辑时才把原输入法上下文接回来。
-// 这样 , / . 等单键系统快捷键不会在非文字状态被中文输入法吃掉。
+// 把输入法还回窗口并清掉本宿主记的上下文。窗口销毁前调用：不碰"编辑中"语义，
+// 也不写用户偏好；窗口没了之后系统会自己回收那个 HIMC。
+void AnnotHost::restoreAnnotTextIme()
+{
+	if (imeTarget_ && imeDetached_) ImmAssociateContext(imeTarget_, imeContext_);
+	imeContext_ = nullptr;
+	imeDetached_ = false;
+	imeEditing_ = false;
+}
+
 void AnnotHost::setAnnotTextImeEnabled(HWND target, bool enabled)
 {
 	if (!target) return;
-	if (!g_annotImeSaved || g_annotImeHwnd != target) {
-		g_annotImeHwnd = target;
-		g_annotImeOriginal = ImmAssociateContext(target, nullptr);
-		g_annotImeSaved = true;
-	}
-	ensureTfThreadMgr();
+	// 换窗口：先把上一个窗口的输入法还回去，别让它一直处于"没有输入法"的状态
+	if (imeTarget_ && imeTarget_ != target) restoreAnnotTextIme();
+	imeTarget_ = target;
+
 	if (enabled) {
-		if (g_tfThreadMgr) {
-			TfClientId tid{};
-			g_tfThreadMgr->Activate(&tid);
+		// 优先用窗口自己的上下文（贴图这类从没摘过输入法的宿主，直接用它，别换成新建的）；
+		// 摘过的话把保存的接回去；两者都没有才新建一个（极少数窗口一开始就没有上下文）。
+		HIMC ctx = nullptr;
+		bool needRelease = false;
+		if (imeDetached_) {
+			ctx = imeContext_;
+			ImmAssociateContext(target, ctx);
+			imeDetached_ = false;
 		}
-		HIMC ctx = g_annotImeOriginal ? g_annotImeOriginal : ImmCreateContext();
-		ImmAssociateContext(target, ctx);
+		else {
+			ctx = ImmGetContext(target);
+			needRelease = true;
+		}
+		if (!ctx) {
+			ctx = ImmCreateContext();
+			if (ctx) {
+				ImmAssociateContext(target, ctx);
+				imeContext_ = ctx;
+			}
+		}
+		if (!ctx) return;
+		// 进文字编辑就按用户上次的选择打开/关闭输入法（第一次默认开，中文用户进来就能打）
+		ImmSetOpenStatus(ctx, g_imePreferOpen ? TRUE : FALSE);
+		if (needRelease) ImmReleaseContext(target, ctx);
+		imeEditing_ = true;
+		return;
+	}
+
+	// 退出文字编辑：记下用户这次用中文还是英文，下次进编辑沿用（而不是每次都退回英文）
+	if (imeEditing_) {
+		if (HIMC ctx = ImmGetContext(target)) {
+			g_imePreferOpen = ImmGetOpenStatus(ctx) != FALSE;
+			ImmReleaseContext(target, ctx);
+		}
+		imeEditing_ = false;
+	}
+	if (!imeDetached_) {
+		// 第一次摘：把窗口原有的上下文收好（可能是系统给的默认上下文）
+		HIMC prev = ImmAssociateContext(target, nullptr);
+		if (prev && prev != imeContext_) imeContext_ = prev;
+		imeDetached_ = true;
 	}
 	else {
-		if (g_tfThreadMgr) g_tfThreadMgr->Deactivate();
 		ImmAssociateContext(target, nullptr);
 	}
 }
@@ -79,7 +116,7 @@ namespace {
 	// 所以光标停在这儿应当能直接打字（文字创建后就压在它上面）。
 	bool textToolIgnoresShape(const std::wstring& tool, ShapeBase* shape)
 	{
-		return tool == L"text" && shape && dynamic_cast<ShapeMosaic*>(shape) != nullptr;
+		return tool == L"text" && shape && castAs<ShapeMosaic>(shape) != nullptr;
 	}
 }
 
@@ -139,7 +176,7 @@ void AnnotHost::refreshFiltersAbove(ShapeBase* changed)
 			continue;
 		}
 		if (cur == changed || cur->isUndo) continue;
-		if (auto* m = dynamic_cast<ShapeMosaic*>(cur)) m->rebuildEffect();
+		if (auto* m = castAs<ShapeMosaic>(cur)) m->rebuildEffect();
 	}
 }
 
@@ -193,7 +230,7 @@ bool AnnotHost::pushPunchMask(ID2D1DeviceContext* ctx, const ShapeBase* host)
 	D2D1_RECT_F hole{};
 	bool found = false;
 	for (auto& s : history->shapes) {
-		auto* t = dynamic_cast<ShapeText*>(s.get());
+		auto* t = castAs<ShapeText>(s.get());
 		if (!t || t->attachTo != host || s->isUndo) continue;
 		if (t->punchHole(hole)) { found = true; break; }
 	}
@@ -261,21 +298,25 @@ ShapeText* AnnotHost::ensureShaftText(ShapeBase* host, const std::wstring& text,
 {
 	if (!host || !history) return nullptr;
 	for (auto& s : history->shapes) {
-		auto* t = dynamic_cast<ShapeText*>(s.get());
+		auto* t = castAs<ShapeText>(s.get());
 		if (t && t->attachTo == host && !s->isUndo) return t;
 	}
+	// 先算轴线中点：刚起笔、还没拖出长度时 shaftMidPoint 会失败，
+	// 这时**不能**建文字 —— 否则它停在默认位置 (0,0)，屏幕上就是左上角一个 "0.0 cm"。
+	auto* arrow = castAs<ShapeArrow>(host);
+	auto* ln = arrow ? nullptr : castAs<ShapeLine>(host);
+	float mx = 0.f, my = 0.f;
+	const bool ok = arrow ? arrow->shaftMidPoint(mx, my)
+		: (ln ? ln->shaftMidPoint(mx, my) : false);
+	if (!ok) return nullptr;
+
 	auto txt = std::make_unique<ShapeText>(this);
 	// 尺寸的文字压在线上，需要挖洞把线断开；角度的数字在角的外侧，不挖洞
 	//（否则会把底下的线/标注剪出缺口）
-	auto* ln = dynamic_cast<ShapeLine*>(host);
 	txt->punchBg = !(ln && ln->isAngle());
 	txt->attachTo = host;
 	txt->initAttachedText(text, px);
-	float mx = 0.f, my = 0.f;
-	bool ok = false;
-	if (auto* a = dynamic_cast<ShapeArrow*>(host)) ok = a->shaftMidPoint(mx, my);
-	else if (auto* l = dynamic_cast<ShapeLine*>(host)) ok = l->shaftMidPoint(mx, my);
-	if (ok) txt->setAttachPose(mx, my);
+	txt->setAttachPose(mx, my);
 	auto* raw = txt.get();
 	history->shapes.push_back(std::move(txt));
 	return raw;
@@ -308,7 +349,7 @@ namespace {
 std::wstring AnnotHost::dimensionTextFor(ShapeBase* host) const
 {
 	float px = 0.f;
-	if (auto* a = dynamic_cast<ShapeArrow*>(host)) px = a->shaftLength();
+	if (auto* a = castAs<ShapeArrow>(host)) px = a->shaftLength();
 	const float cm = px * 2.54f / physicalDpi();
 	wchar_t buf[32]{};
 	swprintf_s(buf, L"%.1f cm", cm);
@@ -321,7 +362,7 @@ ShapeBase* AnnotHost::hitShapeAt(float x, float y)
 	// 挂在箭头/线段上的文字是"整体的一部分"：命中它要返回它所挂的那条线，
 	// 这样选中的永远是"箭头+文字"这个整体，文字不会被单独选中
 	auto groupOf = [this](ShapeBase* s) -> ShapeBase* {
-		auto* t = dynamic_cast<ShapeText*>(s);
+		auto* t = castAs<ShapeText>(s);
 		if (!t || !t->attachTo) return s;
 		for (auto& o : history->shapes) {
 			if (o.get() == t->attachTo && !o->isUndo) return t->attachTo;
@@ -376,8 +417,8 @@ bool AnnotHost::nudgeSelectedAnnot(float dx, float dy)
 void AnnotHost::clearAnnotSelection(bool keepStylePreview)
 {
 	if (!shapeHover && extraSelection_.empty()) return;
-	if (auto* a = dynamic_cast<ShapeArrow*>(shapeHover)) a->resetFree();
-	else if (auto* l = dynamic_cast<ShapeLine*>(shapeHover)) l->resetFree();
+	if (auto* a = castAs<ShapeArrow>(shapeHover)) a->resetFree();
+	else if (auto* l = castAs<ShapeLine>(shapeHover)) l->resetFree();
 	shapeHover = nullptr;
 	extraSelection_.clear();
 	groupBox_ = D2D1::RectF(0.f, 0.f, -1.f, -1.f);
@@ -393,7 +434,12 @@ void AnnotHost::clearAnnotSelection(bool keepStylePreview)
 		toolSub->endMultiStyle();
 		toolSub->clearSelectedNumberValue();
 	// 取消选中：属性栏还原为工具默认值；开始绘制新标注时传入 true，保留已载入的样式。
-		if (!keepStylePreview) toolSub->endShapeStylePreview();
+		if (!keepStylePreview) {
+			toolSub->endShapeStylePreview();
+			// 多边形/星形选中时点开的「边数/角数」二级栏跟着一起收，
+			// 否则取消选中后那条滑条还留在属性栏上。
+			toolSub->closeNestedPopup();
+		}
 	}
 	refresh();
 }
@@ -459,36 +505,36 @@ std::vector<ShapeBase*> AnnotHost::selectedShapesForTool(const std::wstring& too
 			// 「标注」栏：按当前形态只取同一类（大箭头/普通箭头/线段/气泡/爆裂/尺寸/角度）
 			if (toolSub->isLine) {
 				const int want = toolSub->lineKind;
-				if (auto* t = dynamic_cast<ShapeText*>(s)) {
+				if (auto* t = castAs<ShapeText>(s)) {
 					if (!t->isFrame()) continue;
 					if (want == ToolSub::LineBubble && !t->isBubble()) continue;
 					if (want == ToolSub::LineBurst && !t->isBurst()) continue;
 					if (want != ToolSub::LineBubble && want != ToolSub::LineBurst) continue;
 				}
-				else if (auto* l = dynamic_cast<ShapeLine*>(s)) {
+				else if (auto* l = castAs<ShapeLine>(s)) {
 					if (want == ToolSub::LineStraight && l->lineKind() != ShapeLine::Straight) continue;
 					if (want == ToolSub::LineWave && l->lineKind() != ShapeLine::Wave) continue;
 					if (want == ToolSub::LineAngle && l->lineKind() != ShapeLine::Angle) continue;
 					if (want == ToolSub::LineBubble || want == ToolSub::LineBurst
 						|| want == ToolSub::LineDimension) continue;
 				}
-				else if (auto* a = dynamic_cast<ShapeArrow*>(s)) {
+				else if (auto* a = castAs<ShapeArrow>(s)) {
 					if (!a->isDimension() || want != ToolSub::LineDimension) continue;
 				}
 				else continue;
 			}
 			else {
-				auto* a = dynamic_cast<ShapeArrow*>(s);
+				auto* a = castAs<ShapeArrow>(s);
 				if (!a || a->isDimension()) continue;
 				if (a->arrowHeadStyle() != toolSub->arrowHead) continue;
 			}
 		}
 		else if (toolId == L"rect") {
 			if (toolSub->isEllipse) {
-				if (!dynamic_cast<ShapeEllipse*>(s)) continue;
+				if (!castAs<ShapeEllipse>(s)) continue;
 			}
 			else {
-				auto* r = dynamic_cast<ShapeRect*>(s);
+				auto* r = castAs<ShapeRect>(s);
 				if (!r) continue;
 				const int want = toolSub->rectKind == ToolSub::PolygonShape ? ShapeRect::Polygon
 					: toolSub->rectKind == ToolSub::StarShape ? ShapeRect::Star : ShapeRect::Rect;
@@ -496,12 +542,12 @@ std::vector<ShapeBase*> AnnotHost::selectedShapesForTool(const std::wstring& too
 			}
 		}
 		else if (toolId == L"text") {
-			auto* t = dynamic_cast<ShapeText*>(s);
+			auto* t = castAs<ShapeText>(s);
 			if (!t || t->isFrame()) continue;
 		}
 		else if (toolId == L"number") {
 			// 数字/字母/Emoji 是不同形态：只改当前形态，避免改样式时把别的形态也拢进来
-			auto* n = dynamic_cast<ShapeNumber*>(s);
+			auto* n = castAs<ShapeNumber>(s);
 			if (!n || n->style() != toolSub->numberStyle) continue;
 		}
 		out.push_back(s);
@@ -549,7 +595,7 @@ bool AnnotHost::hasSelectableShapes() const
 	for (auto& s : history->shapes) {
 		if (!s || s->isUndo || s->isViewportFilter() || s->isEphemeral()) continue;
 		if (s->backgroundLayer && !bg) continue;
-		if (auto* t = dynamic_cast<ShapeText*>(s.get()); t && t->attachTo) continue;
+		if (auto* t = castAs<ShapeText>(s.get()); t && t->attachTo) continue;
 		if (!ShapeBase::rectEmpty(s->bounds())) return true;
 	}
 	return false;
@@ -682,7 +728,7 @@ void AnnotHost::finishMarquee()
 		if (!s || s->isUndo || s->isViewportFilter() || s->isEphemeral()) continue;
 		if (s->backgroundLayer && !bg) continue;
 		// 线上文字跟着宿主走，不单独进多选（宿主会一起被框进来）
-		if (auto* t = dynamic_cast<ShapeText*>(s.get()); t && t->attachTo) continue;
+		if (auto* t = castAs<ShapeText>(s.get()); t && t->attachTo) continue;
 		const auto b = s->bounds();
 		if (ShapeBase::rectEmpty(b)) continue;
 		if (b.right < r.left || b.left > r.right || b.bottom < r.top || b.top > r.bottom) continue;
@@ -931,18 +977,18 @@ ShapeBase* AnnotHost::liveStyleShape()
 std::wstring AnnotHost::toolIdOfShape(ShapeBase* s)
 {
 	if (!s || s->isUndo || s->isViewportFilter()) return {};
-	if (dynamic_cast<ShapeRect*>(s) || dynamic_cast<ShapeEllipse*>(s)) return L"rect";
-	if (auto* line = dynamic_cast<ShapeLine*>(s))
+	if (castAs<ShapeRect>(s) || castAs<ShapeEllipse>(s)) return L"rect";
+	if (auto* line = castAs<ShapeLine>(s))
 		return line->isHighlighter() ? L"pen" : L"arrow";   // 荧光笔是画笔形态：二次选中后走画笔属性栏改透明度
-	if (dynamic_cast<ShapeArrow*>(s)) return L"arrow";
-	if (dynamic_cast<ShapePen*>(s)) return L"pen";
-	if (auto* t = dynamic_cast<ShapeText*>(s))
+	if (castAs<ShapeArrow>(s)) return L"arrow";
+	if (castAs<ShapePen>(s)) return L"pen";
+	if (auto* t = castAs<ShapeText>(s))
 		return t->isFrame() ? L"arrow" : L"text";   // 气泡/爆裂属于「标注」栏
-	if (dynamic_cast<ShapeNumber*>(s)) return L"number";
-	if (dynamic_cast<ShapeMosaic*>(s)) return L"mosaic";
-	if (dynamic_cast<ShapeHighlight*>(s)) return L"highlight";
-	if (dynamic_cast<ShapePatina*>(s)) return L"patina";
-	if (dynamic_cast<ShapeWatermark*>(s)) return L"watermark";
+	if (castAs<ShapeNumber>(s)) return L"number";
+	if (castAs<ShapeMosaic>(s)) return L"mosaic";
+	if (castAs<ShapeHighlight>(s)) return L"highlight";
+	if (castAs<ShapePatina>(s)) return L"patina";
+	if (castAs<ShapeWatermark>(s)) return L"watermark";
 	return {};
 }
 
@@ -991,7 +1037,7 @@ void AnnotHost::presentSelectedAnnotStyle()
 	toolSub->refreshStyleToggles();
 	toolSub->selectColorByValue(shapeHover->styleColorValue());
 	// 序号：属性栏输入框显示选中标注的实际文字，编辑时回写它
-	if (auto* num = dynamic_cast<ShapeNumber*>(shapeHover))
+	if (auto* num = castAs<ShapeNumber>(shapeHover))
 		toolSub->showSelectedNumberValue(num->displayLabel());
 	else
 		toolSub->clearSelectedNumberValue();
@@ -1014,7 +1060,7 @@ void AnnotHost::applySelectedAnnotStyleToTool()
 	if (!toolSub->chromeVisible()) return;
 	toolSub->refreshStyleToggles();
 	toolSub->selectColorByValue(shapeHover->styleColorValue());
-	if (auto* num = dynamic_cast<ShapeNumber*>(shapeHover))
+	if (auto* num = castAs<ShapeNumber>(shapeHover))
 		toolSub->showSelectedNumberValue(num->displayLabel());
 	else
 		toolSub->clearSelectedNumberValue();
@@ -1098,14 +1144,14 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 	for (auto& shape : history->shapes) {
 		if (shape->isUndo) continue;
 		if (skipEphemeral && shape->isEphemeral()) continue;
-		if (auto* h = dynamic_cast<ShapeHighlight*>(shape.get())) {
+		if (auto* h = castAs<ShapeHighlight>(shape.get())) {
 			highlights.push_back(h);
 			continue;
 		}
 		// 「箭头上的文字」：先按所属箭头/线段当前的中点摆一遍 —— 拖箭头、拖端点、
 		// 撤销/擦除之后，文字都跟着走或自动脱钩（对象可能已经不在列表里，先验证）。
 		// 方向不跟：线上文字一律横排（见 ShapeText::setAttachPose）
-		if (auto* t = dynamic_cast<ShapeText*>(shape.get())) {
+		if (auto* t = castAs<ShapeText>(shape.get())) {
 			auto* host = t->attachTo;
 			bool alive = false;
 			if (host) {
@@ -1119,8 +1165,8 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 			else {
 				float mx = 0.f, my = 0.f;
 				bool ok = false;
-				if (auto* a = dynamic_cast<ShapeArrow*>(host)) { ok = a->shaftMidPoint(mx, my); }
-				else if (auto* l = dynamic_cast<ShapeLine*>(host)) { ok = l->shaftMidPoint(mx, my); }
+				if (auto* a = castAs<ShapeArrow>(host)) { ok = a->shaftMidPoint(mx, my); }
+				else if (auto* l = castAs<ShapeLine>(host)) { ok = l->shaftMidPoint(mx, my); }
 				if (ok) t->setAttachPose(mx, my);
 			}
 		}
@@ -1237,8 +1283,8 @@ void AnnotHost::updateTextMidHint(const POINT& imgPos, const std::wstring& tool)
 			if (!s || s->isUndo || s.get() == newShape) continue;
 			float mx = 0.f, my = 0.f;
 			bool ok = false, big = false;
-			if (auto* a = dynamic_cast<ShapeArrow*>(s.get())) { ok = a->shaftMidPoint(mx, my); big = a->bigHead(); }
-			else if (auto* l = dynamic_cast<ShapeLine*>(s.get())) { ok = l->shaftMidPoint(mx, my); }
+			if (auto* a = castAs<ShapeArrow>(s.get())) { ok = a->shaftMidPoint(mx, my); big = a->noShaftLabel(); }
+			else if (auto* l = castAs<ShapeLine>(s.get())) { ok = l->shaftMidPoint(mx, my); }
 			if (!ok || big) continue;
 			const float tol = 18.f * dpi;          // 光标离中点多近才算"停在中间"
 			const float dx = std::abs((float)imgPos.x - mx), dy = std::abs((float)imgPos.y - my);
@@ -1261,7 +1307,7 @@ void AnnotHost::updateTextMidHint(const POINT& imgPos, const std::wstring& tool)
 			on = true;
 			// 线上已经有字：不用再挖空（用户要求），但仍然保持"这儿能打字"的提示状态 → 工字型
 			for (auto& s : history->shapes) {
-				auto* t = dynamic_cast<ShapeText*>(s.get());
+				auto* t = castAs<ShapeText>(s.get());
 				if (t && t->attachTo == host) { hasLabel = true; break; }
 			}
 		}
@@ -1634,8 +1680,8 @@ void AnnotHost::onToolStyleChanged()
 	if (history) {
 		for (auto& s : history->shapes) {
 			if (s->isUndo) continue;
-			if (auto* p = dynamic_cast<ShapePatina*>(s.get())) p->applyStyle();
-			else if (auto* w = dynamic_cast<ShapeWatermark*>(s.get())) w->applyStyle();
+			if (auto* p = castAs<ShapePatina>(s.get())) p->applyStyle();
+			else if (auto* w = castAs<ShapeWatermark>(s.get())) w->applyStyle();
 		}
 	}
 	// 改属性的若是下层标注，上层的模糊/马赛克也要重采样
@@ -1783,7 +1829,7 @@ void AnnotHost::applyAnnotCursor()
 	if (!annotSkipHitSelect() && !altForceDraw()) {
 		if (auto* under = probeShapeUnder(ix, iy, nullptr)) {
 			// 尺寸工具：矩形仅作为底图，不参与悬停与点选交互。
-			const bool rectIgnored = dimensionToolActive() && dynamic_cast<ShapeRect*>(under);
+			const bool rectIgnored = dimensionToolActive() && castAs<ShapeRect>(under);
 			if (under != shapeHover && !textToolIgnoresShape(getCurToolId(), under) && !rectIgnored) {
 				under->setCursor();
 				return;
@@ -1865,7 +1911,7 @@ void AnnotHost::annotTimer(UINT id)
 		bool still = false;
 		std::vector<ShapeBase*> gone;
 		for (auto& s : history->shapes) {
-			auto* pen = dynamic_cast<ShapePen*>(s.get());
+			auto* pen = castAs<ShapePen>(s.get());
 			if (!pen || !pen->needsFadeTick()) continue;
 			if (pen->tickFade()) gone.push_back(pen);
 			else still = true;
@@ -2043,7 +2089,7 @@ void AnnotHost::paintSizePreview(ID2D1DeviceContext* ctx)
 	// 矩形系：调整边数、角数、圆角时画形状本身；调粗细仍用统一的笔迹预览
 	if (id == L"rect" && sizePreviewShape) {
 		// 刚画完的星形/多边形也在实时跟着滑条变，画布上不再叠一个重复预览
-		if (auto* live = dynamic_cast<ShapeRect*>(liveStyleShape())) {
+		if (auto* live = castAs<ShapeRect>(liveStyleShape())) {
 			const int want = toolSub->rectKind == ToolSub::StarShape ? ShapeRect::Star
 				: toolSub->rectKind == ToolSub::PolygonShape ? ShapeRect::Polygon
 				: ShapeRect::Rect;
@@ -2298,10 +2344,10 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 		auto labelUnder = [&](ShapeBase* host) -> ShapeText* {
 			if (!host || !history) return nullptr;
 			// 命中的直接就是文字/气泡：双击就是进编辑（不能先被 undo 掉）
-			if (auto* t = dynamic_cast<ShapeText*>(host))
+			if (auto* t = castAs<ShapeText>(host))
 				return t->hitLabelBox(dx, dy) ? t : nullptr;
 			for (auto& s : history->shapes) {
-				auto* t = dynamic_cast<ShapeText*>(s.get());
+				auto* t = castAs<ShapeText>(s.get());
 				if (!t || s->isUndo || t->attachTo != host) continue;
 				// 文字框是转过角度的（竖排/斜排），命中要按文字自己的朝向判
 				if (t->hitLabelBox(dx, dy)) return t;
@@ -2324,26 +2370,26 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 		}
 		// 双击箭头/线段端点切换 free（绕对端旋转 ↔ 自由拖点）
 		if (shapeHover) {
-			if (auto* a = dynamic_cast<ShapeArrow*>(shapeHover)) {
+			if (auto* a = castAs<ShapeArrow>(shapeHover)) {
 				if (a->toggleFreeEndpoint(dx, dy)) return true;
 			}
-			else if (auto* l = dynamic_cast<ShapeLine*>(shapeHover)) {
+			else if (auto* l = castAs<ShapeLine>(shapeHover)) {
 				if (l->toggleFreeEndpoint(dx, dy)) return true;
 			}
 		}
 		if (auto* hit = hitShapeAt(dx, dy)) {
-			if (auto* txt = dynamic_cast<ShapeText*>(hit)) {
+			if (auto* txt = castAs<ShapeText>(hit)) {
 				shapeHover = txt;
 				// 同一条规则：文字双击即全选，气泡/爆裂先落插入符
 				txt->startEdit(!txt->isFrame());
 				annotMouseDown = false;
 				return true;
 			}
-			if (auto* a = dynamic_cast<ShapeArrow*>(hit)) {
+			if (auto* a = castAs<ShapeArrow>(hit)) {
 				shapeHover = a;
 				if (a->toggleFreeEndpoint(dx, dy)) return true;
 			}
-			else if (auto* l = dynamic_cast<ShapeLine*>(hit)) {
+			else if (auto* l = castAs<ShapeLine>(hit)) {
 				shapeHover = l;
 				if (l->toggleFreeEndpoint(dx, dy)) return true;
 			}
@@ -2467,8 +2513,8 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			if (!s || s->isUndo) continue;
 			float mx = 0.f, my = 0.f;
 			bool ok = false, big = false;
-			if (auto* a = dynamic_cast<ShapeArrow*>(s.get())) { ok = a->shaftMidPoint(mx, my); big = a->bigHead(); }
-			else if (auto* l = dynamic_cast<ShapeLine*>(s.get())) { ok = l->shaftMidPoint(mx, my); }
+			if (auto* a = castAs<ShapeArrow>(s.get())) { ok = a->shaftMidPoint(mx, my); big = a->noShaftLabel(); }
+			else if (auto* l = castAs<ShapeLine>(s.get())) { ok = l->shaftMidPoint(mx, my); }
 			if (!ok || big) continue;
 			const float tol = 18.f * dpi;
 			const float dx = std::abs((float)imgPos.x - mx), dy = std::abs((float)imgPos.y - my);
@@ -2486,7 +2532,7 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	// 这条线上已经有字了：点一下直接进编辑（不再造第二条文字）
 	if (shaftHost && history) {
 		for (auto& s : history->shapes) {
-			auto* t = dynamic_cast<ShapeText*>(s.get());
+			auto* t = castAs<ShapeText>(s.get());
 			if (t && t->attachTo == shaftHost) {
 				// 不要动 shapeHover：它得继续是那条线（线条的 hoverDraggerIndex 才不会失配，
 				// 否则下一次点它会被当成"新箭头落笔"→ 线被 setTwo(点,点) 缩成一团）
@@ -2510,7 +2556,7 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	linkPressTarget = nullptr;
 	if (tool == L"arrow" && !annotSkipHitSelect() && !textOnShaft) {
 		if (ShapeBase* t = ShapeLink::pickTarget(this, (float)imgPos.x, (float)imgPos.y);
-			t && !(dimensionToolActive() && dynamic_cast<ShapeRect*>(t))) {
+			t && !(dimensionToolActive() && castAs<ShapeRect>(t))) {
 			D2D1_POINT_2F dot{};
 			// 锚点热区与画出来的小圆点同口径（略放大一点便于命中）
 			if (ShapeLink::edgePointToward(t, (float)imgPos.x, (float)imgPos.y, dot)
@@ -2525,7 +2571,7 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			// 文本工具：马赛克这类"整块铺满的背景"不抢这一下，直接往下走"落笔造文字"，
 			// 于是"先马赛克、后文字"能正常叠起来（文字压在马赛克上）。
 			// 尺寸工具：矩形仅作为底图，不抢占此次操作，直接落笔画尺寸线。
-			const bool rectIgnored = dimensionToolActive() && dynamic_cast<ShapeRect*>(hit);
+			const bool rectIgnored = dimensionToolActive() && castAs<ShapeRect>(hit);
 			if (!textToolIgnoresShape(tool, hit) && !rectIgnored) {
 				newShape = nullptr;
 				const bool wasSelected = isShapeSelected(hit);
@@ -2538,8 +2584,8 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 						return true;
 					}
 					extraSelection_.clear();
-					if (auto* a = dynamic_cast<ShapeArrow*>(shapeHover)) a->resetFree();
-					else if (auto* l = dynamic_cast<ShapeLine*>(shapeHover)) l->resetFree();
+					if (auto* a = castAs<ShapeArrow>(shapeHover)) a->resetFree();
+					else if (auto* l = castAs<ShapeLine>(shapeHover)) l->resetFree();
 					shapeHover = hit;
 					// 记录候选：抬手且确认是点选而非拖动后，再载入属性。
 					styleLoadCandidate = hit;
@@ -2592,12 +2638,12 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	}
 	// 落笔位置正好在线段中间：给文字开洞（线断在字两边）+ 挂到线上（始终中心对齐、一律横排）
 	if (shapeHover && shaftHost) {
-		if (auto* t = dynamic_cast<ShapeText*>(shapeHover)) {
+		if (auto* t = castAs<ShapeText>(shapeHover)) {
 			t->punchBg = true;
 			t->attachTo = shaftHost;
 			float mx = shaftMx, my = shaftMy;   // 用扫描时记下的中点（不再重算）
-			if (auto* a = dynamic_cast<ShapeArrow*>(shaftHost)) { a->shaftMidPoint(mx, my); }
-			else if (auto* l = dynamic_cast<ShapeLine*>(shaftHost)) { l->shaftMidPoint(mx, my); }
+			if (auto* a = castAs<ShapeArrow>(shaftHost)) { a->shaftMidPoint(mx, my); }
+			else if (auto* l = castAs<ShapeLine>(shaftHost)) { l->shaftMidPoint(mx, my); }
 			t->setAttachPose(mx, my);   // 立刻摆正，别等下一帧
 		}
 		textMidHintActive = false;
@@ -2666,7 +2712,7 @@ void AnnotHost::annotMove(POINT pos)
 			shapeHover->mouseDrag((float)imgPos.x, (float)imgPos.y);
 			// 尺寸：自带文字跟着线长实时刷新 —— 创建中和之后的二次编辑拖动都要刷新。
 			// 以形状自身是否为尺寸为准（不依赖当前工具），用户改过的文字由 setAutoText 拦住。
-			if (auto* ar = dynamic_cast<ShapeArrow*>(shapeHover); ar && ar->isDimension()) {
+			if (auto* ar = castAs<ShapeArrow>(shapeHover); ar && ar->isDimension()) {
 				const std::wstring label = dimensionTextFor(ar);
 				if (auto* t = ensureShaftText(ar, label, 24.f * dpi))
 					t->setAutoText(label);
@@ -2781,7 +2827,7 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 
 	// 尺寸：自带文字（拖拽中已经挂上，这里只兜底刷新；用户改过的文字不会被覆盖）
 	if (justCreated) {
-		if (auto* ar = dynamic_cast<ShapeArrow*>(shapeHover); ar && ar->isDimension()) {
+		if (auto* ar = castAs<ShapeArrow>(shapeHover); ar && ar->isDimension()) {
 			const std::wstring label = dimensionTextFor(ar);
 			if (auto* t = ensureShaftText(ar, label, 24.f * dpi))
 				t->setAutoText(label);
@@ -2790,7 +2836,7 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 
 	// 角度三点式：没画完就挂起等第三点；画完则确保自动测量的角度文字已挂上
 	if (justCreated) {
-		if (auto* ln = dynamic_cast<ShapeLine*>(shapeHover); ln && ln->isAngle()) {
+		if (auto* ln = castAs<ShapeLine>(shapeHover); ln && ln->isAngle()) {
 			if (!ln->angleComplete()) {
 				pendingAngle = ln;
 			}

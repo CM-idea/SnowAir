@@ -20,6 +20,12 @@ public:
 	~WinSettingAppearance();
 	void hideSelectBox(); // 保留：语言下拉浮层仍然挂在 body 下
 private:
+	// 「初始属性」工具行的按钮缓存：点选工具时只改选中样式，不整行重建（避免图标集体闪一下）
+	struct InitialToolBtn {
+		Ling::Button* btn{ nullptr };
+		std::wstring id;
+		Ling::Node* overlay{ nullptr };   // 复合图标（马赛克→模糊）的叠层
+	};
 	void showTab(int index);
 	void buildTabActions(Ling::Node* row);
 	void buildSegTabs(Ling::Node* row);        // 顶部分段胶囊（Tab0 为「标题+▾下拉」组合）
@@ -85,6 +91,7 @@ private:
 	void tbToggleInitialEditor();
 	void tbBuildInitialEditor(Ling::Node* wrap);
 	void tbRefreshInitialToolbar();
+	void tbStyleInitialToolBtn(InitialToolBtn& item);
 	void tbRefreshInitialEditor();
 	void tbSelectInitialSlot(const std::wstring& id);
 	// 形态"拖拽排序"：拖到目标位置松手，首个形态即默认形态（绿色插入提示）
@@ -130,6 +137,7 @@ private:
 	Ling::Button* tbInitialBtn{ nullptr };
 	Ling::Node* tbInitialWrap{ nullptr };
 	Ling::Node* tbInitialBarBox{ nullptr };      // 工具栏：固定 12 个有初始属性的工具
+	std::vector<InitialToolBtn> tbInitialToolBtns;   // 工具行按钮（点选时只刷新样式）
 	Ling::Node* tbInitialEditorBox{ nullptr };   // 卡片2：选中工具的默认属性
 	std::wstring tbInitialSlot;                  // 当前工具 id
 	// 形态拖拽替换的状态
@@ -137,6 +145,9 @@ private:
 	Ling::Label* tbDragGhostIcon{ nullptr };
 	Ling::Label* tbDragGhostOverlay{ nullptr };   // 复合图标（马赛克→模糊）的叠字形
 	bool tbInitDragging{ false };
+	bool tbInitDragMoved{ false };              // 拖出阈值才算拖拽，否则按单击处理
+	POINT tbInitDownPos{};                      // 按下位置（判断单击/拖拽）
+	int tbInitFormSel{ -1 };                    // 初始属性里正在编辑的形态（-1 = 跟随默认形态）
 	int tbInitDragIdx{ -1 };                    // 被拖 chip 在行内的下标
 	int tbInitDropIdx{ -1 };                    // 实时插入位（0..n）
 	Ling::Node* tbInitRow{ nullptr };           // 形态 chip 行（插入光标宿主）

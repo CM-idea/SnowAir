@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "WinClipboard.h"
 #include "ClipTagWindow.h"
+#include "ClipEmojiData.h"
 #include "ShotPreview.h"
 #include "ClipPin.h"
 #include "WinPin.h"
@@ -11,16 +12,20 @@
 #include "../ColorText.h"
 #include "../Tool/ToolbarChrome.h"
 #include "SettingTheme.h"
+#include "SettingWidgets.h"
+#include "HotkeyHook.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <cwctype>
 #include <filesystem>
 #include <imm.h>
 #include <set>
 
-namespace { std::wstring CategoryKey(const std::wstring& name, int builtin); void SendCtrlV(); }
+namespace { std::wstring CategoryKey(const std::wstring& name, int builtin);
+	int BuiltinFromKey(const std::wstring& key); void SendCtrlV(); }
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,7 +39,7 @@ namespace
 	// 面板打开后，键盘钩子会把可打印按键当成搜索输入。若这个键正好是
 	// 「呼出剪切板」的全局热键（尤其是单键），必须放行，否则第二次按下会被
 	// 面板自己吞掉，全局热键收不到，面板就关不掉。
-	bool isClipboardToggleKey(UINT vk)
+	bool isClipboardToggleKey(UINT vk, unsigned live)
 	{
 		auto* s = Setting::get();
 		if (!s) return false;
@@ -54,11 +59,6 @@ namespace
 			else key = Ling::Util::strToKey(part);
 		}
 		if (key != vk) return false;
-		unsigned live = 0;
-		if (GetAsyncKeyState(VK_CONTROL) & 0x8000) live |= MOD_CONTROL;
-		if (GetAsyncKeyState(VK_MENU) & 0x8000) live |= MOD_ALT;
-		if (GetAsyncKeyState(VK_SHIFT) & 0x8000) live |= MOD_SHIFT;
-		if (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000)) live |= MOD_WIN;
 		return mods == live;
 	}
 
@@ -120,7 +120,7 @@ namespace
 	constexpr float kColorContentH{ 44.f };   // 色值卡：色块 + HEX/RGB 两行，同贴屏色值行
 	constexpr int kCardMaxLines{ 3 };
 	constexpr float kPanelRadius{ 12.f };
-	constexpr float kThumbW{ 240.f };      // 卡片里图片预览的最大宽/高（逻辑像素）
+	constexpr float kThumbW{ 220.f };      // 卡片里图片预览的最大宽/高（逻辑像素）
 	constexpr float kThumbH{ 200.f };
 	constexpr float kThumbRadius{ 5.f };   // 卡片里图片预览的小圆角
 	constexpr float kActionSize{ 20.f };
@@ -131,6 +131,23 @@ namespace
 	// 图片 / 文字 / 文件共用同一个值、同一侧摆放（见 WinClipboard::UpdateHoverPreview +
 	// ShotPreviewWindow 的 gapPx()）；任何类型都不许单独加偏移。
 	constexpr float kHoverPreviewGap{ 24.f };
+
+	// 文本大小：按 UTF-8 字节数（和复制出去的内容一致），<1KB 显示 B，之后 KB / MB
+	std::wstring FormatTextByteSize(const std::wstring& text)
+	{
+		if (text.empty()) return {};
+		const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+			static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+		const size_t bytes = n > 0 ? static_cast<size_t>(n) : 0;
+		wchar_t buf[32]{};
+		if (bytes < 1024)
+			swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
+		else if (bytes < 1024 * 1024)
+			swprintf_s(buf, L"%.1f KB", static_cast<double>(bytes) / 1024.0);
+		else
+			swprintf_s(buf, L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+		return buf;
+	}
 	// 「刚复制过」的卡片高亮时长与定时器 id（复制按钮不收起面板；
 	// 点卡片内容输出后会先让这圈绿描边走完，再自动收面板）。
 	constexpr UINT kCopiedTimerId{ 7 };
@@ -155,6 +172,13 @@ namespace
 	constexpr UINT kFadeTimerId{ 9 };
 	constexpr UINT kFadeStepMs{ 8 };
 	constexpr int kFadeSteps{ 2 };
+	// 分类弹窗的图标选择层：7 列、4 行可视；禁止/无图标格子排第一个
+	constexpr int kEmojiCols{ 7 };
+	constexpr float kEmojiCell{ 38.f };
+	constexpr float kEmojiGap{ 2.f };
+	constexpr float kEmojiHeaderH{ 22.f };
+	constexpr float kEmojiViewRows{ 4.f };
+	constexpr float kModalSwitchH{ 18.f };   // 标题右侧「显示标题」开关的逻辑高度（设置页是 24）
 
 	float ChipTopLogical() { return kSearchTop + kSearchH + kSearchGap; }
 	float ListTopLogical() { return ChipTopLogical() + kChipH + kListGap; }
@@ -260,6 +284,36 @@ namespace
 		const auto pos = fmt.find(L"%1");
 		if (pos != std::wstring::npos) fmt.replace(pos, 2, value);
 		return fmt;
+	}
+
+	std::wstring FmtTwo(const wchar_t* key, const std::wstring& a, const std::wstring& b)
+	{
+		std::wstring fmt = Lang::get(key);
+		const auto p1 = fmt.find(L"%1");
+		if (p1 != std::wstring::npos) fmt.replace(p1, 2, a);
+		const auto p2 = fmt.find(L"%2");
+		if (p2 != std::wstring::npos) fmt.replace(p2, 2, b);
+		return fmt;
+	}
+
+	// 内置分类的默认名（语言资源 key）。id 与 Category::builtin 一致。
+	const wchar_t* BuiltinLangKey(int builtin)
+	{
+		switch (builtin)
+		{
+		case 0: return L"setting.historyTabAll";
+		case 1: return L"setting.historyTabShots";
+		case 2: return L"setting.tagText";
+		case 3: return L"setting.tagImage";
+		case 4: return L"setting.tagFile";
+		case 5: return L"setting.historyTabRecord";
+		case 6: return L"setting.historyTabOther";
+		case 7: return L"setting.historyTabPin";
+		case 8: return L"setting.favorite";
+		case 9: return L"setting.tagColor";
+		case 10: return L"setting.tagLink";
+		default: return L"";
+		}
 	}
 
 	// 历史条目的来源 → 卡片类型标签。文案与历史记录页的 sourceLabel 完全一致：
@@ -499,20 +553,17 @@ void WinClipboard::onCreated()
 		if (modalKind_ != ModalKind::None)
 		{
 			if (IsImeComposing()) return;
-			if (vk == VK_RETURN) SaveModal();
-			else if (vk == VK_ESCAPE) CloseModal(false);
-			return;
-		}
-		if (creatingCategory_)
-		{
-			if (IsImeComposing()) return;   // 输入法组字时 Enter/Esc 先给输入法
-			if (vk == VK_RETURN) FinishCreateCategory(true);
-			else if (vk == VK_ESCAPE) FinishCreateCategory(false);
-			return;   // 其余按键交给搜索框（此时它就是分类名输入框）
-		}
-		if (tagMenuOpen_)
-		{
-			if (vk == VK_ESCAPE) CloseTagMenu();
+			if (vk == VK_RETURN) { if (!modalEmojiOpen_) SaveModal(); }
+			else if (vk == VK_ESCAPE)
+			{
+				if (modalEmojiOpen_)
+				{
+					modalEmojiOpen_ = false;
+					LayoutModal();
+					refresh();
+				}
+				else CloseModal(false);
+			}
 			return;
 		}
 		if (settingsOpen_)
@@ -586,6 +637,21 @@ void WinClipboard::onCreated()
 	modalEdit_->setPadding(4.f, 0.f, 6.f, 0.f);
 	modalEdit_->hide();
 
+	// 标题右侧的「隐藏标题」开关：复用设置页的胶囊开关（styleToggle），高度 18
+	modalSwitchBtn_ = body->makeChild<Ling::Button>();
+	modalSwitchBtn_->setPositionType(Ling::Position::Absolute);
+	SettingUi::styleToggle(modalSwitchBtn_, false, kModalSwitchH);
+	modalSwitchBtn_->hide();
+	modalSwitchBtn_->onClick.add([this](Ling::Button*)
+	{
+		// 开关随时可以切换：开 = 隐藏标题。没有图标时隐藏标题不会让胶囊变空，
+		// 胶囊会退回到显示文字（有图标之后隐藏才生效）。
+		modalShowTitle_ = !modalShowTitle_;
+		if (modalSwitchBtn_)
+			SettingUi::styleToggle(modalSwitchBtn_, !modalShowTitle_, kModalSwitchH);
+		refresh();
+	});
+
 	search_->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text)
 	{
 		if (syncingSearch_) return;
@@ -595,11 +661,6 @@ void WinClipboard::onCreated()
 			syncingSearch_ = true;
 			search_->setText(query_);
 			syncingSearch_ = false;
-			return;
-		}
-		if (creatingCategory_)
-		{
-			newCategoryName_ = text;
 			return;
 		}
 		SetQuery(text);
@@ -644,9 +705,57 @@ void WinClipboard::onCreated()
 		}
 		if (modalKind_ != ModalKind::None)
 		{
+			// 标题开关是真正的 Button（modalSwitchBtn_），点击全部交给它；
+			// 面板这里再走一遍会把「没图标时点开关 → 打开选择层」立刻收掉。
+			if (PtInRectF(modalSwitchRect_, pos)) return;
+			// 图标选择层开着：只认格子 / 图标按钮，其余点击先收选择层
+			if (modalEmojiOpen_)
+			{
+				const int cell = ModalEmojiAt(pos);
+				if (cell >= 0)
+				{
+					modalIcon_ = (cell < static_cast<int>(modalEmojiTexts_.size()))
+						? modalEmojiTexts_[static_cast<size_t>(cell)] : std::wstring{};
+					if (modalIcon_.empty()) modalShowTitle_ = true;
+					modalEmojiOpen_ = false;
+					hoverModalEmoji_ = -1;
+					LayoutModal();
+					refresh();
+					return;
+				}
+				if (PtInRectF(modalIconRect_, pos))
+				{
+					modalEmojiOpen_ = false;
+					hoverModalEmoji_ = -1;
+					LayoutModal();
+					refresh();
+					return;
+				}
+				if (!PtInRectF(modalCardRect_, pos))
+				{
+					CloseModal(false);
+					return;
+				}
+				modalEmojiOpen_ = false;
+				hoverModalEmoji_ = -1;
+				LayoutModal();
+				refresh();
+				return;
+			}
 			const int button = ModalButtonAt(pos);
 			if (button == 1) { CloseModal(false); return; }
 			if (button == 2) { SaveModal(); return; }
+			if (PtInRectF(modalIconRect_, pos))
+			{
+				HideTip();
+				modalEmojiOpen_ = true;
+				modalEmojiScroll_ = 0.f;
+				hoverModalEmoji_ = -1;
+				LayoutModal();
+				refresh();
+				return;
+			}
+			// 标题开关是真正的 Button（modalSwitchBtn_），点击由它自己处理
 			if (PtInRectF(modalEditRect_, pos) || PtInRectF(modalFieldRect_, pos))
 			{
 				if (modalEdit_) modalEdit_->focus();
@@ -681,19 +790,6 @@ void WinClipboard::onCreated()
 			// 右键也不收面板：关闭只走标题栏 ×、Esc、点面板外、再按一次 Alt+V
 			return;
 		}
-		// 输入分类名时，点搜索框之外先结束输入，再继续处理这次点击
-		if (creatingCategory_ && !PtInRectF(searchRect_, pos)) FinishCreateCategory(false);
-		// 标签菜单打开时只认菜单行，点其它地方只收菜单
-		if (tagMenuOpen_)
-		{
-			const int row = TagMenuRowAt(pos);
-			if (row >= 0 && row < static_cast<int>(customCategories_.size()))
-				ToggleItemTag(tagMenuShown_, customCategories_[static_cast<size_t>(row)]);
-			tagMenuOpen_ = false;
-			tagMenuRow_ = -1;
-			refresh();
-			return;
-		}
 		if (settingsOpen_)
 		{
 			// 分类设置页：胶囊拖拽移动/排序；自定义分类右上角 x 删除；漏斗再点退出。
@@ -708,19 +804,16 @@ void WinClipboard::onCreated()
 					else DeleteCategory(chip);
 					return;
 				}
-				// 双击自定义分类 = 重命名（和晾衣架一致）
+				// 双击任意分类 = 重命名（默认分类也能改显示名，和晾衣架一致）
 				const ULONGLONG now = GetTickCount64();
-				if (chip >= 0 && categories_[static_cast<size_t>(chip)].builtin < 0)
+				if (managerLastClick_ == chip && now - managerLastClickAt_ < 450)
 				{
-					if (managerLastClick_ == chip && now - managerLastClickAt_ < 450)
-					{
-						managerLastClick_ = -1;
-						renameCategory_ = chip; OpenCategoryModal();
-						return;
-					}
-					managerLastClick_ = chip;
-					managerLastClickAt_ = now;
+					managerLastClick_ = -1;
+					renameCategory_ = chip; OpenCategoryModal();
+					return;
 				}
+				managerLastClick_ = chip;
+				managerLastClickAt_ = now;
 				managerDrag_ = chip;
 				managerDragging_ = false;
 				managerDragStart_ = pos;
@@ -836,15 +929,8 @@ void WinClipboard::onCreated()
 		if (chip >= 0)
 		{
 			// 点导航胶囊 = 显示该分类下的全部内容：清掉标签临时筛选
-			tagFilterTag_.clear();
-			filter_ = chip;
-			EnsureChipVisible(chip);
-			{
-				ReloadClipboardPage();
-				RebuildShown();
-				scrollY_ = 0.f;
-				refresh();
-			}
+			SelectCategory(chip);
+			refresh();
 			return;
 		}
 		const int action = ActionAt(pos, hover_);
@@ -880,6 +966,27 @@ void WinClipboard::onCreated()
 		}
 		if (hover_ >= 0)
 		{
+			// 标签行最右边的置顶按钮：置顶/取消置顶，不复制成贴屏，面板也不收起
+			const D2D1_RECT_F pin = TagPinRectForShown(hover_);
+			if (pin.right > pin.left && PtInRectF(pin, pos))
+			{
+				if (hover_ < static_cast<int>(shown_.size()))
+				{
+					const auto& entry = items_[static_cast<size_t>(shown_[static_cast<size_t>(hover_)])];
+					if (entry.clipboard && entry.clip && Setting::get())
+					{
+						Setting::get()->setClipboardPinned(entry.item.id, !entry.clip->pinned);
+						ReloadClipboardPage();
+						RebuildShown();
+						scrollY_ = 0.f;
+						hover_ = -1;
+						hoverTagPin_ = -1;
+						sel_ = -1;
+						refresh();
+					}
+				}
+				return;
+			}
 			const D2D1_RECT_F plus = TagPlusRectForShown(hover_);
 			if (plus.right > plus.left && PtInRectF(plus, pos))
 			{
@@ -954,8 +1061,8 @@ void WinClipboard::onCreated()
 			HideHoverPreview();
 			if (hover_ >= 0 || hoverAction_ != 0 || hoverChip_ >= 0 || hoverSearch_
 				|| hoverFilterButton_ || hoverTagFilter_ || hoverManagerChip_ >= 0 || hoverAddCategory_
-				|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverPin_ || hoverClose_
-				|| tagMenuRow_ >= 0 || hoverModalButton_ != 0)
+				|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverTagPin_ >= 0 || hoverPin_ || hoverClose_
+				|| hoverModalButton_ != 0)
 			{
 				hover_ = -1;
 				hoverAction_ = 0;
@@ -966,11 +1073,12 @@ void WinClipboard::onCreated()
 				hoverAddCategory_ = false;
 				hoverModalButton_ = 0;
 				hoverTagPlus_ = -1;
+				hoverTagPin_ = -1;
+				hoverTagBar_ = false;
 				hoverTagChip_ = -1;
 				hoverColorLine_ = -1;
 				hoverPin_ = false;
 				hoverClose_ = false;
-				tagMenuRow_ = -1;
 				hoverSearch_ = false;
 				refresh();
 			}
@@ -988,11 +1096,19 @@ void WinClipboard::onCreated()
 		if (modalKind_ != ModalKind::None)
 		{
 			const int button = ModalButtonAt(pos);
-			if (button != hoverModalButton_)
+			const bool overIcon = !modalEmojiOpen_ && PtInRectF(modalIconRect_, pos);
+			const bool overSwitch = !modalEmojiOpen_ && PtInRectF(modalSwitchRect_, pos);
+			const int overEmoji = modalEmojiOpen_ ? ModalEmojiAt(pos) : -1;
+			if (button != hoverModalButton_ || overIcon != hoverModalIcon_
+				|| overSwitch != hoverModalSwitch_ || overEmoji != hoverModalEmoji_)
 			{
 				hoverModalButton_ = button;
+				hoverModalIcon_ = overIcon;
+				hoverModalSwitch_ = overSwitch;
+				hoverModalEmoji_ = overEmoji;
 				refresh();
 			}
+			UpdateTip(pos);   // 弹窗里的图标按钮 / 标题开关也有气泡
 			return;
 		}
 		if (scrollDragging_)
@@ -1048,12 +1164,7 @@ void WinClipboard::onCreated()
 				if (chip >= 0)
 				{
 					// 和普通点击同一条规则：点导航 = 该分类全部内容，清掉标签临时筛选
-					tagFilterTag_.clear();
-					filter_ = chip;
-					EnsureChipVisible(chip);
-					ReloadClipboardPage();
-					RebuildShown();
-					scrollY_ = 0.f;
+					SelectCategory(chip);
 				}
 			}
 			refresh();
@@ -1104,13 +1215,29 @@ void WinClipboard::onCreated()
 	{
 		if (TagEditorOpen()) return;   // 标签编辑窗叠在面板上，面板本体不参与悬停
 		if (hoverSearch_ && !settingsOpen_) return;   // 搜索框自己会给 I 形光标
+		// 分类弹窗里的图标按钮 / 标题开关 / emoji 选择层都给手型
+		if (modalKind_ != ModalKind::None)
+		{
+			// 分类弹窗里的图标按钮 / 标题开关 / emoji 选择层都给手型
+			if (modalEmojiOpen_)
+			{
+				if (hoverModalEmoji_ >= 0) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); *handled = true; }
+				return;
+			}
+			if (hoverModalButton_ != 0 || hoverModalIcon_ || hoverModalSwitch_)
+			{
+				SetCursor(LoadCursorW(nullptr, IDC_HAND));
+				*handled = true;
+			}
+			return;
+		}
 		if (hoverModalButton_ != 0) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); *handled = true; return; }
 		if (hoverChip_ >= 0 || hoverAction_ != 0
 			|| hoverFilterButton_ || hoverTagFilter_ || hoverManagerChip_ >= 0 || hoverAddCategory_
-			|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverTagChip_ >= 0
+			|| hoverManagerDelete_ >= 0 || hoverTagPlus_ >= 0 || hoverTagPin_ >= 0 || hoverTagChip_ >= 0
 			|| hoverColorLine_ >= 0 || hoverTagDeleteButton_ != 0
 			|| hoverCategoryDeleteButton_ != 0
-			|| tagMenuRow_ >= 0 || hoverPin_ || hoverClose_)
+			|| hoverPin_ || hoverClose_)
 		{
 			SetCursor(LoadCursorW(nullptr, IDC_HAND));
 			*handled = true;
@@ -1121,7 +1248,7 @@ void WinClipboard::onCreated()
 	// 标签编辑窗会主动抢焦点（输入法需要），那一刻面板失焦不能把自己收掉。
 	onBlur.add([this]()
 	{
-		if (HasTransientUi()) return;   // 标签窗/分类弹窗/标签菜单/筛选卡片开着：面板只是背景
+		if (HasTransientUi()) return;   // 标签窗/分类弹窗/筛选卡片开着：面板只是背景
 		if (GetTickCount64() < suppressBlurUntil_) return;
 		if (!pinned_ && !closeQueued_ && !suppressBlurClose_) RequestClose(false);
 	});
@@ -1217,6 +1344,7 @@ void WinClipboard::onCreated()
 			tagEditor_.reset();
 		}
 		formatScale_ = 0.f;
+		if (modalKind_ != ModalKind::None) LayoutModal();   // 弹窗/选择层按新 dpi 重排
 		refresh();
 	});
 }
@@ -1225,10 +1353,9 @@ namespace
 {
 	bool LooksLikeImage(const std::wstring& path)
 	{
-		std::wstring ext = std::filesystem::path(path).extension().wstring();
-		for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
-		return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp"
-			|| ext == L".gif" || ext == L".webp";
+		// 分类口径统一放到 Util：DB 里的 kind 列（Setting::clipboardKindOf）用同一份判断，
+		// 否则会出现「全部里标成图片、图片分类却查不到」的两套标准。
+		return Util::isImagePath(path);
 	}
 
 	std::wstring LowerCopy(const std::wstring& text)
@@ -1283,6 +1410,22 @@ namespace
 bool WinClipboard::isOpen()
 {
 	return gClip && gClip->hwnd;
+}
+
+void WinClipboard::onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags)
+{
+	if (!gClip || !gClip->hwnd) return;
+	bool changed = false;
+	for (auto& item : gClip->clipStore_) {
+		if (item.id != id) continue;
+		item.searchTags = tags;
+		changed = true;
+		break;
+	}
+	if (!changed) return;
+	gClip->RebuildEntries();
+	gClip->RebuildShown();
+	gClip->refresh();
 }
 
 void WinClipboard::toggle()
@@ -1347,6 +1490,15 @@ void WinClipboard::InstallHooks()
 {
 	if (!hwnd) return;
 	hookOwner_ = this;
+	// 重装钩子时先按当前物理按键恢复修饰键状态：按住 Win 连续开关面板时，
+	// 面板重开时 Win 的按下事件已经过去了，必须从全局热键钩子那边取回「Win 还按着」。
+	liveMods_ = 0;
+	if (GetAsyncKeyState(VK_CONTROL) & 0x8000) liveMods_ |= MOD_CONTROL;
+	if (GetAsyncKeyState(VK_MENU) & 0x8000) liveMods_ |= MOD_ALT;
+	if (GetAsyncKeyState(VK_SHIFT) & 0x8000) liveMods_ |= MOD_SHIFT;
+	if (HotkeyHook::winHeld()
+		|| (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0))
+		liveMods_ |= MOD_WIN;
 	auto mod = GetModuleHandleW(nullptr);
 	if (!mouseHook_) mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, mod, 0);
 	if (!keyHook_) keyHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, mod, 0);
@@ -1358,6 +1510,7 @@ void WinClipboard::UninstallHooks()
 	if (keyHook_) { UnhookWindowsHookEx(keyHook_); keyHook_ = nullptr; }
 	if (mouseHook_) { UnhookWindowsHookEx(mouseHook_); mouseHook_ = nullptr; }
 	hookOwner_ = nullptr;
+	liveMods_ = 0;
 }
 
 void WinClipboard::ActivateForInput(bool focusInput)
@@ -1466,19 +1619,32 @@ void WinClipboard::DoClose(bool restoreFocus)
 	hwnd = nullptr;
 }
 
+// 内置分类的显示名：用户改过就用改后的；否则跟语言资源走。
+std::wstring WinClipboard::BuiltinName(int builtin) const
+{
+	auto found = renamedBuiltins_.find(builtin);
+	if (found != renamedBuiltins_.end() && !found->second.empty()) return found->second;
+	const wchar_t* key = BuiltinLangKey(builtin);
+	return key && *key ? Lang::get(key) : std::wstring{};
+}
+
 void WinClipboard::BuildCategories()
 {
 	categories_.clear();
-	categories_.push_back({ Lang::get(L"setting.historyTabAll"), 0, false });
-	categories_.push_back({ Lang::get(L"setting.historyTabShots"), 1, false });
-	categories_.push_back({ Lang::get(L"setting.tagText"), 2, false });
-	categories_.push_back({ Lang::get(L"setting.tagImage"), 3, false });
-	categories_.push_back({ Lang::get(L"setting.tagFile"), 4, false });
-	// 和历史导航一致：收藏 / 录屏 / 其他 / 贴图 默认收在下卡（隐藏栏），收藏固定排第一
-	categories_.push_back({ Lang::get(L"setting.favorite"), 8, true });
-	categories_.push_back({ Lang::get(L"setting.historyTabRecord"), 5, true });
-	categories_.push_back({ Lang::get(L"setting.historyTabOther"), 6, true });
-	categories_.push_back({ Lang::get(L"setting.historyTabPin"), 7, true });
+	// 默认显示：全部 / 截图 / 文字 / 图片 / 文件
+	categories_.push_back({ BuiltinName(0), 0, false });
+	categories_.push_back({ BuiltinName(1), 1, false });
+	categories_.push_back({ BuiltinName(2), 2, false });
+	categories_.push_back({ BuiltinName(3), 3, false });
+	categories_.push_back({ BuiltinName(4), 4, false });
+	// 和历史导航一致：收藏 / 录屏 / 其他 / 贴图 / 色值 / 链接 默认收在下卡（隐藏栏）
+	// 收藏的默认外观也用 emoji 星（不再画图标字体里的星），并隐藏标题 → 只显示一颗星
+	categories_.push_back({ BuiltinName(8), 8, true, L"⭐", false });
+	categories_.push_back({ BuiltinName(5), 5, true });
+	categories_.push_back({ BuiltinName(6), 6, true });
+	categories_.push_back({ BuiltinName(7), 7, true });
+	categories_.push_back({ BuiltinName(9), 9, true });
+	categories_.push_back({ BuiltinName(10), 10, true });
 	for (const auto& name : customCategories_)
 		categories_.push_back({ name, -1, false });
 }
@@ -1542,6 +1708,7 @@ WinClipboard::TagCache WinClipboard::MakeTagCache() const
 	tags.file = Lang::get(L"setting.tagFile");
 	tags.video = Lang::get(L"setting.tagVideo");
 	tags.color = Lang::get(L"setting.tagColor");
+	tags.link = Lang::get(L"setting.tagLink");
 	return tags;
 }
 
@@ -1595,11 +1762,28 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 			e.kind = L"image";
 			// 从本软件历史目录里复制过来的截图/长截图/贴图：沿用它的来源标签；
 			// 动图（GIF / 动画 WebP / APNG）统一标「动图」。
-			e.typeTag = (!c.files.empty() && Util::isAnimatedImage(c.files.front()))
-				? Lang::get(L"setting.tagAnimated")
-				: tagForFile(c.files.front(), tags.image);
+			// 来源标签单独放第二枚，和「图片」并列显示（例如「图片」「贴图」），
+			// 不能像以前那样用来源标签顶掉「图片」——否则同一个图片有贴图记录时，
+			// 卡片上就只剩「贴图」了。
+			const bool animated = !c.files.empty() && Util::isAnimatedImage(c.files.front());
+			e.typeTag = animated ? Lang::get(L"setting.tagAnimated") : tags.image;
 			e.imagePath = c.files.front();
 			e.item.filePath = c.files.front();
+			// 文件条目只存了路径，宽高是 0：卡片高度会用兜底的 120，而缩略图按
+			// 220×200 画，结果图片超出卡片被裁掉。这里补一次图片头尺寸（只读头，不解码像素），
+			// 让 CardHeightLogical 能按真实宽高算高度。
+			const auto imageSize = Util::imageSize(c.files.front());
+			e.item.width = imageSize.first;
+			e.item.height = imageSize.second;
+			std::wstring srcTag;
+			auto found = sourceByPath_.find(LowerCopy(c.files.front()));
+			if (found != sourceByPath_.end()) {
+				srcTag = SourceTagOf(tags, found->second);
+			}
+			else if (setting && setting->isOwnHistoryFile(c.files.front())) {
+				srcTag = SourceTagOf(tags, L"capture");
+			}
+			if (!srcTag.empty() && srcTag != e.typeTag) e.typeTag2 = srcTag;
 		}
 		else
 		{
@@ -1618,8 +1802,9 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 	else
 	{
 		uint32_t rgb = 0;
-		// 色值都很短：长文本没必要跑一遍解析
-		if (c.text.size() <= 64 && ColorText::ParseToken(c.text, &rgb))
+		// 色值 / 链接 / 普通文字统一走 Util::clipboardTextKind（与历史页标签、库里的 textKind 同一套）
+		const auto textKind = Util::clipboardTextKind(c.text);
+		if (textKind == Util::TextKind::Color && ColorText::ParseToken(c.text, &rgb))
 		{
 			e.kind = L"text";
 			e.typeTag = tags.color;
@@ -1630,7 +1815,8 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 		else
 		{
 			e.kind = L"text";
-			e.typeTag = tags.text;
+			e.isLink = (textKind == Util::TextKind::Link);
+			e.typeTag = e.isLink ? tags.link : tags.text;
 		}
 	}
 	return e;
@@ -1643,6 +1829,7 @@ WinClipboard::Entry WinClipboard::MakeHistoryEntry(const Setting::HistoryItem& h
 	Entry e;
 	e.clipboard = false;
 	e.item = h;
+	e.searchTags = h.searchTags;
 	// 目录扫描出来的用户文件（id == 路径且不是本软件产出的）按「图片 / 视频 / 文件」；
 	// 本软件产出的沿用历史记录页的来源标签（截图 / 长截图 / 屏幕录制 / 贴图…）。
 	const bool userFile = (h.id == h.filePath) && !(setting && setting->isOwnHistoryFile(h.filePath));
@@ -1652,7 +1839,9 @@ WinClipboard::Entry WinClipboard::MakeHistoryEntry(const Setting::HistoryItem& h
 	if (isRecord)
 	{
 		e.kind = L"record";
-		e.typeTag = Util::isAnimatedImage(h.filePath)
+		const bool animatedRecord = Util::isAnimatedImage(h.filePath);
+		e.animatedRecord = animatedRecord;
+		e.typeTag = animatedRecord
 			? Lang::get(L"setting.srcAnimatedRecord")
 			: (userFile ? tags.video : SourceTagOf(tags, h.source));
 		// 旧的录屏条目没记宽高/时长：从视频文件补一次（结果按路径缓存）
@@ -1694,6 +1883,13 @@ WinClipboard::Entry WinClipboard::MakeHistoryEntry(const Setting::HistoryItem& h
 			? Lang::get(L"setting.tagAnimated")
 			: (userFile ? tags.image : SourceTagOf(tags, h.source));
 		e.imagePath = h.filePath;
+		// 目录扫描出来的用户图片可能没记宽高：补一次图片头尺寸，卡片才能按比例撑高。
+		if (e.item.width <= 0 || e.item.height <= 0)
+		{
+			const auto imageSize = Util::imageSize(h.filePath);
+			e.item.width = imageSize.first;
+			e.item.height = imageSize.second;
+		}
 	}
 	else
 	{
@@ -1726,6 +1922,8 @@ void WinClipboard::BuildClipboardQuery()
 		case 2: clipQuery_.kind = 2; break;              // 文字
 		case 3: clipQuery_.kind = 3; break;              // 图片
 		case 4: clipQuery_.kind = 4; break;              // 文件
+		case 9: clipQuery_.kind = 9; break;              // 色值（库里的 textKind=1）
+		case 10: clipQuery_.kind = 10; break;            // 链接（库里的 textKind=2）
 		case 8:                                          // 收藏
 			clipQuery_.favoritesOnly = true;
 			if (auto* setting = Setting::get())
@@ -1796,9 +1994,12 @@ void WinClipboard::RebuildEntries()
 		list.push_back(MakeClipboardEntry(c, tags));
 	for (const auto& h : historyEntries_)
 		list.push_back(h);
-	// 统一按时间倒序（同时间保持原顺序）
+	// 置顶的卡片永远排在最上面；同组内按时间倒序（同时间保持原顺序）
 	std::stable_sort(list.begin(), list.end(), [](const Entry& a, const Entry& b)
 	{
+		const bool ap = a.clipboard && a.clip && a.clip->pinned;
+		const bool bp = b.clipboard && b.clip && b.clip->pinned;
+		if (ap != bp) return ap > bp;
 		return a.item.createdAt > b.item.createdAt;
 	});
 	items_ = std::move(list);
@@ -1827,7 +2028,6 @@ void WinClipboard::RefreshForQueryChange()
 {
 	ReloadClipboardPage();
 	RebuildShown();
-	if (sel_ < 0 && !shown_.empty()) sel_ = 0;
 	refresh();
 }
 
@@ -1885,7 +2085,7 @@ void WinClipboard::RebuildShown()
 	const float maxScroll = (std::max)(0.f, y * dpi - viewport);
 	scrollY_ = std::clamp(scrollY_, 0.f, maxScroll);
 	if (shown_.empty()) sel_ = -1;
-	else sel_ = std::clamp(sel_ < 0 ? 0 : sel_, 0, static_cast<int>(shown_.size()) - 1);
+	else if (sel_ >= 0) sel_ = std::clamp(sel_, 0, static_cast<int>(shown_.size()) - 1);
 	hover_ = -1;
 	hoverAction_ = 0;
 }
@@ -1942,9 +2142,13 @@ bool WinClipboard::MatchesFilter(const Entry& item) const
 	switch (category.builtin)
 	{
 	case 1: return item.kind == L"screenshot";
+	// 「文字」保持包含全部文字条目（色值 / 链接也能在「文字」里找到，和以前一致）；
+	// 色值 / 链接是额外的细分分类
 	case 2: return item.kind == L"text";
-	case 3: return item.kind == L"image" || item.kind == L"screenshot";
-	case 4: return item.kind == L"files" || item.kind == L"record";
+	// 「图片」包含普通图片、截图、贴图，以及动图录屏
+	case 3: return item.kind == L"image" || item.kind == L"screenshot" || item.animatedRecord;
+	// 动图录屏算图片，不再出现在「文件」；普通视频/录屏仍在文件里
+	case 4: return item.kind == L"files" || (item.kind == L"record" && !item.animatedRecord);
 	case 5: return item.item.source == L"record";
 	case 6:
 		return item.item.source != L"record" && item.item.source != L"pin"
@@ -1952,6 +2156,8 @@ bool WinClipboard::MatchesFilter(const Entry& item) const
 			&& item.kind != L"text" && item.kind != L"files";
 	case 7: return item.item.source == L"pin";
 	case 8: return Setting::get() && Setting::get()->isFavoriteItem(item.item);
+	case 9: return item.isColor;
+	case 10: return item.isLink;
 	default: break;
 	}
 	return std::find(item.tags.begin(), item.tags.end(), category.name) != item.tags.end();
@@ -1966,6 +2172,14 @@ bool WinClipboard::MatchesQuery(const Entry& item, const std::wstring& needle) c
 		if (ContainsNoCase(path, needle)) return true;
 	for (const auto& tag : item.tags)
 		if (ContainsNoCase(tag, needle)) return true;
+	// 隐藏搜索词（身份证 / 银行卡等）：要整词命中，输入「身份」「银行」不算
+	if (item.clip)
+	{
+		for (const auto& tag : item.clip->searchTags)
+			if (_wcsicmp(tag.c_str(), needle.c_str()) == 0) return true;
+	}
+	for (const auto& tag : item.searchTags)
+		if (_wcsicmp(tag.c_str(), needle.c_str()) == 0) return true;
 	return false;
 }
 
@@ -2068,6 +2282,18 @@ void WinClipboard::EnsureChipVisible(int chip)
 	chipScroll_ = std::clamp(chipScroll_ + delta, 0.f, chipScrollMax_);
 	refresh();
 }
+// 点导航胶囊的统一入口：清掉标签临时筛选，切分类，回到列表顶部。
+void WinClipboard::SelectCategory(int chip)
+{
+	if (chip < 0 || chip >= static_cast<int>(categories_.size())) return;
+	tagFilterTag_.clear();
+	filter_ = chip;
+	EnsureChipVisible(chip);
+	ReloadClipboardPage();
+	RebuildShown();
+	scrollY_ = 0.f;
+}
+
 int WinClipboard::ChipAt(POINT pos) const
 {
 	for (size_t i = 0; i < chipRects_.size(); ++i)
@@ -2403,11 +2629,13 @@ void WinClipboard::DeleteShown(int shownIndex)
 void WinClipboard::LoadCategoryPrefs()
 {
 	customCategories_.clear();
+	renamedBuiltins_.clear();
 	BuildCategories();
 	auto* setting = Setting::get();
 	if (!setting) return;
 	const std::wstring text = setting->getLocalDataText(L"clipCategories");
 	std::wstring savedOrder;
+	bool dirty = false;   // 清理/迁移过就写回，下次打开不再重复算
 	if (!text.empty())
 	{
 		JsonObject obj{ nullptr };
@@ -2419,7 +2647,40 @@ void WinClipboard::LoadCategoryPrefs()
 				if (part.empty()) continue;
 				customCategories_.push_back(part);
 			}
+			// 内置分类的改名：按稳定 key（CategoryKey）存，语言切换不受影响
+			JsonArray names{ nullptr };
+			if (obj.HasKey(L"names")) names = obj.GetNamedArray(L"names", nullptr);
+			if (names)
+			{
+				for (uint32_t i = 0; i < names.Size(); ++i)
+				{
+					if (names.GetAt(i).ValueType() != JsonValueType::Object) continue;
+					const auto one = names.GetObjectAt(i);
+					const std::wstring key{ one.GetNamedString(L"k", L"") };
+					const std::wstring name{ one.GetNamedString(L"n", L"") };
+					const int builtin = BuiltinFromKey(key);
+					if (builtin >= 0 && !name.empty()) renamedBuiltins_[builtin] = name;
+				}
+			}
 			BuildCategories();
+
+			// 内置分类和自定义分类重名（「色值 / 链接」变成内置之前，用户可能自己建过同名分类）：
+			// 以内置分类为准，把那条同名自定义分类丢掉，避免出现两个一模一样的胶囊。
+			{
+				std::set<std::wstring> builtinNames;
+				for (const auto& category : categories_)
+					if (category.builtin >= 0) builtinNames.insert(category.name);
+				const size_t before = customCategories_.size();
+				customCategories_.erase(std::remove_if(customCategories_.begin(),
+					customCategories_.end(),
+					[&](const std::wstring& name) { return builtinNames.count(name) > 0; }),
+					customCategories_.end());
+				if (customCategories_.size() != before)
+				{
+					BuildCategories();
+					dirty = true;
+				}
+			}
 
 			// 顺序：先按保存的 order 排，后面再补上新出现的分类/标签。
 			// 第一个可见分类就是打开面板时的默认分类；「全部」也可以放在任意位置。
@@ -2460,8 +2721,8 @@ void WinClipboard::LoadCategoryPrefs()
 			}
 
 			// hidden 是完整快照：配置里只要有这个键，就先按“全部可见”重建，
-			// 再只把列出的分类设为隐藏。否则从隐藏栏拖出来的「收藏 / 录屏 / 其他 / 贴图」
-			// 会因为 BuildCategories 的默认 hidden 而再次消失。
+			// 再只把列出的分类设为隐藏。否则从隐藏栏拖出来的「收藏 / 录屏 / 其他 / 贴图 /
+			// 色值 / 链接」会因为 BuildCategories 的默认 hidden 而再次消失。
 			const bool hasHiddenPref = obj.HasKey(L"hidden");
 			if (hasHiddenPref)
 			{
@@ -2471,23 +2732,40 @@ void WinClipboard::LoadCategoryPrefs()
 			for (const auto& part : Ling::Util::splitStr(hidden, L','))
 			{
 				if (part.empty()) continue;
-				int builtin = -2;   // -2 = 自定义分类名
-				// 必须覆盖 CategoryKey() 的所有内置键；漏一个就会被当成自定义名字，
-				// 匹配不到分类，重新加载时该分类会变成可见。
-				if (part == L"all") builtin = 0;
-				else if (part == L"screenshot") builtin = 1;
-				else if (part == L"text") builtin = 2;
-				else if (part == L"image") builtin = 3;
-				else if (part == L"files") builtin = 4;
-				else if (part == L"record") builtin = 5;
-				else if (part == L"other") builtin = 6;
-				else if (part == L"pin") builtin = 7;
-				else if (part == L"favorite") builtin = 8;
+				const int builtin = BuiltinFromKey(part);   // -1 = 自定义分类名
 				for (auto& category : categories_)
 				{
 					if (builtin >= 0 && category.builtin == builtin) category.hidden = true;
-					else if (builtin == -2 && category.builtin < 0 && category.name == part)
+					else if (builtin < 0 && category.builtin < 0 && category.name == part)
 						category.hidden = true;
+				}
+			}
+
+			// 分类外观：图标 emoji + 是否在胶囊上显示文字（按稳定 key 匹配）
+			JsonArray looks{ nullptr };
+			if (obj.HasKey(L"looks")) looks = obj.GetNamedArray(L"looks", nullptr);
+			if (looks)
+			{
+				for (uint32_t i = 0; i < looks.Size(); ++i)
+				{
+					if (looks.GetAt(i).ValueType() != JsonValueType::Object) continue;
+					const auto one = looks.GetObjectAt(i);
+					const std::wstring key{ one.GetNamedString(L"k", L"") };
+					std::wstring icon{ one.GetNamedString(L"icon", L"") };
+					if (icon.size() > 24) icon.clear();   // 防脏数据撑爆胶囊
+					bool showTitle = true;
+					if (one.HasKey(L"title"))
+					{
+						const auto v = one.GetNamedValue(L"title");
+						if (v.ValueType() == JsonValueType::Boolean) showTitle = v.GetBoolean();
+					}
+					for (auto& category : categories_)
+					{
+						if (CategoryKey(category.name, category.builtin) != key) continue;
+						category.icon = icon;
+						category.showTitle = showTitle;
+						break;
+					}
 				}
 			}
 		}
@@ -2515,12 +2793,31 @@ void WinClipboard::LoadCategoryPrefs()
 				auto firstHidden = std::find_if(categories_.begin(), categories_.end(),
 					[](const Category& c) { return c.hidden; });
 				categories_.insert(firstHidden, std::move(movedFav));
+				dirty = true;
 			}
+		}
+	}
+	// 新增的内置分类（色值 / 链接）：老配置的 order 里没有它们的 key 时默认收进隐藏组，
+	// 不让它们升级后突然出现在顶栏。之后用户拖出来/拖进去都按 order + hidden 记住。
+	if (!savedOrder.empty())
+	{
+		const auto keys = Ling::Util::splitStr(savedOrder, L',');
+		auto hasOrderKey = [&](int builtin)
+		{
+			const std::wstring key = CategoryKey(L"", builtin);
+			return std::find(keys.begin(), keys.end(), key) != keys.end();
+		};
+		for (int builtin : { 9, 10 })
+		{
+			if (hasOrderKey(builtin)) continue;
+			for (auto& category : categories_)
+				if (category.builtin == builtin) { category.hidden = true; dirty = true; }
 		}
 	}
 	EnsureVisibleCategory();
 	// 首个可见分类就是默认分类：打开面板默认选它，而不是固定选「全部」。
 	filter_ = FirstVisibleCategory();
+	if (dirty) SaveCategoryPrefs();
 }
 
 namespace
@@ -2539,8 +2836,18 @@ namespace
 		case 6: return L"other";
 		case 7: return L"pin";
 		case 8: return L"favorite";
+		case 9: return L"color";
+		case 10: return L"link";
 		default: return name;
 		}
+	}
+
+	// CategoryKey 的反向：把 clipCategories 里保存的稳定 key 还原成内置 id（-1 = 自定义分类名）
+	int BuiltinFromKey(const std::wstring& key)
+	{
+		for (int builtin = 0; builtin <= 10; ++builtin)
+			if (CategoryKey(L"", builtin) == key) return builtin;
+		return -1;
 	}
 }
 void WinClipboard::SaveCategoryPrefs()
@@ -2574,23 +2881,35 @@ void WinClipboard::SaveCategoryPrefs()
 	obj.SetNamedValue(L"custom", JsonValue::CreateStringValue(custom));
 	obj.SetNamedValue(L"order", JsonValue::CreateStringValue(order));
 	obj.SetNamedValue(L"hidden", JsonValue::CreateStringValue(hidden));
-	setting->setLocalDataText(L"clipCategories", std::wstring{ obj.Stringify() });
-}
-
-void WinClipboard::SyncCustomCategories()
-{
-	// 标签是历史/剪切板里的真实数据，分类列表直接跟着标签补齐，不另存一份
-	std::set<std::wstring> existing;
-	for (const auto& category : categories_) existing.insert(category.name);
-	for (const auto& entry : items_)
+	// 内置分类的改名：只存改过的，默认名继续跟语言资源走
+	JsonArray namesArr;
+	for (const auto& kv : renamedBuiltins_)
 	{
-		for (const auto& tag : entry.tags)
-		{
-			if (tag.empty() || !existing.insert(tag).second) continue;
-			customCategories_.push_back(tag);
-			categories_.push_back({ tag, -1, false });
-		}
+		if (kv.second.empty()) continue;
+		JsonObject one;
+		one.SetNamedValue(L"k", JsonValue::CreateStringValue(CategoryKey(L"", kv.first)));
+		one.SetNamedValue(L"n", JsonValue::CreateStringValue(kv.second));
+		namesArr.Append(one);
 	}
+	obj.SetNamedValue(L"names", namesArr);
+	// 分类图标 / 是否显示文字：按稳定 key 存（内置分类用 CategoryKey，自定义分类用名字）
+	JsonArray looksArr;
+	for (const auto& category : categories_)
+	{
+		// 收藏的默认外观是 emoji 星 + 隐藏标题；即使被清成「无图标 + 显示文字」也要记下来，
+		// 否则下次打开又会被 BuildCategories 的默认星恢复。
+		if (category.icon.empty() && category.showTitle && category.builtin != 8) continue;
+		JsonObject one;
+		one.SetNamedValue(L"k", JsonValue::CreateStringValue(
+			CategoryKey(category.name, category.builtin)));
+		if (!category.icon.empty())
+			one.SetNamedValue(L"icon", JsonValue::CreateStringValue(category.icon));
+		if (!category.showTitle)
+			one.SetNamedValue(L"title", JsonValue::CreateBooleanValue(false));
+		looksArr.Append(one);
+	}
+	obj.SetNamedValue(L"looks", looksArr);
+	setting->setLocalDataText(L"clipCategories", std::wstring{ obj.Stringify() });
 }
 
 void WinClipboard::ClearManagerDrag()
@@ -2608,17 +2927,15 @@ void WinClipboard::ShowManagerGhost(int categoryIndex, POINT pos)
 	if (!managerGhost_ || !managerGhostLabel_) return;
 	if (categoryIndex < 0 || categoryIndex >= static_cast<int>(categories_.size())) return;
 	const auto& category = categories_[static_cast<size_t>(categoryIndex)];
-	const bool favorite = category.builtin == 8;
-	const bool singleGlyph = favorite || categorySingleGlyph(category.name);
 	const float d = dpi > 0.f ? dpi : 1.f;
 	const float h = 38.f;
 	const float textW = MeasureTextWidth(category.name, chipFormat_.Get()) / d;
-	const float wLogical = singleGlyph ? h
-		: (std::max)(h, textW + 24.f);
-	// 拖拽 ghost 和真实胶囊完全同尺寸、同内容：收藏显示星形，其余显示文字。
-	managerGhostLabel_->setText(favorite ? Icon::Favorite : category.name);
-	managerGhostLabel_->setFontFamily(favorite ? Icon::Family : L"Microsoft YaHei");
-	managerGhostLabel_->setFontSize(favorite ? 14.f : 12.f);
+	// 拖拽 ghost 只显示分类名：Ling 的 Label 画 emoji 一定是彩色字形，
+	// 而分类图标现在是单色的，混在一起很跳；名字本身也足够认出在拖哪个分类。
+	const float wLogical = (std::max)(h, textW + 24.f);
+	managerGhostLabel_->setText(category.name);
+	managerGhostLabel_->setFontFamily(L"Microsoft YaHei");
+	managerGhostLabel_->setFontSize(12.f);
 	managerGhostW_ = wLogical * d;
 	managerGhost_->setSize(wLogical, h);
 	managerGhost_->show();
@@ -2628,9 +2945,12 @@ void WinClipboard::ShowManagerGhost(int categoryIndex, POINT pos)
 void WinClipboard::MoveManagerGhost(POINT pos)
 {
 	if (!managerGhost_ || managerGhostW_ <= 0.f) return;
+	const float d = dpi > 0.f ? dpi : 1.f;
 	const float half = managerGhostW_ * 0.5f;
-	managerGhost_->setPosition(Ling::Edge::Left, static_cast<float>(pos.x) - half);
-	managerGhost_->setPosition(Ling::Edge::Top, static_cast<float>(pos.y) - 19.f * dpi);
+	// pos / managerGhostW_ 都是物理像素，setPosition 收逻辑像素（布局时再乘 dpi）：
+	// 不先除 dpi，150% 下幽灵会按 1.5 倍偏移，拖到哪都追不上鼠标。
+	managerGhost_->setPosition(Ling::Edge::Left, (static_cast<float>(pos.x) - half) / d);
+	managerGhost_->setPosition(Ling::Edge::Top, (static_cast<float>(pos.y) - 19.f * d) / d);
 }
 
 void WinClipboard::HideManagerGhost()
@@ -2720,23 +3040,7 @@ void WinClipboard::MoveCategory(int from, int dropIndex, bool dropAfter, bool dr
 	refresh();
 }
 
-void WinClipboard::ToggleCategoryHidden(int index)
-{
-	if (index < 0 || index >= static_cast<int>(categories_.size())) return;
-	if (categories_[static_cast<size_t>(index)].builtin == 0) return;   // 全部始终可见
-	auto& category = categories_[static_cast<size_t>(index)];
-	category.hidden = !category.hidden;
-	EnsureVisibleCategory();
-	if (filter_ < 0 || filter_ >= static_cast<int>(categories_.size())
-		|| categories_[static_cast<size_t>(filter_)].hidden)
-		filter_ = FirstVisibleCategory();
-	SaveCategoryPrefs();
-	ReloadClipboardPage();
-	RebuildShown();
-	refresh();
-}
-
-void WinClipboard::CreateCategory(const std::wstring& name)
+void WinClipboard::CreateCategory(const std::wstring& name, const std::wstring& icon, bool showTitle)
 {
 	std::wstring trimmed = name;
 	while (!trimmed.empty() && (trimmed.front() == L' ' || trimmed.front() == L'\t'))
@@ -2748,6 +3052,9 @@ void WinClipboard::CreateCategory(const std::wstring& name)
 		if (category.name == trimmed) return;
 	customCategories_.push_back(trimmed);
 	categories_.push_back({ trimmed, -1, false });
+	auto& added = categories_.back();
+	added.icon = icon.size() <= 24 ? icon : std::wstring{};
+	added.showTitle = showTitle;
 	SaveCategoryPrefs();
 }
 
@@ -2814,58 +3121,22 @@ void WinClipboard::CancelDeleteCategory()
 	refresh();
 }
 
-void WinClipboard::BeginCreateCategory()
-{
-	if (creatingCategory_) return;
-	creatingCategory_ = true;
-	newCategoryName_.clear();
-	if (search_)
-	{
-		search_->setPlaceholder(Lang::get(L"clip.categoryName"));
-		syncingSearch_ = true;
-		search_->setText(L"");
-		syncingSearch_ = false;
-		search_->setVisible(true);
-		ActivateForInput();
-		search_->focus();
-	}
-	refresh();
-}
-
-void WinClipboard::FinishCreateCategory(bool save)
-{
-	if (!creatingCategory_) return;
-	if (save)
-	{
-		// 中文输入法上屏后 onTextChanged 不一定会再触发，直接读输入框当前文本兜底
-		std::wstring name = newCategoryName_;
-		if (search_)
-		{
-			const std::wstring visible = search_->getText();
-			if (!visible.empty()) name = visible;
-		}
-		CreateCategory(name);
-	}
-	creatingCategory_ = false;
-	newCategoryName_.clear();
-	if (search_)
-	{
-		search_->setPlaceholder(Lang::get(L"clip.searchPlaceholder"));
-		syncingSearch_ = true;
-		search_->setText(query_);
-		syncingSearch_ = false;
-		search_->setVisible(!settingsOpen_);
-	}
-	RebuildShown();
-	refresh();
-}
-
 D2D1_RECT_F WinClipboard::TagPlusRectForShown(int shownIndex) const
 {
 	for (size_t k = 0; k < rowRectIndex_.size(); ++k)
 	{
 		if (rowRectIndex_[k] != shownIndex) continue;
 		if (k < rowPlusRects_.size()) return rowPlusRects_[k];
+	}
+	return D2D1_RECT_F{};
+}
+
+D2D1_RECT_F WinClipboard::TagPinRectForShown(int shownIndex) const
+{
+	for (size_t k = 0; k < rowRectIndex_.size(); ++k)
+	{
+		if (rowRectIndex_[k] != shownIndex) continue;
+		if (k < rowPinRects_.size()) return rowPinRects_[k];
 	}
 	return D2D1_RECT_F{};
 }
@@ -2892,7 +3163,7 @@ void WinClipboard::UpdateHoverPreview()
 {
 	auto* setting = Setting::get();
 	if (!setting || !setting->getHoverPreview()
-		|| TagEditorOpen() || settingsOpen_ || tagFilterOpen_ || tagMenuOpen_
+		|| TagEditorOpen() || settingsOpen_ || tagFilterOpen_
 		|| modalKind_ != ModalKind::None || categoryDeleteIndex_ >= 0
 		|| scrollDragging_ || chipDragActive_ || managerDrag_ >= 0
 		|| titleDragging_ || closeQueued_ || !fadeIn_)
@@ -3002,23 +3273,6 @@ bool WinClipboard::ManagerDeleteAt(int index, POINT pos) const
 	return false;
 }
 
-void WinClipboard::OpenTagMenu(int shownIndex)
-{
-	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
-	tagMenuOpen_ = true;
-	tagMenuShown_ = shownIndex;
-	tagMenuRow_ = -1;
-	refresh();
-}
-
-void WinClipboard::CloseTagMenu()
-{
-	tagMenuOpen_ = false;
-	tagMenuShown_ = -1;
-	tagMenuRow_ = -1;
-	refresh();
-}
-
 int WinClipboard::TagAt(POINT pos) const
 {
 	for (size_t i = 0; i < rowTagRects_.size(); ++i)
@@ -3035,7 +3289,157 @@ int WinClipboard::ModalButtonAt(POINT pos) const
 	return 0;
 }
 
-// 「新建分类 / 重命名」小弹窗：标题 + 一行输入框 + 取消/确定。
+// 分类弹窗的图标选择层：7 列、4 行可视；禁止/无图标格子排第一个。
+int WinClipboard::ModalEmojiAt(POINT pos) const
+{
+	if (!modalEmojiOpen_) return -1;
+	for (size_t i = 0; i < modalEmojiRects_.size(); ++i)
+		if (PtInRectF(modalEmojiRects_[i], pos)) return static_cast<int>(i);
+	return -1;
+}
+
+// 当前系统的 Segoe UI Emoji 是否有该 emoji 的字形。
+// Windows 10 各版本的 emoji 字体覆盖不同：1803 只有 Emoji 5.0，1809 才加 11.0，1903 加 12.0。
+// 老系统上不支持的 emoji 直接不排进选择层，避免出现方框。
+bool WinClipboard::EmojiGlyphAvailable(const std::wstring& emoji) const
+{
+	if (emoji.empty()) return false;
+	auto found = emojiAvailable_.find(emoji);
+	if (found != emojiAvailable_.end()) return found->second;
+
+	if (!emojiFont_)
+	{
+		auto* d2d = Ling::D2D::get();
+		if (d2d && d2d->dwriteFactory)
+		{
+			Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
+			UINT32 index = 0;
+			BOOL exists = FALSE;
+			if (SUCCEEDED(d2d->dwriteFactory->GetSystemFontCollection(collection.GetAddressOf(), FALSE))
+				&& collection
+				&& SUCCEEDED(collection->FindFamilyName(L"Segoe UI Emoji", &index, &exists))
+				&& exists)
+			{
+				Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
+				if (SUCCEEDED(collection->GetFontFamily(index, family.GetAddressOf())) && family)
+					family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,
+						DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+						emojiFont_.GetAddressOf());
+			}
+		}
+	}
+
+	bool available = true;
+	if (emojiFont_)
+	{
+		for (size_t i = 0; i < emoji.size() && available; ++i)
+		{
+			UINT32 cp = static_cast<UINT32>(emoji[i]);
+			if (emoji[i] >= 0xD800 && emoji[i] <= 0xDBFF && i + 1 < emoji.size())
+			{
+				const wchar_t lo = emoji[i + 1];
+				if (lo >= 0xDC00 && lo <= 0xDFFF)
+				{
+					cp = 0x10000u + ((cp - 0xD800u) << 10) + (static_cast<UINT32>(lo) - 0xDC00u);
+					++i;
+				}
+			}
+			// 变体选择符 / 零宽连接符本身不需要字形
+			if (cp == 0xFE0E || cp == 0xFE0F || cp == 0x200D) continue;
+			BOOL has = FALSE;
+			if (FAILED(emojiFont_->HasCharacter(cp, &has)) || !has)
+				available = false;
+		}
+	}
+	emojiAvailable_[emoji] = available;
+	return available;
+}
+
+void WinClipboard::LayoutEmojiGrid()
+{
+	modalEmojiRects_.clear();
+	modalEmojiTexts_.clear();
+	modalEmojiHeaders_.clear();
+	modalEmojiContentH_ = 0.f;
+	const D2D1_RECT_F panel = modalEmojiPanelRect_;
+	if (panel.right <= panel.left || panel.bottom <= panel.top) return;
+	const float d = dpi > 0.f ? dpi : 1.f;
+	const float cell = kEmojiCell * d;
+	const float gap = kEmojiGap * d;
+	const float headerH = kEmojiHeaderH * d;
+	const float pad = 8.f * d;
+	const float padTop = 4.f * d;   // 顶部只留一点点，别让第一行看着离面板顶太远
+	const float gridW = kEmojiCols * cell + (kEmojiCols - 1) * gap;
+	const float x0 = panel.left + (panel.right - panel.left - gridW) * 0.5f;
+	const float viewTop = panel.top + padTop;
+	const float viewH = (panel.bottom - pad) - viewTop;
+	modalEmojiViewH_ = viewH;
+	const float scroll = modalEmojiScroll_;
+	auto visible = [&](float t, float b) { return b > panel.top + 2.f && t < panel.bottom - 2.f; };
+
+	// 内容坐标从选择层顶部开始（滚动只影响绘制/命中，不影响内容高度）
+	float contentY = 0.f;
+
+	// 第一个：禁止 / 无图标
+	{
+		const D2D1_RECT_F r{ x0, viewTop + contentY - scroll,
+			x0 + cell, viewTop + contentY - scroll + cell };
+		if (visible(r.top, r.bottom))
+		{
+			modalEmojiRects_.push_back(r);
+			modalEmojiTexts_.push_back(L"");
+		}
+	}
+	// 当前图标在本机没有字形（配置迁移）：临时排在禁止右边，直接按字体缺字方框画，
+	// 不单独做占位框；用户能看到原来的图标并替换掉。
+	if (!modalIcon_.empty() && !EmojiGlyphAvailable(modalIcon_))
+	{
+		const float left = x0 + cell + gap;
+		const D2D1_RECT_F r{ left, viewTop + contentY - scroll,
+			left + cell, viewTop + contentY - scroll + cell };
+		if (visible(r.top, r.bottom))
+		{
+			modalEmojiRects_.push_back(r);
+			modalEmojiTexts_.push_back(modalIcon_);
+		}
+	}
+	contentY += cell + gap;
+
+	for (int g = 0; g < ClipEmoji::kGroupCount; ++g)
+	{
+		const auto& group = ClipEmoji::kGroups[g];
+		const D2D1_RECT_F header{ x0, viewTop + contentY - scroll,
+			x0 + gridW, viewTop + contentY - scroll + headerH };
+		if (visible(header.top, header.bottom))
+			modalEmojiHeaders_.push_back({ header, Lang::get(group.langKey) });
+		contentY += headerH;
+		int col = 0;
+		for (int i = 0; i < group.count; ++i)
+		{
+			// 当前系统字体没有这个 emoji（老 Windows）就跳过，别画成方框
+			if (!EmojiGlyphAvailable(group.items[i])) continue;
+			const float left = x0 + col * (cell + gap);
+			const D2D1_RECT_F r{ left, viewTop + contentY - scroll,
+				left + cell, viewTop + contentY - scroll + cell };
+			if (visible(r.top, r.bottom))
+			{
+				modalEmojiRects_.push_back(r);
+				modalEmojiTexts_.push_back(group.items[i]);
+			}
+			if (++col == kEmojiCols)
+			{
+				col = 0;
+				contentY += cell + gap;
+			}
+		}
+		if (col != 0) contentY += cell + gap;
+	}
+	modalEmojiContentH_ = contentY;
+	const float maxScroll = (std::max)(0.f, modalEmojiContentH_ - viewH);
+	modalEmojiScroll_ = std::clamp(modalEmojiScroll_, 0.f, maxScroll);
+}
+
+// 「新建分类 / 重命名」小弹窗：标题（右侧胶囊开关）+ 图标按钮/输入框 + 图标选择层 + 取消/确定。
 // （「分类与标签」不再画在面板里：标签多了会被 360×520 的面板裁掉，见 ClipTagWindow）
 void WinClipboard::LayoutModal()
 {
@@ -3045,20 +3449,44 @@ void WinClipboard::LayoutModal()
 	const float padY = 16.f * d;
 	const float cardW = 320.f * d;
 	const float right = cardW - padX;
-	float y = padY;
-	modalTitleRect_ = D2D1::RectF(padX, y, right, y + 20.f * d);
-	y = modalTitleRect_.bottom + 14.f * d;
-	modalFieldRect_ = D2D1::RectF(padX, y, right, y + 32.f * d);
-	modalEditRect_ = modalFieldRect_;
+	const float titleH = 20.f * d;
+	const float switchH = kModalSwitchH * d;
+	const float switchW = 44.f * (switchH / (24.f * d));   // 与 styleToggle 的比例一致
+	const float fieldH = 32.f * d;
+	const float iconBtn = 32.f * d;
+	const float iconGap = 8.f * d;
 	const float buttonH = 30.f * d;
 	const float buttonW = 72.f * d;
-	y = modalFieldRect_.bottom + 14.f * d;
-	modalSaveRect_ = D2D1::RectF(right - buttonW, y, right, y + buttonH);
-	modalCancelRect_ = D2D1::RectF(modalSaveRect_.left - 8.f * d - buttonW, y,
-		modalSaveRect_.left - 8.f * d, y + buttonH);
-	const float cardH = y + buttonH + padY;
+	const float gridViewH = (kEmojiCell * kEmojiViewRows + kEmojiGap * (kEmojiViewRows - 1.f)) * d;
+
+	float y = padY;
+	modalTitleRect_ = D2D1::RectF(padX, y, right - (switchW + 10.f * d), y + titleH);
+	modalSwitchRect_ = D2D1::RectF(right - switchW, y + (titleH - switchH) * 0.5f,
+		right, y + (titleH + switchH) * 0.5f);
+	y += titleH + 14.f * d;
+	modalIconRect_ = D2D1::RectF(padX, y, padX + iconBtn, y + iconBtn);
+	modalFieldRect_ = D2D1::RectF(padX + iconBtn + iconGap, y, right, y + fieldH);
+	modalEditRect_ = modalFieldRect_;
+	y += fieldH + (modalEmojiOpen_ ? 12.f : 14.f) * d;
+
+	modalEmojiPanelRect_ = D2D1_RECT_F{};
+	if (modalEmojiOpen_)
+	{
+		modalEmojiPanelRect_ = D2D1::RectF(padX, y, right, y + gridViewH);
+		y = modalEmojiPanelRect_.bottom + 12.f * d;
+	}
+
+	const float buttonTop = y;
+	modalSaveRect_ = D2D1::RectF(right - buttonW, buttonTop, right, buttonTop + buttonH);
+	modalCancelRect_ = D2D1::RectF(modalSaveRect_.left - 8.f * d - buttonW, buttonTop,
+		modalSaveRect_.left - 8.f * d, buttonTop + buttonH);
+	const float cardH = buttonTop + buttonH + padY;
+	// 关闭状态的高度：打开选择层时卡片向下长，标题和输入框不跳
+	const float baseH = padY * 2.f + titleH + 14.f * d + fieldH + 14.f * d + buttonH;
 	const float left = (w - cardW) * 0.5f;
-	const float top = (h - cardH) * 0.5f;
+	float top = (h - baseH) * 0.5f;
+	if (top + cardH > h - 6.f * d) top = h - 6.f * d - cardH;
+	if (top < 6.f * d) top = 6.f * d;
 	modalCardRect_ = D2D1::RectF(left, top, left + cardW, top + cardH);
 	auto shift = [&](D2D1_RECT_F& r)
 	{
@@ -3066,33 +3494,76 @@ void WinClipboard::LayoutModal()
 		r = D2D1::RectF(r.left + left, r.top + top, r.right + left, r.bottom + top);
 	};
 	shift(modalTitleRect_);
+	shift(modalSwitchRect_);
+	shift(modalIconRect_);
 	shift(modalFieldRect_);
 	shift(modalEditRect_);
 	shift(modalCancelRect_);
 	shift(modalSaveRect_);
+	shift(modalEmojiPanelRect_);
 	modalEdit_->setPosition(Ling::Edge::Left, modalEditRect_.left / d);
 	modalEdit_->setPosition(Ling::Edge::Top, modalEditRect_.top / d);
 	modalEdit_->setSize((modalEditRect_.right - modalEditRect_.left) / d,
 		(modalEditRect_.bottom - modalEditRect_.top) / d);
+	// 真正的胶囊开关控件（和设置页同一个 styleToggle），跟着弹窗走
+	if (modalSwitchBtn_)
+	{
+		modalSwitchBtn_->setPosition(Ling::Edge::Left, modalSwitchRect_.left / d);
+		modalSwitchBtn_->setPosition(Ling::Edge::Top, modalSwitchRect_.top / d);
+		// 开关语义：开 = 隐藏标题；没有图标时也允许切（胶囊会退回显示文字）
+		SettingUi::styleToggle(modalSwitchBtn_, !modalShowTitle_, switchH / d);
+		modalSwitchBtn_->show();
+	}
+	if (modalEmojiOpen_) LayoutEmojiGrid();
+	else
+	{
+		modalEmojiRects_.clear();
+		modalEmojiTexts_.clear();
+		modalEmojiHeaders_.clear();
+		modalEmojiContentH_ = 0.f;
+	}
 }
 
 void WinClipboard::OpenCategoryModal()
 {
+	HideTip();
 	HideHoverPreview();
 	modalKind_ = ModalKind::Category;
+	modalIcon_.clear();
+	modalShowTitle_ = true;
+	modalEmojiOpen_ = false;
+	modalEmojiScroll_ = 0.f;
+	hoverModalIcon_ = false;
+	hoverModalSwitch_ = false;
+	hoverModalEmoji_ = -1;
 	LayoutModal();
 	if (search_) search_->setVisible(false);
 	if (modalEdit_)
 	{
 		modalEdit_->setPlaceholder(Lang::get(L"clip.categoryPlaceholder"));
 		std::wstring prefill;
-		if (renameCategory_ > 0 && renameCategory_ < static_cast<int>(categories_.size()))
-			prefill = categories_[static_cast<size_t>(renameCategory_)].name;
+		if (renameCategory_ >= 0 && renameCategory_ < static_cast<int>(categories_.size()))
+		{
+			const auto& category = categories_[static_cast<size_t>(renameCategory_)];
+			prefill = category.name;
+			modalIcon_ = category.icon;
+			modalShowTitle_ = category.showTitle;
+		}
 		modalEdit_->setText(prefill);
 		modalEdit_->show();
 	}
 	ActivateForInput();
-	if (modalEdit_) modalEdit_->focus();
+	if (modalEdit_)
+	{
+		modalEdit_->focus();
+		// setText 后光标默认停在开头；双击改名时光标应落在文字末尾，方便直接改
+		if (renameCategory_ >= 0)
+		{
+			const int len = static_cast<int>(modalEdit_->getText().size());
+			modalEdit_->setSelectionRange(len, len);
+		}
+	}
+	LayoutModal();
 	refresh();
 }
 
@@ -3175,7 +3646,7 @@ void WinClipboard::CloseTagEditor(bool save, bool restoreFocus)
 
 bool WinClipboard::HasTransientUi() const
 {
-	return TagEditorOpen() || modalKind_ != ModalKind::None || tagMenuOpen_
+	return TagEditorOpen() || modalKind_ != ModalKind::None
 		|| tagFilterOpen_ || categoryDeleteIndex_ >= 0;
 }
 
@@ -3197,11 +3668,6 @@ bool WinClipboard::DismissTransientUi()
 		CancelDeleteCategory();
 		return true;
 	}
-	if (tagMenuOpen_)
-	{
-		CloseTagMenu();
-		return true;
-	}
 	if (tagFilterOpen_)
 	{
 		SetFilterOpen(false);
@@ -3218,34 +3684,96 @@ bool WinClipboard::TagEditorOpen() const
 void WinClipboard::SaveModal()
 {
 	if (modalKind_ != ModalKind::Category || !modalEdit_) return;
-	const std::wstring text = modalEdit_->getText();
-	if (renameCategory_ > 0 && renameCategory_ < static_cast<int>(categories_.size())
-		&& !text.empty())
+	std::wstring text = modalEdit_->getText();
+	while (!text.empty() && iswspace(text.front())) text.erase(text.begin());
+	while (!text.empty() && iswspace(text.back())) text.pop_back();
+
+	const int index = renameCategory_;
+	// 弹窗里的图标 / 是否显示文字写回分类；返回是否真的变了
+	auto applyLook = [&](Category& category) -> bool
 	{
-		const std::wstring oldName = categories_[static_cast<size_t>(renameCategory_)].name;
-		if (oldName != text)
+		const std::wstring icon = modalIcon_.size() <= 24 ? modalIcon_ : std::wstring{};
+		const bool showTitle = modalShowTitle_;
+		if (category.icon == icon && category.showTitle == showTitle) return false;
+		category.icon = icon;
+		category.showTitle = showTitle;
+		return true;
+	};
+
+	if (index >= 0 && index < static_cast<int>(categories_.size()))
+	{
+		auto& category = categories_[static_cast<size_t>(index)];
+		if (category.builtin >= 0)
 		{
-			categories_[static_cast<size_t>(renameCategory_)].name = text;
-			for (auto& name : customCategories_)
-				if (name == oldName) name = text;
-			// 条目上的同名标签一起改
-			auto* setting = Setting::get();
-			for (const auto& entry : items_)
+			// 默认分类（内置）：改名只改显示名（筛选按 builtin id 走，标签不动）；
+			// 清空文字点确定 = 恢复默认名（比如「截图」改成了图标，清空后又是「截图」）。
+			const bool lookChanged = applyLook(category);
+			const wchar_t* key = BuiltinLangKey(category.builtin);
+			const std::wstring defaultName = (key && *key) ? Lang::get(key) : std::wstring{};
+			const std::wstring target = text.empty() ? defaultName : text;
+			bool nameChanged = false;
+			if (!target.empty() && target != category.name)
 			{
-				auto tags = entry.tags;
-				for (auto& tag : tags)
-					if (tag == oldName) tag = text;
-				if (tags == entry.tags) continue;
-				if (entry.clipboard && setting) setting->setClipboardTags(entry.item.id, tags);
-				else if (setting) setting->setHistoryTags(entry.item.filePath, tags);
+				// 不允许和其他分类重名；恢复默认名时不查（默认名归内置分类所有）
+				bool duplicate = false;
+				if (target != defaultName)
+				{
+					for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+						if (i != index && categories_[static_cast<size_t>(i)].name == target)
+						{ duplicate = true; break; }
+				}
+				if (!duplicate)
+				{
+					if (target == defaultName) renamedBuiltins_.erase(category.builtin);
+					else renamedBuiltins_[category.builtin] = target;
+					category.name = target;
+					nameChanged = true;
+				}
 			}
-			SaveCategoryPrefs();
-			ReloadItems();
+			if (nameChanged || lookChanged) SaveCategoryPrefs();
+		}
+		else
+		{
+			// 自定义分类：清空文字点确定 = 取消（图标等也一起不生效）
+			if (text.empty()) { /* cancel */ }
+			else if (text != category.name)
+			{
+				bool duplicate = false;
+				for (int i = 0; i < static_cast<int>(categories_.size()); ++i)
+					if (i != index && categories_[static_cast<size_t>(i)].name == text)
+					{ duplicate = true; break; }
+				if (!duplicate)
+				{
+					applyLook(category);
+					const std::wstring oldName = category.name;
+					category.name = text;
+					for (auto& name : customCategories_)
+						if (name == oldName) name = text;
+					// 条目上的同名标签一起改
+					auto* setting = Setting::get();
+					for (const auto& entry : items_)
+					{
+						auto tags = entry.tags;
+						for (auto& tag : tags)
+							if (tag == oldName) tag = text;
+						if (tags == entry.tags) continue;
+						if (entry.clipboard && setting) setting->setClipboardTags(entry.item.id, tags);
+						else if (setting) setting->setHistoryTags(entry.item.filePath, tags);
+					}
+					SaveCategoryPrefs();
+					ReloadItems();
+				}
+			}
+			else if (applyLook(category))
+			{
+				SaveCategoryPrefs();
+			}
 		}
 	}
-	else
+	else if (!text.empty())
 	{
-		CreateCategory(text);
+		// 新建分类：空文字点确定 = 取消
+		CreateCategory(text, modalIcon_, modalShowTitle_);
 		ReloadItems();
 	}
 	CloseModal(false);
@@ -3257,36 +3785,31 @@ void WinClipboard::CloseModal(bool save)
 	modalKind_ = ModalKind::None;
 	renameCategory_ = -1;
 	hoverModalButton_ = 0;
-	if (modalEdit_) modalEdit_->hide();
+	hoverModalIcon_ = false;
+	hoverModalSwitch_ = false;
+	hoverModalEmoji_ = -1;
+	modalEmojiOpen_ = false;
+	modalEmojiScroll_ = 0.f;
+	modalIcon_.clear();
+	modalShowTitle_ = true;
+	modalEmojiRects_.clear();
+	modalEmojiTexts_.clear();
+	modalEmojiHeaders_.clear();
+	modalEmojiContentH_ = 0.f;
+	HideTip();
+	if (modalEdit_) { modalEdit_->blur(); modalEdit_->hide(); }
+	if (modalSwitchBtn_) modalSwitchBtn_->hide();
 	if (search_) search_->setVisible(!settingsOpen_);
-	RestorePreviousFocus();
+	// 「新建分类 / 重命名」是盖在「分类设置」上的一层小弹窗，和标签编辑窗同一套语义：
+	// 收弹窗只回到分类设置页，面板和键盘焦点都留在面板里。
+	// 以前这里会把焦点还给原窗口，面板紧接着收到 onBlur → 整个剪切板被收掉，
+	// 用户刚建完分类就被踢出面板。现在不再还原焦点，只给这次焦点切换一个豁免，
+	// 万一还有别的窗口抢焦点也不会连带收面板。
+	suppressBlurUntil_ = GetTickCount64() + kEditorDismissBlurGraceMs;
+	if (hwnd) SetFocus(hwnd);
 	refresh();
 }
 
-
-int WinClipboard::TagMenuRowAt(POINT pos) const
-{
-	for (size_t i = 0; i < tagMenuRects_.size(); ++i)
-		if (PtInRectF(tagMenuRects_[i], pos)) return static_cast<int>(i);
-	return -1;
-}
-
-void WinClipboard::ToggleItemTag(int shownIndex, const std::wstring& categoryName)
-{
-	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return;
-	auto* setting = Setting::get();
-	if (!setting) return;
-	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
-	std::vector<std::wstring> tags = item.tags;
-	const auto found = std::find(tags.begin(), tags.end(), categoryName);
-	if (found == tags.end()) tags.push_back(categoryName);
-	else tags.erase(found);
-	if (item.clipboard) setting->setClipboardTags(item.item.id, tags);
-	else setting->setHistoryTags(item.item.filePath, tags);
-	tagMenuOpen_ = false;
-	ReloadItems();
-	refresh();
-}
 
 int WinClipboard::TagFilterRowAt(POINT pos) const
 {
@@ -3455,22 +3978,6 @@ void WinClipboard::SetFilterOpen(bool open)
 	refresh();
 }
 
-void WinClipboard::SetSettingsOpen(bool open)
-{
-	if (open && tagFilterOpen_)
-	{
-		tagFilterOpen_ = false;
-		hoverTagFilter_ = false;
-		hoverTagFilterRow_ = -1;
-		tagFilterScroll_ = 0;
-		tagFilterPanelRect_ = D2D1_RECT_F{};
-		tagFilterRects_.clear();
-		tagDeleteName_.clear();
-		hoverTagDeleteButton_ = 0;
-	}
-	if (open == settingsOpen_) { refresh(); return; }
-	ToggleCategorySettings();
-}
 void WinClipboard::ToggleCategorySettings()
 {
 	HideHoverPreview();
@@ -3483,7 +3990,6 @@ void WinClipboard::ToggleCategorySettings()
 	hoverTagDeleteButton_ = 0;
 	categoryDeleteIndex_ = -1;
 	hoverCategoryDeleteButton_ = 0;
-	if (creatingCategory_) FinishCreateCategory(false);
 	settingsOpen_ = !settingsOpen_;
 	hoverManagerChip_ = -1;
 	hoverManagerDelete_ = -1;
@@ -3494,7 +4000,6 @@ void WinClipboard::ToggleCategorySettings()
 	hoverChip_ = -1;
 	hoverAction_ = 0;
 	hoverFilterButton_ = settingsOpen_;
-	tagMenuOpen_ = false;
 	if (search_)
 	{
 		if (settingsOpen_) search_->blur();
@@ -3538,7 +4043,7 @@ void WinClipboard::SyncSearchText()
 void WinClipboard::MoveSelection(int delta)
 {
 	if (shown_.empty()) return;
-	const int current = sel_ < 0 ? 0 : sel_;
+	const int current = sel_ < 0 ? -1 : sel_;
 	const int next = std::clamp(current + delta, 0, static_cast<int>(shown_.size()) - 1);
 	if (next == sel_) return;
 	sel_ = next;
@@ -3573,6 +4078,19 @@ void WinClipboard::ScrollBy(float delta)
 void WinClipboard::UpdateHover(POINT pos)
 {
 	if (TagEditorOpen()) return;   // 标签编辑窗开着：面板只是背景，不更新悬停，也不弹提示
+	// 分类弹窗开着：只更新弹窗里的图标按钮 / 标题开关（气泡靠它们）
+	if (modalKind_ != ModalKind::None)
+	{
+		const bool overIcon = !modalEmojiOpen_ && PtInRectF(modalIconRect_, pos);
+		const bool overSwitch = !modalEmojiOpen_ && PtInRectF(modalSwitchRect_, pos);
+		if (overIcon != hoverModalIcon_ || overSwitch != hoverModalSwitch_)
+		{
+			hoverModalIcon_ = overIcon;
+			hoverModalSwitch_ = overSwitch;
+			refresh();
+		}
+		return;
+	}
 	// 删除分类确认开着：只更新「取消 / 删除」两个按钮的悬停
 	if (categoryDeleteIndex_ >= 0)
 	{
@@ -3587,18 +4105,6 @@ void WinClipboard::UpdateHover(POINT pos)
 	}
 	const bool overPin = PtInRectF(pinButtonRect_, pos);
 	const bool overClose = PtInRectF(closeButtonRect_, pos);
-
-	// 标签菜单开着时只更新菜单行，其它命中区冻结
-	if (tagMenuOpen_)
-	{
-		const int menuRow = TagMenuRowAt(pos);
-		if (menuRow != tagMenuRow_)
-		{
-			tagMenuRow_ = menuRow;
-			refresh();
-		}
-		return;
-	}
 
 	// 筛选胶囊的删除确认开着：只更新「取消 / 删除」两个按钮的悬停，其它冻结
 	if (tagFilterOpen_ && !tagDeleteName_.empty())
@@ -3625,6 +4131,8 @@ void WinClipboard::UpdateHover(POINT pos)
 	int row = -1;
 	int action = 0;
 	int tagPlus = -1;
+	int tagPin = -1;
+	bool overTagBar = false;
 	int tagChip = -1;
 	int colorLine = -1;
 	if (settingsOpen_)
@@ -3644,6 +4152,16 @@ void WinClipboard::UpdateHover(POINT pos)
 				action = ActionAt(pos, row);
 				const D2D1_RECT_F plus = TagPlusRectForShown(row);
 				if (plus.right > plus.left && PtInRectF(plus, pos)) tagPlus = row;
+				const D2D1_RECT_F pin = TagPinRectForShown(row);
+				if (pin.right > pin.left && PtInRectF(pin, pos)) tagPin = row;
+				// 底部标签栏区域：置顶按钮只在这条横栏里才显示
+				const D2D1_RECT_F cardRect = RowRectForShown(row);
+				if (cardRect.bottom > cardRect.top)
+				{
+					const float tagTop = cardRect.bottom - (kCardBottomPad + kCardTagH) * dpi;
+					const float tagBottom = cardRect.bottom - kCardBottomPad * dpi;
+					overTagBar = pos.y >= tagTop - 2.f * dpi && pos.y <= tagBottom + 2.f * dpi;
+				}
 				// 标签胶囊：光标落在这张卡的某个标签上时记下它（提示 / 手型光标都靠它）
 				for (size_t i = 0; i < rowTagRects_.size(); ++i)
 				{
@@ -3658,13 +4176,13 @@ void WinClipboard::UpdateHover(POINT pos)
 	const bool changed = overPin != hoverPin_ || overClose != hoverClose_
 		|| overFilter != hoverFilterButton_ || overTagFilter != hoverTagFilter_ || managerChip != hoverManagerChip_
 		|| managerDelete != hoverManagerDelete_
-		|| overAdd != hoverAddCategory_ || tagPlus != hoverTagPlus_
+		|| overAdd != hoverAddCategory_ || tagPlus != hoverTagPlus_ || tagPin != hoverTagPin_
+		|| overTagBar != hoverTagBar_
 		|| tagChip != hoverTagChip_
 		|| colorLine != hoverColorLine_
 		|| overTagRow != hoverTagFilterRow_
 		|| overSearch != hoverSearch_ || chip != hoverChip_
-		|| row != hover_ || action != hoverAction_
-		|| (row >= 0 && row != sel_);
+		|| row != hover_ || action != hoverAction_ || row != sel_;
 	hoverPin_ = overPin;
 	hoverClose_ = overClose;
 	hoverFilterButton_ = overFilter;
@@ -3673,6 +4191,8 @@ void WinClipboard::UpdateHover(POINT pos)
 	hoverManagerDelete_ = managerDelete;
 	hoverAddCategory_ = overAdd;
 	hoverTagPlus_ = tagPlus;
+	hoverTagPin_ = tagPin;
+	hoverTagBar_ = overTagBar;
 	hoverTagChip_ = tagChip;
 	hoverColorLine_ = colorLine;
 	hoverTagFilterRow_ = overTagRow;
@@ -3680,10 +4200,8 @@ void WinClipboard::UpdateHover(POINT pos)
 	hoverChip_ = chip;
 	hover_ = row;
 	hoverAction_ = action;
-	if (row >= 0 && row != sel_)
-	{
-		sel_ = row;
-	}
+	// 鼠标不在卡片上（row = -1）就清掉选中：右下角回到「共 XX 条」
+	sel_ = row;
 	if (changed) refresh();
 }
 
@@ -3692,6 +4210,47 @@ bool WinClipboard::currentTip(std::wstring& text, D2D1_RECT_F& anchor) const
 {
 	text.clear();
 	anchor = D2D1_RECT_F{};
+	// 分类弹窗开着：只有图标按钮 / 标题开关有气泡
+	if (modalKind_ != ModalKind::None)
+	{
+		if (modalEmojiOpen_) return false;
+		if (hoverModalSwitch_)
+		{
+			text = Lang::get(L"clip.hideTitle");
+			anchor = modalSwitchRect_;
+		}
+		else if (hoverModalIcon_)
+		{
+			text = Lang::get(L"clip.pickIcon");
+			anchor = modalIconRect_;
+		}
+		return !text.empty() && anchor.right > anchor.left;
+	}
+	// 分类设置里才提示：改名后的原名 / 隐藏标题后的文字。
+	// 导航栏不提示——分类是用户自己排的，导航上看图标就知道是什么。
+	auto renamedDefaultTip = [&](int index) -> std::wstring
+	{
+		if (index < 0 || index >= static_cast<int>(categories_.size())) return {};
+		const auto& category = categories_[static_cast<size_t>(index)];
+		// 只有「有图标 + 隐藏了标题」的胶囊才需要气泡补文字；没图标时胶囊本来就显示文字。
+		// 图标在本机没有字形时胶囊会退回「禁止 + 文字」，也不需要气泡。
+		const bool hiddenTitle = !category.icon.empty() && !category.showTitle
+			&& EmojiGlyphAvailable(category.icon);
+		const bool first = (index == FirstVisibleCategory());
+		if (category.builtin < 0) return hiddenTitle ? category.name : std::wstring{};
+		const bool renamed = renamedBuiltins_.find(category.builtin) != renamedBuiltins_.end();
+		if (!renamed)
+		{
+			// 第一个默认分类（打开面板时默认选中的那个）提示「默认分类」，其它默认分类不提示
+			if (first) return Lang::get(L"clip.defaultCategory");
+			return hiddenTitle ? category.name : std::wstring{};
+		}
+		const wchar_t* key = BuiltinLangKey(category.builtin);
+		if (!key || !*key) return {};
+		const std::wstring original = Lang::get(key);
+		if (first) return FmtOne(L"clip.defaultCategoryNamed", original);
+		return original;
+	};
 	if (hoverPin_)
 	{
 		// 与快捷翻译统一：固定显示「窗口固定」，不随固定状态切换「取消固定」
@@ -3704,26 +4263,18 @@ bool WinClipboard::currentTip(std::wstring& text, D2D1_RECT_F& anchor) const
 		anchor = closeButtonRect_;
 	}
 	else if (settingsOpen_ && hoverManagerChip_ >= 0
-		&& hoverManagerChip_ == FirstVisibleCategory() && hoverManagerDelete_ < 0)
+		&& hoverManagerChip_ < static_cast<int>(categories_.size())
+		&& hoverManagerDelete_ < 0)
 	{
-		// 分类设置里第一个可见分类 = 默认分类
-		for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+		text = renamedDefaultTip(hoverManagerChip_);
+		if (!text.empty())
 		{
-			if (managerChipIndices_[k] != hoverManagerChip_) continue;
-			text = Lang::get(L"clip.defaultCategory");
-			anchor = managerChipRects_[k];
-			break;
-		}
-	}
-	else if (!settingsOpen_ && hoverChip_ >= 0 && hoverChip_ == FirstVisibleCategory())
-	{
-		// 面板导航栏第一个可见分类 = 默认分类
-		for (size_t k = 0; k < chipIndices_.size() && k < chipRects_.size(); ++k)
-		{
-			if (chipIndices_[k] != hoverChip_) continue;
-			text = Lang::get(L"clip.defaultCategory");
-			anchor = chipRects_[k];
-			break;
+			for (size_t k = 0; k < managerChipIndices_.size() && k < managerChipRects_.size(); ++k)
+			{
+				if (managerChipIndices_[k] != hoverManagerChip_) continue;
+				anchor = managerChipRects_[k];
+				break;
+			}
 		}
 	}
 	else if (hoverAddCategory_ && addCategoryRect_.right > addCategoryRect_.left)
@@ -3748,6 +4299,12 @@ bool WinClipboard::currentTip(std::wstring& text, D2D1_RECT_F& anchor) const
 		text = Lang::get(kActionKeys[hoverAction_ - 1]);
 		anchor = actionRects_[hoverAction_ - 1];
 	}
+	else if (hoverTagPin_ >= 0)
+	{
+		// 标签行最右边的置顶按钮：气泡固定叫「置顶」，不区分当前状态
+		text = Lang::get(L"clip.pinTop");
+		anchor = TagPinRectForShown(hoverTagPin_);
+	}
 	else if (hoverTagPlus_ >= 0)
 	{
 		// 标签行末尾的「+」：打开标签编辑（新增标签）
@@ -3767,7 +4324,7 @@ void WinClipboard::UpdateTip(POINT pos)
 {
 	(void)pos;
 	if (!hwnd) { HideTip(); return; }
-	if (TagEditorOpen() || modalKind_ != ModalKind::None || tagMenuOpen_
+	if (TagEditorOpen()
 		|| titleDragging_ || scrollDragging_ || managerDrag_ >= 0)
 	{
 		HideTip();
@@ -3829,6 +4386,22 @@ void WinClipboard::HandleWheel(POINT pos, float space)
 {
 	HideTip();
 	HideHoverPreview();   // 滚动后卡片位置变了，先收起，下一次鼠标移动再按新位置弹
+	// 分类弹窗的图标选择层：滚轮翻 emoji
+	if (modalKind_ != ModalKind::None && modalEmojiOpen_)
+	{
+		const float maxScroll = (std::max)(0.f, modalEmojiContentH_ - modalEmojiViewH_);
+		const float step = (space > 0.f ? -1.f : 1.f) * 40.f * dpi;
+		const float next = std::clamp(modalEmojiScroll_ + step, 0.f, maxScroll);
+		if (next != modalEmojiScroll_)
+		{
+			modalEmojiScroll_ = next;
+			hoverModalEmoji_ = -1;   // 滚动后光标下面的格子变了，下次移动再算
+			LayoutModal();
+			refresh();
+		}
+		return;
+	}
+	if (modalKind_ != ModalKind::None) return;   // 弹窗开着时不滚背景的分类卡
 	if (categoryDeleteIndex_ >= 0) return;   // 删除分类确认开着时不让背后的分类卡片滚动
 	if (tagFilterOpen_)
 	{
@@ -3920,15 +4493,15 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 	}
 
 	// 单键/组合键的「呼出剪切板」热键必须交给全局热键处理，不能在面板里当搜索输入吞掉。
-	if (isClipboardToggleKey(vk)) return false;
+	if (isClipboardToggleKey(vk, liveMods_)) return false;
 
 	// 修饰键本身不消耗；组合键（Ctrl+… / Alt+… / Win+…）一律放行：
-	// 其中 Alt+V 会命中全局热键，toggle() 自己把面板关掉。
+	// 其中 Alt+V / Win+V 会命中全局热键，toggle() 自己把面板关掉。
+	// 修饰键状态用钩子事件流里的 liveMods_，不能查 GetAsyncKeyState（Win 的按下可能已被全局热键钩子吞掉）。
 	if (IsModifierOnly(vk)) return false;
-	const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-	const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-	const bool win = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0)
-		|| ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+	const bool ctrl = (liveMods_ & MOD_CONTROL) != 0;
+	const bool alt = (liveMods_ & MOD_ALT) != 0;
+	const bool win = (liveMods_ & MOD_WIN) != 0;
 	if (ctrl || alt || win) return false;
 
 	if (TagEditorOpen()) return false;   // 标签编辑窗接管键盘
@@ -3969,8 +4542,18 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 	if (modalKind_ != ModalKind::None)
 	{
 		if (IsImeComposing()) return false;
-		if (vk == VK_RETURN) { SaveModal(); return true; }
-		if (vk == VK_ESCAPE) { CloseModal(false); return true; }
+		if (vk == VK_RETURN) { if (!modalEmojiOpen_) SaveModal(); return true; }
+		if (vk == VK_ESCAPE)
+		{
+			if (modalEmojiOpen_)
+			{
+				modalEmojiOpen_ = false;
+				LayoutModal();
+				refresh();
+			}
+			else CloseModal(false);
+			return true;
+		}
 		// 面板没抢到焦点时，模态输入框靠这里兜底收字符
 		if (modalEdit_)
 		{
@@ -3998,26 +4581,6 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 			}
 		}
 		return false;
-	}
-	if (creatingCategory_)
-	{
-		if (IsImeComposing()) return false;
-		if (vk == VK_RETURN)
-		{
-			FinishCreateCategory(true);
-			return true;
-		}
-		if (vk == VK_ESCAPE)
-		{
-			FinishCreateCategory(false);
-			return true;
-		}
-		return false;
-	}
-	if (tagMenuOpen_)
-	{
-		if (vk == VK_ESCAPE) CloseTagMenu();
-		return true;
 	}
 	if (settingsOpen_)
 	{
@@ -4138,6 +4701,28 @@ LRESULT CALLBACK WinClipboard::KeyboardHookProc(int code, WPARAM wParam, LPARAM 
 		if (isDown || isUp)
 		{
 			auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+			// 合成按键（Win 延迟补发、Ctrl+Shift 掩码键、面板自己的 Ctrl+V）一律不参与
+			// 面板的搜索输入/收起判断：只放行，让系统照常分发。
+			if (kb->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, code, wParam, lParam);
+			// 先按事件流维护修饰键状态：带 Win 的组合键里，Win 的按下会被全局热键钩子吞掉，
+			// GetAsyncKeyState 事后查不到它；这里跟踪物理事件，后面判断热键/组合键才可靠。
+			switch (kb->vkCode)
+			{
+			case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+				if (isDown) self->liveMods_ |= MOD_CONTROL; else self->liveMods_ &= ~MOD_CONTROL;
+				break;
+			case VK_MENU: case VK_LMENU: case VK_RMENU:
+				if (isDown) self->liveMods_ |= MOD_ALT; else self->liveMods_ &= ~MOD_ALT;
+				break;
+			case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+				if (isDown) self->liveMods_ |= MOD_SHIFT; else self->liveMods_ &= ~MOD_SHIFT;
+				break;
+			case VK_LWIN: case VK_RWIN:
+				if (isDown) self->liveMods_ |= MOD_WIN; else self->liveMods_ &= ~MOD_WIN;
+				break;
+			default:
+				break;
+			}
 			// 只有「刚呼出、尚未固定」的浮层才全局接管按键；固定后的浮动窗
 			// 若已切到别的程序，不应继续吞键盘（否则会把用户输入打进搜索框）。
 			// 标签编辑窗自己处理键盘（它是真实焦点窗），这里必须放行。
@@ -4205,7 +4790,7 @@ void WinClipboard::layout()
 bool WinClipboard::EnsureFormats()
 {
 	if (formatScale_ == dpi && titleFormat_ && bodyFormat_ && metaFormat_ && chipFormat_
-		&& tagFormat_ && iconFormat_)
+		&& tagFormat_ && emojiFormat_ && iconFormat_)
 		return false;
 	formatScale_ = dpi;
 	auto* d2d = Ling::D2D::get();
@@ -4228,6 +4813,16 @@ bool WinClipboard::EnsureFormats()
 	make(11.f, metaFormat_);
 	make(12.f, chipFormat_);
 	make(11.f, tagFormat_);
+	// 分类图标 / emoji 选择层：彩色 emoji 必须用 Segoe UI Emoji
+	emojiFormat_.Reset();
+	if (SUCCEEDED(dwrite->CreateTextFormat(L"Segoe UI Emoji", nullptr,
+		DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+		16.f * dpi, L"zh-CN", emojiFormat_.GetAddressOf())) && emojiFormat_)
+	{
+		emojiFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+		emojiFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+		emojiFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+	}
 	iconFormat_ = d2d->getTextFormat(Icon::Family);
 	return bodyFormat_ != nullptr;
 }
@@ -4297,6 +4892,184 @@ void WinClipboard::DrawIconGlyph(ID2D1DeviceContext* ctx, const wchar_t* glyph,
 	layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 	layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 	ctx->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush);
+}
+
+namespace
+{
+	// 测量 emoji 字形真正着墨的包围盒（而不是字体行距框）。
+	// DrawTextLayout 的居中是对「行盒」居中，而 Segoe UI Emoji 的字形常常探出/缩进行盒，
+	// 直接按行盒居中看起来就会偏上或偏下；这里用 IDWriteGlyphRunAnalysis 拿到真实墨迹，
+	// 再按墨迹中心去对齐目标矩形。
+	class EmojiInkRenderer final : public IDWriteTextRenderer
+	{
+	public:
+		explicit EmojiInkRenderer(IDWriteFactory* factory) : factory_(factory) {}
+
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+		{
+			if (!ppv) return E_POINTER;
+			if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteTextRenderer)
+				|| riid == __uuidof(IDWritePixelSnapping))
+			{
+				*ppv = static_cast<IDWriteTextRenderer*>(this);
+				AddRef();
+				return S_OK;
+			}
+			*ppv = nullptr;
+			return E_NOINTERFACE;
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+		ULONG STDMETHODCALLTYPE Release() override { return 1; }
+
+		HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override
+		{
+			if (disabled) *disabled = FALSE;
+			return S_OK;
+		}
+		HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* matrix) override
+		{
+			if (matrix) *matrix = DWRITE_MATRIX{ 1.f, 0.f, 0.f, 1.f, 0.f, 0.f };
+			return S_OK;
+		}
+		HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* ppd) override
+		{
+			if (ppd) *ppd = 1.f;
+			return S_OK;
+		}
+
+		HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT baselineX, FLOAT baselineY,
+			DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run,
+			const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override
+		{
+			if (!run || !factory_) return S_OK;
+			ComPtr<IDWriteGlyphRunAnalysis> analysis;
+			if (FAILED(factory_->CreateGlyphRunAnalysis(run, 1.f, nullptr,
+				DWRITE_RENDERING_MODE_ALIASED, DWRITE_MEASURING_MODE_NATURAL,
+				0.f, 0.f, analysis.GetAddressOf())) || !analysis)
+				return S_OK;
+			RECT rc{};
+			if (FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &rc)))
+				return S_OK;
+			if (rc.right <= rc.left || rc.bottom <= rc.top) return S_OK;
+			const float l = baselineX + static_cast<float>(rc.left);
+			const float t = baselineY + static_cast<float>(rc.top);
+			const float r = baselineX + static_cast<float>(rc.right);
+			const float b = baselineY + static_cast<float>(rc.bottom);
+			if (!has)
+			{
+				left = l; top = t; right = r; bottom = b;
+				has = true;
+			}
+			else
+			{
+				left = (std::min)(left, l);
+				top = (std::min)(top, t);
+				right = (std::max)(right, r);
+				bottom = (std::max)(bottom, b);
+			}
+			return S_OK;
+		}
+		HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT,
+			const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+		HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT,
+			const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+		HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT,
+			IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
+
+		bool has{ false };
+		float left{ 0.f }, top{ 0.f }, right{ 0.f }, bottom{ 0.f };
+
+	private:
+		IDWriteFactory* factory_{ nullptr };
+	};
+}
+
+// emoji：Segoe UI Emoji；color=false 时按单色字形画，颜色用 brush。
+// 以字形真实墨迹的中心对齐 rect 中心，避免按行盒居中导致偏上/偏下。
+void WinClipboard::DrawEmojiGlyph(ID2D1DeviceContext* ctx, const std::wstring& emoji,
+	const D2D1_RECT_F& rect, ID2D1Brush* brush, float size, bool color)
+{
+	if (!ctx || emoji.empty() || !emojiFormat_ || !brush) return;
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->dwriteFactory) return;
+	const float box = (std::max)(rect.right - rect.left, rect.bottom - rect.top) * 2.f + 8.f;
+	ComPtr<IDWriteTextLayout> layout;
+	if (FAILED(d2d->dwriteFactory->CreateTextLayout(emoji.c_str(),
+		static_cast<UINT32>(emoji.size()), emojiFormat_.Get(),
+		box, box, layout.GetAddressOf())) || !layout)
+		return;
+	layout->SetFontSize(size, DWRITE_TEXT_RANGE{ 0, UINT32_MAX });
+	layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+	layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+	layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+	// 先用 NEAR 布局测出墨迹框（坐标相对于布局原点），再反推绘制原点
+	float drawX = rect.left;
+	float drawY = rect.top;
+	EmojiInkRenderer measure(d2d->dwriteFactory.Get());
+	const bool measured = SUCCEEDED(layout->Draw(nullptr, &measure, 0.f, 0.f)) && measure.has;
+	if (measured)
+	{
+		const float cx = (measure.left + measure.right) * 0.5f;
+		const float cy = (measure.top + measure.bottom) * 0.5f;
+		drawX = (rect.left + rect.right) * 0.5f - cx;
+		drawY = (rect.top + rect.bottom) * 0.5f - cy;
+	}
+	else
+	{
+		// 测不到墨迹（例如某些没有单色底层字形的符号）：退回按矩形行盒居中
+		ComPtr<IDWriteTextLayout> fallback;
+		if (SUCCEEDED(d2d->dwriteFactory->CreateTextLayout(emoji.c_str(),
+			static_cast<UINT32>(emoji.size()), emojiFormat_.Get(),
+			rect.right - rect.left, rect.bottom - rect.top, fallback.GetAddressOf())) && fallback)
+		{
+			fallback->SetFontSize(size, DWRITE_TEXT_RANGE{ 0, UINT32_MAX });
+			fallback->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+			fallback->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+			fallback->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+			ctx->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), fallback.Get(), brush,
+				color ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT : D2D1_DRAW_TEXT_OPTIONS_NONE);
+			return;
+		}
+	}
+	// color=false：不打开彩色字形，D2D 用 brush 颜色画 emoji 的单色底层字形
+	ctx->DrawTextLayout(D2D1::Point2F(drawX, drawY), layout.Get(), brush,
+		color ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT : D2D1_DRAW_TEXT_OPTIONS_NONE);
+}
+
+// 来源应用图标：从 exe 路径取系统小图标（16×16），转成 D2D 位图并按路径缓存。
+// 取不到时返回 nullptr（卡片上退化成通用的「复制」小图标）。
+ID2D1Bitmap* WinClipboard::SourceIconFor(ID2D1DeviceContext* ctx, const std::wstring& path)
+{
+	if (!ctx || path.empty()) return nullptr;
+	auto found = sourceIcons_.find(path);
+	if (found != sourceIcons_.end()) return found->second.Get();
+
+	Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+	SHFILEINFOW info{};
+	if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_SMALLICON)
+		&& info.hIcon)
+	{
+		auto wic = WicFactory();
+		if (wic)
+		{
+			Microsoft::WRL::ComPtr<IWICBitmap> wicBitmap;
+			if (SUCCEEDED(wic->CreateBitmapFromHICON(info.hIcon, wicBitmap.GetAddressOf())) && wicBitmap)
+			{
+				// HICON 转出来是直通 alpha（BGRA），D2D 位图要预乘 alpha（PBGRA），先转一层
+				Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+				if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf())) && converter
+					&& SUCCEEDED(converter->Initialize(wicBitmap.Get(),
+						GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.f,
+						WICBitmapPaletteTypeCustom)))
+					ctx->CreateBitmapFromWicBitmap(converter.Get(), nullptr, bitmap.GetAddressOf());
+			}
+		}
+		DestroyIcon(info.hIcon);
+	}
+	// 只有成功拿到位图才缓存；失败下次重试（避免一次临时失败把图标永久钉成空）
+	if (bitmap) sourceIcons_[path] = bitmap;
+	return bitmap.Get();
 }
 
 ID2D1Bitmap* WinClipboard::ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path,
@@ -4552,8 +5325,17 @@ void WinClipboard::PaintPanel()
 		auto chipWidth = [&](const Category& category)
 		{
 			const float h = kChipH * s;
-			if (category.builtin == 8 || categorySingleGlyph(category.name)) return h;
-			return (std::max)(h, MeasureTextWidth(category.name, chipFormat_.Get()) + 16.f * s);
+			const float textW = MeasureTextWidth(category.name, chipFormat_.Get());
+			if (!category.icon.empty())
+			{
+				const bool iconUsable = EmojiGlyphAvailable(category.icon);
+				// 图标在本机没有字形（配置从更高版本迁过来）：按「无图标」显示文字
+				if (!iconUsable) return (std::max)(h, textW + 16.f * s);
+				if (!category.showTitle) return h;
+				return (std::max)(h, 15.f * s + textW + 18.f * s);
+			}
+			if (categorySingleGlyph(category.name)) return h;
+			return (std::max)(h, textW + 16.f * s);
 		};
 		// 首个可见分类固定不滚；其余按 chipScroll_ 横向滚动
 		float fixedW = 0.f;
@@ -4584,12 +5366,37 @@ void WinClipboard::PaintPanel()
 			else if (hovered && chipHoverBrush)
 				ctx->FillRoundedRectangle(
 					D2D1::RoundedRect(chip, 7.f * s, 7.f * s), chipHoverBrush.Get());
-			if (categories_[static_cast<size_t>(index)].builtin == 8)
-				DrawIconGlyph(ctx, Icon::Favorite, chip,
-					selected ? fgBrush.Get() : mutedBrush.Get(), 13.f * s);
+			const auto& category = categories_[static_cast<size_t>(index)];
+			ID2D1Brush* ink = selected ? fgBrush.Get() : mutedBrush.Get();
+			if (!category.icon.empty())
+			{
+				const bool iconUsable = EmojiGlyphAvailable(category.icon);
+				if (!iconUsable)
+				{
+					// 图标缺失：退回显示文字
+					DrawTextInRect(ctx, category.name, chipFormat_.Get(), chip, ink,
+						DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				}
+				else if (!category.showTitle)
+				{
+					// 导航行的纯图标胶囊 16px（分类设置页才是 18px）
+					DrawEmojiGlyph(ctx, category.icon, chip, ink, 16.f * s, false);
+				}
+				else
+				{
+					const float iconW = 15.f * s;
+					DrawEmojiGlyph(ctx, category.icon,
+						D2D1::RectF(chip.left + 6.f * s, chip.top,
+							chip.left + 6.f * s + iconW, chip.bottom), ink, 15.f * s, false);
+					DrawTextInRect(ctx, category.name, chipFormat_.Get(),
+						D2D1::RectF(chip.left + 6.f * s + iconW + 2.f * s, chip.top,
+							chip.right - 5.f * s, chip.bottom),
+						ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+						DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				}
+			}
 			else
-				DrawTextInRect(ctx, categories_[static_cast<size_t>(index)].name, chipFormat_.Get(), chip,
-					selected ? fgBrush.Get() : mutedBrush.Get(),
+				DrawTextInRect(ctx, category.name, chipFormat_.Get(), chip, ink,
 					DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 		};
 
@@ -4647,9 +5454,6 @@ void WinClipboard::PaintPanel()
 	// —— 分类设置（插件集成图标打开，与信封气泡同款的两张分类卡）——
 	if (settingsOpen_)
 	{
-		const float gap = 10.f * s;
-		const float areaTop = cardAreaTop;
-		const float areaBottom = cardAreaBottom;
 		fillCard(visibleCardRect_);
 		fillCard(hiddenCardRect_);
 
@@ -4677,10 +5481,22 @@ void WinClipboard::PaintPanel()
 			{
 				if (categories_[static_cast<size_t>(i)].hidden != hiddenList) continue;
 				const auto& category = categories_[static_cast<size_t>(i)];
-				const bool singleGlyph = category.builtin == 8 || categorySingleGlyph(category.name);
-				const float chipW = singleGlyph ? chipH
-					: (std::max)(chipH, MeasureTextWidth(category.name,
-						chipFormat_.Get()) + 24.f * s);
+				const float textW = MeasureTextWidth(category.name, chipFormat_.Get());
+				float chipW = 0.f;
+				if (!category.icon.empty())
+				{
+					const bool iconUsable = EmojiGlyphAvailable(category.icon);
+					if (!iconUsable)
+						chipW = (std::max)(chipH, textW + 24.f * s);
+					else if (category.showTitle)
+						chipW = (std::max)(chipH, 18.f * s + textW + 24.f * s);
+					else
+						chipW = chipH;
+				}
+				else if (categorySingleGlyph(category.name))
+					chipW = chipH;
+				else
+					chipW = (std::max)(chipH, textW + 24.f * s);
 				if (cx + chipW > card.right - pad)
 				{
 					cx = card.left + pad;
@@ -4747,8 +5563,33 @@ void WinClipboard::PaintPanel()
 				const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(chip, 8.f * s, 8.f * s);
 				if (hovered && chipHoverBrush) ctx->FillRoundedRectangle(rr, chipHoverBrush.Get());
 				else if (tagBgBrush) ctx->FillRoundedRectangle(rr, tagBgBrush.Get());
-				if (category.builtin == 8)
-					DrawIconGlyph(ctx, Icon::Favorite, chip, fgBrush.Get(), 14.f * s);
+				if (!category.icon.empty())
+				{
+					const bool iconUsable = EmojiGlyphAvailable(category.icon);
+					if (!iconUsable)
+					{
+						// 图标缺失：退回显示文字
+						DrawTextInRect(ctx, category.name, chipFormat_.Get(), chip, fgBrush.Get(),
+							DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+					}
+					else if (!category.showTitle)
+					{
+						// 分类设置里的纯图标胶囊：18px
+						DrawEmojiGlyph(ctx, category.icon, chip, fgBrush.Get(), 18.f * s, false);
+					}
+					else
+					{
+						const float iconW = 18.f * s;
+						DrawEmojiGlyph(ctx, category.icon,
+							D2D1::RectF(chip.left + 8.f * s, chip.top,
+								chip.left + 8.f * s + iconW, chip.bottom), fgBrush.Get(), 18.f * s, false);
+						DrawTextInRect(ctx, category.name, chipFormat_.Get(),
+							D2D1::RectF(chip.left + 8.f * s + iconW + 3.f * s, chip.top,
+								chip.right - 6.f * s, chip.bottom),
+							fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+							DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+					}
+				}
 				else
 					DrawTextInRect(ctx, category.name, chipFormat_.Get(), chip, fgBrush.Get(),
 						DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
@@ -4853,6 +5694,7 @@ void WinClipboard::PaintPanel()
 	rowRects_.clear();
 	rowRectIndex_.clear();
 	rowPlusRects_.clear();
+	rowPinRects_.clear();
 	rowTagRects_.clear();
 	rowTagTexts_.clear();
 	colorLineRects_.clear();
@@ -4911,20 +5753,63 @@ void WinClipboard::PaintPanel()
 					D2D1::RoundedRect(br, brRadius, brRadius), flashBrush.Get(), 2.f * s);
 		}
 
+		// 置顶卡片：一圈半透明绿边。照截图工具栏：线宽内缩半个像素、圆角同步减小，描边整条落在卡片内；
+		// 绿色先用卡片底色混成不透明色再画，避免圆角处半透明描边 alpha 叠加而显得格外亮。
+		if (item.clipboard && item.clip && item.clip->pinned)
+		{
+			const uint32_t ringBase = cardBg;   // 卡片真实底色（不是 SettingTheme::card）
+			// 主题色是 RRGGBBAA（低字节是 alpha），混合时按 24/16/8 取 R/G/B，结果保持不透明
+			auto mix = [](uint32_t fg, uint32_t bg, float a) {
+				auto ch = [&](int shift) {
+					return (int)std::lround(((fg >> shift) & 0xFF) * a
+						+ ((bg >> shift) & 0xFF) * (1.f - a));
+				};
+				return (static_cast<uint32_t>(ch(24)) << 24)
+					| (static_cast<uint32_t>(ch(16)) << 16)
+					| (static_cast<uint32_t>(ch(8)) << 8) | 0xFFu;
+			};
+			if (auto pinnedRing = makeBrush(mix(SettingTheme::accentGreen, ringBase, 0.30f)))
+			{
+				const float bw = 1.f * s;
+				const float hw = bw * 0.5f;
+				const D2D1_RECT_F ringRect{ card.left + hw, card.top + hw,
+					card.right - hw, card.bottom - hw };
+				const float ringRadius = (std::max)(0.f, kCardRadius * s - hw);
+				ctx->DrawRoundedRectangle(
+					D2D1::RoundedRect(ringRect, ringRadius, ringRadius), pinnedRing.Get(), bw);
+			}
+		}
+
 		// 顶部：日期 + 截图元信息（尺寸在同一行、日期后面）+ 右上角悬停操作
 		const float headerTop = itemTop + kCardHeaderTop * s;
 		const std::wstring timeText = FormatWhen(item.item.createdAt);
-		const D2D1_RECT_F timeRect = D2D1::RectF(card.left + kCardPadX * s, headerTop - 2.f * s,
+		D2D1_RECT_F timeRect = D2D1::RectF(card.left + kCardPadX * s, headerTop - 2.f * s,
 			card.right - kCardPadX * s - 110.f * s, headerTop + 16.f * s);
+		// 剪贴板条目：时间左边显示来源应用图标（真实 exe 图标；没有来源就不画、不留空位）
+		if (item.clipboard)
+		{
+			ID2D1Bitmap* appIcon = item.clip ? SourceIconFor(ctx, item.clip->sourceApp) : nullptr;
+			if (appIcon)
+			{
+				const float iconSize = 14.f * s;
+				const float iconTop = (timeRect.top + timeRect.bottom - iconSize) * 0.5f;
+				const D2D1_RECT_F iconRect{ card.left + kCardPadX * s, iconTop,
+					card.left + kCardPadX * s + iconSize, iconTop + iconSize };
+				ctx->DrawBitmap(appIcon, iconRect, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+				timeRect.left += iconSize + 5.f * s;
+			}
+		}
 		DrawTextInRect(ctx, timeText, metaFormat_.Get(), timeRect,
 			mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
 
-		if (!item.meta.empty() || ((item.kind == L"screenshot" || item.kind == L"image")
-			&& item.item.width > 0 && item.item.height > 0))
+		std::wstring info = item.meta;
+		if (info.empty() && item.kind == L"text")
+			info = FormatTextByteSize(item.body());   // 文本卡片：时间后面跟大小
+		if (info.empty() && (item.kind == L"screenshot" || item.kind == L"image")
+			&& item.item.width > 0 && item.item.height > 0)
+			info = std::to_wstring(item.item.width) + L"×" + std::to_wstring(item.item.height);
+		if (!info.empty())
 		{
-			// 和截图一样写在日期后面：录屏是「宽×高 · 时长」，其它是「宽×高」
-			const std::wstring info = !item.meta.empty() ? item.meta
-				: (std::to_wstring(item.item.width) + L"×" + std::to_wstring(item.item.height));
 			const float dateW = MeasureTextWidth(timeText, metaFormat_.Get());
 			DrawTextInRect(ctx, info, metaFormat_.Get(),
 				D2D1::RectF(timeRect.left + dateW + 8.f * s, timeRect.top,
@@ -4979,9 +5864,14 @@ void WinClipboard::PaintPanel()
 			ID2D1Bitmap* bitmap = ThumbnailFor(ctx, item.imagePath, iw, ih);
 			if (bitmap && iw > 0 && ih > 0)
 			{
-				// 最大 240×200，按原图比例自适应宽高；小图保持原尺寸，不放大、不裁剪。
-				const float dw = static_cast<float>(iw);
-				const float dh = static_cast<float>(ih);
+				// 缩略图已按 220×200 缩过一次；这里再按卡片内容区夹一次，
+				// 防止宽高未知 / 旧数据（内容区只有兜底高度）时图片画到卡片外面。
+				const float maxW = (std::min)(contentWidth, kThumbW * s);
+				const float maxH = (std::max)(24.f * s, (std::min)(contentH, kThumbH * s));
+				const float scale = (std::min)({ 1.f,
+					maxW / static_cast<float>(iw), maxH / static_cast<float>(ih) });
+				const float dw = static_cast<float>(iw) * scale;
+				const float dh = static_cast<float>(ih) * scale;
 				const float x = contentLeft;
 				const float y = contentTop;
 				const D2D1_RECT_F dest = D2D1::RectF(x, y, x + dw, y + dh);
@@ -5168,8 +6058,11 @@ void WinClipboard::PaintPanel()
 		// 底部：类型标签 + 自定义标签（内容下面，与信封气泡一致）
 		const float tagTop = itemTop + itemH - (kCardBottomPad + kCardTagH) * s;
 		const float tagRight = card.right - kCardPadX * s;
-		const float tagLimit = tagRight - (kCardTagH + 5.f) * s;
 		const float tagH = kCardTagH * s;
+		// 最右边是「置顶」按钮（顶部图标），「+」在它左边；标签止于两者之前
+		const float pinW = kCardTagH * s;
+		const D2D1_RECT_F pinRect{ tagRight - pinW, tagTop, tagRight, tagTop + tagH };
+		const float tagLimit = tagRight - (2.f * kCardTagH + 10.f) * s;
 		float tagX = card.left + kCardPadX * s;
 		auto drawTagChip = [&](const std::wstring& text)
 		{
@@ -5190,10 +6083,11 @@ void WinClipboard::PaintPanel()
 			tagX += chipW + 5.f * s;
 		};
 		drawTagChip(item.typeTag);
+		drawTagChip(item.typeTag2);
 		for (const auto& tag : item.tags) drawTagChip(tag);
 
-		// 标签右侧的「+」：常驻显示，点开标签菜单
-		const float plusX = (std::min)(tagX, tagRight - kCardTagH * s);
+		// 标签右侧的「+」：常驻显示，点开标签编辑窗；再往右是最右边的「置顶」按钮
+		const float plusX = (std::min)(tagX, pinRect.left - 5.f * s - kCardTagH * s);
 		const D2D1_RECT_F plus = D2D1::RectF(plusX, tagTop, plusX + kCardTagH * s, tagTop + tagH);
 		rowPlusRects_.push_back(plus);
 		if (tagBgBrush)
@@ -5207,10 +6101,46 @@ void WinClipboard::PaintPanel()
 			D2D1::Point2F(plusCx + 4.f * s, plusCy), plusInk, 1.3f * s);
 		ctx->DrawLine(D2D1::Point2F(plusCx, plusCy - 4.f * s),
 			D2D1::Point2F(plusCx, plusCy + 4.f * s), plusInk, 1.3f * s);
+
+		// 标签行最右边：置顶按钮。只有鼠标进入右下角这块按钮区域才显示（平时不占视觉）
+		rowPinRects_.push_back(pinRect);
+		if (item.clipboard && hoverTagPin_ == shownIndex)
+		{
+			const bool pinned = item.clip && item.clip->pinned;
+			ID2D1Brush* pinBg = nullptr;
+			ComPtr<ID2D1SolidColorBrush> greenBg;
+			if (pinned)
+			{
+				greenBg = makeBrush(SettingTheme::accentGreen);
+				pinBg = greenBg.Get();
+			}
+			else
+			{
+				pinBg = hoverTagPin_ == shownIndex ? chipHoverBrush.Get() : tagBgBrush.Get();
+			}
+			if (pinBg)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(pinRect, 4.f * s, 4.f * s), pinBg);
+			if (pinned)
+			{
+				auto whiteInk = makeBrush(0xFFFFFFFFu);
+				DrawIconGlyph(ctx, Icon::PinTop, pinRect,
+					whiteInk ? whiteInk.Get() : fgBrush.Get(), 12.f * s);
+			}
+			else
+			{
+				DrawIconGlyph(ctx, Icon::PinTop, pinRect,
+					hoverTagPin_ == shownIndex ? fgBrush.Get() : mutedBrush.Get(), 12.f * s);
+			}
+		}
 	}
 		// 右下角：当前筛选/搜索下「共 N 条」——小胶囊压在列表上，滚动时也一直可见
 		{
-			const std::wstring total = FmtOne(L"clip.totalCount", std::to_wstring(totalShown_));
+			// 有选中：共 XX / X 条；没选中：共 XX 条
+			const std::wstring total = sel_ >= 0
+				? FmtTwo(L"clip.currentCount", std::to_wstring(totalShown_),
+					std::to_wstring(sel_ + 1))
+				: FmtOne(L"clip.totalCount", std::to_wstring(totalShown_));
 			if (!total.empty() && tagFormat_)
 			{
 				const float textW = MeasureTextWidth(total, tagFormat_.Get());
@@ -5279,71 +6209,6 @@ void WinClipboard::PaintPanel()
 	}
 
 	} // !settingsOpen_
-
-	// —— 卡片标签菜单（点标签行右侧「+」打开）——
-	if (tagMenuOpen_ && tagMenuShown_ >= 0
-		&& tagMenuShown_ < static_cast<int>(shown_.size()))
-	{
-		const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(tagMenuShown_)])];
-		const int count = (std::max)(1, static_cast<int>(customCategories_.size()));
-		const float menuW = 170.f * s;
-		const float rowH = 30.f * s;
-		const float menuPad = 5.f * s;
-		const D2D1_RECT_F plus = TagPlusRectForShown(tagMenuShown_);
-		float menuX = plus.right - menuW;
-		menuX = std::clamp(menuX, kPad * s, (std::max)(kPad * s, W - kPad * s - menuW));
-		float menuY = plus.bottom + 4.f * s;
-		const float menuH = menuPad * 2.f + count * rowH;
-		if (menuY + menuH > H - kPad * s) menuY = plus.top - menuH - 4.f * s;
-		menuY = std::clamp(menuY, kPad * s, (std::max)(kPad * s, H - kPad * s - menuH));
-		tagMenuRect_ = D2D1::RectF(menuX, menuY, menuX + menuW, menuY + menuH);
-
-		const uint32_t menuBg = dark ? 0x2C2C2CFFu : 0xFFFFFFFFu;
-		auto menuBrush = makeBrush(menuBg);
-		if (menuBrush)
-			ctx->FillRoundedRectangle(
-				D2D1::RoundedRect(tagMenuRect_, 8.f * s, 8.f * s), menuBrush.Get());
-		if (borderBrush)
-			ctx->DrawRoundedRectangle(
-				D2D1::RoundedRect(tagMenuRect_, 8.f * s, 8.f * s), borderBrush.Get(), 1.f);
-
-		tagMenuRects_.clear();
-		for (int i = 0; i < static_cast<int>(customCategories_.size()); ++i)
-		{
-			const D2D1_RECT_F row = D2D1::RectF(
-				tagMenuRect_.left + menuPad,
-				tagMenuRect_.top + menuPad + i * rowH,
-				tagMenuRect_.right - menuPad,
-				tagMenuRect_.top + menuPad + (i + 1) * rowH);
-			tagMenuRects_.push_back(row);
-			if (i == tagMenuRow_ && chipHoverBrush)
-				ctx->FillRoundedRectangle(
-					D2D1::RoundedRect(row, 6.f * s, 6.f * s), chipHoverBrush.Get());
-			DrawTextInRect(ctx, customCategories_[static_cast<size_t>(i)], chipFormat_.Get(),
-				D2D1::RectF(row.left + 10.f * s, row.top, row.right - 30.f * s, row.bottom),
-				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
-				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-			if (std::find(item.tags.begin(), item.tags.end(),
-				customCategories_[static_cast<size_t>(i)]) != item.tags.end()
-				&& successBrush)
-			{
-				DrawIconGlyph(ctx, Icon::Done,
-					D2D1::RectF(row.right - 28.f * s, row.top, row.right - 8.f * s, row.bottom),
-					successBrush.Get(), 12.f * s);
-			}
-		}
-		if (customCategories_.empty())
-		{
-			DrawTextInRect(ctx, Lang::get(L"clip.noCustomCategory"), metaFormat_.Get(),
-				tagMenuRect_, mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_CENTER,
-				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-		}
-	}
-	else
-	{
-		tagMenuRects_.clear();
-		tagMenuRect_ = D2D1_RECT_F{};
-	}
 
 	// —— 筛选：和分类设置页同一块区域、同一个 cardBrush、同一个 8px 圆角 ——
 	if (tagFilterOpen_ && !settingsOpen_)
@@ -5531,15 +6396,82 @@ void WinClipboard::PaintPanel()
 			ctx->DrawRoundedRectangle(
 				D2D1::RoundedRect(modalCardRect_, 10.f * s, 10.f * s), borderBrush.Get(), 1.f);
 
-		DrawTextInRect(ctx, Lang::get(renameCategory_ > 0 ? L"clip.categoryRename"
-			: L"clip.categoryTitle"),
+		// 重命名统一标题「修改分类」；新建时是「新建分类」
+		const std::wstring modalTitle = (renameCategory_ >= 0
+			&& renameCategory_ < static_cast<int>(categories_.size()))
+			? Lang::get(L"clip.categoryEditTitle")
+			: Lang::get(L"clip.categoryTitle");
+		DrawTextInRect(ctx, modalTitle,
 			bodyFormat_.Get(), modalTitleRect_, fgBrush.Get(),
 			DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+
+		// 标题右侧的「显示标题」胶囊开关是真正的 Button（modalSwitchBtn_），这里只画标题。
 
 		auto fieldBg = makeBrush(SearchBgColor());
 		if (fieldBg)
 			ctx->FillRoundedRectangle(
 				D2D1::RoundedRect(modalFieldRect_, 8.f * s, 8.f * s), fieldBg.Get());
+
+		// 输入框左侧的图标按钮：没选图标时显示禁止图标；不描边，悬停和「取消」按钮同一套颜色
+		if (modalIconRect_.right > modalIconRect_.left)
+		{
+			auto iconBtnBg = makeBrush(SettingTheme::card);
+			auto iconBtnHover = makeBrush(SettingTheme::dialogCancelHoverColor());
+			const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(modalIconRect_, 8.f * s, 8.f * s);
+			if (hoverModalIcon_ && iconBtnHover) ctx->FillRoundedRectangle(rr, iconBtnHover.Get());
+			else if (iconBtnBg) ctx->FillRoundedRectangle(rr, iconBtnBg.Get());
+			if (!modalIcon_.empty() && EmojiGlyphAvailable(modalIcon_))
+				DrawEmojiGlyph(ctx, modalIcon_, modalIconRect_, fgBrush.Get(), 20.f * s, false);
+			else
+				DrawIconGlyph(ctx, Icon::Forbid, modalIconRect_, mutedBrush.Get(), 18.f * s);
+		}
+
+		// 图标选择层：禁止/无图标排第一个，后面按组列常用 emoji（滚轮滚动）
+		if (modalEmojiOpen_ && modalEmojiPanelRect_.right > modalEmojiPanelRect_.left)
+		{
+			auto pickerBg = makeBrush(dark ? 0x232323FFu : 0xF3F2F2FFu);
+			if (pickerBg)
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(modalEmojiPanelRect_, 8.f * s, 8.f * s), pickerBg.Get());
+			ctx->PushAxisAlignedClip(modalEmojiPanelRect_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+			for (const auto& header : modalEmojiHeaders_)
+			{
+				DrawTextInRect(ctx, header.second, metaFormat_.Get(),
+					D2D1::RectF(header.first.left + 2.f * s, header.first.top,
+						header.first.right, header.first.bottom),
+					mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+					DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			}
+			for (size_t i = 0; i < modalEmojiRects_.size(); ++i)
+			{
+				const auto& r = modalEmojiRects_[i];
+				const std::wstring& emoji = modalEmojiTexts_[i];
+				// 只画悬停背景：选中的图标不需要常驻底色（图标按钮里已经看得到当前选择）
+				if (static_cast<int>(i) == hoverModalEmoji_ && chipHoverBrush)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(r, 6.f * s, 6.f * s), chipHoverBrush.Get());
+				if (emoji.empty())
+					DrawIconGlyph(ctx, Icon::Forbid, r, mutedBrush.Get(), 22.f * s);
+				else
+					DrawEmojiGlyph(ctx, emoji, r, fgBrush.Get(), 22.f * s, false);
+			}
+			// 滚动条：内容超出可视区时画一条细滑块
+			const float viewH = modalEmojiViewH_;
+			if (modalEmojiContentH_ > viewH && scrollBrush)
+			{
+				const float maxScroll = modalEmojiContentH_ - viewH;
+				const float thumbH = (std::max)(24.f * s,
+					viewH * viewH / (modalEmojiContentH_ + 1.f));
+				const float t = maxScroll > 0.f
+					? std::clamp(modalEmojiScroll_ / maxScroll, 0.f, 1.f) : 0.f;
+				const float thumbTop = modalEmojiPanelRect_.top + 4.f * s + t * (viewH - thumbH);
+				const D2D1_RECT_F thumb(modalEmojiPanelRect_.right - 5.f * s, thumbTop,
+					modalEmojiPanelRect_.right - 2.f * s, thumbTop + thumbH);
+				ctx->FillRoundedRectangle(
+					D2D1::RoundedRect(thumb, 1.5f * s, 1.5f * s), scrollBrush.Get());
+			}
+			ctx->PopAxisAlignedClip();
+		}
 
 		// 弹窗按钮与标签编辑窗 / 晾衣架插件同一套：取消 = 卡片底色，确定 = 主题主色，6px 圆角
 		auto cancelBgBrush = makeBrush(SettingTheme::card);

@@ -83,6 +83,17 @@ namespace TranslateLangs {
 		return _wcsicmp(d.c_str(), lang.c_str()) == 0;
 	}
 
+	// 简体↔繁体：同为中文，但一简一繁（基码 zh / zh_hant 不同）。
+	// 这属于**字形转换**，不是翻译：离线模型只有 X↔en 的翻译对（见 TranslateModelManager
+	// 的 models 清单，上游没有 zh↔zh_hant），交给引擎只会绕英语枢轴把句子重译一遍。
+	inline bool isZhScriptPair(const std::wstring& src, const std::wstring& tgt)
+	{
+		const auto s = baseCode(src), t = baseCode(tgt);
+		const bool sz = (s == L"zh" || s == L"zh_hant");
+		const bool tz = (t == L"zh" || t == L"zh_hant");
+		return sz && tz && s != t;
+	}
+
 	// 自动换向：源为空/auto 时用检测结果补上；之后若源与目标同语种，把目标换到对侧（中↔英）。
 	// 默认配置是 auto→en，选中英文文本时正好会命中"en→en"，这里换成 en→zh-CN。
 	inline void resolveDirection(std::wstring& src, std::wstring& tgt, const std::wstring& text)

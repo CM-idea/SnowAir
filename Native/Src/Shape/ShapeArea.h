@@ -8,6 +8,8 @@
 class ShapeArea : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 0;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	ShapeArea(AnnotHost* win);
 	void paintDragger(ID2D1DeviceContext* ctx) override;
 	void mouseDrag(const float x, const float y) override;

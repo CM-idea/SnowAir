@@ -267,11 +267,12 @@ protected:
 
 private:
 	// 文字气泡的配色：与设置页「?」悬停气泡一致（浅色模式深底白字，深色模式浅底深字）
-	static uint32_t bubbleBg() { return SettingTheme::isDark() ? 0xE5E5E5FF : 0x262626FF; }
-	static uint32_t bubbleFg() { return SettingTheme::isDark() ? 0x262626FF : 0xFFFFFFFF; }
-	// 气泡内的次要文字（来源目录）：必须跟着气泡底色走，不能用主题的 textTertiary，
-	// 否则深色模式下浅底配浅灰字几乎看不清
-	static uint32_t bubbleFgDim() { return SettingTheme::isDark() ? 0x6B6B6BFF : 0xA3A3A3FF; }
+	// 气泡跟随主题：浅色 = 白底深字 + 浅色描边，深色 = 深底浅字；
+	// 以前是反色（浅色模式反而黑底），在浅色面板旁边很突兀。
+	static uint32_t bubbleBg() { return SettingTheme::card; }
+	static uint32_t bubbleFg() { return SettingTheme::textPrimary; }
+	// 气泡内的次要文字（来源目录）：必须跟着气泡底色走
+	static uint32_t bubbleFgDim() { return SettingTheme::textMuted; }
 
 	// 图片：只显示图片本身
 	void applyImageChrome()
@@ -293,7 +294,7 @@ private:
 	{
 		if (!card_) return;
 		card_->setBg(bubbleBg());
-		card_->setBorder(0.f, 0);
+		card_->setBorder(1.f, SettingTheme::border);
 		card_->setBorderRadius(SettingTheme::radiusLg);
 		card_->setPadding(12.f, 8.f, 12.f, 8.f);
 		if (text_) text_->setColor(bubbleFg());
@@ -900,28 +901,18 @@ namespace {
 		while (!s.empty() && iswspace(s.back())) s.pop_back();
 		return s;
 	}
-	bool looksLikeLink(const std::wstring& s)
-	{
-		if (s.empty() || s.find_first_of(L" \t\r\n") != std::wstring::npos) return false;
-		std::wstring l = s;
-		for (auto& c : l) c = (wchar_t)towlower(c);
-		return l.rfind(L"http://", 0) == 0 || l.rfind(L"https://", 0) == 0
-			|| l.rfind(L"ftp://", 0) == 0 || l.rfind(L"file://", 0) == 0;
-	}
-	// 色值判定与面板 / 贴屏 / 晾衣架共用一套（Src/ColorText.h）：带不带 # 的 HEX、rgb()/rgba()
-	bool parseColorText(const std::wstring& raw, uint32_t& rgb)
-	{
-		return ColorText::ParseToken(raw, &rgb);
-	}
+	// 色值 / 链接的判定与面板、库里的 textKind 共用 Util::clipboardTextKind（见 Util.h）
 	ClipTextKind clipTextKind(const std::wstring& text, uint32_t* rgb = nullptr)
 	{
 		const std::wstring s = trimCopy(text);
-		uint32_t c = 0;
-		if (parseColorText(s, c)) {
-			if (rgb) *rgb = c;
+		const auto kind = Util::clipboardTextKind(s);
+		if (kind == Util::TextKind::Color)
+		{
+			uint32_t c = 0;
+			if (ColorText::ParseToken(s, &c) && rgb) *rgb = c;
 			return ClipTextKind::Color;
 		}
-		if (looksLikeLink(s)) return ClipTextKind::Link;
+		if (kind == Util::TextKind::Link) return ClipTextKind::Link;
 		return ClipTextKind::Plain;
 	}
 	// 截图历史页和剪切板浮层共用同一套分页窗口：属于剪贴板的条目不再把正文复制进
@@ -1487,6 +1478,19 @@ bool WinSettingHistory::matchFilters(const Setting::HistoryItem& it) const
 			for (auto& t : tags) {
 				if (hit) break;
 				if (searchHit(searchNormalize(t), kw)) hit = true;
+			}
+			// 隐藏搜索词（身份证 / 银行卡等）：要整词命中，输入「身份」「银行」不算
+			if (!hit && clip) {
+				if (auto found = gClipById.find(it.id); found != gClipById.end() && found->second) {
+					for (const auto& t : found->second->searchTags) {
+						if (searchNormalize(t) == kw) { hit = true; break; }
+					}
+				}
+			}
+			if (!hit && !clip) {
+				for (const auto& t : it.searchTags) {
+					if (searchNormalize(t) == kw) { hit = true; break; }
+				}
 			}
 			if (!hit) return false;
 		}
@@ -3014,6 +3018,10 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 	// 分屏渲染：首屏一批，之后只随滚动增大
 	if (shownCount <= 0) shownCount = kBatch;
 	if (shownCount > total) shownCount = total;
+	// 网格只能渲染已经加载进来的条目：total 是库里的计数，分页还没取完（或内存筛选
+	// 又滤掉几条）时 items 会更少。拿它直接当 items 的下标上限，越界读轻则画出
+	// 1970 幽灵卡，重则直接崩（issue #200）。
+	if (shownCount > (int)items.size()) shownCount = (int)items.size();
 	const int want = shownCount;
 
 	// 需要整体重建？强制标记（标签改动等）/ 已建格子数超过 want / 前缀条目对不上
@@ -3706,7 +3714,7 @@ void WinSettingHistory::showPreview(const CellSlot& slot)
 	// 夹到工作区角落 —— 看起来就是"没在鼠标对应的那张卡旁边"。
 	float scrolledY = 0.f;
 	for (Ling::Node* p = slot.thumb->parent; p; p = p->parent) {
-		if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) scrolledY += sb->getScrollY();
+		if (auto* sb = castAs<Ling::ScrollerBox>(p)) scrolledY += sb->getScrollY();
 	}
 	POINT tl{ (LONG)slot.thumb->x, (LONG)std::lround(slot.thumb->y - scrolledY) };
 	ClientToScreen(win->hwnd, &tl);

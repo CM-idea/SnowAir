@@ -104,11 +104,18 @@ private:
 	void applySelection();
 	void clearSelection();
 	std::wstring selectedText() const;
+	// 文字框选：从空白处起手拉矩形，选中矩形碰到的整行文字；
+	// 从文字上起手仍走原来的文字拖选（两种方式并存）。
+	int textLineAt(POINT client) const;
+	bool nearTextBand(POINT client) const;
+	void beginBoxSelection(POINT client);
+	void updateBoxSelection(POINT client);
+	void finishBoxSelection(bool moved);
+	void paintMarquee(ID2D1DeviceContext* ctx);
 	LRESULT onHitTest(const POINT pos) override;
 	void onMinMaxInfo(MINMAXINFO* mmi) override;
 	BOOL setCursor() override;
-	// 命中"文字带"：文本框外扩一圈
-	bool nearText(POINT client) const;
+
 private:
 	Ling::WinBase* host;
 	// 覆盖矩形（客户区坐标）：onHitTest 用它把选区外的部分设为穿透
@@ -165,6 +172,9 @@ private:
 	static constexpr UINT kScanTimerId{ 0x5300 };
 	static constexpr UINT kScanTickMs{ 8 };
 	static constexpr float kScanSweepMs{ 300.f };
+	// 贴图叠加的透明文本层：识别完成后给一条短提示，过几秒自动收起
+	static constexpr UINT kHintTimerId{ 0x5400 };
+	static constexpr UINT kHintMs{ 2600 };
 	int hostX_{ 0 }, hostY_{ 0 };   // 宿主窗口位置（覆盖矩形是宿主客户坐标）
 	// 上次建编辑框时的 dpi：换屏 / 改缩放后 DPI 变了，字号和坐标都得按新 dpi 重排。
 	float builtDpi_{ 0.f };
@@ -176,6 +186,12 @@ private:
 	int selALine_{ -1 }, selAIdx_{ 0 }, selBLine_{ -1 }, selBIdx_{ 0 };
 	POINT selAnchor_{}, selCurrent_{};
 	bool selSpatial_{ false };
+	// 矩形框选（空白起手）：记录起点/当前点、按下时各行原选区，以及提交后
+	// selectedText() 是否按"各行当前选区"拼文本（框选不保证连续阅读区间）。
+	bool boxSelecting_{ false };
+	bool boxMoved_{ false };
+	bool boxSparseSelection_{ false };
+	POINT boxStart_{}, boxCurrent_{};
 	// —— 标注镜像层：盖在识别文字之上的画布 ——
 	Ling::Canvas* annotCanvas_{ nullptr };
 	std::function<void(ID2D1DeviceContext*)> annotPainter_;

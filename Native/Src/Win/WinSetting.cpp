@@ -71,9 +71,9 @@ WinSetting::WinSetting() : Ling::WinBase()
 	//   - 关闭按钮悬停自动使用 Windows 默认红色背景，无需自绘
 	// 分层窗口走重定向表面，DirectComposition 的内容不会显示，不能用 WS_EX_LAYERED
 	// 贴图 / 贴屏是 WS_EX_TOPMOST，普通设置页会被它们盖住（连同下拉 / 弹层）。
-	// 设置页获焦时临时置顶、失焦退回普通层，只改自身 z 序，不动贴图状态。
-	onFocus.add([this]() { applyPinAwareTopmost(true); });
-	onBlur.add([this]() { applyPinAwareTopmost(false); });
+	// 设置页被激活时临时置顶、失去激活就退回普通层；用 WM_ACTIVATE 而不是
+	// WM_SETFOCUS/WM_KILLFOCUS——焦点落到子控件（输入框/提示）时窗口并没有失去激活。
+	onActivate.add([this](bool active) { applyPinAwareTopmost(active); });
 	createNativeWindow(
 		NULL,
 		WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN

@@ -17,9 +17,24 @@ Tip::Tip(Ling::WinBase* win) :win(win)
 	auto hIns = GetModuleHandle(nullptr);
 	// 创建即带 WS_EX_LAYERED：showNow 里那次“不可见排版测量”靠 alpha 0 隐身；
 	// 运行期再加分层样式不生效
-	tipHwnd = CreateWindowEx(WS_EX_TOPMOST | WS_EX_LAYERED, TOOLTIPS_CLASS, nullptr,
+	//
+	// ★ 不传宿主 hwnd 当 owner：owner 是顶层窗口时，owned 窗口的任何一次 Z 序变化
+	//   都会把 owner 一并拽到前台（Windows 的 owner 联动，不是我们主动 SetForegroundWindow）。
+	//   设置页切到「外观设置」会新建这个 tooltip；之后用户点别的程序，设置页会被它
+	//   拽回最前，表现正是「设置页失焦却仍置顶」。tooltip 跟宿主之间靠 TOOLINFO.hwnd
+	//   （见下面的 ti.hwnd）关联就够了，不需要 owner 关系。
+	//   同理：不要为了“随宿主收纳”再把 owner 加回来 —— 无 owner 后宿主失活时由
+	//   onActivate 手动收掉气泡（下一行）。
+	tipHwnd = CreateWindowEx(
+		WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+		TOOLTIPS_CLASS, nullptr,
 		WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, win->hwnd, nullptr, hIns, nullptr);
+		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, hIns, nullptr);
+	// 无 owner 的 tooltip 不会随宿主失活/最小化自动隐藏；宿主一失去激活就自己收掉，
+	// 免得切到别的程序后气泡还悬在最上面。
+	activateTok = win->onActivate.add([this](bool active) {
+		if (!active) hide();
+		});
 	SetLayeredWindowAttributes(tipHwnd, 0, 255, LWA_ALPHA);   // 常态不透明
 	TOOLINFOW ti{};
 	ti.cbSize = TTTOOLINFOW_V2_SIZE;
@@ -46,6 +61,7 @@ Tip::Tip(Ling::WinBase* win) :win(win)
 Tip::~Tip()
 {
 	if (tipFont_) { DeleteObject(tipFont_); tipFont_ = nullptr; }
+	win->onActivate.remove(activateTok);
 	win->onTimer.remove(timerTok);
 	if (owner) win->killTimer(timerId);
 	if (tipHwnd && IsWindow(tipHwnd)) {
@@ -70,7 +86,7 @@ void Tip::showAbove(Ling::Node* owner, const std::wstring& text)
 	// 否则滚动后提示会留在原来的（未滚动）位置。
 	float scrolled = 0.f;
 	for (Ling::Node* p = owner->parent; p; p = p->parent) {
-		if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p))
+		if (auto* sb = castAs<Ling::ScrollerBox>(p))
 			scrolled += sb->getScrollY();
 	}
 	const auto sx = win->x + owner->x + owner->w / 2.f;

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <set>
+#include <thread>
 #include "../Tool/ToolCap.h"
 #include "../Tool/ToolSub.h"
 #include "../Tool/IconCodes.h"
@@ -202,6 +203,9 @@ void WinPin::onClosed()
 {
 	if (isClosed) return;
 	isClosed = true;
+	// 还在后台识别的直接作废：结果回来时按句柄已经找不到这个贴图了，gen 再兜一层
+	++ocrGen_;
+	ocrPending_ = false;
 	CaptureEsc::release(hwnd);
 	// 若本贴图处于专注模式，关闭时恢复被它隐藏的其它贴图
 	if (focusMode) {
@@ -213,8 +217,9 @@ void WinPin::onClosed()
 	if (toolSub) toolSub->close();
 	if (toolCap) toolCap->close();
 	// 贴图上做过识别/翻译时，引擎（PP-OCRv6 约 100MB、离线翻译模型几百 MB）也在本进程常驻。
-	// 与截图窗一致：这张贴图收工就把它们还回去，下次要用再重建（release 内部加锁，安全）。
-	LwPpOcrEngine::release();
+	// 与截图窗一致：这张贴图收工就把它们还回去，下次要用再重建。
+	// releaseIfIdle：本贴图的后台识别可能还没跑完，UI 线程不能在这里阻塞等它。
+	LwPpOcrEngine::releaseIfIdle();
 	BergamotEngine::release();
 	shapeHover = nullptr;
 	editingText = nullptr;
@@ -590,6 +595,11 @@ void WinPin::pulseDuplicate()
 WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data,
 	const std::wstring& sourcePath)
 {
+	// 尺寸必须和像素缓冲自洽：CreateBitmap 会按 w*4 的 stride 直接读这块内存，
+	// 缓冲不够就是越界读（崩溃 / 花屏）。调用方有历史记录、插件、录屏拼接等多条路径，
+	// 尺寸对不上时宁可不出贴图，也不要把一份错的数据交给 D2D。
+	if (w <= 0 || h <= 0) return nullptr;
+	if (data.size() < (size_t)w * 4u * (size_t)h) return nullptr;
 	// 同一张图重复贴：不新建，抬到顶部抖一下提示（返回已有贴图给插件等调用方）
 	const uint64_t hash = hashPixels(w, h, data.data(), data.size());
 	if (WinPin* dup = findDuplicate(w, h, hash)) {
@@ -597,10 +607,13 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 		return dup;
 	}
 	auto ptr = new WinPin(x, y, w, h, &data);
+	std::unique_ptr<WinPin> winPin{ ptr };
+	// 底图没建出来（D3D 设备初始化失败 / 设备丢失）：这个贴图窗口没有可画的东西，
+	// 建出来只会在后面绘制时踩空。直接放弃这一次贴图。
+	if (!ptr->screenImg) return nullptr;
 	if (!sourcePath.empty() && Util::isAnimatedImage(sourcePath))
 		ptr->loadPinAnimation(sourcePath);
 	ptr->contentHash = hash;
-	std::unique_ptr<WinPin> winPin{ ptr };
 	ptr->createNativeWindow(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP);
 	if (ptr->editing) {
 		ptr->bindToolChrome();
@@ -693,6 +706,9 @@ void WinPin::onCreated()
 		TopMostGuard::attach(hwnd, std::move(guard));
 	}
 	auto d2d = Ling::D2D::get();
+	// 贴图的所有画刷/图标都建在这套设备资源上：设备没建起来（显卡初始化失败、设备丢失后
+	// 重建失败）时，下面每一步都会踩空。这里先确认，宁可不显示也不崩。
+	if (!d2d || !d2d->deviceContext) return;
 	canvas = body->makeChild<Ling::Canvas>();
 	canvas->enableSwapChain();
 	canvas->setSizePercent(100.f, 100.f);
@@ -730,7 +746,7 @@ void WinPin::onCreated()
 	// 必须放在 show() 之后：识别结果浮层是独立置顶窗，若先建它再显示贴图，贴图会压到它上面，
 	// 表现为"自动识别看不出结果，双击缩略图往返一次才出现"。
 	show();
-	if (Setting::get()->getPinAutoOcr() && !hasPinAnimation()) toggleOcrPanel(false);
+	if (Setting::get()->getPinAutoOcr() && !hasPinAnimation()) toggleOcrPanel();
 	if (hasPinAnimation()) startPinAnimationTimer();
 	if (!WinCap::get()) CaptureEsc::claim(hwnd);
 }
@@ -838,8 +854,14 @@ bool WinPin::pinChromeDown(POINT pos)
 
 void WinPin::raiseOcrPanel()
 {
-	if (toolOcr && toolOcr->hwnd && !thumbnail) {
-		SetWindowPos(toolOcr->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+	if (!toolOcr || !toolOcr->hwnd || thumbnail) return;
+	SetWindowPos(toolOcr->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	// HWND_TOPMOST 只保证"在置顶组里"，两个都是 topmost 时不会改变相对顺序：
+	// 贴图可能仍压在浮层上，表现为识别完看不到高亮、鼠标拖选也点不到。
+	// 这里把贴图显式放到浮层**下面**（hWndInsertAfter = 浮层，即贴图排在它之后）。
+	if (hwnd && hwnd != toolOcr->hwnd) {
+		SetWindowPos(hwnd, toolOcr->hwnd, 0, 0, 0, 0,
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	}
 }
@@ -1707,12 +1729,23 @@ void WinPin::stopPinAnimation()
 	pinAnimPaused = false;
 }
 
-void WinPin::toggleOcrPanel(bool copyText)
+// 按句柄找回贴图：后台线程只带 HWND 回来，不能带 this（识别期间贴图可能已经关掉）
+WinPin* WinPin::findByHwnd(HWND h)
+{
+	if (!h) return nullptr;
+	for (auto& p : winPins) {
+		if (p && p->hwnd == h && !p->isClosed) return p.get();
+	}
+	return nullptr;
+}
+
+void WinPin::toggleOcrPanel()
 {
 	if (hasPinAnimation()) return;
 	killTimer(102);
 	ocrHiddenByZoom = false;
 	if (toolOcr) { toolOcr.reset(); refresh(); return; }
+	if (ocrPending_) { ++ocrGen_; ocrPending_ = false; return; }   // 正在识别时再点一次 = 取消
 	// 裁剪放大是"取景视图"：画面只显示整图的一块并放大，而识别浮层按整图坐标铺，
 	// 两者对不上（整层按整图比例缩小并贴向左上）。与进入编辑时同一处理：先回到直接放大。
 	if (zoomMode != ZoomMode::Direct) {
@@ -1724,8 +1757,34 @@ void WinPin::toggleOcrPanel(bool copyText)
 	std::vector<BYTE> px;
 	D2D1_SIZE_U sz{};
 	if (!getAnnotPixels(px, sz)) return;
-	auto result = OcrService::instance().recognize((int)sz.width, (int)sz.height, px.data());
-	toolOcr = std::make_unique<ToolOcr>(this, result, false, std::move(px), (int)sz.width, (int)sz.height);
+	// 识别放到后台线程：引擎是百 MB 级的本地库，大图/冷启动要几百毫秒到几秒，
+	// 放 UI 线程上就是整窗卡死（贴图的"自动文本识别"尤其明显：钉完图直接无响应）。
+	// 截图窗那边一直是后台线程跑的，这里对齐同一套模型。
+	const unsigned gen = ++ocrGen_;
+	ocrPending_ = true;
+	HWND self = hwnd;
+	const int imgW = (int)sz.width, imgH = (int)sz.height;
+	std::thread([self, gen, imgW, imgH, px = std::move(px)]() mutable {
+		// 后台线程会碰 WinRT（系统 OCR），先初始化 apartment；已初始化会抛，忽略即可。
+		// 与截图窗的 OCR 线程同一套前置。
+		try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+		OcrResult result = OcrService::instance().recognize(imgW, imgH, px.data());
+		auto* app = Ling::App::get();
+		if (!app) return;
+		app->dq.TryEnqueue([self, gen, imgW, imgH,
+			result = std::move(result), px = std::move(px)]() mutable {
+			if (auto* pin = WinPin::findByHwnd(self))
+				pin->applyOcrResult(gen, std::move(result), std::move(px), imgW, imgH);
+		});
+	}).detach();
+}
+
+// 识别结果回主线程后落地：建识别浮层、贴到贴图上、按需把整段文字放进剪贴板。
+void WinPin::applyOcrResult(unsigned gen, OcrResult result, std::vector<BYTE> px, int imgW, int imgH)
+{
+	if (gen != ocrGen_ || isClosed) return;   // 取消 / 关了窗：这份结果作废
+	ocrPending_ = false;
+	toolOcr = std::make_unique<ToolOcr>(this, result, false, std::move(px), imgW, imgH);
 	// 贴图叠加：不显示右上角复制按钮；只有识别文本框接收鼠标事件（可选中/复制），其余穿透。
 	// 必须在建窗之前设置。
 	toolOcr->setPinOverlay(true);
@@ -1737,18 +1796,19 @@ void WinPin::toggleOcrPanel(bool copyText)
 		[this](POINT pos) { return !thumbnail && hitHoverBtnAt(pos) != HoverBtn::None; },
 		[this](POINT pos) { return pinChromeDown(pos); });
 	toolOcr->createNativeWindow(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP);
+	// 浮层盖住的是贴图**窗口**（含缩放后的画面），不是原图像素尺寸
 	const D2D1_RECT_F r = D2D1::RectF(0, 0, w, h);
 	toolOcr->syncToMask(r, x, y);
-	// 贴图与浮层同为置顶窗：显式抬到置顶组最前，避免浮层被贴图压住（文字看不见也点不到）
-	SetWindowPos(toolOcr->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	// 贴图与浮层同为置顶窗：不仅要把浮层放进置顶组，还要把它排到贴图之上，
+	// 否则识别完高亮看不见、拖选也点不到（见 raiseOcrPanel）。
+	raiseOcrPanel();
 	// 首次布局时把当前悬停态下的控件一起画出来（鼠标本来就停在贴图上时不用再等一次移动）
 	toolOcr->repaintChrome();
-	// 自动识别（钉图即识别）不抢剪贴板，避免把用户剪贴板里的东西冲掉
-	if (copyText && result.ok && !result.text.empty()) Ling::Util::setTextToClipboard(result.text);
+	// 识别只生成可拖选/可复制的透明文本层，不主动写剪贴板；用户选中后自己 Ctrl+C。
 	// 贴图识别的是同一张图，结果出来之后就不会再需要引擎了 —— 立刻还回去（常驻约 100MB），
 	// 仅在更换贴图或重新识别时重建，避免其随贴图长期驻留。
-	LwPpOcrEngine::release();
+	// 用 releaseIfIdle：另一张贴图的识别可能正跑着，UI 线程不能在这里等它。
+	LwPpOcrEngine::releaseIfIdle();
 	refresh();
 }
 

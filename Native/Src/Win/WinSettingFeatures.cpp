@@ -41,6 +41,113 @@ namespace {
 		else col->setPaddingRight(SettingTheme::optionGap * 0.5f);
 		return col;
 	}
+
+	// 数字输入弹窗（截图回溯 / 保留天数共用）：外观、确认/取消、Enter 行为完全一致。
+	// 回调拿到的是去掉首尾空白后的原始文本；0 / 非法字符的语义由调用方解释。
+	void showNumberInputDialog(Ling::WinBase* win, const std::wstring& title,
+		const std::wstring& placeholder,
+		std::function<void(const std::wstring&)> onConfirm,
+		std::function<void()> onCancel)
+	{
+		auto boxPtr = std::make_shared<Ling::TextBox*>(nullptr);
+		SettingUi::ModalOptions opt;
+		opt.scope = SettingUi::ModalScope::Content;
+		opt.title = title;
+		opt.paddingX = 18.f;
+		opt.paddingY = 16.f;
+		opt.buttonWidth = 72.f;
+		opt.buttonsTop = 10.f;
+		opt.confirmText = Lang::get(L"setting.confirm");
+		opt.cancelText = Lang::get(L"setting.cancel");
+		opt.confirmOnEnter = true;
+		opt.build = [boxPtr, placeholder](Ling::Node* card) {
+			auto* box = card->makeChild<Ling::TextBox>();
+			box->setWidthPercent(100.f);
+			box->setHeight(34.f);
+			box->setBorder(1.f, SettingTheme::input);
+			box->setBorderRadius(SettingTheme::radiusSm);
+			box->setBg(SettingTheme::inputBg);
+			box->setColor(SettingTheme::textPrimary);
+			box->setPadding(8.f, 0.f, 8.f, 0.f);
+			box->setFontSize(SettingTheme::fontBase);
+			box->setVerticalCenter(true);
+			box->setSingleLine(true);
+			box->setText(L"");
+			box->setPlaceholder(placeholder);
+			box->setPlaceholderColor(SettingTheme::placeholder);
+			box->setMarginBottom(0.f);
+			*boxPtr = box;
+		};
+		// 不自动聚焦：保持 placeholder 可见；TextBox 点击即聚焦。
+		opt.onResult = [boxPtr, onConfirm, onCancel](bool ok) {
+			if (!ok) { if (onCancel) onCancel(); return; }
+			std::wstring text = (boxPtr && *boxPtr) ? (*boxPtr)->getText() : L"";
+			while (!text.empty() && iswspace(text.front())) text.erase(text.begin());
+			while (!text.empty() && iswspace(text.back())) text.pop_back();
+			if (onConfirm) onConfirm(text);
+		};
+		SettingUi::Modal::open(win, std::move(opt));
+	}
+
+	// 解析「保留天数」输入：空 / 非数字 / 0 = 与点击「取消」相同（不改设置，只恢复显示）；
+	// 1-3333 = 天数；超过最大值 = 永久保留（存 -1）。
+	int parseRetentionDays(const std::wstring& text, bool* ok)
+	{
+		if (ok) *ok = false;
+		if (text.empty()) return -1;
+		for (wchar_t ch : text) {
+			if (ch < L'0' || ch > L'9') return -1;
+		}
+		unsigned long long value = 0;
+		for (wchar_t ch : text) {
+			value = value * 10ull + static_cast<unsigned long long>(ch - L'0');
+			if (value > 3333ull) break;
+		}
+		if (value == 0ull) return -1;   // 0 = 取消（ok 保持 false）
+		if (ok) *ok = true;
+		if (value > 3333ull) return -1; // 超过最大值 = 永久保留
+		return static_cast<int>(value);
+	}
+
+	// 下拉里显示非预设天数（如 15 天 / 15 days）。
+	std::wstring formatRetentionDays(int days)
+	{
+		std::wstring s = Lang::get(L"setting.retentionDaysFmt");
+		const std::wstring token = L"%1";
+		const size_t pos = s.find(token);
+		if (pos != std::wstring::npos) s.replace(pos, token.size(), std::to_wstring(days));
+		return s;
+	}
+
+	// 当前保留天数 → 下拉应该显示的 (选中下标, 显示文字)。
+	// 命中预设档位就选中该档；1-3333 的非预设值显示成「N 天」（下标 -1）；
+	// 0 / 超过 3333 / 其它负数都按永久保留。
+	std::pair<int, std::wstring> retentionDdlState(int days,
+		const std::vector<int>& values,
+		const std::vector<std::wstring>& labels,
+		int permanentIndex)
+	{
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (values[i] == -2) continue;   // -2 是「自定义」哨兵，不是真实天数
+			if (values[i] == days) return { static_cast<int>(i), labels[i] };
+		}
+		if (days > 0 && days <= 3333) return { -1, formatRetentionDays(days) };
+		return { permanentIndex, labels[permanentIndex] };
+	}
+
+	// 截图回溯当前值 → 下拉 (选中下标, 显示文字)；与保留天数同一套「取消后恢复原显示」逻辑。
+	std::pair<int, std::wstring> trailDdlState(int depth,
+		const std::vector<int>& values,
+		const std::vector<std::wstring>& labels)
+	{
+		if (depth > 3333) depth = -1;   // 超过最大值 = 不限制
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (values[i] == -2) continue;   // -2 是「自定义」哨兵
+			if (values[i] == depth) return { static_cast<int>(i), labels[i] };
+		}
+		if (depth > 0) return { -1, std::to_wstring(depth) + L" 张" };
+		return { 0, labels[0] };
+	}
 	// 某个子 Tab 是否仍是出厂值：0 基本功能 / 1 视频录制 / 2 文件输出 / 3 识别模型 / 4 其他功能
 	//（与 build() 里给 segmentedPills 的标签顺序一致，也与 restoreBtn 的动作分派一致）
 	bool functionAtDefaults(int tab)
@@ -898,7 +1005,10 @@ void WinSettingFeatures::build()
 		switch (tabIndex) {
 		case 0:  s->restoreFunctionScreenshotDefaults(); break;
 		case 1:  s->restoreFunctionRecordDefaults();     break;
-		case 2:  s->restoreFunctionOutputDefaults();     break;
+		case 2:
+			s->restoreFunctionOutputDefaults();
+			WinSetting::applyHistoryMenuVisibility();
+			break;
 		case 3:
 			s->restoreFunctionOcrDefaults();
 			s->restoreFunctionTranslateDefaults();
@@ -1069,6 +1179,7 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecMic"),
 		{ Lang::get(L"setting.fnRecMicDefault"), Lang::get(L"setting.fnRecMicOff") }, s->getRecordMic(),
 		[](int i, const std::wstring&) { Setting::get()->setRecordMic(i); }, true);
+	// 顺序按用户指定：编码模式 → 硬件加速 → 编码质量 → 鼠标穿透
 	{
 		// 自动 / H.264 都走 H.264，选项上不再区分；H.265 按本机能力补「不可用 / 无法播放」。
 		std::vector<std::wstring> encOpts{
@@ -1082,17 +1193,15 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		SettingUi::selectRow(g, Lang::get(L"setting.fnRecEncoder"), encOpts, s->getVideoEncoder(),
 			[](int i, const std::wstring&) { Setting::get()->setVideoEncoder(i); }, true);
 	}
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHwAccel"), s->getHwAccel(),
+		[](bool on) { Setting::get()->setHwAccel(on); }, true);
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecBitrate"),
 		{ Lang::get(L"setting.fnRecBitrateLow"), Lang::get(L"setting.fnRecBitrateMid"), Lang::get(L"setting.fnRecBitrateHigh") }, s->getEncodeSpeed(),
 		[](int i, const std::wstring&) { Setting::get()->setEncodeSpeed(i); }, true);
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHwAccel"), s->getHwAccel(),
-		[](bool on) { Setting::get()->setHwAccel(on); }, true);
 	// 录屏默认开启鼠标穿透（开录即穿，录制中可临时开关）
 	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecMousePierce"), L"", s->getRecordDefaultPierce(),
 		[](bool on) { Setting::get()->setRecordDefaultPierce(on); }, true,
 		Lang::get(L"setting.fnRecMousePierceTip"));
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHideToolbar"), s->getHideToolbarInRecord(),
-		[](bool on) { Setting::get()->setHideToolbarInRecord(on); }, true);
 	// 「记录操作按键」：位置可选 视窗左侧 / 视窗右侧 / 无（无 = 关闭，默认）。
 	// 显示与分体式绘制见 WinCap::paintKeyOverlay
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecKeystrokes"), L"",
@@ -1101,25 +1210,22 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		std::clamp(s->getKeyOverlayPos(), 0, 2),
 		[](int i, const std::wstring&) { Setting::get()->setKeyOverlayPos(i); }, true,
 		Lang::get(L"setting.fnRecKeystrokesTip"));
-	// 行为见 ToolVideo：手动把录屏工具栏拖到屏幕上/下边缘后自动缩进边缘，悬停滑出
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecToolbarPeek"), L"", s->getRecordToolbarPeek(),
-		[](bool on) { Setting::get()->setRecordToolbarPeek(on); }, true,
-		Lang::get(L"setting.fnRecToolbarPeekTip"));
-	// 行为见 WinCap::updateSelFollowCursor（录制中 + 穿透态）
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecSelFollowMouse"), L"", s->getSelFollowMouse(),
-		[](bool on) { Setting::get()->setSelFollowMouse(on); }, true,
-		Lang::get(L"setting.fnRecSelFollowMouseTip"));
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHideToolbar"), s->getHideToolbarInRecord(),
+		[](bool on) { Setting::get()->setHideToolbarInRecord(on); }, true);
 	// 「鼠标轨迹效果」：高亮提醒（原来的鼠标高亮）/ 线条跟随（变短渐隐的画笔）/ 无（默认）。
 	// 选中效果后整张卡片都生效：悬停卡片即在预览层里跟着光标画出来（见 WinCap::paintMouseTrail）。
 	// 色块在下拉左侧，只在用色时出现：高亮提醒 / 线条跟随；点开是系统调色板。
 	{
 		auto r = SettingUi::optionRow(g, Lang::get(L"setting.fnRecMouseTrail"), L"", true,
 			SettingTheme::ctrlH, Lang::get(L"setting.fnRecMouseTrailTip"));
+		// 这一行比普通设置多一个色块：只把标题和控件之间的空隙收窄几像素，
+		// 字号保持和其他设置一致，标题就不会被挤成两行。
+		if (r.labelBox) r.labelBox->setMarginRight(6.f);
 
 		auto* swatch = r.ctrlBox->makeChild<Ling::Button>();
-		swatch->setSize(20.f, 20.f);
+		swatch->setSize(18.f, 18.f);
 		swatch->setBorderRadius(4.f);
-		swatch->setMarginRight(6.f);
+		swatch->setMarginRight(4.f);
 		swatch->setText(L"");
 		swatch->onClick.add([this](Ling::Button*) { pickMouseFxColor(); });
 		trailSwatch_ = swatch;
@@ -1137,21 +1243,26 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 				updateSwatchVisibility();
 				MagLens::get().hide();
 			});
-		// 这一行还要放色块：下拉比通用宽稍窄（124），否则半栏里标题会被挤到换行
-		ddl->setWidth(124.f);
+		// 与其他设置统一宽度；色块在左侧，半栏仍放得下
+		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
 		trailPreviewArea_ = r.row;
 	}
+	// 行为见 ToolVideo：手动把录屏工具栏拖到屏幕上/下边缘后自动缩进边缘，悬停滑出
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecToolbarPeek"), L"", s->getRecordToolbarPeek(),
+		[](bool on) { Setting::get()->setRecordToolbarPeek(on); }, true,
+		Lang::get(L"setting.fnRecToolbarPeekTip"));
 	// 「鼠标单击效果」：单色波纹 / 光标放大 / 无（默认）。单击卡片任意位置直接预览。
 	// 单色波纹用色，色块在下拉左侧；光标放大只是把光标短暂放大，没有颜色可调，故不显示色块。
 	{
 		auto r = SettingUi::optionRow(g, Lang::get(L"setting.fnRecMouseClick"), L"", true,
 			SettingTheme::ctrlH, Lang::get(L"setting.fnRecMouseClickTip"));
+		if (r.labelBox) r.labelBox->setMarginRight(6.f);
 
 		auto* swatch = r.ctrlBox->makeChild<Ling::Button>();
-		swatch->setSize(20.f, 20.f);
+		swatch->setSize(18.f, 18.f);
 		swatch->setBorderRadius(4.f);
-		swatch->setMarginRight(6.f);
+		swatch->setMarginRight(4.f);
 		swatch->setText(L"");
 		swatch->onClick.add([this](Ling::Button*) { pickMouseFxColor(); });
 		clickSwatch_ = swatch;
@@ -1167,10 +1278,14 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 				updateSwatchVisibility();
 				restorePreviewCursor();   // 换成非「光标放大/组合」时立刻把系统光标放回来
 			});
-		ddl->setWidth(124.f);
+		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
 		clickPreviewArea_ = r.row;
 	}
+	// 行为见 WinCap::updateSelFollowCursor（录制中 + 穿透态）
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecSelFollowMouse"), L"", s->getSelFollowMouse(),
+		[](bool on) { Setting::get()->setSelFollowMouse(on); }, true,
+		Lang::get(L"setting.fnRecSelFollowMouseTip"));
 	syncColorSwatches();
 	updateSwatchVisibility();
 	SettingUi::grid2Cells(g);
@@ -1206,24 +1321,50 @@ void WinSettingFeatures::buildOutput(Ling::Node* p)
 	// 顶部：历史相关——文件保留天数 / 停用截图历史
 	{
 		auto* g = SettingUi::grid2(p);
+		// 1 天档取消：预设档位 + 自定义，永久保留固定放最下面；0 = 取消（不改设置）。
 		const std::vector<std::wstring> retOpts = {
-			Lang::get(L"setting.retention1d"),
 			Lang::get(L"setting.retention3d"),
 			Lang::get(L"setting.retention7d"),
 			Lang::get(L"setting.retention30d"),
+			Lang::get(L"setting.retentionCustom"),
 			Lang::get(L"setting.retentionForever"),
 		};
-		static const int kRetDays[] = { 1, 3, 7, 30, -1 };
-		int retIdx = 4;   // 认不出的值按「永久」
-		for (int i = 0; i < 5; ++i)
-			if (kRetDays[i] == s->getHistoryRetentionDays()) { retIdx = i; break; }
-
-		SettingUi::selectRow(g, Lang::get(L"setting.retentionDays"), retOpts, retIdx,
-			[](int i, const std::wstring&) {
-				static const int d[] = { 1, 3, 7, 30, -1 };
-				Setting::get()->setHistoryRetentionDays(d[i < 0 || i > 4 ? 4 : i]);
-				Setting::get()->pruneExpiredHistory();
-			}, true);
+		const std::vector<int> retValues = { 3, 7, 30, -2, -1 };   // -2 = 自定义输入；-1 = 永久保留（最后）
+		const auto retState = retentionDdlState(s->getHistoryRetentionDays(), retValues, retOpts, 4);
+		const int retIdx = retState.first;
+		const std::wstring retCurrentDisplay = retState.second;
+		const std::wstring retDisplay = retIdx >= 0 ? L"" : retCurrentDisplay;
+		auto retDdlHolder = std::make_shared<Ling::Button*>(nullptr);
+		{
+			auto r = SettingUi::optionRow(g, Lang::get(L"setting.retentionDays"), L"", true, SettingTheme::ctrlH);
+			auto* ddl = SettingUi::selectDdl(r.ctrlBox, retOpts, retIdx,
+				[this, retDdlHolder, retValues, retOpts](int i, const std::wstring&) {
+					if (i < 0 || i >= (int)retValues.size()) return;
+					const int days = retValues[i];
+					if (days == -2) {
+						// 下拉已把触发框改成「自定义」：先按当前设置恢复显示，等输入结果再定。
+						// 用设置值实时算，避免先选过别的档位后回退成建页时的旧显示。
+						const auto live = retentionDdlState(
+							Setting::get()->getHistoryRetentionDays(), retValues, retOpts, 4);
+						if (*retDdlHolder) {
+							SettingUi::setSelectDdlCurrent(*retDdlHolder, live.first);
+							SettingUi::setSelectDdlDisplay(*retDdlHolder, live.second);
+						}
+						showRetentionCustomDialog(retDdlHolder, retValues, retOpts, live.first, live.second,
+							[](int days) {
+								Setting::get()->setHistoryRetentionDays(days);
+								Setting::get()->pruneExpiredHistory();
+							});
+						return;
+					}
+					Setting::get()->setHistoryRetentionDays(days);
+					Setting::get()->pruneExpiredHistory();
+					this->syncRestoreState();
+				}, false, {}, retDisplay);
+			*retDdlHolder = ddl;
+			ddl->setWidth(SettingTheme::dropdownWidth);
+			ddl->setFlexShrink(0.f);
+		}
 		SettingUi::toggleRow(g, Lang::get(L"setting.disableHistory"), s->getDisableCaptureHistory(),
 			[](bool on) {
 				Setting::get()->setDisableCaptureHistory(on);
@@ -1392,69 +1533,84 @@ void WinSettingFeatures::buildTranslate(Ling::Node* p)
 void WinSettingFeatures::showTrailDepthDialog(std::function<void(int)> onConfirm,
 	std::function<void()> onCancel)
 {
-	auto boxPtr = std::make_shared<Ling::TextBox*>(nullptr);
 	auto weak = getWeakThis();
+	showNumberInputDialog(win,
+		Lang::get(L"setting.captureTrailCustomTitle"),
+		Lang::get(L"setting.captureTrailCustomPlaceholder"),
+		[this, weak, onConfirm, onCancel](const std::wstring& text) {
+			if (!weak.lock()) return;
+			auto restore = [onCancel]() { if (onCancel) onCancel(); };
+			// 空 / 非数字：按“取消”处理，不改设置。
+			if (text.empty()) { restore(); return; }
+			for (wchar_t ch : text) {
+				if (ch < L'0' || ch > L'9') { restore(); return; }
+			}
+			// 只要判断“0 / 1-3333 / 超过 3333”三档；提前截断，避免超长数字溢出。
+			unsigned long long value = 0;
+			for (wchar_t ch : text) {
+				value = value * 10ull + static_cast<unsigned long long>(ch - L'0');
+				if (value > 3333ull) break;
+			}
+			// 0 = 无；1-3333 = 自定义数量；超过 3333 = 不限制。
+			const int depth = value == 0ull ? 0
+				: (value > 3333ull ? -1 : static_cast<int>(value));
+			Setting::get()->setCaptureTrailDepth(depth);
+			syncRestoreState();
+			if (onConfirm) onConfirm(depth);
+		},
+		[weak, onCancel]() { if (weak.lock() && onCancel) onCancel(); });
+}
 
-	SettingUi::ModalOptions opt;
-	opt.scope = SettingUi::ModalScope::Content;
-	opt.title = Lang::get(L"setting.captureTrailCustomTitle");
-	opt.paddingX = 18.f;
-	opt.paddingY = 16.f;
-	opt.buttonWidth = 72.f;
-	opt.buttonsTop = 10.f;
-	opt.confirmText = Lang::get(L"setting.confirm");
-	opt.cancelText = Lang::get(L"setting.cancel");
-	opt.confirmOnEnter = true;
-	opt.build = [boxPtr](Ling::Node* card) {
-		auto* box = card->makeChild<Ling::TextBox>();
-		box->setWidthPercent(100.f);
-		box->setHeight(34.f);
-		box->setBorder(1.f, SettingTheme::input);
-		box->setBorderRadius(SettingTheme::radiusSm);
-		box->setBg(SettingTheme::inputBg);
-		box->setColor(SettingTheme::textPrimary);
-		box->setPadding(8.f, 0.f, 8.f, 0.f);
-		box->setFontSize(SettingTheme::fontBase);
-		box->setVerticalCenter(true);
-		box->setSingleLine(true);
-		box->setText(L"");
-		box->setPlaceholder(Lang::get(L"setting.captureTrailCustomPlaceholder"));
-		box->setPlaceholderColor(SettingTheme::placeholder);
-		box->setMarginBottom(0.f);
-		*boxPtr = box;
+// 「自定义保留天数」：输入 0 等同点击「取消」（不改设置、恢复原显示）；1-3333 中正好是
+// 预设档位就直接选中该选项，否则显示成「N 天」的自定义值；超过 3333 按永久保留。
+// 与截图回溯的自定义一样，确认/取消后都把下拉的选中项与显示恢复/更新。
+void WinSettingFeatures::showRetentionCustomDialog(
+	std::shared_ptr<Ling::Button*> ddlHolder,
+	const std::vector<int>& presetValues,
+	const std::vector<std::wstring>& presetLabels,
+	int restoreIndex,
+	const std::wstring& restoreDisplay,
+	std::function<void(int)> applyDays)
+{
+	auto weak = getWeakThis();
+	auto restoreDdl = [ddlHolder, restoreIndex, restoreDisplay]() {
+		if (!*ddlHolder) return;
+		SettingUi::setSelectDdlCurrent(*ddlHolder, restoreIndex);
+		SettingUi::setSelectDdlDisplay(*ddlHolder, restoreDisplay);
 	};
-	// 不自动聚焦：保持 placeholder 可见；TextBox 点击即聚焦。
-	opt.onResult = [this, weak, boxPtr, onConfirm, onCancel](bool ok) {
+	// 打开 Modal 会增删宿主事件订阅：与截图回溯一样排到当前事件之后再开。
+	auto task = [this, weak, ddlHolder, presetValues, presetLabels, restoreDdl, applyDays]() {
 		if (!weak.lock()) return;
-		auto restore = [onCancel]() { if (onCancel) onCancel(); };
-		if (!ok) { restore(); return; }
-
-		std::wstring text = (boxPtr && *boxPtr) ? (*boxPtr)->getText() : L"";
-		while (!text.empty() && iswspace(text.front())) text.erase(text.begin());
-		while (!text.empty() && iswspace(text.back())) text.pop_back();
-
-		// 空 / 含非数字字符：按“取消”处理，不改设置。
-		if (text.empty()) { restore(); return; }
-		for (wchar_t ch : text) {
-			if (ch < L'0' || ch > L'9') { restore(); return; }
-		}
-
-		// 只要判断“0 / 1-9999 / 超过 9999”三档；提前截断，避免超长数字溢出。
-		unsigned long long value = 0;
-		for (wchar_t ch : text) {
-			value = value * 10ull + static_cast<unsigned long long>(ch - L'0');
-			if (value > 9999ull) break;
-		}
-
-		// 0 = 无；1-9999 = 自定义数量；超过 9999 = 不限制。
-		const int depth = value == 0ull ? 0
-			: (value > 9999ull ? -1 : static_cast<int>(value));
-		auto* s = Setting::get();
-		s->setCaptureTrailDepth(depth);
-		syncRestoreState();
-		if (onConfirm) onConfirm(depth);
+		showNumberInputDialog(win,
+			Lang::get(L"setting.retentionCustomTitle"),
+			Lang::get(L"setting.captureTrailCustomPlaceholder"),
+			[this, weak, ddlHolder, presetValues, presetLabels, applyDays, restoreDdl](const std::wstring& text) {
+				if (!weak.lock()) return;
+				bool ok = false;
+				const int days = parseRetentionDays(text, &ok);
+				if (!ok) { restoreDdl(); return; }   // 空 / 非数字 = 取消
+				if (applyDays) applyDays(days);
+				// 与截图回溯一致：输入值正好是预设档位就直接选中它，否则显示实际天数。
+				int preset = -1;
+				for (size_t i = 0; i < presetValues.size(); ++i) {
+					if (presetValues[i] == days) { preset = static_cast<int>(i); break; }
+				}
+				if (*ddlHolder) {
+					if (preset >= 0) {
+						SettingUi::setSelectDdlCurrent(*ddlHolder, preset);
+						SettingUi::setSelectDdlDisplay(*ddlHolder, presetLabels[preset]);
+					}
+					else {
+						SettingUi::setSelectDdlCurrent(*ddlHolder, -1);
+						SettingUi::setSelectDdlDisplay(*ddlHolder, formatRetentionDays(days));
+					}
+				}
+				this->syncRestoreState();
+			},
+			[weak, restoreDdl]() { if (weak.lock()) restoreDdl(); });
 	};
-	SettingUi::Modal::open(win, std::move(opt));
+	if (auto* app = Ling::App::get()) app->dq.TryEnqueue(task);
+	else task();
 }
 
 // 其他功能：原「外观设置 > 其他外观」的四项开关搬到这里（2×2 双栏，保持原排版）
@@ -1548,74 +1704,65 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			});
 		});
 	}
-	// 右列：保存窗口名（只影响「截取焦点窗口」的文件名，默认关闭）
-	mkStateToggle(halfCol(row2, true), L"setting.saveWindowName",
-		[] { return Setting::get()->getSaveWindowName(); },
-		[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
-		L"setting.saveWindowNameTip");
-	// 第五行：左「剪切板记录」保留天数，右「工具栏对齐」
+	// 右列：图片自动识别（复制新图片时后台快速 OCR，只提炼隐藏搜索标签；
+	// 不保存 OCR 全文、卡号或身份证号）
+	mkStateToggle(halfCol(row2, true), L"setting.clipboardAutoOcr",
+		[] { return Setting::get()->getClipboardAutoOcr(); },
+		[](bool on) { Setting::get()->setClipboardAutoOcr(on); }, {},
+		L"setting.clipboardAutoOcrTip");
+	// 第五行：左「剪切板记录」保留天数，右「保存窗口名」
 	{
-		auto* row3 = halfRow(p);
-		row3->setMarginTop(SettingTheme::optionGap);
-		{
-			auto r = SettingUi::optionRow(halfCol(row3, false),
-				Lang::get(L"setting.clipboardRetention"), L"", true,
-				SettingTheme::ctrlH, Lang::get(L"setting.clipboardRetentionTip"));
-			r.row->setMarginBottom(0.f);
-			const std::vector<std::wstring> labels{
-				Lang::get(L"setting.clipboardRetentionPermanent"),
-				Lang::get(L"setting.clipboardRetention7"),
-				Lang::get(L"setting.clipboardRetention30"),
-				Lang::get(L"setting.clipboardRetention60") };
-			const int values[]{ -1, 7, 30, 60 };
-			const int days = Setting::get()->getClipboardRetentionDays();
-			int cur = 0;
-			for (int i = 0; i < 4; ++i)
-				if (values[i] == days) { cur = i; break; }
-			auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
-				[this, values](int i, const std::wstring&) {
-					if (i < 0 || i >= 4) return;
-					Setting::get()->setClipboardRetentionDays(values[i]);
-					this->syncRestoreState();
-				});
-			ddl->setWidth(SettingTheme::dropdownWidth);
-			ddl->setFlexShrink(0.f);
-		}
-		{
-			// 右列：工具栏对齐
-			const std::vector<std::wstring> labels{
-				Lang::get(L"setting.alignLeft"), Lang::get(L"setting.alignRight"), Lang::get(L"setting.alignCenter") };
-			auto r = SettingUi::optionRow(halfCol(row3, true), Lang::get(L"setting.toolbarAlign"), L"", true,
-				SettingTheme::ctrlH, Lang::get(L"setting.toolbarAlignTip"));
-			r.row->setMarginBottom(0.f);
-			auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels,
-				Setting::get()->getCaptureToolbarAlign(),
-				[this](int i, const std::wstring&) {
-					Setting::get()->setCaptureToolbarAlign(i);
-					this->syncRestoreState();
-					// 截图会话正好开着：立刻按新对齐重排（用户手动拖过工具栏时不生效，属预期）
-					if (auto* cap = WinCap::get()) cap->layoutTools();
-				});
-			ddl->setWidth(SettingTheme::dropdownWidth);
-			ddl->setFlexShrink(0.f);
-		}
+		auto* row5 = halfRow(p);
+		row5->setMarginTop(SettingTheme::optionGap);
+		auto r = SettingUi::optionRow(halfCol(row5, false),
+			Lang::get(L"setting.clipboardRetention"), L"", true,
+			SettingTheme::ctrlH, Lang::get(L"setting.clipboardRetentionTip"));
+		r.row->setMarginBottom(0.f);
+		const std::vector<std::wstring> labels{
+			Lang::get(L"setting.clipboardRetention7"),
+			Lang::get(L"setting.clipboardRetention30"),
+			Lang::get(L"setting.clipboardRetention60"),
+			Lang::get(L"setting.retentionCustom"),
+			Lang::get(L"setting.clipboardRetentionPermanent") };
+		const std::vector<int> values{ 7, 30, 60, -2, -1 };   // -2 = 自定义输入；-1 = 永久保留（最后）
+		const auto state = retentionDdlState(Setting::get()->getClipboardRetentionDays(), values, labels, 4);
+		const int cur = state.first;
+		const std::wstring currentDisplay = state.second;
+		const std::wstring display = cur >= 0 ? L"" : currentDisplay;
+		auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
+		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
+			[this, ddlHolder, values, labels](int i, const std::wstring&) {
+				if (i < 0 || i >= (int)values.size()) return;
+				const int v = values[i];
+				if (v == -2) {
+					const auto live = retentionDdlState(
+						Setting::get()->getClipboardRetentionDays(), values, labels, 4);
+					if (*ddlHolder) {
+						SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+						SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+					}
+					showRetentionCustomDialog(ddlHolder, values, labels, live.first, live.second,
+						[](int days) { Setting::get()->setClipboardRetentionDays(days); });
+					return;
+				}
+				Setting::get()->setClipboardRetentionDays(v);
+				this->syncRestoreState();
+			}, false, {}, display);
+		*ddlHolder = ddl;
+		ddl->setWidth(SettingTheme::dropdownWidth);
+		ddl->setFlexShrink(0.f);
+		mkStateToggle(halfCol(row5, true), L"setting.saveWindowName",
+			[] { return Setting::get()->getSaveWindowName(); },
+			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
+			L"setting.saveWindowNameTip");
 	}
 
-	// 最后一行：左「全屏参考线」、右「截图回溯」。按「识别模型 → 模型规格」那套半栏布局：
-	// 单个开关只占半栏，不拉满整行（grid2Cells 会把落单的项撑成整行，所以这里用 halfRow/halfCol）。
+	// 最后一行：「截图回溯」+「全屏参考线」并排
 	{
 		auto* rowLast = halfRow(p);
 		rowLast->setMarginTop(SettingTheme::optionGap);
-		mkStateToggle(halfCol(rowLast, false), L"setting.captureGuideLines",
-			[] { return Setting::get()->getCaptureGuideLines(); },
-			[](bool on) { Setting::get()->setCaptureGuideLines(on); },
-			[](bool) {
-				// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
-				if (auto* cap = WinCap::get()) cap->refresh();
-			},
-			L"setting.captureGuideLinesTip");
 		{
-			auto r = SettingUi::optionRow(halfCol(rowLast, true), Lang::get(L"setting.captureTrail"), L"", true,
+			auto r = SettingUi::optionRow(halfCol(rowLast, false), Lang::get(L"setting.captureTrail"), L"", true,
 				SettingTheme::ctrlH, Lang::get(L"setting.captureTrailTip"));
 			r.row->setMarginBottom(0.f);
 			const std::vector<std::wstring> labels{
@@ -1625,33 +1772,28 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 				Lang::get(L"setting.captureTrail10"),
 				Lang::get(L"setting.captureTrailCustom"),
 				Lang::get(L"setting.captureTrailUnlimited") };
-			const int values[]{ 0, 3, 5, 10, -2, -1 };
-			const int depth = Setting::get()->getCaptureTrailDepth();
-			// 自定义深度不在 values 里：current 用 -1 表示「无对应选项」，
-			// 触发框显示实际张数，展开时列出全部选项（含「自定义」，可再次编辑）。
-			int cur = -1;
-			for (int i = 0; i < 6; ++i)
-				if (values[i] == depth) { cur = i; break; }
-			std::wstring display;
-			if (depth > 0 && depth != 3 && depth != 5 && depth != 10)
-				display = std::to_wstring(depth) + L" 张";
-			const std::wstring currentDisplay = !display.empty() ? display
-				: (cur >= 0 ? labels[cur] : labels[0]);
-			const int restoreIndex = cur;
+			const std::vector<int> values{ 0, 3, 5, 10, -2, -1 };
+			const auto init = trailDdlState(Setting::get()->getCaptureTrailDepth(), values, labels);
+			const int cur = init.first;
+			const std::wstring currentDisplay = init.second;
+			const std::wstring display = cur >= 0 ? L"" : currentDisplay;
 			auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
 			auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
-				[this, values, labels, ddlHolder, currentDisplay, restoreIndex](int i, const std::wstring&) {
-					if (i < 0 || i >= 6) return;
+				[this, values, labels, ddlHolder](int i, const std::wstring&) {
+					if (i < 0 || i >= (int)values.size()) return;
 					const int v = values[i];
 					if (v == -2) {
 						// 下拉弹层自己会收回；排到当前事件之后再开输入卡片。
+						// 用当前设置实时算显示：取消 / 输入 0 时回到最新的值，而不是建页时的旧值。
+						const auto live = trailDdlState(
+							Setting::get()->getCaptureTrailDepth(), values, labels);
 						if (*ddlHolder) {
-							SettingUi::setSelectDdlCurrent(*ddlHolder, -1);
-							SettingUi::setSelectDdlDisplay(*ddlHolder, currentDisplay);
+							SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+							SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
 						}
 						auto weak = this->getWeakThis();
 						if (auto* app = Ling::App::get()) {
-							app->dq.TryEnqueue([this, weak, ddlHolder, currentDisplay, restoreIndex, values, labels]() {
+							app->dq.TryEnqueue([this, weak, ddlHolder, live, values, labels]() {
 								if (!weak.lock()) return;
 								showTrailDepthDialog(
 									[ddlHolder, values, labels](int n) {
@@ -1670,8 +1812,8 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 											// 输入的正好是已有档位（3 / 5 / 10）时直接选中该选项，
 											// 不要落成「自定义」。
 											int preset = -1;
-											for (int k = 0; k < 6; ++k) {
-												if (values[k] == n) { preset = k; break; }
+											for (size_t k = 0; k < values.size(); ++k) {
+												if (values[k] == n) { preset = static_cast<int>(k); break; }
 											}
 											if (preset >= 0) {
 												SettingUi::setSelectDdlCurrent(*ddlHolder, preset);
@@ -1684,10 +1826,10 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 											}
 										}
 									},
-									[ddlHolder, currentDisplay, restoreIndex]() {
+									[ddlHolder, live]() {
 										if (*ddlHolder) {
-											SettingUi::setSelectDdlCurrent(*ddlHolder, restoreIndex);
-											SettingUi::setSelectDdlDisplay(*ddlHolder, currentDisplay);
+											SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+											SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
 										}
 									});
 							});
@@ -1701,5 +1843,14 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			ddl->setWidth(SettingTheme::dropdownWidth);
 			ddl->setFlexShrink(0.f);
 		}
+		// 右列：全屏参考线
+		mkStateToggle(halfCol(rowLast, true), L"setting.captureGuideLines",
+			[] { return Setting::get()->getCaptureGuideLines(); },
+			[](bool on) { Setting::get()->setCaptureGuideLines(on); },
+			[](bool) {
+				// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
+				if (auto* cap = WinCap::get()) cap->refresh();
+			},
+			L"setting.captureGuideLinesTip");
 	}
 }

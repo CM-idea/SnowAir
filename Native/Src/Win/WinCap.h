@@ -16,6 +16,8 @@ class SelectionChrome;
 class WinCap : public AnnotHost
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 0;
+	virtual uint64_t typeMask() const override { return kTag | AnnotHost::kTag; }
 	~WinCap();
 	// 进入截图会话时的起始形态（决定建窗后要不要接着切到录屏/演示画布）
 	enum class StartMode { Normal, Record, Demo };
@@ -211,6 +213,8 @@ public:
 	// 设置页改了「鼠标轨迹效果」：临时叠加状态作废，按新选择来
 	void onTrailEffectChanged();
 	bool adjustMagnifierZoom(int wheelDelta);
+	// 有没有未撤销的标注：长截图导出时用来判断能否跳过整张合成（省一次上百 MB 的拷贝）
+	bool hasAnnotShapes() const;
 private:
 	friend class SelectionChrome;
 	friend class CapVideo;
@@ -282,7 +286,6 @@ private:
 	void rememberLastRegion();
 	bool beginMaskResize(POINT pos);
 	void applyMaskHitCursor(MaskHit hit);
-	bool hasAnnotShapes() const;
 	// 双击空白处是否等于「复制并退出」：仅截图 Adjust；命中标注/控点、选区边角、
 	// 信息栏（onDown 里已先返回）、编辑/绘制中都不算空白。
 	bool canFinishOnBlankDoubleClick(POINT pos);

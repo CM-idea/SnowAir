@@ -88,7 +88,8 @@ public:
 	// 离线 OCR 模型档位：0 = 轻量（默认，最快，不含日文假名），1 = 标准（支持日文）
 	int getOcrPackVariant();
 	void setOcrPackVariant(int v);
-	// OCR 结果版式：0 = 原位覆盖（默认），1 = 文本重排（整段可编辑文本框）
+	// OCR 结果版式：0 = 原位覆盖（默认，截图按原位显示识别文字；贴图只叠透明选区），
+	// 1 = 文本重排（整段可编辑文本框）
 	int getOcrResultMode();
 	void setOcrResultMode(int v);
 
@@ -113,7 +114,7 @@ public:
 	// 「功能提示」总开关：开则在设置项旁显示说明问号（默认开）
 	bool getFeatureTips();
 	void setFeatureTips(bool on);
-	// 「快捷键提示」：工具栏停悬文字后追加当前键位（"矩形" → "矩形（1）"）。默认关闭
+	// 「快捷键提示」：工具栏停悬文字后追加当前键位（"形状" → "形状（1）"）。默认关闭
 	bool getHotkeyTip();
 	void setHotkeyTip(bool on);
 	// 「全屏参考线」：开启后截图时的十字光标换成贯穿全屏的十字细线（0.5px）。默认关闭
@@ -297,12 +298,23 @@ public:
 	// 只在「其他功能 → 保存窗口名」打开时使用，内容固定为「焦点窗口_<时间>」。
 	static std::wstring focusedWindowSaveFormat();
 	int getHistoryRetentionDays();
+	// 文件保留天数：-1 = 永久保留（默认），1-3333 = 自定义天数。
 	void setHistoryRetentionDays(int days);
-	// 剪切板记录保留天数：-1 = 永久保留（默认），其它为 7 / 30 / 60 天。
+	// 剪切板记录保留天数：-1 = 永久保留（默认），1-3333 = 自定义天数（7 / 30 / 60 为预设档位）。
 	int getClipboardRetentionDays();
 	void setClipboardRetentionDays(int days);
+	// 图片自动识别：复制图片后在本机快速 OCR，只提取身份证 / 银行卡等隐藏搜索标签，
+	// 不保存 OCR 全文、卡号或身份证号。
+	bool getClipboardAutoOcr();
+	void setClipboardAutoOcr(bool on);
+	// 给指定剪贴板条目追加隐藏搜索标签（去重；不写标签行，只参与搜索）。
+	bool addClipboardSearchTags(const std::wstring& id, const std::vector<std::wstring>& tags);
+	// 移除一个隐藏搜索标签（例如发票自动识别后不再保留「二维码」）。
+	bool removeClipboardSearchTag(const std::wstring& id, const std::wstring& tag);
+	// 读取指定条目的隐藏搜索标签（后台 OCR 写完后的最终值，供面板刷新）。
+	std::vector<std::wstring> getClipboardSearchTags(const std::wstring& id);
 	void pruneExpiredClipboard();
-	// 截图回溯深度：0 无 / 3 / 5 / 10 / 自定义 1-9999 / -1 不限制。
+	// 截图回溯深度：0 无 / 3 / 5 / 10 / 自定义 1-3333 / -1 不限制。
 	// 表示当前截图之外还能向前回溯的条数。
 	int getCaptureTrailDepth();
 	void setCaptureTrailDepth(int depth);
@@ -357,6 +369,8 @@ public:
 		int height{ 0 };
 		int durationSec{ 0 };      // 录屏时长（秒）；截图/未知为 0
 		long long createdAt{ 0 };  // ms epoch
+		// 隐藏 OCR 标签（身份证/银行卡/合同/发票等）：不显示，只参与历史搜索
+		std::vector<std::wstring> searchTags;
 		// 仅剪切板条目的界面数据（不落盘）
 		std::wstring text;
 		std::vector<std::wstring> files;
@@ -395,6 +409,8 @@ public:
 	std::vector<std::vector<std::wstring>> getHistoryTagsForPaths(
 		const std::vector<std::wstring>& paths);
 	void setHistoryTags(const std::wstring& filePath, const std::vector<std::wstring>& tags);
+	// 隐藏 OCR 标签：按真实文件路径写进历史条目，只参与搜索，不在卡片/标签面板显示
+	void addHistorySearchTags(const std::wstring& filePath, const std::vector<std::wstring>& tags);
 	// 所有可用标签（去重 + 字典序，只保留文件仍存在的条目）
 	std::vector<std::wstring> getAllHistoryTags();
 	void pruneExpiredHistory();
@@ -424,6 +440,14 @@ public:
 		long long createdAt{ 0 };
 		unsigned hash{ 0 };     // 去重用（图片像素 / 文件路径串的 FNV-1a）
 		std::vector<std::wstring> tags;   // 自定义标签（筛选「全部」时可把剪切板条目筛出来）
+		// 只参与搜索、不在卡片上显示的隐藏关键词（如二维码图片加「二维码」）。
+		// 搜索框命中它即可找到条目，但标签行 / 标签筛选面板都不显示。
+		std::vector<std::wstring> searchTags;
+		// 来源进程的 exe 完整路径（仅剪贴板条目；用来在卡片上显示来源应用图标）。
+		// 老数据 / 取不到来源时为空。
+		std::wstring sourceApp;
+		// 置顶：固定在列表最上面（仅剪贴板条目；置顶卡片顶部画绿线）
+		bool pinned{ false };
 	};
 	std::filesystem::path getClipboardDir();
 	std::filesystem::path getPinHistoryDir();
@@ -445,7 +469,7 @@ public:
 	// 搜索/分类/标签都在 SQL 里过滤，不需要把全部行读进内存。
 	struct ClipboardQuery
 	{
-		int kind{ 0 };                    // 0 全部 / 2 文字 / 3 图片 / 4 文件
+		int kind{ 0 };                    // 0 全部 / 2 文字 / 3 图片 / 4 文件 / 9 色值 / 10 链接
 		std::wstring tag;                 // 自定义分类名
 		bool favoritesOnly{ false };
 		std::vector<std::wstring> favoriteIds;   // 收藏分类用的条目 id
@@ -471,6 +495,8 @@ public:
 	bool clipboardDbLoadIntoCache();
 	bool clipboardDbUpsert(const ClipboardItem& item);
 	bool clipboardDbDelete(const std::wstring& id);
+	// 批量删行（死行清理用，单事务）
+	bool clipboardDbDeleteMany(const std::vector<std::wstring>& ids);
 	bool clipboardDbApplyDiff(const std::vector<ClipboardItem>& items);
 	bool clipboardDbReplaceAll(const std::vector<ClipboardItem>& items);
 	bool clipboardDbHasMarker();
@@ -484,15 +510,23 @@ public:
 	std::wstring getLocalDataText(const std::wstring& key);
 	bool setLocalDataText(const std::wstring& key, const std::wstring& json);
 	void setClipboardTags(const std::wstring& id, const std::vector<std::wstring>& tags);
-	void addClipboardText(const std::wstring& text, bool dedup = true);
+	void addClipboardText(const std::wstring& text, bool dedup = true,
+		const std::wstring& sourceApp = L"");
 	// 插件便签：按 id 改写文本（挪到最前）；id 不存在或不是文本返回 false
 	bool setClipboardText(const std::wstring& id, const std::wstring& text);
-	void addClipboardImage(int w, int h, const std::vector<BYTE>& bgra);
+	void addClipboardImage(int w, int h, const std::vector<BYTE>& bgra,
+		const std::wstring& sourceApp = L"");
 	// 文件列表（资源管理器 / Word / PPT 等复制的文件）：只记路径，可以一次多个
-	void addClipboardFiles(const std::vector<std::wstring>& files);
+	void addClipboardFiles(const std::vector<std::wstring>& files,
+		const std::wstring& sourceApp = L"");
+	// 置顶 / 取消置顶（仅剪贴板条目；列表按 pinned 优先排序）
+	bool setClipboardPinned(const std::wstring& id, bool pinned);
 	// 启动时收敛旧数据里同内容的重复条目（文本 / 图片 / 文件组）
 	void dedupeClipboardItems();
 	void removeClipboardItem(const std::wstring& id);
+	// 历史文件被删除后调用：把引用了同一路径的剪贴板条目裁掉该路径（空了就删条目）。
+	// 不联动的话，「复制历史截图 → 删除截图」会留下一条永远不可用的死行。
+	void removeClipboardReferencesToPath(const std::wstring& filePath);
 	// 复制历史里的剪切板条目：把该条挪到最前面（更新时间），不生成重复条目。返回是否真的挪动了
 	bool touchClipboardItem(const std::wstring& id);
 	void clearClipboardHistory();

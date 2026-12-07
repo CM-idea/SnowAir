@@ -292,7 +292,7 @@ void ShapeLine::updateAngleLabel()
 	if (kind_ != Angle || !win || !win->history) return;
 	const std::wstring label = angleLabelText();
 	for (auto& s : win->history->shapes) {
-		if (auto* t = dynamic_cast<ShapeText*>(s.get());
+		if (auto* t = castAs<ShapeText>(s.get());
 			t && t->attachTo == this && !s->isUndo) {
 			t->setAutoText(label);
 		}

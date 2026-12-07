@@ -28,15 +28,33 @@ namespace
 	HANDLE g_ready{ nullptr };
 	// 下面这些只被钩子线程读写（setBindings/uninstall 在起停前后设置，天然有先后）
 	// —— 延迟 Win（有 Win 组合热键时整条接管）——
+	// Win 键有两份状态：物理上的（用户手指）和系统眼里的（SendInput 之后的键状态）。
+	// 不变量：**每次由我们补发的 Win 按下，必须恰好对应一次补发的 Win 抬起**。
+	// 之前用两个 bool（扣着 / 是否命中）表达，漏掉了"已经替系统按下去了"这一态 ——
+	// 非本程序的 Win 组合（Win+E / Win+R）放行后系统按着 Win，松手却不再补抬起，
+	// 于是 Win 卡在按下：之后按任何键都触发 Win 快捷键，直到再点一下 Win 才恢复（议题 #191）。
+	// 用一个显式状态机把这份状态收拢，任何路径都只能从一处改状态。
+	enum class WinKeyState
+	{
+		Idle,       // 物理与系统都认为 Win 没按下
+		Deferred,   // 物理按下被我们扣住，系统还不知道（命中本程序的 Win 组合时整条吞掉）
+		Forwarded,  // 已经替系统补发过 Win 按下（放行 Win+E 这类别人的组合）→ 松手必须补抬起
+	};
 	std::atomic<bool> g_winDeferredOn{ false }; // UI 线程写：是否启用延迟 Win
-	bool g_winHeld{ false };      // 钩子线程：Win 目前被我们扣着（系统没看到它按下）
-	bool g_winUsed{ false };      // 钩子线程：这次 Win 期间命中了我们的组合
+	std::atomic<bool> g_winDown{ false };       // Win 真实物理按下（面板重装钩子时恢复修饰键用）
+	WinKeyState g_winState{ WinKeyState::Idle };
+	bool g_winUsed{ false };      // 只在 Deferred 下有意义：这次 Win 期间命中了我们的组合
 	HHOOK g_hook{ nullptr };
 	bool g_hookOk{ false };
 	UINT g_liveMods{ 0 };             // 当前物理按下的修饰键
 	std::vector<HookBinding> g_bindings;
 	// 回调表：只在 UI 线程读（hookWndProc），setBindings 里一次性整体替换
 	std::vector<std::function<void()>> g_callbacks;
+	// 只补掩码、不吞键的绑定：RegisterHotKey 注册成功的组合，主键在系统热键分发阶段
+	// 就被消费，钩子的「吞键」分支走不到；这里在物理按下时补一个掩码键，
+	// 让全局热键（注册型 / 兜底型 / 系统按键）走同一套输入法切换防护。
+	std::vector<std::wstring> g_maskChords;
+	std::vector<HookBinding> g_masks;
 	// 绑定换代号：换代前 Post 出去、换代后才到 UI 线程的旧 kMsgFire 一律丢弃
 	std::atomic<unsigned> g_generation{ 0 };
 	// 本钩子线程**装钩子那一刻**的代号。thread_local：hookProc 与 hookThread 跑的同一个线程。
@@ -104,6 +122,29 @@ namespace
 		SendInput(1, &in, sizeof(INPUT));
 	}
 
+	// 补发一个无含义的掩码键：0xE8 未分配，前台程序不会对它做任何事，但足以让系统
+	// 认为「Ctrl/Alt + Shift 之间按过别的键」，松手时不再切换输入法/键盘布局。
+	// 注入事件带 LLKHF_INJECTED，本钩子会跳过它，不会绕回来。
+	void injectMaskKey()
+	{
+		INPUT in[2]{};
+		in[0].type = INPUT_KEYBOARD;
+		in[0].ki.wVk = 0xE8;
+		in[1].type = INPUT_KEYBOARD;
+		in[1].ki.wVk = 0xE8;
+		in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+		SendInput(2, in, sizeof(INPUT));
+	}
+
+	// 收尾：如果系统那边正按着我们补发的 Win，补回抬起并把状态归零。
+	// 幂等 —— 只有 Forwarded 才发事件，任何路径都可以放心调用（钩子重建 / 卸载 / 重新按下）。
+	void releaseForwardedWin()
+	{
+		if (g_winState != WinKeyState::Forwarded) return;
+		injectWin(true);
+		g_winState = WinKeyState::Idle;
+	}
+
 	LRESULT CALLBACK hookProc(int code, WPARAM wp, LPARAM lp)
 	{
 		if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
@@ -132,22 +173,36 @@ namespace
 			return 1;
 		}
 		if (const UINT bit = modBit(kb->vkCode)) {
+			// 记录 Win 的真实物理状态（给面板重装钩子时恢复修饰键用）
+			if (bit == MOD_WIN) g_winDown.store(!up, std::memory_order_relaxed);
 			// Win 的抬起：本次组合如果是本进程的 Win 热键，就连抬起一起吞掉，
 			// 否则系统会在松手时弹出开始菜单（快捷功能生效了，菜单也弹了）。
 			if (bit == MOD_WIN && g_winDeferredOn.load(std::memory_order_relaxed)) {
+				g_liveMods &= ~bit;
 				if (up) {
-					g_liveMods &= ~bit;
-					const bool wasHeld = g_winHeld;
-					const bool used = g_winUsed;
-					g_winHeld = false;
+					// 松手：按状态决定补什么。不变量在这里兑现 ——
+					// Forwarded 一定要补回抬起（系统按着），Deferred 只有"单按 Win"才补一对。
+					switch (g_winState) {
+					case WinKeyState::Forwarded:
+						releaseForwardedWin();
+						break;
+					case WinKeyState::Deferred:
+						// 命中过组合 → 什么都不补（不弹菜单）；只按了 Win → 补发按下+抬起，开始菜单照常
+						if (!g_winUsed) { injectWin(false); injectWin(true); }
+						g_winState = WinKeyState::Idle;
+						break;
+					case WinKeyState::Idle:
+					default:
+						// 没见过这次按下（钩子刚重建 / 上一次抬起丢了）：吞掉，不补任何事件
+						break;
+					}
 					g_winUsed = false;
-					// 扣着的时候松手：命中过组合 → 什么都不补（不弹菜单）；
-					// 只是单独按了 Win → 补发按下+抬起，开始菜单照常出来
-					if (wasHeld && !used) { injectWin(false); injectWin(true); }
 					return 1;
 				}
+				// 按下：上一次的 Forwarded 还没等到抬起就把状态弄丢了，先补抬起再重新扣住
+				releaseForwardedWin();
 				g_liveMods |= bit;
-				g_winHeld = true;
+				g_winState = WinKeyState::Deferred;
 				g_winUsed = false;
 				return 1;
 			}
@@ -179,18 +234,37 @@ namespace
 		if (!up) {
 			for (auto& b : g_bindings) if (b.doubleTap) b.tapArmed = false;
 		}
+		// 注册型热键的掩码：主键由系统热键消费，这里只补掩码、不吞键。
+		// 按下补一次（长按不重复），抬起复位。
+		if (!up) {
+			for (auto& m : g_masks) {
+				if (m.key != kb->vkCode) continue;
+				if ((g_liveMods & m.mods) != m.mods) continue;
+				if (m.keyDown) break;
+				m.keyDown = true;
+				if ((g_liveMods & MOD_SHIFT) && (g_liveMods & (MOD_CONTROL | MOD_ALT)))
+					injectMaskKey();
+				break;
+			}
+		}
+		else {
+			for (auto& m : g_masks) if (m.key == kb->vkCode) m.keyDown = false;
+		}
 		// 扣着 Win 时来了别的键：先看它是不是我们的 Win 组合。
 		// 命中 → 交给下面的绑定匹配（它会吞主键），并标记"这次 Win 已用掉"；
 		// 没命中 → 立刻把 Win 补发回去再放行，Win+E 这类系统组合不受影响。
-		if (!up && g_winHeld) {
+		// 注意这里只从 Deferred 迁移一次：一旦 Forwarded，后面的键直接交给系统，
+		// 不再重复补发按下（重复补发只会让"按下/抬起"配不成对）。
+		if (!up && g_winState == WinKeyState::Deferred) {
 			const UINT vk = kb->vkCode;
 			bool match = false;
 			for (const auto& b : g_bindings) {
 				if (b.key == vk && (b.mods & MOD_WIN)) { match = true; break; }
 			}
 			if (!match) {
-				injectWin(false);
-				g_winHeld = false;
+				injectWin(false);                 // 替系统按下，这个组合照常生效
+				g_winState = WinKeyState::Forwarded;
+				g_winUsed = false;
 			}
 			else {
 				g_winUsed = true;
@@ -218,6 +292,10 @@ namespace
 				b.keyDown = true;
 				b.swallowUp = true;
 				swallowed = true;
+				// 主键被吞后，系统只看到 Ctrl+Shift（或 Alt+Shift）按下又松开 → 会切输入法。
+				// 补一个掩码键，打断系统的「没有其它按键」判断。
+				if ((g_liveMods & MOD_SHIFT) && (g_liveMods & (MOD_CONTROL | MOD_ALT)))
+					injectMaskKey();
 			}
 			else {
 				// 抬起：只按主键匹配 —— 用户先松修饰键再松主键时，此刻 g_liveMods 已经变了，
@@ -356,7 +434,15 @@ namespace
 		// 会话绑定在前：录屏时的 F1 必须先归"开始/暂停录制"，不能被全局热键的"区域截图"截走
 		add(g_session);
 		add(g_main);
-		if (parsed.empty()) return;
+		// 掩码绑定只参与"补掩码"，不参与派发/吞键；先解析，供 hookProc 用
+		g_masks.clear();
+		for (const auto& chord : g_maskChords) {
+			HookBinding hb;
+			if (!parseChord(chord, hb.mods, hb.key) || hb.key == 0) continue;
+			g_masks.push_back(hb);
+		}
+		// 没有动作绑定、但有掩码绑定：钩子仍要装（只补掩码、不吞键）
+		if (parsed.empty() && g_masks.empty()) return;
 
 		g_liveMods = 0;
 		// 先换代、再换表：这时若上一轮的钩子线程还活着，它下一次按键就会看到代号不符、
@@ -389,6 +475,28 @@ namespace HotkeyHook
 		g_winDeferredOn.store(on, std::memory_order_relaxed);
 	}
 
+	void setMaskBindings(std::vector<std::wstring> chords)
+	{
+		// 只保存；下一次 installMerged（setBindings / setSessionBindings）统一解析
+		g_maskChords = std::move(chords);
+	}
+
+	// RegisterHotKey 路径：主键在系统热键分发阶段就被消费，低级钩子那份掩码逻辑走不到。
+	// 收到 WM_HOTKEY 时修饰键通常还按着，这里补一个掩码键，避免松手切输入法。
+	// 可在任意线程调用；只有 Shift + Ctrl/Alt 同时按着才发。
+	void maskLangToggle()
+	{
+		const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+		const bool ctrlAlt = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
+			|| (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+		if (shift && ctrlAlt) injectMaskKey();
+	}
+
+	bool winHeld()
+	{
+		return g_winDown.load(std::memory_order_relaxed);
+	}
+
 	void uninstall()
 	{
 		// 录制状态随钩子一起撤销：否则钩子下次重装后会一直处于消费所有按键的状态
@@ -402,6 +510,12 @@ namespace HotkeyHook
 			g_thread = nullptr;
 			g_tid = 0;
 		}
+		// 钩子线程已退出：把「延迟 Win」状态收干净。
+		// 若停在 Forwarded，系统那边还按着我们补发的 Win，必须先补回抬起；
+		// 否则钩子重建后状态丢失，Win 就永远卡在按下（之后按任何键都触发 Win 快捷键）。
+		releaseForwardedWin();
+		g_winUsed = false;
+		g_winDown.store(false, std::memory_order_relaxed);
 		// 换代：把还压在消息队列里的旧 kMsgFire 全部作废
 		g_generation.fetch_add(1, std::memory_order_relaxed);
 		g_bindings.clear();

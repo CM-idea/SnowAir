@@ -15,6 +15,24 @@ bool offlineCanServe(const std::wstring& sourceLang, const std::wstring& targetL
 {
 	return TranslateModelManager::instance().canServeOffline(sourceLang, targetLang);
 }
+
+// 简繁字形转换：走系统 NLS（LCMapStringEx），零数据、零体积、不联网。
+// 上游模型库只有 X↔en 的翻译对（models/zh-en、models/zh_hant-en），没有 zh↔zh_hant，
+// 所以简繁只能用字形对照，不能交给翻译引擎。
+std::wstring mapZhScript(const std::wstring& text, bool toTraditional)
+{
+	if (text.empty()) return text;
+	const DWORD flags = toTraditional ? LCMAP_TRADITIONAL_CHINESE : LCMAP_SIMPLIFIED_CHINESE;
+	const int need = LCMapStringEx(L"zh-CN", flags, text.data(), (int)text.size(),
+		nullptr, 0, nullptr, nullptr, 0);
+	if (need <= 0) return text;
+	std::wstring out((size_t)need, L'\0');
+	const int got = LCMapStringEx(L"zh-CN", flags, text.data(), (int)text.size(),
+		out.data(), need, nullptr, nullptr, 0);
+	if (got <= 0) return text;
+	out.resize((size_t)got);
+	return out;
+}
 }
 
 TranslateService& TranslateService::instance()
@@ -65,6 +83,23 @@ std::vector<std::wstring> TranslateService::providerChain(const std::wstring& pr
 
 TranslateResult TranslateService::translateOnce(const TranslateRequest& req)
 {
+	// 简↔繁：离线这一档用本地字形转换（上游没有 zh↔zh_hant 模型，交给引擎只会绕英语重译）。
+	// 在线服务是词语级转换（后台→後臺、头发→頭髮），比本地逐字表准，所以那里照常发请求。
+	// （源码语可能是 auto，这里先补上再判）
+	{
+		std::wstring src = req.sourceLang, tgt = req.targetLang;
+		TranslateLangs::resolveDirection(src, tgt, req.text);
+		// 只有走到离线这一档才本地转（在线服务是词语级转换，比本地逐字表准）
+		if (TranslateLangs::isZhScriptPair(src, tgt)
+			&& resolveProvider(req.provider) == TranslateProvider::Offline) {
+			TranslateResult r;
+			r.ok = true;
+			r.detectedSourceLang = src;
+			r.providerUsed = TranslateProvider::Offline;
+			r.text = mapZhScript(req.text, TranslateLangs::baseCode(tgt) == L"zh_hant");
+			return r;
+		}
+	}
 	if (resolveProvider(req.provider) == TranslateProvider::Offline)
 		return BergamotEngine::translateSync(req);
 
@@ -134,6 +169,27 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 		TranslateRequest req = base;
 		TranslateLangs::resolveDirection(req.sourceLang, req.targetLang, joined);
 
+		// 简繁对：在线服务的转换是词语级的（后台→後臺、头发→頭髮），比本地逐字表准，
+		// 所以只有"离线"这一档才在本地转；选在线就照常发给在线服务做转换。
+		const bool zhScriptPair = TranslateLangs::isZhScriptPair(req.sourceLang, req.targetLang);
+		if (zhScriptPair && resolveProvider(base.provider) == TranslateProvider::Offline) {
+			const bool toTrad = TranslateLangs::baseCode(req.targetLang) == L"zh_hant";
+			TranslateResult r;
+			r.ok = true;
+			r.detectedSourceLang = req.sourceLang;
+			r.providerUsed = TranslateProvider::Offline;
+			for (size_t i = 0; i < segments.size(); i++) {
+				std::wstring line = mapZhScript(segments[i], toTrad);
+				for (auto& c : line) {
+					if (c == L'\r' || c == L'\n') c = L' ';
+				}
+				if (i) r.text += L'\n';
+				r.text += line;
+			}
+			if (cb) cb(r);
+			return;
+		}
+
 		auto chain = providerChain(base.provider, req.sourceLang, req.targetLang);
 
 		TranslateResult r;
@@ -147,9 +203,11 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 			std::wstring sourceLang;
 		};
 		std::vector<LinePlan> plans(segments.size());
+		// 简繁对不走"已是目标语就保留"：目标繁体、原文简体时，isSameLang 会把两者
+		// 当成同族直接保留原文（表现就是"简→繁出来的还是简体"）。
 		for (size_t i = 0; i < segments.size(); i++) {
 			// 已是目标语的行原样保留，不送翻译。
-			if (TranslateLangs::isSameLang(req.targetLang, segments[i])) {
+			if (!zhScriptPair && TranslateLangs::isSameLang(req.targetLang, segments[i])) {
 				plans[i].action = LineAction::Keep;
 				okCount++;
 				continue;

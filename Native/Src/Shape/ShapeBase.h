@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <include/Ling.h>
 #include <algorithm>
 #include <functional>
@@ -9,6 +10,8 @@ class AnnotHost;
 class ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 0;
+	virtual uint64_t typeMask() const { return 0; }
 	ShapeBase(AnnotHost* win);
 	virtual ~ShapeBase();
 	virtual void paint(ID2D1DeviceContext* ctx) = 0;

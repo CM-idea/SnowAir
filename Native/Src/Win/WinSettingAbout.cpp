@@ -443,7 +443,7 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	freqDdl->setPadding(4.f, 0.f, 4.f, 0.f);
 	freqDdl->setBorderRadius(4.f);
 	for (auto& c : freqDdl->children) {
-		if (auto* lab = dynamic_cast<Ling::Label*>(c.get())) {
+		if (auto* lab = castAs<Ling::Label>(c.get())) {
 			lab->setFontSize(12.f);
 			lab->setColor(SettingTheme::textTertiary);
 		}

@@ -746,6 +746,72 @@ int RunSelfTest()
 		check(ok, L"焦点窗口文件名 = 焦点窗口_YYYY-MM-DD_HH-mm-ss");
 	}
 
+	// —— 文字 / 底色可读性（OCR 结果重绘）——
+	{
+		const uint32_t white = 0xFFFFFFFFu;
+		const uint32_t black = 0x000000FFu;
+		check(approx(Util::relativeLuminance(white), 1.f, 0.01f), L"相对亮度：白 = 1");
+		check(approx(Util::relativeLuminance(black), 0.f, 0.01f), L"相对亮度：黑 = 0");
+		check(Util::contrastRatio(white, black) > 20.9f, L"对比度：黑白 ≈ 21");
+
+		// 关键回归：深色底上的中灰字必须变亮，不能按"文字自身亮度"判成深色字
+		const uint32_t darkBg = 0x1E1E1FFF;
+		const uint32_t midGray = 0x3C3C3CFF;   // 与深色底几乎同色
+		const uint32_t onDark = Util::readableTextColor(darkBg, midGray);
+		check(Util::contrastRatio(onDark, darkBg) >= 4.4f, L"深底中灰字 → 提亮到可读");
+		check(Util::relativeLuminance(onDark) > Util::relativeLuminance(darkBg), L"深底字色比底色亮");
+
+		// 浅底同理：中灰/浅灰字要压暗
+		const uint32_t lightBg = 0xFFFFFFFFu;
+		const uint32_t lightGray = 0xD0D0D0FF;
+		const uint32_t onLight = Util::readableTextColor(lightBg, lightGray);
+		check(Util::contrastRatio(onLight, lightBg) >= 4.4f, L"浅底浅灰字 → 压暗到可读");
+		check(Util::relativeLuminance(onLight) < Util::relativeLuminance(lightBg), L"浅底字色比底色暗");
+
+		// 字色与底色完全相同：也必须被救回来（这就是"完全看不出来"的那一类）
+		check(Util::contrastRatio(Util::readableTextColor(darkBg, darkBg), darkBg) >= 4.4f,
+			L"字色 = 底色 时仍可读");
+
+		// 彩色文字：对比度足够时保持原色（蓝链接不该被抹成黑白）
+		const uint32_t linkBlue = 0x1890FFFFu;
+		check(Util::readableTextColor(lightBg, linkBlue) == linkBlue, L"浅底蓝链接保留原色");
+
+		// 深底上的暗彩字：保留色相、提亮到可读
+		const uint32_t dimBlue = 0x0000AAFFu;
+		const uint32_t liftedBlue = Util::readableTextColor(darkBg, dimBlue);
+		check(Util::contrastRatio(liftedBlue, darkBg) >= 2.9f, L"深底暗彩字 → 提亮到可读");
+		const int lr = (int)((liftedBlue >> 24) & 0xFF), lg = (int)((liftedBlue >> 16) & 0xFF),
+			lb = (int)((liftedBlue >> 8) & 0xFF);
+		check(lb > lr && lb > lg, L"提亮后仍是偏蓝（色相保留）");
+
+		// 性质测试：颜色空间里任意 (底, 字) 组合，重绘后的对比度都必须达标 ——
+		// 也就是"字和底同色、完全看不出来"这种事不该再出现。
+		bool allReadable = true;
+		float worst = 99.f;
+		for (int br = 0; br <= 255 && allReadable; br += 51) {
+			for (int bgc = 0; bgc <= 255 && allReadable; bgc += 51) {
+				for (int bb = 0; bb <= 255 && allReadable; bb += 51) {
+					const uint32_t bg = ((uint32_t)br << 24) | ((uint32_t)bgc << 16)
+						| ((uint32_t)bb << 8) | 0xFFu;
+					for (int fr = 0; fr <= 255 && allReadable; fr += 51) {
+						for (int fg = 0; fg <= 255 && allReadable; fg += 51) {
+							for (int fb = 0; fb <= 255; fb += 51) {
+								const uint32_t fgc = ((uint32_t)fr << 24) | ((uint32_t)fg << 16)
+									| ((uint32_t)fb << 8) | 0xFFu;
+								const float ratio = Util::contrastRatio(
+									Util::readableTextColor(bg, fgc), bg);
+								worst = (std::min)(worst, ratio);
+								if (ratio < 2.9f) { allReadable = false; break; }
+							}
+						}
+					}
+				}
+			}
+		}
+		check(allReadable, L"任意底色/字色组合重绘后都可读（对比度 ≥ 2.9）");
+		if (g_log) fwprintf(g_log, L"      最低对比度 = %.2f\n", worst);
+	}
+
 	if (g_log)
 	{
 		fwprintf(g_log, L"\n失败项：%d\n", g_fail);

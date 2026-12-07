@@ -73,7 +73,7 @@ namespace {
     bool anyTextBoxFocused(Ling::Node* node)
     {
         if (!node) return false;
-        if (auto* box = dynamic_cast<Ling::TextBox*>(node); box && box->isFocused()) return true;
+        if (auto* box = castAs<Ling::TextBox>(node); box && box->isFocused()) return true;
         for (auto& child : node->children)
             if (anyTextBoxFocused(child.get())) return true;
         return false;

@@ -1031,7 +1031,7 @@ bool WinCap::renderDemoSnapshot(int index, std::vector<BYTE>& out, int& outW, in
 		? history->shapes : snap->shapes;
 	for (auto& shape : shapes) {
 		if (!shape || shape->isUndo || shape->isEphemeral()) continue;
-		if (auto* h = dynamic_cast<ShapeHighlight*>(shape.get())) { highlights.push_back(h); continue; }
+		if (auto* h = castAs<ShapeHighlight>(shape.get())) { highlights.push_back(h); continue; }
 		shape->paint(ctx);
 	}
 	ShapeHighlight::paintMerged(ctx, this, highlights);
@@ -3454,9 +3454,9 @@ void WinCap::onWheel(POINT pos, float space)
 	}
 	// 刚画完还没二次选中的标注：只让多边形、星形、气泡、爆裂跟随滚轮改属性
 	auto liveWheelShape = [](ShapeBase* s) {
-		if (auto* r = dynamic_cast<ShapeRect*>(s))
+		if (auto* r = castAs<ShapeRect>(s))
 			return r->kind() == ShapeRect::Polygon || r->kind() == ShapeRect::Star;
-		if (auto* t = dynamic_cast<ShapeText*>(s)) return t->isFrame();
+		if (auto* t = castAs<ShapeText>(s)) return t->isFrame();
 		return false;
 	};
 
@@ -4095,7 +4095,8 @@ void WinCap::onClosed()
 {
     if (isClosed) return;
     isClosed = true;
-    setAnnotTextImeEnabled(hwnd, true);
+    // 会话收工：把输入法还回窗口（不能走"进入文字编辑"那一支，那会把窗口标成编辑态）
+    restoreAnnotTextIme();
     captureTrailSessionClosed();
     RemoveWindowSubclass(hwnd, &WinCap::keySubclassProc, 1);
     deferExitAfterRightUp = false;
@@ -4124,7 +4125,8 @@ void WinCap::onClosed()
     BergamotEngine::release();
     // 同理把离线识别引擎（PP-OCRv6，常驻约 100MB）还回去：一次截图已经收工，
     // 没有继续留着的理由 —— lw_ocr_free 会把引擎内存真正交还，下次要用再重建。
-    LwPpOcrEngine::release();
+    // releaseIfIdle：贴图那边的后台识别可能正跑着，UI 线程不能在这里等它收尾。
+    LwPpOcrEngine::releaseIfIdle();
     // 会话结束：把那几条临时全局键从钩子上撤掉（幂等，本来没挂也安全）
     syncGlobalCommandKeys(0);
     stopKeyOverlay();
@@ -6611,7 +6613,6 @@ void WinCap::scheduleCodeScan(bool immediate)
 	}
 	++codeScanGen_;          // 选区变了：在途结果作废
 	codeScanRect_ = cutMask->maskRect;
-	const auto& mr = cutMask->maskRect;
 	if (cutMask->hasCodeBadges()) {
 		cutMask->clearCodeBadges();
 		refresh();

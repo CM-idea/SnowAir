@@ -5,6 +5,8 @@
 class ShapeNumber : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 4;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	ShapeNumber(AnnotHost* win);
 	~ShapeNumber();
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override

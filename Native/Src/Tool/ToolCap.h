@@ -152,7 +152,7 @@ private:
 	void setSlotIcon(Ling::Button* btn, const std::wstring& toolId,
 		const std::wstring& fallback, uint32_t color);
 	void restyleSlotOverlay(Ling::Button* btn, const std::wstring& toolId, uint32_t color);
-	// 停悬气泡：按「快捷键提示」开关决定是否追加当前键位（"矩形" → "矩形（1）"）。
+	// 停悬气泡：按「快捷键提示」开关决定是否追加当前键位（"形状" → "形状（1）"）。
 	// lookup 留空 = 用 btn->id 再经 resolveToolId 取到已选子工具
 	void bindTip(Ling::Button* btn, const std::wstring& text, const std::wstring& lookup = L"");
 	std::vector<std::wstring> btnIds = {

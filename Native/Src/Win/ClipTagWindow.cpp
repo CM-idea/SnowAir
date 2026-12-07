@@ -610,7 +610,6 @@ void ClipTagWindow::PaintEditor()
 	if (!ctx) return;
 	ctx->Clear(0);
 
-	const bool dark = SettingTheme::isDark();
 	const float s = dpi > 0.f ? dpi : 1.f;
 	const float W = w;
 	const float H = h;

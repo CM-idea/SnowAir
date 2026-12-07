@@ -70,8 +70,11 @@ void ToolCap::refreshSize()
 {
 	// 0 小 / 1 中 / 2 大：主工具栏高度 38 / 42 / 48。
 	const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
-	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 39.f : 42.f);
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 38.f : 42.f);
+	// 图标始终占按钮的一半：24/21/19。之前小号用 21（占 39 的 54%），
+	// 图标相对更大、边缘留白更少，看起来"小号字距更挤"；现在三档的
+	// 图标/间距/内边距都按同一比例缩。
+	ToolbarTheme::iconSize = btnSize * 0.5f;
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	ToolbarTheme::paddingRight = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 20.f : 22.f);
@@ -441,7 +444,7 @@ namespace {
 		// 箭头槽位：箭头 / 标注（原来的「线段」，从箭头属性栏里独立出来）
 		static const std::vector<ToolPickItem> arrowSubs = {
 			{ L"arrow", Icon::Arrow, L"tool.arrow" },
-			{ L"line", Icon::Line, L"tool.line" },
+			{ L"line", Icon::Dimension01, L"tool.line" },
 		};
 		static const std::vector<ToolPickItem> mosaicSubs = {
 			{ L"mosaic", Icon::Mosaic, L"tool.mosaic" },
@@ -1124,7 +1127,7 @@ WinCap* ToolCap::maskHost() const
 }
 
 // 停悬气泡：按「快捷键提示」(功能设置 > 其他功能) 决定是否把该按钮当前的键位拼进文字，
-// 如 "矩形" → "矩形（1）"。贴图布局不属于命令表（贴图/镜像组已取消），故不提示。
+// 如 "形状" → "形状（1）"。贴图布局不属于命令表（贴图/镜像组已取消），故不提示。
 void ToolCap::bindTip(Ling::Button* btn, const std::wstring& text, const std::wstring& lookup)
 {
 	if (!tip || !btn) return;
@@ -1239,7 +1242,7 @@ void ToolCap::cancelSelect(bool dropFilters)
 		if (dropFilters) host->syncViewportFilters();
 		host->layoutTools();
 		// 白板属性栏只是被工具属性栏临时替换：取消工具后还回来
-		if (auto* cap = dynamic_cast<WinCap*>(host)) cap->restoreDemoBoardBar();
+		if (auto* cap = castAs<WinCap>(host)) cap->restoreDemoBoardBar();
 	}
 }
 

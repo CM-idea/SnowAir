@@ -30,7 +30,7 @@ public:
 	void paint(ID2D1DeviceContext*) override {}
 	void onUndoChanged(bool undone) override
 	{
-		if (auto* cap = dynamic_cast<WinCap*>(win)) {
+		if (auto* cap = castAs<WinCap>(win)) {
 			cap->demoBoardRestoreRect(page_, undone ? before_ : after_);
 			cap->refresh();
 		}
@@ -62,7 +62,7 @@ public:
 		if (!target_) return;
 		target_->applyEditSnapshot(undone ? before_ : after_);
 		if (hasText_) {
-			if (auto* t = dynamic_cast<ShapeText*>(target_))
+			if (auto* t = castAs<ShapeText>(target_))
 				t->applyTextFromUndo(undone ? beforeText_ : afterText_);
 		}
 		target_->syncLinks();
@@ -82,6 +82,8 @@ private:
 class ShapeEditGroupStep : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 13;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	struct Item {
 		ShapeBase* target{ nullptr };
 		std::vector<float> before;
@@ -120,7 +122,7 @@ void SetShapeUndo(ShapeBase* shape, bool undone)
 // 单独撤销只会删掉文字，留下一条没有数值的线。
 ShapeBase* undoGroupHost(ShapeBase* shape)
 {
-	if (auto* t = dynamic_cast<ShapeText*>(shape)) {
+	if (auto* t = castAs<ShapeText>(shape)) {
 		if (t->attachTo) return t->attachTo;
 	}
 	return shape;
@@ -249,7 +251,7 @@ D2D1_RECT_F annotImageRect(AnnotHost* win)
 	// 嵌入到别的窗口的宿主（图片编辑器画板）自己给出底图范围
 	const auto custom = win->annotContentRect();
 	if (custom.right > custom.left && custom.bottom > custom.top) return custom;
-	if (auto* cap = dynamic_cast<WinCap*>(win)) {
+	if (auto* cap = castAs<WinCap>(win)) {
 		if (cap->cutMask && cap->cutMask->hasRect())
 			return cap->cutMask->maskRect;
 	}
@@ -277,10 +279,10 @@ void History::syncViewportFilters(const std::wstring& toolId)
 	// 切换工具时丢掉其它视口滤镜（高亮洞可保留当 keep==highlight）
 	for (auto& s : shapes) {
 		if (s->isUndo) continue;
-		auto* wm = dynamic_cast<ShapeWatermark*>(s.get());
+		auto* wm = castAs<ShapeWatermark>(s.get());
 		const bool isWm = wm != nullptr;
-		const bool isPa = dynamic_cast<ShapePatina*>(s.get()) != nullptr;
-		const bool isHl = dynamic_cast<ShapeHighlight*>(s.get()) != nullptr;
+		const bool isPa = castAs<ShapePatina>(s.get()) != nullptr;
+		const bool isHl = castAs<ShapeHighlight>(s.get()) != nullptr;
 		if (!isWm && !isPa && !isHl) continue;
 		// 已输入文字的水印是"确认过"的：切到其它工具也一直保留
 		if (isWm && wm->sticky()) continue;
@@ -303,8 +305,8 @@ void History::syncViewportFilters(const std::wstring& toolId)
 	ShapeBase* existing = nullptr;
 	for (auto& s : shapes) {
 		if (s->isUndo) continue;
-		if (keep == L"watermark" && dynamic_cast<ShapeWatermark*>(s.get())) { existing = s.get(); break; }
-		if (keep == L"patina" && dynamic_cast<ShapePatina*>(s.get())) { existing = s.get(); break; }
+		if (keep == L"watermark" && castAs<ShapeWatermark>(s.get())) { existing = s.get(); break; }
+		if (keep == L"patina" && castAs<ShapePatina>(s.get())) { existing = s.get(); break; }
 	}
 
 	removeUndoShape();
@@ -320,11 +322,11 @@ void History::syncViewportFilters(const std::wstring& toolId)
 			shapes.push_back(std::move(shape));
 		}
 	}
-	if (auto* f = dynamic_cast<ShapeWatermark*>(existing)) {
+	if (auto* f = castAs<ShapeWatermark>(existing)) {
 		f->setViewport(vp);
 		f->applyStyle();
 	}
-	else if (auto* f = dynamic_cast<ShapePatina*>(existing)) {
+	else if (auto* f = castAs<ShapePatina>(existing)) {
 		f->setViewport(vp);
 		f->applyStyle();
 	}
@@ -365,7 +367,7 @@ void History::undo()
         SetShapeUndo(host, true);
         for (auto& s : shapes) {
             if (s.get() == host || s->isUndo) continue;
-            if (auto* t = dynamic_cast<ShapeText*>(s.get()); t && t->attachTo == host)
+            if (auto* t = castAs<ShapeText>(s.get()); t && t->attachTo == host)
                 SetShapeUndo(s.get(), true);
         }
         if (win->shapeHover == cur || win->shapeHover == host) {
@@ -387,7 +389,7 @@ void History::redo()
         SetShapeUndo(cur, false);
         for (auto& s : shapes) {
             if (s.get() == cur || !s->isUndo) continue;
-            if (auto* t = dynamic_cast<ShapeText*>(s.get()); t && t->attachTo == cur)
+            if (auto* t = castAs<ShapeText>(s.get()); t && t->attachTo == cur)
                 SetShapeUndo(s.get(), false);
         }
         win->onHistoryChanged();
@@ -413,7 +415,7 @@ void History::removeHoverShape()
     auto target = win->shapeHover;
     // 正在编辑的话先收尾：TextBox 是 WinPin 上共用的一个，
     // 删了 shape 却留着它显示，下一次编辑就会带着上一次的文字。
-    if (auto txt = dynamic_cast<ShapeText*>(target)) {
+    if (auto txt = castAs<ShapeText>(target)) {
         txt->finishEdit();
     }
     removeShapeGroup(target);
@@ -426,7 +428,7 @@ void History::removeShapeGroup(ShapeBase* target)
 {
     if (!target) return;
     std::vector<ShapeBase*> doomed{ target };
-    if (auto* t = dynamic_cast<ShapeText*>(target)) {
+    if (auto* t = castAs<ShapeText>(target)) {
         // 目标是线上文字：把宿主线也带上
         if (t->attachTo) doomed.push_back(t->attachTo);
     }
@@ -434,7 +436,7 @@ void History::removeShapeGroup(ShapeBase* target)
         // 目标是线（或别的形状）：把它挂着的线上文字一起带上
         for (auto& s : shapes) {
             if (s.get() == target) continue;
-            if (auto* t = dynamic_cast<ShapeText*>(s.get())) {
+            if (auto* t = castAs<ShapeText>(s.get())) {
                 if (t->attachTo == target) doomed.push_back(t);
             }
         }
@@ -458,9 +460,9 @@ void History::removeShape(ShapeBase* target)
     }
     // 目标已删除：引用它的编辑步骤一并丢弃，避免撤销时作用到野指针
     for (auto it2 = shapes.begin(); it2 != shapes.end(); ) {
-        auto* step = dynamic_cast<ShapeEditStep*>(it2->get());
+        auto* step = castAs<ShapeEditStep>(it2->get());
         if (step && step->target() == target) { it2 = shapes.erase(it2); continue; }
-        auto* group = dynamic_cast<ShapeEditGroupStep*>(it2->get());
+        auto* group = castAs<ShapeEditGroupStep>(it2->get());
         if (group && group->references(target)) { it2 = shapes.erase(it2); continue; }
         ++it2;
     }
@@ -478,7 +480,7 @@ void History::eraseAt(const float x, const float y)
 		if (cur->backgroundLayer && !win->boardBackgroundEditing()) continue;
 		if (!cur->hitErase(x, y)) continue;
         // 编辑中的文字先收尾，再 undo；空文本 finishEdit 会异步硬删，这里再标 isUndo 也无妨
-        if (auto txt = dynamic_cast<ShapeText*>(cur)) {
+        if (auto txt = castAs<ShapeText>(cur)) {
             if (txt->isEditing) txt->finishEdit();
         }
         SetShapeUndo(cur, true);

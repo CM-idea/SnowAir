@@ -5,7 +5,9 @@
 // 鼠标悬停提示。包的是系统 tooltip 控件（comctl32 的 TOOLTIPS_CLASS），
 // 用 TTF_TRACK 模式：位置由我们自己算，什么时候显示/隐藏也由我们自己说。
 //
-// 一个窗口配一个实例，宿主窗口负责持有它（tooltip 是宿主 hwnd 的子窗口）。
+// 一个窗口配一个实例，宿主窗口负责持有它。
+// tooltip 是独立顶层小窗（不设 owner，原因见 Tip.cpp 的 CreateWindowEx 注释），
+// 与宿主之间只通过 TOOLINFO.hwnd 关联。
 // 因为要 hwnd，所以只能在 onCreated() 里建，不能在构造函数里建。
 //
 // 显示要等 1 秒（鼠标只是路过时不该弹东西），隐藏立刻。
@@ -64,6 +66,8 @@ private:
 	// visible: 提示已经在屏上；否则要么没提示，要么正在等那 1 秒
 	bool visible{ false };
 	winrt::event_token timerTok{};
+	// 宿主失活时收气泡（tooltip 无 owner，不随宿主自动隐藏）
+	winrt::event_token activateTok{};
 	// 定时器 id 要避开宿主窗口里其他人在用的（ToolVideo 用 100，Ling 的 TextBox 从 0x4200 起）
 	static constexpr UINT timerId{ 0x5100 };
 	static constexpr UINT delayMs{ 1000 };

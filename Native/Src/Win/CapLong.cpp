@@ -10,6 +10,9 @@
 #pragma comment(lib, "winmm.lib")
 #include <include/Ling.h>
 #include <mutex>
+#include <thread>
+#include <memory>
+#include <functional>
 #include <unordered_map>
 #include "CapLong.h"
 #include "WinCap.h"
@@ -920,8 +923,6 @@ bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH)
 	if (!stitcher.ready() || stitcher.height() <= 0) return false;
 	resultH = stitcher.height();
 	if (resultH <= 0 || imgW <= 0) return false;
-	std::vector<BYTE> full;
-	if (!win->composeAnnotOnImage(stitcher.data(), imgW, resultH, full)) return false;
 	// 编辑态裁掉的首尾在这里生效：复制 / 存文件 / 贴图都走本函数，所以裁剪只需做一处
 	const int y0 = std::clamp(trimTop_, 0, std::max(0, resultH - 1));
 	const int y1 = std::clamp(resultH - trimBottom_, y0 + 1, resultH);
@@ -929,10 +930,19 @@ bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH)
 	// 导出高度回传给调用方：裁剪生效时它 ≠ resultH，落盘 / 剪贴板 / 贴图都得用它，
 	// 否则按画布高读裁剪后的缓冲区就是越界读，编出来的文件也会是坏的。
 	if (outH) *outH = h;
-	if (h <= 0 || h == resultH) { out = std::move(full); return true; }
 	const size_t rowBytes = (size_t)imgW * 4;
-	out.resize(rowBytes * (size_t)h);
-	memcpy(out.data(), full.data() + (size_t)y0 * rowBytes, out.size());
+	// 没有标注：直接从拼接缓冲裁出目标区域。走 composeAnnotOnImage 它会整张复制一遍再裁，
+	// 几千万像素的长图多这一次拷贝就是几十毫秒 + 一百多 MB 的瞬时内存。
+	if (!win->hasAnnotShapes()) {
+		const BYTE* src = stitcher.data() + (size_t)y0 * rowBytes;
+		out.assign(src, src + rowBytes * (size_t)h);
+		return true;
+	}
+	std::vector<BYTE> full;
+	if (!win->composeAnnotOnImage(stitcher.data(), imgW, resultH, full)) return false;
+	if (h == resultH) { out = std::move(full); return true; }
+	const BYTE* src = full.data() + (size_t)y0 * rowBytes;
+	out.assign(src, src + rowBytes * (size_t)h);
 	return true;
 }
 
@@ -2743,6 +2753,29 @@ void CapLong::makeStopText()
 	stopTextPos = { halfX - halfW, stopTextRect.top + (stopTextRect.bottom - stopTextRect.top - tm.height) / 2 };
 }
 
+namespace {
+	// 大图落盘是纯 CPU 活（PNG 编码 + 写文件，几千万像素要 1~3 秒），放到后台线程做完再回 UI 线程收尾。
+	// 剪贴板放文件、写历史记录都必须回到 UI 线程：Setting / 剪贴板都不是线程安全的。
+	// pixels 用 shared_ptr 带过去：历史记录还要拿它生成网格缩略图。
+	void savePixelsInBackground(std::wstring path, int w, int h,
+		std::shared_ptr<std::vector<BYTE>> pixels,
+		std::function<void(const std::wstring&)> done)
+	{
+		if (path.empty() || !pixels) return;
+		std::thread([path = std::move(path), w, h, pixels = std::move(pixels), done = std::move(done)]() mutable {
+			// WIC 编码要 COM：工作线程单独初始化 MTA，别影响 UI 线程的 STA
+			const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			const bool ok = Util::saveToFile(path, w, h, pixels->data());
+			if (SUCCEEDED(hr)) CoUninitialize();
+			auto finish = [done = std::move(done), path, ok]() mutable {
+				if (done) done(ok ? path : std::wstring{});
+			};
+			if (auto* app = Ling::App::get()) app->dq.TryEnqueue(finish);
+			else finish();
+		}).detach();
+	}
+}
+
 void CapLong::copyToClipboard()
 {
 	std::vector<BYTE> pixels;
@@ -2752,13 +2785,30 @@ void CapLong::copyToClipboard()
 	auto* st = Setting::get();
 	if (!st) return;
 	const int action = st->getCaptureFinishAction();
-	const std::wstring saved = (action != 3)
-		? Util::saveCompletedCapture(pixels, imgW, outH, win ? win->focusAppName() : L"")
-		: std::wstring{};
-	if (!saved.empty() && action == 1) Util::addFileToClipboard(saved);
-	else if (!saved.empty() && action == 2) Util::addFileToClipboardCut(saved);
-	else Util::saveToClipboard(imgW, outH, pixels.data());
-	if (!saved.empty()) st->addHistoryFile(saved, imgW, outH, L"long", &pixels);
+	// 只复制图片：像素直接进剪贴板，不落盘也就没有历史记录，这条路径本来就是快的
+	if (action == 3) {
+		Util::saveToClipboard(imgW, outH, pixels.data());
+		return;
+	}
+	// 其余三档都要落盘：路径先在 UI 线程算好（要读设置），编码 + 写文件丢后台。
+	// 窗口马上就能关掉，用户不会再对着"完成"按钮卡几秒。
+	const std::wstring focus = win ? win->focusAppName() : L"";
+	const std::wstring path = Util::buildSavePath(st->getManualSaveFormat(),
+		Setting::defaultManualSaveFormat(), Util::extensionFromSaveFormat(st->getSaveFormat()), focus);
+	if (path.empty()) return;
+	auto buf = std::make_shared<std::vector<BYTE>>(std::move(pixels));
+	const int w = imgW;
+	savePixelsInBackground(path, w, outH, buf, [buf, w, outH, action](const std::wstring& saved) {
+		if (saved.empty()) {
+			// 落盘失败：退回原来的兜底，至少把图放进剪贴板（和以前"存失败就复制图片"一致）
+			Util::saveToClipboard(w, outH, buf->data());
+			return;
+		}
+		// 已回到 UI 线程
+		if (action == 1) Util::addFileToClipboard(saved);
+		else if (action == 2) Util::addFileToClipboardCut(saved);
+		if (auto* s = Setting::get()) s->addHistoryFile(saved, w, outH, L"long", buf.get());
+	});
 }
 
 bool CapLong::saveToFile()

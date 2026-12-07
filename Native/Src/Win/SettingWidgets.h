@@ -363,7 +363,7 @@ inline Ling::Button* toggleRow(Ling::Node* parent,
 {
     return toggleRow(parent, label, L"", on, std::move(onChange), chrome);
 }
-void styleToggle(Ling::Button* btn, bool on);
+void styleToggle(Ling::Button* btn, bool on, float height = kToggleH);
 
 // ─── Select Row：Dropdown Select 行 ─────────────────────────────────────
 //   重载 1（详尽）: selectRow(parent, label, desc, options, current, onChange [, chrome])

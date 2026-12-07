@@ -84,11 +84,12 @@
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
+			<RuntimeTypeInfo>false</RuntimeTypeInfo>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <Optimization>Disabled</Optimization>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
-      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -114,11 +115,12 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
+			<RuntimeTypeInfo>false</RuntimeTypeInfo>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <Optimization>Disabled</Optimization>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
-      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -144,12 +146,13 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
+			<RuntimeTypeInfo>false</RuntimeTypeInfo>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -178,12 +181,13 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
+			<RuntimeTypeInfo>false</RuntimeTypeInfo>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <Optimization>MinSpace</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -227,6 +231,7 @@
     <ClCompile Include="Ocr\OcrService.cpp" />
     <ClCompile Include="Ocr\LwPpOcrEngine.cpp" />
     <ClCompile Include="Ocr\SystemOcr.cpp" />
+    <ClCompile Include="Ocr\ClipboardOcr.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
@@ -352,6 +357,7 @@
     <ClInclude Include="Ocr\OcrTypes.h" />
     <ClInclude Include="Ocr\PluginPaths.h" />
     <ClInclude Include="Ocr\LwPpOcrEngine.h" />
+    <ClInclude Include="Ocr\ClipboardOcr.h" />
     <ClInclude Include="Ocr\lw_infer.h" />
     <ClInclude Include="Ocr\OcrPackFetch.h" />
     <ClInclude Include="Ocr\SystemOcr.h" />
@@ -477,6 +483,44 @@
       <Project>{540bb258-d062-4159-8cf3-fe9ab9e4b0ae}</Project>
     </ProjectReference>
   </ItemGroup>
+  <!-- 旧 exe 正被占用时（托盘常驻，进程映射着它），LINK 无法覆盖 → LNK1104。
+       Windows 允许给「运行中的 exe」改名（只是不能删除），所以链接前先探测可写性：
+       只有确实被锁时才把旧 exe 挪到带时间戳的旁路名，让 LINK 直接写出新文件。
+       没被锁就完全不动文件，避免破坏增量链接（挪走 exe 会让 LINK 认为输出缺失而重链）。
+       无论从 VS、dev.bat 还是命令行构建都生效；改名失败则静默跳过，仍由 LINK 报原错误。 -->
+  <Target Name="MoveLockedExeAside" BeforeTargets="Link">
+    <PropertyGroup>
+      <_OutExe>$(OutDir)$(TargetName)$(TargetExt)</_OutExe>
+      <_StaleExeStamp>$([System.DateTime]::Now.ToString("yyyyMMdd-HHmmss"))</_StaleExeStamp>
+    </PropertyGroup>
+    <!-- 可写探测：能独占打开写句柄 = 没被占用。不写任何字节，不改时间戳。 -->
+    <Exec Command="powershell -NoProfile -NonInteractive -Command &quot;try { $f=[IO.File]::Open('$(_OutExe)','Open','ReadWrite','None'); $f.Close(); exit 0 } catch { exit 1 }&quot;"
+          IgnoreExitCode="true" ContinueOnError="true"
+          StandardOutputImportance="low" StandardErrorImportance="low"
+          Condition="Exists('$(_OutExe)')">
+      <Output TaskParameter="ExitCode" PropertyName="_ExeLocked" />
+    </Exec>
+    <MakeDir Directories="$(OutDir)" Condition="!Exists('$(OutDir)')" />
+    <Move SourceFiles="$(_OutExe)"
+          DestinationFiles="$(_OutExe).old-$(_StaleExeStamp)"
+          ContinueOnError="true"
+          Condition="'$(_ExeLocked)' == '1' And Exists('$(_OutExe)')" />
+  </Target>
+  <!-- 输出 exe 不见了（构建在"改名挪开"和"链接"之间被打断）：删掉链接器的 recipe 记录，
+       强制下次重链。否则 MSBuild 会认为"已是最新"，跳过一次链接，exe 就一直缺着。 -->
+  <Target Name="ForceRelinkWhenExeMissing" BeforeTargets="Link"
+          Condition="!Exists('$(OutDir)$(TargetName)$(TargetExt)')">
+    <Delete Files="$(IntDir)$(TargetName)$(TargetExt).recipe" ContinueOnError="true" />
+  </Target>
+  <!-- 链接成功后才清掉旁路副本：万一这次链接失败，上一版 exe 还在（不至于两头落空）。
+       旧进程还活着时删不掉，忽略即可，下次链接成功再清。 -->
+  <Target Name="CleanStaleExeAside" AfterTargets="Link"
+          Condition="Exists('$(OutDir)$(TargetName)$(TargetExt)')">
+    <ItemGroup>
+      <_StaleExeOld2 Include="$(OutDir)$(TargetName)$(TargetExt).old-*" />
+    </ItemGroup>
+    <Delete Files="@(_StaleExeOld2)" ContinueOnError="true" />
+  </Target>
   <!-- 关于页配图：源图在仓库根 images/About.png，编译资源前拷到 Res/ 供 Resource.rc 打包。
        放成目标而不是手工拷贝，是为了「改图 → 直接编译」就能生效（SkipUnchangedFiles 避免每次重复写）。 -->
   <Target Name="CopyAboutImage" BeforeTargets="ResourceCompile">

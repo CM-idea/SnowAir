@@ -6,6 +6,7 @@
 #include "../Setting.h"
 #include "WinSetting.h"
 #include "WinSettingAppearance.h"
+#include "WinCap.h"
 #include "WinPin.h"                 // 贴图边框改完立即推给已开着的贴图
 #include "ClipPin.h"                // 贴屏卡片同理（「显示边框」走的是同一套贴图边框样式）
 #include "SettingTheme.h"
@@ -1374,7 +1375,8 @@ bool WinSettingAppearance::appearanceAtDefaults() const
     }
     // 「工具栏外观」页：布局与初始属性都为默认值
     auto def = ToolbarStore::defaultLayout(tbKind);
-    return !s->hasAnyToolDesign() && tbActive == def.active && tbInactive == def.inactive;
+    return !s->hasAnyToolDesign() && tbActive == def.active && tbInactive == def.inactive
+        && s->getCaptureToolbarAlign() == 0;
 }
 
 void WinSettingAppearance::tbRefreshRestore()
@@ -1438,6 +1440,8 @@ void WinSettingAppearance::tbRestoreDefaults()
     // 「工具栏外观」页：布局回到默认 + 清空初始属性（编辑器回到默认值显示）
     ToolbarStore::restoreDefaults(tbKind);
     Setting::get()->clearToolDesign();
+    Setting::get()->setCaptureToolbarAlign(0);
+    if (auto* cap = WinCap::get()) cap->layoutTools();
     auto st = ToolbarStore::loadLayout(tbKind);
     tbActive = st.active;
     tbInactive = st.inactive;
@@ -1453,6 +1457,7 @@ namespace {
 	using ToolInitial::InitialToolDef;
 	using ToolInitial::kPolyNums;
 	using ToolInitial::kStarNums;
+	using ToolInitial::kMarkerNums;
 	const InitialToolDef* initialDefOf(const std::wstring& id) { return ToolInitial::find(id); }
 	// —— 顶部工具栏：只列"有初始属性"的工具，顺序跟随实际工具栏（不在工具栏里的排在最后）——
 	int initialLayoutPos(const std::vector<std::wstring>& active, const wchar_t* defId)
@@ -1462,11 +1467,16 @@ namespace {
 				if (active[i] == id) return (int)i;
 			return -1;
 		};
-		// 标注 / 渐隐画笔：固定排在箭头后面
-		if (wcscmp(defId, L"line") == 0 || wcscmp(defId, L"laser") == 0) {
+		// 渐隐画笔：固定在画笔后面
+		if (wcscmp(defId, L"laser") == 0) {
+			const int pp = findId(L"pen");
+			return (pp >= 0 ? pp * 8 : (1 << 20)) + 1;
+		}
+		// 标注：固定排在箭头后面
+		if (wcscmp(defId, L"line") == 0) {
 			const int ap = findId(L"arrow");
 			const int base = (ap >= 0 ? ap : 4) * 8;
-			return base + (wcscmp(defId, L"line") == 0 ? 1 : 2);
+			return base + 1;
 		}
 		const wchar_t* toolId = defId;
 		if (wcscmp(defId, L"number") == 0) toolId = L"serial-number";
@@ -1493,6 +1503,7 @@ void WinSettingAppearance::tbToggleInitialEditor()
 		// 选中态只是"我此刻在编辑哪个工具"的临时 UI 状态，值早就落盘了；
 		// 跨会话保留会让上一条还亮着、卡片还停在它上面，看起来像上次的修改没完成。
 		tbInitialSlot.clear();
+		tbInitFormSel = -1;
 		// 懒构建：第一次展开时才建卡片内容，避免进入设置页就构造一整棵无用子树
 		if (!tbInitialBuilt) {
 			tbInitialBuilt = true;
@@ -1561,6 +1572,7 @@ void WinSettingAppearance::tbBuildInitialEditor(Ling::Node* wrap)
 	tbDragGhost->hide();
 
 	tbInitialSlot.clear();   // 初始为"未选中"→ 第二张卡片显示占位提示
+	tbInitFormSel = -1;
 	tbRefreshInitialToolbar();
 	tbRefreshInitialEditor();
 }
@@ -1573,6 +1585,7 @@ void WinSettingAppearance::tbRefreshInitialToolbar()
 
 	// —— 工具行：跟「显示区」同款卡片 + 白色 chip，多行自动换行 ——
 	tbInitialBarBox->removeAllChildren();
+	tbInitialToolBtns.clear();
 	auto* bar = SettingUi::card(tbInitialBarBox);
 	bar->setMarginBottom(0.f);   // 与下方属性卡片的间距由 tbInitialBarBox 负责
 	bar->setFlexDirection(Ling::FlexDirection::Row);
@@ -1589,31 +1602,43 @@ void WinSettingAppearance::tbRefreshInitialToolbar()
 		b->setFlexShrink(0.f);
 		b->setJustifyContent(Ling::Justify::Center);
 		b->setAlignItems(Ling::Align::Center);
-		const bool on = (tbInitialSlot == d->id);
-		b->setBg(on ? SettingTheme::secondary : SettingTheme::cardBg);
-		b->setBorder(1.f, on ? SettingTheme::input : SettingTheme::border);
-		b->setColor(on ? ToolbarTheme::iconActive : SettingTheme::textPrimary);   // 选中 = 主题绿
-		b->setHoverBg(SettingTheme::accent);
-		b->setHoverColor(on ? ToolbarTheme::iconActive : SettingTheme::textPrimary);
 		// 马赛克切到「模糊」：图标换成模糊复合图标，停悬文字也改成「模糊」
 		const bool mosaicBlur = (wcscmp(d->id, L"mosaic") == 0 && ToolInitial::isMosaicBlur());
-		if (mosaicBlur) {
-			const uint32_t c = on ? ToolbarTheme::iconActive : SettingTheme::textPrimary;
-			b->setText(L"");
-			ToolIcon::overlayGlyph(b, Icon::Blur2, Icon::Blur, Icon::SizeSm,
-				c, ToolIcon::withAlpha(c, 0x40));
-		}
 		if (tbTip_) tbTip_->bind(b, Lang::get(mosaicBlur ? L"tool.blur" : d->nameKey));
 		const std::wstring id = d->id;
 		b->onClick.add([this, id](Ling::Button*) { this->tbSelectInitialSlot(id); });
+		tbInitialToolBtns.push_back({ b, id, nullptr });
+		tbStyleInitialToolBtn(tbInitialToolBtns.back());
 	}
+}
+
+// 只刷新工具行按钮的选中样式：不 removeAllChildren，点选时不会整行图标一起闪
+void WinSettingAppearance::tbStyleInitialToolBtn(InitialToolBtn& item)
+{
+	if (!item.btn) return;
+	const bool on = (tbInitialSlot == item.id);
+	item.btn->setBg(on ? SettingTheme::secondary : SettingTheme::cardBg);
+	item.btn->setBorder(1.f, on ? SettingTheme::input : SettingTheme::border);
+	item.btn->setColor(on ? ToolbarTheme::iconActive : SettingTheme::textPrimary);
+	item.btn->setHoverBg(SettingTheme::accent);
+	item.btn->setHoverColor(on ? ToolbarTheme::iconActive : SettingTheme::textPrimary);
+	// 马赛克切「模糊」时是复合图标：选中态换绿色要重建叠层（只有这一颗按钮会动）
+	const bool mosaicBlur = (item.id == L"mosaic" && ToolInitial::isMosaicBlur());
+	if (!mosaicBlur) return;
+	const uint32_t c = on ? ToolbarTheme::iconActive : SettingTheme::textPrimary;
+	if (item.overlay) { item.btn->removeChild(item.overlay); item.overlay = nullptr; }
+	item.btn->setText(L"");
+	item.overlay = ToolIcon::overlayGlyph(item.btn, Icon::Blur2, Icon::Blur, Icon::SizeSm,
+		c, ToolIcon::withAlpha(c, 0x40));
 }
 
 void WinSettingAppearance::tbSelectInitialSlot(const std::wstring& slot)
 {
 	// 再点一次同一图标 = 取消选中（回到占位提示），不强制持续选中
 	tbInitialSlot = (tbInitialSlot == slot) ? std::wstring{} : slot;
-	tbRefreshInitialToolbar();
+	tbInitFormSel = -1;   // 换工具：形态选择回到该工具的默认形态
+	// 只改已有按钮的选中样式，避免整行 removeAllChildren 造成"所有图标一起闪"
+	for (auto& item : tbInitialToolBtns) tbStyleInitialToolBtn(item);
 	tbRefreshInitialEditor();
 }
 
@@ -1643,8 +1668,9 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	auto* s = Setting::get();
 	if (!def || !s) { renderHint(); return; }
 
-	// 单行 chip：沿用原工具栏拖拽区的外观；选中态 = 浅灰实心
+	// 单行 chip：沿用原工具栏拖拽区的外观；选中态 = 浅灰实心，正在编辑的形态图标变绿
 	auto makeChip = [this](Ling::Node* row, const InitialChoice& c, bool on) {
+		const bool selected = (c.value == tbInitFormSel);
 		auto* b = row->makeChild<Ling::Button>();
 		if (c.icon) {
 			b->setSize(36.f, 36.f);
@@ -1678,7 +1704,7 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 				lb->setJustifyContent(Ling::Justify::Center);
 				lb->setAlignItems(Ling::Align::Center);
 			};
-			const uint32_t base = SettingTheme::textPrimary;
+			const uint32_t base = selected ? ToolbarTheme::iconActive : SettingTheme::textPrimary;
 			addGlyph(c.glyph, base);
 			addGlyph(c.overlayGlyph, (base & 0xFFFFFF00u) | 0x40u);   // 叠字形 25% 透明
 		}
@@ -1689,9 +1715,9 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 		b->setAlignItems(Ling::Align::Center);
 		b->setBg(on ? SettingTheme::secondary : SettingTheme::cardBg);
 		b->setBorder(1.f, on ? SettingTheme::input : SettingTheme::border);
-		b->setColor(SettingTheme::textPrimary);
+		b->setColor(selected ? ToolbarTheme::iconActive : SettingTheme::textPrimary);
 		b->setHoverBg(SettingTheme::accent);
-		b->setHoverColor(SettingTheme::textPrimary);
+		b->setHoverColor(selected ? ToolbarTheme::iconActive : SettingTheme::textPrimary);
 		if (tbTip_ && c.tipKey) tbTip_->bind(b, Lang::get(c.tipKey));
 		// 记下这个 chip 的图标字形（复合图标没有文本，拖拽预览要照抄这两层字形）
 		tbChipGlyphs[b] = { c.glyph ? c.glyph : L"", c.overlayGlyph ? c.overlayGlyph : L"" };
@@ -1702,6 +1728,14 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	const int curForm = hasForms
 		? s->getToolDesignInt(def->designId, def->formKey, def->forms->front().value)
 		: 0;
+	// 形态编辑选中项：形状工具的多边形(2)/星形(3)、画笔工具的荧光笔(3)可单击选中；
+	// 其他情况 -1 = 没有形态级选中，显示通用的线宽滑条
+	bool formSelOk = false;
+	if (hasForms && wcscmp(def->designId, L"rect") == 0)
+		formSelOk = (tbInitFormSel == 2 || tbInitFormSel == 3);
+	else if (hasForms && wcscmp(def->designId, L"pen") == 0)
+		formSelOk = (tbInitFormSel == 3);
+	if (!formSelOk) tbInitFormSel = -1;
 
 	// 「显示光标」：只有一个胶囊开关（默认关闭 = 会话默认不显示光标）
 	if (wcscmp(def->id, L"show-cursor") == 0) {
@@ -1729,12 +1763,29 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 		return;
 	}
 
-	// 该工具的默认数值（矩形的多边形/星形按形态补"边数/角数"）
+	// 该工具的默认数值：
+	// · 默认形态本身就是多边形/星形/荧光笔 → 形态专属项 + 线宽（两条滑条）
+	// · 单击的是非默认的多边形/星形/荧光笔 → 只显示形态专属项（线宽是通用项，不并排）
+	// · 其他情况 → 通用线宽
+	const bool isRectTool = (wcscmp(def->designId, L"rect") == 0);
+	const bool isPenTool = (wcscmp(def->designId, L"pen") == 0);
+	const bool explicitSel = (isRectTool && (tbInitFormSel == 2 || tbInitFormSel == 3))
+		|| (isPenTool && tbInitFormSel == 3);
+	const int editForm = explicitSel ? tbInitFormSel : curForm;
+	const bool specialForm = (isRectTool && (editForm == 2 || editForm == 3))
+		|| (isPenTool && editForm == 3);
 	std::vector<InitialNum> nums;
-	if (def->nums) nums = *def->nums;
-	if (def->formKey && wcscmp(def->designId, L"rect") == 0) {
-		if (curForm == 2) nums.push_back(kPolyNums.front());
-		else if (curForm == 3) nums.push_back(kStarNums.front());
+	if (specialForm) {
+		if (isRectTool)
+			nums.push_back(editForm == 2 ? kPolyNums.front() : kStarNums.front());
+		else
+			nums.push_back(kMarkerNums.front());   // 荧光笔：透明度（存在 marker 下）
+		// 默认形态：宽度是通用项，和形态专属项并排显示
+		if (editForm == curForm && def->nums)
+			nums.insert(nums.end(), def->nums->begin(), def->nums->end());
+	}
+	else if (def->nums) {
+		nums = *def->nums;
 	}
 	// 没有可配项（例如「显示光标」）→ 卡片保持占位提示
 	if (!hasForms && nums.empty()) { renderHint(); return; }
@@ -1743,7 +1794,8 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	auto* row = box->makeChild<Ling::Node>();
 	row->setWidthPercent(100.f);
 	row->setFlexDirection(Ling::FlexDirection::Row);
-	row->setFlexWrap(Ling::Wrap::Wrap);
+	// 形态 + 两条滑条必须留在一行：空间不够时缩短滑条，而不是换行把卡片撑高
+	row->setFlexWrap(Ling::Wrap::NoWrap);
 	row->setAlignItems(Ling::Align::Center);
 	tbInitRow = row;
 
@@ -1796,13 +1848,27 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	tbInitCursor->setBorderRadius(SettingTheme::radius);
 	tbInitCursor->hide();
 
-	// 水印：这一行前面加一个输入框，用户在这里填「初始水印文字」。
-	// 之后新建水印时，属性栏没输入过内容就用它当默认文字（见 ToolSub::showWatermarkTools）。
-	if (wcscmp(def->designId, L"watermark") == 0) {
-		auto* wi = row->makeChild<Ling::TextBox>();
-		wi->setWidth(220.f);
-		wi->setHeight(30.f);
-		wi->setFlexShrink(1.f);
+	// 水印：左列输入框（右缘与下面「工具栏尺寸」下拉框的右缘对齐），右列字号滑条。
+	// 与尺寸/对齐那一行同款 50% + optionGap/2 分栏，保证右缘严格对齐。
+	const bool isWatermarkTool = (wcscmp(def->designId, L"watermark") == 0);
+	Ling::Node* numsParent = row;
+	if (isWatermarkTool) {
+		auto* inputCol = row->makeChild<Ling::Node>();
+		inputCol->setWidthPercent(50.f);
+		inputCol->setPaddingRight(SettingTheme::optionGap * 0.5f);
+		inputCol->setFlexDirection(Ling::FlexDirection::Row);
+		inputCol->setAlignItems(Ling::Align::Center);
+
+		auto* numsCol = row->makeChild<Ling::Node>();
+		numsCol->setWidthPercent(50.f);
+		numsCol->setPaddingLeft(SettingTheme::optionGap * 0.5f);
+		numsCol->setFlexDirection(Ling::FlexDirection::Row);
+		numsCol->setAlignItems(Ling::Align::Center);
+		numsParent = numsCol;
+
+		auto* wi = inputCol->makeChild<Ling::TextBox>();
+		wi->setWidthPercent(100.f);
+		wi->setHeight(SettingTheme::ctrlH);   // 与设置页常规下拉/输入框同高（32）
 		wi->setBorderRadius(SettingTheme::radiusCtl);
 		wi->setBorder(1.f, SettingTheme::input);
 		wi->setBg(SettingTheme::inputBg);
@@ -1822,12 +1888,17 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 			});
 	}
 
-	// —— 滑动条：不加文案，整组靠右 ——
+	// —— 滑动条 ——
 	if (!nums.empty()) {
-		auto* numsBox = row->makeChild<Ling::Node>();
-		numsBox->setFlexGrow(1.f);   // 吃掉剩余宽度，把滑条组顶到右侧
+		// 两条滑条（多边形边数/星形角数 + 线宽）要留在一行：标签与滑条都收窄一点，
+		// 空间实在不够时由滑条自己缩，不再把整组换到下一行。
+		const bool compact = nums.size() > 1;
+		auto* numsBox = numsParent->makeChild<Ling::Node>();
+		numsBox->setFlexGrow(1.f);
+		numsBox->setFlexShrink(1.f);
 		numsBox->setFlexDirection(Ling::FlexDirection::Row);
 		numsBox->setAlignItems(Ling::Align::Center);
+		// 输入框固定在左列；字号滑条保持原来的位置：整组靠右（不跟着输入框走）
 		numsBox->setJustifyContent(Ling::Justify::End);
 		for (size_t i = 0; i < nums.size(); ++i) {
 			auto& n = nums[i];
@@ -1838,10 +1909,12 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 			lb->setFlexShrink(0.f);
 			lb->setMarginLeft(i == 0 ? 0.f : 12.f);
 			lb->setMarginRight(8.f);
-			const int cur = std::clamp(s->getToolDesignInt(def->designId, n.key, n.def), n.min, n.max);
+			const std::wstring numDesignId = (n.designId && *n.designId) ? n.designId : def->designId;
+			const int cur = std::clamp(s->getToolDesignInt(numDesignId, n.key, n.def), n.min, n.max);
 			auto* sl = numsBox->makeChild<Ling::Slider>();
-			sl->setWidth(110.f);
-			sl->setFlexShrink(0.f);
+			// 两条滑条时长度 100；空间不够由 flexShrink 自己缩，绝不换行
+			sl->setWidth(compact ? 100.f : 110.f);
+			sl->setFlexShrink(compact ? 1.f : 0.f);
 			sl->setHeight(20.f);
 			sl->setRange((float)n.min, (float)n.max);
 			sl->setStep(1.f);
@@ -1851,7 +1924,7 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 			sl->setThumbColor(SettingTheme::primary);
 			sl->setHoverThumbColor(SettingTheme::primary);
 			auto* val = numsBox->makeChild<Ling::TextBox>();
-			val->setWidth(44.f);
+			val->setWidth(38.f);
 			val->setHeight(30.f);   // 与「工具栏主题」四个选项行等高
 			val->setFlexShrink(0.f);
 			val->setMarginLeft(8.f);
@@ -1866,7 +1939,7 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 			val->setScrollBarVisible(false);
 			val->setSelectionBgColor(0x34C75966u);
 			val->setText(std::to_wstring(cur));
-			const std::wstring designId = def->designId;
+			const std::wstring designId = numDesignId;
 			const std::wstring key = n.key;
 			const int mn = n.min, mx = n.max;
 			// 输入框与滑条双向同步（sync 防回环）
@@ -1899,7 +1972,6 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 				});
 		}
 	}
-
 }
 
 namespace {
@@ -1916,7 +1988,7 @@ namespace {
 	{
 		float sy = 0.f;
 		for (auto* p = node->parent; p; p = p->parent)
-			if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) sy += sb->getScrollY();
+			if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
 		return sy;
 	}
 }
@@ -1926,10 +1998,12 @@ void WinSettingAppearance::tbInitDragGhostMove(POINT pos)
 	if (!tbDragGhost) return;
 	// 幽灵是 36×36 逻辑像素，居中对准光标：半边 18 也要按 dpi 换算成物理像素
 	const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
-	const float half = 18.f * d;
-	tbDragGhost->setPosition(Ling::Edge::Left, (float)pos.x - this->x - half);
+	// Node::setPosition 收的是逻辑像素（layout 时再乘 dpi），这里 pos/x 都是物理像素，
+	// 必须先除 dpi；否则 125%/150% 缩放下幽灵会按比例越拖越偏。
+	const float half = 18.f;
+	tbDragGhost->setPosition(Ling::Edge::Left, ((float)pos.x - this->x) / d - half);
 	tbDragGhost->setPosition(Ling::Edge::Top,
-		(float)pos.y - this->y + pageAncestorScrollY(this) - half);
+		((float)pos.y - this->y + pageAncestorScrollY(this)) / d - half);
 }
 
 void WinSettingAppearance::tbInitDragDown(POINT pos)
@@ -1939,8 +2013,12 @@ void WinSettingAppearance::tbInitDragDown(POINT pos)
 		auto* chip = tbInitChips[i].first;
 		if (!tbHitVisible(chip, pos)) continue;
 		tbInitDragging = true;
+		tbInitDragMoved = false;
+		tbInitDownPos = pos;
 		tbInitDragIdx = (int)i;
 		tbInitDropIdx = -1;
+		if (tbDragGhost) tbDragGhost->hide();
+		if (tbInitCursor) tbInitCursor->hide();
 		if (tbDragGhost && tbDragGhostIcon) {
 			auto it = tbChipGlyphs.find(chip);
 			const bool composite = it != tbChipGlyphs.end() && !it->second.second.empty();
@@ -1957,9 +2035,8 @@ void WinSettingAppearance::tbInitDragDown(POINT pos)
 					tbDragGhostOverlay->hide();
 				}
 			}
+			// 只定位；拖出阈值后才显示，单击不会闪一下拖拽幽灵
 			tbInitDragGhostMove(pos);
-			tbDragGhost->show();
-			win->refresh();
 		}
 		return;
 	}
@@ -1982,6 +2059,13 @@ int WinSettingAppearance::tbInitDropIndexAt(POINT pos) const
 void WinSettingAppearance::tbInitDragMove(POINT pos)
 {
 	if (!tbInitDragging) return;
+	if (!tbInitDragMoved) {
+		const int dx = std::abs(pos.x - tbInitDownPos.x);
+		const int dy = std::abs(pos.y - tbInitDownPos.y);
+		if (dx < 4 && dy < 4) return;   // 还没拖出阈值：仍按单击处理
+		tbInitDragMoved = true;
+		if (tbDragGhost) tbDragGhost->show();
+	}
 	tbInitDragGhostMove(pos);
 	tbInitDropIdx = tbInitDropIndexAt(pos);
 	if (tbInitCursor && tbInitRow) {
@@ -1996,8 +2080,9 @@ void WinSettingAppearance::tbInitDragMove(POINT pos)
 				auto* c = tbInitChips[tbInitDropIdx].first;
 				if (c) { x = c->x - 3.f; y = c->y; }
 			}
-			tbInitCursor->setPosition(Ling::Edge::Left, x - tbInitRow->x);
-			tbInitCursor->setPosition(Ling::Edge::Top, y - tbInitRow->y + 4.f);
+			const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+			tbInitCursor->setPosition(Ling::Edge::Left, (x - tbInitRow->x) / d);
+			tbInitCursor->setPosition(Ling::Edge::Top, (y - tbInitRow->y) / d + 4.f);
 			tbInitCursor->show();
 		}
 	}
@@ -2008,12 +2093,30 @@ void WinSettingAppearance::tbInitDragUp(POINT pos)
 {
 	if (!tbInitDragging) return;
 	tbInitDragging = false;
+	const bool dragged = tbInitDragMoved;
+	tbInitDragMoved = false;
 	if (tbDragGhost) tbDragGhost->hide();
 	if (tbInitCursor) tbInitCursor->hide();
-	const int drop = tbInitDropIndexAt(pos);
 	const int from = tbInitDragIdx;
 	tbInitDragIdx = -1;
 	tbInitDropIdx = -1;
+	if (!dragged) {
+		// 单击形态 chip：形状工具的多边形/星形、画笔工具的荧光笔可单击；
+		// 再次单击同一个 = 取消选中。选中时右侧只显示边数/角数或透明度。
+		if (from >= 0 && from < (int)tbInitChips.size()) {
+			const int sel = tbInitChips[from].second;
+			bool canSelect = false;
+			if (tbInitDesignId == L"rect") canSelect = (sel == 2 || sel == 3);
+			else if (tbInitDesignId == L"pen") canSelect = (sel == 3);
+			if (canSelect) {
+				tbInitFormSel = (tbInitFormSel == sel) ? -1 : sel;
+				tbRefreshInitialEditor();
+			}
+		}
+		win->refresh();
+		return;
+	}
+	const int drop = tbInitDropIndexAt(pos);
 	if (drop < 0 || from < 0 || tbInitDesignId.empty()) { win->refresh(); return; }
 	int to = drop;
 	if (from < to) --to;                     // 先移除再插入，插入位左移一格
@@ -2035,8 +2138,14 @@ void WinSettingAppearance::tbInitDragUp(POINT pos)
 	}
 	auto* s = Setting::get();
 	s->setToolDesignStr(tbInitDesignId, L"order", seq);
-	if (!tbInitFormKey.empty() && !order.empty())
-		s->setToolDesignInt(tbInitDesignId, tbInitFormKey, order.front());
+	if (!tbInitFormKey.empty() && !order.empty()) {
+		const int newDefault = order.front();
+		s->setToolDesignInt(tbInitDesignId, tbInitFormKey, newDefault);
+		// 「记忆工具样式」开启时，旧记忆会压住刚改的默认形态：把记忆同步成新默认，
+		// 否则把多边形拖到第一位后，下次截图仍会选中之前记忆的矩形。
+		if (s->getRememberToolStyle())
+			s->setToolLastInt(tbInitDesignId, tbInitFormKey, newDefault);
+	}
 	tbRefreshInitialToolbar();   // 工具行图标跟随新的默认形态
 	tbRefreshInitialEditor();
 	tbRebuildZones();            // 显示区/隐藏区 chip + 预览条同步
@@ -2061,6 +2170,9 @@ void WinSettingAppearance::tbRefreshPreview()
     ToolbarTheme::refresh();   // 预览条与实际工具栏共用同一套运行时色板
     const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
     const float previewBtn = (sizeMode == 0) ? 36.f : (sizeMode == 2 ? 27.f : 30.f);
+    // 预览图标也按按钮一半缩，和实际工具栏（48/42/38 → 24/21/19）同一比例；
+    // 之前图标固定 18，选小号时预览会显得图标挤在一起。
+    const float previewIcon = previewBtn * 0.5f;
     // 预览条**镜像实际工具栏**（同一套 ToolbarTheme 常量）——所见即所得：
     // 实际是白底就画白底，另加 1px 描边（白底叠在白色卡片上才看得出边界）。
     auto* bar = tbPreviewWrap->makeChild<Ling::Node>();
@@ -2101,10 +2213,10 @@ void WinSettingAppearance::tbRefreshPreview()
             if (ic.empty()) ic = ToolbarStore::iconOf(id);
             b->setText(ic.empty() ? L"·" : ic);
             b->setFontFamily(Icon::Family);
-            b->setFontSize(18.f);
+            b->setFontSize(previewIcon);
             if (ToolInitial::isMosaicBlur() && ToolInitial::defIdOfSlot(id) == L"mosaic") {
                 b->setText(L"");
-                ToolIcon::overlayGlyph(b, Icon::Blur2, Icon::Blur, 18.f,
+                ToolIcon::overlayGlyph(b, Icon::Blur2, Icon::Blur, previewIcon,
                     ToolbarTheme::iconNormal, ToolIcon::withAlpha(ToolbarTheme::iconNormal, 0x40));
             }
         }
@@ -2177,9 +2289,11 @@ void WinSettingAppearance::tbShowChipClose(Ling::Button* chip, const std::wstrin
     // chip->x/y 是"未滚动"的窗口绝对坐标；红叉挂在本页下，坐标只需换成页内坐标
     // （本页自身不随栏内滚动平移，补页祖先滚动即可）。
     // 贴紧右上角：只外伸 4px（14px 圆点 → 10px 压在图标上、4px 探出去），别悬得太远
+    // chip/this 的 x/y 是物理像素，setPosition 还会再乘 dpi：先除回逻辑像素。
+    // 之前直接把物理差值传给 setPosition，非 100% 缩放下红叉会按比例偏到别的格子上。
     const float chipRight = chip->x + chip->w;
-    tbChipClose->setPosition(Ling::Edge::Left, chipRight - this->x - 10.f * d);
-    tbChipClose->setPosition(Ling::Edge::Top, chip->y - this->y + scrollY - 4.f * d);
+    tbChipClose->setPosition(Ling::Edge::Left, (chipRight - this->x) / d - 10.f);
+    tbChipClose->setPosition(Ling::Edge::Top, (chip->y - this->y + scrollY) / d - 4.f);
     // 提到最前：chip 是在叉之后创建的，不提升会被 chip 盖住
     for (auto it = children.begin(); it != children.end(); ++it) {
         if (it->get() == tbChipClose) {
@@ -2262,11 +2376,11 @@ void WinSettingAppearance::tbShowGhost(const std::wstring& id, POINT pos)
         tbGhostIcon->setFontSize(Icon::SizeSm);
     }
     const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
-    const float half = 18.f * d;
+    const float half = 18.f;
     // 幽灵挂在本页下（不在滚动内容里）：不能用栏内滚动量补偿，只补页自身祖先滚动
     const float scrollY = pageAncestorScrollY(this);
-    tbGhost->setPosition(Ling::Edge::Left, (float)pos.x - this->x - half);
-    tbGhost->setPosition(Ling::Edge::Top, (float)pos.y - this->y + scrollY - half);
+    tbGhost->setPosition(Ling::Edge::Left, ((float)pos.x - this->x) / d - half);
+    tbGhost->setPosition(Ling::Edge::Top, ((float)pos.y - this->y + scrollY) / d - half);
     tbGhost->show();
     win->refresh();
 }
@@ -2465,8 +2579,9 @@ void WinSettingAppearance::tbUpdateDropHint()
             y = c->y;
         }
     }
-    cursor->setPosition(Ling::Edge::Left, x - hostBox->x);
-    cursor->setPosition(Ling::Edge::Top, y - hostBox->y + 4.f);
+    const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+    cursor->setPosition(Ling::Edge::Left, (x - hostBox->x) / d);
+    cursor->setPosition(Ling::Edge::Top, (y - hostBox->y) / d + 4.f);
     cursor->setHeight(28.f);
     cursor->show();
 }
@@ -2625,7 +2740,19 @@ int WinSettingAppearance::tbHitZone(POINT p, int fallback) const
 
 void WinSettingAppearance::tbBuildTheme(Ling::Node* host)
 {
-    auto* sizeDdl = SettingUi::selectRow(host, Lang::get(L"setting.tbSize"),
+    // 工具栏尺寸 / 工具栏对齐同一行，左右各半。对齐原先在「功能设置 → 其他功能」，
+    // 挪到外观设置后跟尺寸放在一起，改完能立刻看到工具栏重排。
+    auto* sizeRow = host->makeChild<Ling::Node>();
+    sizeRow->setFlexDirection(Ling::FlexDirection::Row);
+    sizeRow->setWidthPercent(100.f);
+    auto* sizeCol = sizeRow->makeChild<Ling::Node>();
+    sizeCol->setWidthPercent(50.f);
+    sizeCol->setPaddingRight(SettingTheme::optionGap * 0.5f);
+    auto* alignCol = sizeRow->makeChild<Ling::Node>();
+    alignCol->setWidthPercent(50.f);
+    alignCol->setPaddingLeft(SettingTheme::optionGap * 0.5f);
+
+    auto* sizeDdl = SettingUi::selectRow(sizeCol, Lang::get(L"setting.tbSize"),
         { Lang::get(L"setting.tbSizeLarge"), Lang::get(L"setting.tbSizeMedium"),
           Lang::get(L"setting.tbSizeSmall") },
         Setting::get()->getToolbarSize(),
@@ -2633,13 +2760,26 @@ void WinSettingAppearance::tbBuildTheme(Ling::Node* host)
             Setting::get()->setToolbarSize(idx);
             this->tbRefreshPreview();
         }, true);
+    auto* alignDdl = SettingUi::selectRow(alignCol, Lang::get(L"setting.toolbarAlign"), L"",
+        { Lang::get(L"setting.alignLeft"), Lang::get(L"setting.alignRight"),
+          Lang::get(L"setting.alignCenter") },
+        Setting::get()->getCaptureToolbarAlign(),
+        [this](int idx, const std::wstring&) {
+            Setting::get()->setCaptureToolbarAlign(idx);
+            this->tbRefreshRestore();
+            // 截图会话正开着：立即按新对齐重排（用户手动拖过工具栏时以手动位置为准）
+            if (auto* cap = WinCap::get()) cap->layoutTools();
+        }, true, Lang::get(L"setting.toolbarAlignTip"));
     // 与「全局热键」设置行同高，不再套一层大卡片。
-    if (sizeDdl && sizeDdl->parent && sizeDdl->parent->parent) {
-        auto* row = sizeDdl->parent->parent;
+    auto compactRow = [](Ling::Button* ddl) {
+        if (!ddl || !ddl->parent || !ddl->parent->parent) return;
+        auto* row = ddl->parent->parent;
         row->setHeight(SettingTheme::hotkeyRowH);
         row->setPadding(SettingTheme::sp4, 0,
             (SettingTheme::hotkeyRowH - SettingTheme::ctrlH) * 0.5f, 0);
-    }
+    };
+    compactRow(sizeDdl);
+    compactRow(alignDdl);
 
     auto* card = SettingUi::card(host);
     card->setBorderRadius(SettingTheme::radiusRow);

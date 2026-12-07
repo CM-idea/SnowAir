@@ -22,10 +22,80 @@
 #include "Translate/BergamotEngine.h"
 #include "Plugin/PluginHost.h"
 #include "SingleInstance.h"
+#include <dbghelp.h>
+#include <cstdio>
 
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "dbghelp.lib")
 
 std::unique_ptr<App> app;
+
+// —— 崩溃现场落盘 ——
+// 之前整个程序没有任何崩溃捕获：用户只看到 WER 的「已停止工作」，报告里拿不到版本、异常码、
+// 调用栈，贴图闪退（议题 #189）这类问题因此一直无法定位。这里在异常发生时写一份 minidump +
+// 一行摘要到「数据目录\Crash\」，不改变原来的 WER 行为（返回 CONTINUE_SEARCH，照常弹窗/上报）。
+// 路径在安装时就算好：崩溃当时再去读配置可能正卡在同一把锁上。
+namespace {
+    std::wstring g_crashDir;
+
+    LONG WINAPI crashDumpFilter(EXCEPTION_POINTERS* info)
+    {
+        static LONG once = 0;
+        if (InterlockedExchange(&once, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+
+        std::error_code ec;
+        std::filesystem::path dir = g_crashDir.empty()
+            ? std::filesystem::temp_directory_path(ec)
+            : std::filesystem::path(g_crashDir);
+        dir /= L"Crash";
+        std::filesystem::create_directories(dir, ec);
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t base[96]{};
+        swprintf_s(base, L"crash-%04d%02d%02d-%02d%02d%02d-%lu",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+            (unsigned long)GetCurrentProcessId());
+
+        const std::wstring stem{ base };
+        HANDLE file = CreateFileW((dir / (stem + L".dmp")).c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mei{};
+            mei.ThreadId = GetCurrentThreadId();
+            mei.ExceptionPointers = info;
+            mei.ClientPointers = FALSE;
+            MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+                (MINIDUMP_TYPE)(MiniDumpWithDataSegs | MiniDumpWithThreadInfo
+                    | MiniDumpWithIndirectlyReferencedMemory),
+                info ? &mei : nullptr, nullptr, nullptr);
+            CloseHandle(file);
+        }
+
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, (dir / (stem + L".txt")).c_str(), L"w, ccs=UTF-8") == 0 && fp) {
+            const auto ver = Util::getAppVersion();
+            SYSTEM_INFO si{};
+            GetNativeSystemInfo(&si);
+            fwprintf(fp, L"SnowAir %d.%d.%d (x64, pid %lu)\n", ver[0], ver[1], ver[2],
+                (unsigned long)GetCurrentProcessId());
+            fwprintf(fp, L"exception 0x%08X at %p, thread %lu\n",
+                (info && info->ExceptionRecord) ? info->ExceptionRecord->ExceptionCode : 0u,
+                (info && info->ExceptionRecord) ? info->ExceptionRecord->ExceptionAddress : nullptr,
+                (unsigned long)GetCurrentThreadId());
+            fwprintf(fp, L"processors %lu, page size %lu\n",
+                (unsigned long)si.dwNumberOfProcessors, (unsigned long)si.dwPageSize);
+            fclose(fp);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    void installCrashDumpHandler()
+    {
+        if (auto* st = Setting::get()) g_crashDir = st->getDataPath().wstring();
+        SetUnhandledExceptionFilter(&crashDumpFilter);
+    }
+}
 
 namespace {
     // 静默截图成功后播放嵌入的快门声；资源缺失时保持静默。
@@ -47,8 +117,9 @@ namespace {
         // 还有别的 Ling 窗口（截图 / 设置 / 工具条 / 菜单）开着：图形设备不能拆
         auto* lingApp = Ling::App::get();
         if (!lingApp || !lingApp->windows.empty()) return;
-        // 识别 / 翻译引擎常驻几十到几百 MB，只有贴图和截图会用，这里一并还回去
-        LwPpOcrEngine::release();
+        // 识别 / 翻译引擎常驻几十到几百 MB，只有贴图和截图会用，这里一并还回去。
+        // 识别可能还有贴图的后台任务在跑：不阻塞 UI（下次收工点再还）。
+        LwPpOcrEngine::releaseIfIdle();
         BergamotEngine::release();
         // 标注复制缓冲里的形状可能还挂着设备资源，拆设备前先清掉
         AnnotHost::clearShapeClipboard();
@@ -319,8 +390,8 @@ void App::captureFocusedWindowSilent()
 		if (auto* lapp = Ling::App::get()) {
 			for (auto* w : lapp->windows) {
 				if (!w || w->hwnd != fg) continue;
-				allowed = dynamic_cast<WinSetting*>(w) != nullptr
-					|| dynamic_cast<WinImageEdit*>(w) != nullptr;
+				allowed = castAs<WinSetting>(w) != nullptr
+					|| castAs<WinImageEdit>(w) != nullptr;
 				break;
 			}
 		}
@@ -443,6 +514,8 @@ App::App()
     }
 
     Setting::init();
+    // 配置就绪后立刻挂崩溃落盘（路径要用数据目录，见 crashDumpFilter 的注释）
+    installCrashDumpHandler();
     // 上面判定出的热键归属要等配置就绪再应用（applyHotkeys 会据此决定注册与否）
     if (hotkeysYielded && Setting::get()) Setting::get()->setHotkeysYielded(true);
     Lang::init();

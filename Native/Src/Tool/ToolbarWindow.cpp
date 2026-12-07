@@ -12,8 +12,8 @@ namespace {
 	bool hitOwnControl(Ling::Node* node, POINT pt)
 	{
 		if (!node || !node->visual.IsVisible()) return false;
-		if (dynamic_cast<Ling::Button*>(node) || dynamic_cast<Ling::Slider*>(node)
-			|| dynamic_cast<Ling::TextBox*>(node)) {
+		if (castAs<Ling::Button>(node) || castAs<Ling::Slider>(node)
+			|| castAs<Ling::TextBox>(node)) {
 			if (node->isPosIn(pt)) return true;
 		}
 		for (auto& child : node->children)

@@ -8,6 +8,8 @@
 class ShapeLine : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 3;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	// 形态：直线 / 波浪线 / 角度（角度 = 三条点折线：腿-顶点-腿）
 	// 尺寸不在这里：它就是「标记箭头 + 中间自带文字」，外观与标记箭头完全一致
 	enum Kind { Straight = 0, Wave = 1, Angle = 2 };
@@ -69,8 +71,9 @@ public:
 	bool linkButtonPos(D2D1_POINT_2F& out) const override;
 	bool hitLinkButton(const float x, const float y, const float dpi) const override;
 	void syncLinks() override;
-	// 「线段中间打字」：线段没有大箭头形态；折线长度中点（图像坐标）
-	bool bigHead() const { return false; }
+	// 「线段中间打字」：线段没有大箭头/趣味形态，始终参与联动
+	bool noShaftLabel() const { return false; }
+	// 折线长度中点（图像坐标）：文字就落在这儿
 	bool shaftMidPoint(float& mx, float& my) const;
 	float shaftAngle() const;   // 起点→终点方向（弧度）。线上文字一律横排，现在没人用它
 	float stylePrimarySize() const override { return strokeWidth; }

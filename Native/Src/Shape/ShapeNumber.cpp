@@ -47,7 +47,7 @@ int ShapeNumber::getNextVal(AnnotHost* win, int style)
 {
 	int maxVal{ 0 };
 	for (auto& shape : win->history->shapes) {
-		auto number = dynamic_cast<ShapeNumber*>(shape.get());
+		auto number = castAs<ShapeNumber>(shape.get());
 		if (number && !number->isUndo && number->styleKind == style && number->val > maxVal) {
 			maxVal = number->val;
 		}

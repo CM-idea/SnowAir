@@ -34,8 +34,10 @@ ShapeArrow::~ShapeArrow()
 
 bool ShapeArrow::penBegin(float x, float y)
 {
-	// 只有普通箭头参与钢笔式点按；大/双/标注/趣味箭头仍按原来的拖拽方式
-	if (isDimension_ || headStyle != ToolSub::ArrowDefault) return false;
+	// 常规 / 双箭头可以"单击落点、逐点连成曲线"；
+	// 大箭头、趣味箭头、标注箭头仍走原来的拖拽方式
+	if (isDimension_) return false;
+	if (headStyle != ToolSub::ArrowDefault && headStyle != ToolSub::ArrowBoth) return false;
 	poly.endDrag();
 	poly.linkStart = ArrowLink{};
 	poly.linkEnd = ArrowLink{};
@@ -154,9 +156,10 @@ bool ShapeArrow::hitLinkButton(const float x, const float y, const float dpi) co
 }
 void ShapeArrow::syncLinks() { ShapeLink::sync(win, poly); }
 
-bool ShapeArrow::bigHead() const
+bool ShapeArrow::noShaftLabel() const
 {
-	return isBig();
+	// 大箭头头部太大、趣味箭头杆身有弯，文字挂在"中点"上都不成立
+	return isBig() || isFun();
 }
 
 // 折线长度中点（图像坐标）：文本工具悬停在线段中间时在那儿显示"可以打字"的空白

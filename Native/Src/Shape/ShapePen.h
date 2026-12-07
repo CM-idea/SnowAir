@@ -10,6 +10,8 @@
 class ShapePen : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 5;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	ShapePen(AnnotHost* win);
 	~ShapePen();
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override

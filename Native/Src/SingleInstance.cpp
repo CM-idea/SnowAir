@@ -19,6 +19,15 @@ namespace {
 	constexpr wchar_t kInstanceClass[] = L"SnowAirInstance";
 	HWND g_instanceWnd{ nullptr };
 
+	// 本仓库构建的是 Lite 版；完整版是另一份构建，不定义 SNOWAIR_LITE。
+	// 不能用文件名判断版本：开发构建叫 SnowAir.exe，会被误当成完整版，和 Lite 版共存。
+	constexpr bool kLiteBuild =
+#ifdef SNOWAIR_LITE
+		true;
+#else
+		false;
+#endif
+
 	// 代号 → 互斥体名 / 实例窗口标题 / AUMID；两个代号互相独立，可以并存
 	std::wstring editionKey(bool lite) { return lite ? L"SnowAir.Lite" : L"SnowAir"; }
 
@@ -175,10 +184,21 @@ namespace {
 		out.pid = pid;
 		out.lite = isLiteName(name);
 		out.version = versionOf(exe);
+		bool titled = false;
+		bool titleLite = false;
 		for (HWND w : topLevelWindows(pid)) {
 			if (!out.msgWnd) {
 				wchar_t cls[64]{};
-				if (GetClassNameW(w, cls, 64) > 0 && _wcsicmp(cls, kInstanceClass) == 0) out.msgWnd = w;
+				if (GetClassNameW(w, cls, 64) > 0 && _wcsicmp(cls, kInstanceClass) == 0) {
+					out.msgWnd = w;
+					// 实例窗口标题就是代号（SnowAir / SnowAir.Lite）：比文件名可靠，
+					// 开发构建叫 SnowAir.exe 也能认出它是 Lite 版。
+					wchar_t title[64]{};
+					if (GetWindowTextW(w, title, 64) > 0) {
+						if (_wcsicmp(title, L"SnowAir.Lite") == 0) { titled = true; titleLite = true; }
+						else if (_wcsicmp(title, L"SnowAir") == 0) { titled = true; titleLite = false; }
+					}
+				}
 			}
 			// 只把屏幕上一大块窗口（截图遮罩/设置窗）算作正忙，晾衣架条与隐藏消息窗不算
 			if (!IsWindowVisible(w)) continue;
@@ -189,6 +209,7 @@ namespace {
 				* (double)GetSystemMetrics(SM_CYVIRTUALSCREEN);
 			if (screen > 0.0 && area / screen >= 0.15) out.busy = true;
 		}
+		if (titled) out.lite = titleLite;
 		return true;
 	}
 
@@ -241,7 +262,7 @@ InstanceDecision enforceSingleInstance()
 
 	const auto self = modulePath();
 	const ULONGLONG selfVer = versionOf(self);
-	const bool selfLite = isLiteName(exeNameLower(self));
+	const bool selfLite = kLiteBuild;
 	const std::wstring selfKey = editionKey(selfLite);
 
 	// AUMID 按代号统一，任务栏不再按版本分组

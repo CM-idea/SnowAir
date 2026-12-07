@@ -15,6 +15,10 @@ namespace LwPpOcrEngine {
 	bool isInstalled();
 	// 识别 BGRA（top-down、行紧凑）→ 文本 + 每行框（相对识别图左上角）
 	OcrResult recognize(int w, int h, const BYTE* bgra);
-	// 释放引擎并卸载 DLL，把识别占的内存还回去（未创建时是安全空操作）
+	// 释放引擎并卸载 DLL，把识别占的内存还回去（未创建时是安全空操作）。
+	// 会等正在跑的那次识别结束 —— 换模型/卸载时必须用这个。
 	void release();
+	// 同上，但识别正忙时直接跳过（不等待）。UI 线程的收尾路径用它：等一次大图识别会把窗口卡住，
+	// 引擎留着不还，等下一次自然的收工点再放。
+	void releaseIfIdle();
 }

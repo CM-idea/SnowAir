@@ -6,6 +6,8 @@
 class ShapeArrow : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 1;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	// headOverride：强制指定箭头头部样式（-1 = 跟随属性栏）。
 	// dimension=true：「尺寸」——固定标注箭头样式 + 只有两个端点（不提供中间加折点的控点）
 	explicit ShapeArrow(AnnotHost* win, int headOverride = -1, bool dimension = false);
@@ -50,7 +52,8 @@ public:
 	bool hitLinkButton(const float x, const float y, const float dpi) const override;
 	void syncLinks() override;
 	// 「线段中间打字」：大箭头不参与；折线长度中点（图像坐标）
-	bool bigHead() const;
+	// 这条箭头不参与「线上文字」联动：大箭头（头部占满）和趣味箭头（杆身打弯，中点不代表走向）
+	bool noShaftLabel() const;
 	bool shaftMidPoint(float& mx, float& my) const;
 	float shaftLength() const;   // 折线总长（图像像素）——「尺寸」用它换算物理尺寸
 	float shaftAngle() const;   // 起点→终点方向（弧度）。线上文字一律横排，现在没人用它

@@ -1,6 +1,7 @@
 #pragma once
 #include <include/Ling.h>
 #include <array>
+#include <memory>
 #include <vector>
 #include "../Shape/LaserStroke.h"
 #include "SettingWidgets.h"
@@ -21,6 +22,15 @@ private:
 	void buildRecognize(Ling::Node* p);   // 识别模型：文字识别 + 翻译模型两组
 	void buildOther(Ling::Node* p);
 	void showTrailDepthDialog(std::function<void(int)> onConfirm, std::function<void()> onCancel);
+	// 「文件保留天数 / 剪切板记录」的「自定义」：输入框内容按与截图回溯相同的规则解释
+	// （0 = 取消；1-3333 = 天数；超过 3333 = 永久保留），确认后写设置并同步下拉显示。
+	void showRetentionCustomDialog(
+		std::shared_ptr<Ling::Button*> ddlHolder,
+		const std::vector<int>& presetValues,
+		const std::vector<std::wstring>& presetLabels,
+		int restoreIndex,
+		const std::wstring& restoreDisplay,
+		std::function<void(int)> applyDays);
 	void rebuildTab(int index);
 	// 延迟到调度队列再重建：调用点若位于卡片内按钮/下拉自身的回调中，同步 removeAllChildren
 	// 会在事件派发中途销毁正在执行回调的控件（同 WinSettingHistory 筛选下拉的处理）。

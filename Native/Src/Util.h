@@ -62,6 +62,9 @@ public:
 	static std::pair<int, int> imageSize(const std::wstring& path);
 	// 是否为动图文件（GIF / 动画 WebP / APNG）。只读文件头，不加载像素。
 	static bool isAnimatedImage(const std::wstring& path);
+	// 扩展名判断是不是图片文件（png / jpg / jpeg / bmp / gif / webp，含动图）：
+	// 只看后缀，不访问文件系统。剪贴板分类与显示共用这一份口径。
+	static bool isImagePath(const std::wstring& path);
 	// 字节数 → "12.3 MB"（<1 KB 给 "512 B"）。文件大小为 0 时给 "0 B"。
 	static std::wstring formatFileSize(uintmax_t bytes);
 	// 时长（秒）→ "mm:ss"，超过 1 小时 "h:mm:ss"
@@ -77,6 +80,11 @@ public:
 	static std::wstring typeIconPng(const std::wstring& path, bool isDir);
 	// 剪切板文本是不是一段 SVG 代码（<svg …>…</svg>）
 	static bool isSvgText(const std::wstring& text);
+	// 文字型剪贴板内容的细分：纯文字 / 色值 / 链接。
+	// 剪切板浮层的「色值 / 链接」分类、历史页的类型标签、clipboard.db 的 textKind 列
+	// 共用这一套判定；数值与库里的 textKind 一致（0/1/2），别再各写一份。
+	enum class TextKind { Plain = 0, Color = 1, Link = 2 };
+	static TextKind clipboardTextKind(const std::wstring& text);
 	// 用 Direct2D 的 SVG 能力把代码渲染成 BGRA、top-down、行紧凑（步长 = w*4）；
 	// 最长边不超过 maxDim。系统不支持 D2D SVG（Win10 1703 以前）或代码有误时返回 false
 	static bool renderSvgText(const std::wstring& svg, int maxDim, int& w, int& h, std::vector<BYTE>& pixels);
@@ -154,6 +162,7 @@ public:
 		std::wstring title;        // 窗口标题（软件可能随当前对话/模式实时改写）
 		std::wstring process;      // 任务管理器里的进程名（不含 .exe），本进程自己为空
 		std::wstring description;  // exe 版本信息里的文件说明/产品名（开始菜单显示名通常就是它）
+		std::wstring imagePath;    // 源进程 exe 完整路径（取来源图标用，取不到为空）
 	};
 	// 取窗口（自动提升到根窗口）的身份；取不到的部分留空，不抛异常。
 	static WindowIdentity windowIdentity(HWND hwnd);
@@ -173,4 +182,18 @@ public:
 	// 用户主动退出截图时按「截图自动保存」开关决定是否落盘（不弹对话框、不进剪贴板）
 	static std::wstring quietSaveCapture(const std::vector<BYTE>& bgra, const int w, const int h,
 		const std::wstring& focusAppName = L"");
+
+	// —— 文字 / 底色可读性 ——
+	// OCR 结果要按原文颜色重绘，就必须同时回答两个问题：底色是什么、字色在它上面看不看得清。
+	// 颜色都按 Ling 的打包约定 0xRRGGBBAA（低 8 位是 alpha）。
+	// 相对亮度（WCAG / sRGB 线性化），0（黑）~1（白）
+	static float relativeLuminance(uint32_t rgba);
+	// 两个颜色的对比度，1（相同）~21（黑白）
+	static float contrastRatio(uint32_t a, uint32_t b);
+	// 让 fg 在 bg 上一定读得清：
+	//   · 彩色文字保留原色，对比度不足时沿同一色相朝底色反方向提亮/压暗；
+	//   · 中性文字本来就够清楚就保留原色，否则按底色明暗吸附到近黑/近白。
+	// 关键点：黑白方向由**底色**决定，不能按文字自身亮度判断 —— 深色主题里的中灰字
+	// 若按"亮度 < 210 就当深色字"，会被画成近黑，落在深色底上完全看不见。
+	static uint32_t readableTextColor(uint32_t bg, uint32_t fg, float minRatio = 3.0f);
 };

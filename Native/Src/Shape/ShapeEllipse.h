@@ -5,6 +5,8 @@
 class ShapeEllipse : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 2;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	ShapeEllipse(AnnotHost* win);
 	~ShapeEllipse();
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override

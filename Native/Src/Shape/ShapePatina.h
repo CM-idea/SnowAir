@@ -4,6 +4,8 @@
 class ShapePatina : public ShapeArea
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 10;
+	virtual uint64_t typeMask() const override { return kTag | ShapeArea::kTag; }
 	ShapePatina(AnnotHost* win);
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override
 	{

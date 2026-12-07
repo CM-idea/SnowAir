@@ -6,7 +6,8 @@
 
 // 「外观 > 工具栏外观 > 初始属性」的工具默认形态表（设置页 / 预览条 / 工具栏共用同一份）。
 // 拖到第一位的形态 = 该工具的默认形态：各处只换图标；工具栏按钮的停悬文案仍是工具名
-// （箭头 / 画笔 / 矩形 / 标注 / 序号），不随默认形态变化。
+// （箭头 / 画笔 / 形状 / 标注 / 序号），不随默认形态变化。
+// 注意：「记忆工具样式」只决定打开工具时默认选中哪一个形态，不改变这里的默认形态 / 顺序。
 namespace ToolInitial {
 
 	struct InitialChoice {
@@ -20,6 +21,9 @@ namespace ToolInitial {
 		const wchar_t* key;        // toolDesign 里存的键
 		const wchar_t* labelKey;   // 滑条前的文案
 		int min, max, def;
+		// 非空 = 写到另一个工具 id 下（如荧光笔的透明度存在 marker 里）；
+		// 空 = 用当前工具的 designId
+		const wchar_t* designId{ nullptr };
 	};
 	struct InitialToolDef {
 		const wchar_t* id;         // 初始属性工具 id
@@ -43,14 +47,14 @@ namespace ToolInitial {
 	// 标注：默认形态是「尺寸」（表首项），其余：气泡 / 爆裂 / 角度 / 波浪线。
 	// 直线不在标注里：它是箭头属性栏的「线段」临时开关。
 	inline const std::vector<InitialChoice> kLineForms = {
-		{ 4, Icon::Dimension,      L"tool.dimension",   true },   // LineDimension
+		{ 4, Icon::Dimension01,    L"tool.dimension",   true },   // LineDimension
 		{ 2, Icon::Bubble,         L"tool.bubble",      true },   // LineBubble
 		{ 5, Icon::ExplosionCloud, L"tool.burst",       true },   // LineBurst
 		{ 3, Icon::Angle,          L"tool.angleAnnot",  true },   // LineAngle
 		{ 1, Icon::WaveLine,       L"tool.waveLine",    true },   // LineWave
 	};
 	inline const std::vector<InitialChoice> kRectForms = {
-		{ 0, Icon::Rect,    L"tool.rectDefault", true },   // 方形
+		{ 0, Icon::Rect,    L"tool.rectDefault", true },   // 矩形
 		{ 1, Icon::Ellipse, L"tool.ellipse",     true },
 		{ 2, Icon::Polygon, L"tool.polygon",     true },
 		{ 3, Icon::Star,    L"tool.star",        true },
@@ -71,7 +75,7 @@ namespace ToolInitial {
 		{ 0, Icon::Mosaic, L"tool.mosaic", true },
 		{ 1, Icon::Blur2,  L"tool.blur",   true, Icon::Blur },
 	};
-	// 属性栏里用「矩形 / 椭圆」图标，方便辨认（工具本身的图标不随形态变化）
+	// 属性栏里用「矩形 / 椭圆」图标，方便辨认；工具图标同样跟着默认形态走
 	inline const std::vector<InitialChoice> kHighlightForms = {
 		{ 0, Icon::Rect,      L"tool.highlightRect",    true },
 		{ 1, Icon::Ellipse,   L"tool.highlightEllipse", true },
@@ -87,19 +91,24 @@ namespace ToolInitial {
 		{ L"width", L"setting.tbInitialWidth", 1, 64, 4 },
 	};
 	inline const std::vector<InitialNum> kNumberNums = { { L"radius", L"setting.tbInitialSize", 6, 200, 24 } };
-	inline const std::vector<InitialNum> kTextNums   = { { L"fontSize", L"setting.tbInitialSize", 8, 333, 24 } };
-	inline const std::vector<InitialNum> kMosaicNums = { { L"width", L"setting.tbInitialSize", 0, 100, 30 } };
-	// 包浆只调强度
-	inline const std::vector<InitialNum> kPatinaNums = { { L"width", L"tool.patinaSize", 0, 100, 15 } };
-	// 水印：只调字号（默认角度不进初始属性）
+	inline const std::vector<InitialNum> kTextNums   = { { L"fontSize", L"setting.tbInitialFontSize", 8, 333, 24 } };
+	// 马赛克 / 模糊：初始属性里叫「强度」
+	inline const std::vector<InitialNum> kMosaicNums = { { L"width", L"setting.tbInitialStrength", 0, 100, 30 } };
+	// 荧光笔：初始属性里只调透明度（存在 marker 下，与属性栏共用同一份）
+	inline const std::vector<InitialNum> kMarkerNums = {
+		{ L"opacity", L"setting.tbInitialOpacity", 10, 100, 30, L"marker" },
+	};
+	// 包浆只调强度（初始属性里叫「强度」，属性栏里仍叫「包浆强度」）
+	inline const std::vector<InitialNum> kPatinaNums = { { L"width", L"setting.tbInitialStrength", 0, 100, 15 } };
+	// 水印：只调字号（默认角度不进初始属性；初始属性里叫「字号」）
 	inline const std::vector<InitialNum> kWatermarkNums = {
-		{ L"fontSize", L"setting.tbInitialSize", 12, 200, 25 },
+		{ L"fontSize", L"setting.tbInitialFontSize", 12, 200, 25 },
 	};
 
 	inline const std::vector<InitialToolDef> kInitialToolDefs = {
 		{ L"show-cursor", L"tool.showCursor", Icon::Cursor, L"show-cursor", nullptr, nullptr, nullptr },
 		{ L"arrow", L"tool.arrow", Icon::Arrow, L"arrow", L"head", &kArrowForms, &kWidthNum },
-		{ L"line", L"tool.line", Icon::Line, L"line", L"form", &kLineForms, &kWidthNum },
+		{ L"line", L"tool.line", Icon::Dimension01, L"line", L"form", &kLineForms, &kWidthNum },
 		{ L"rect", L"tool.rect", Icon::Rect, L"rect", L"form", &kRectForms, &kWidthNum },
 		{ L"pen", L"tool.pen", Icon::Pen, L"pen", L"form", &kPenForms, &kWidthNum },
 		{ L"laser", L"tool.fadePen", Icon::FadePen, L"pen", nullptr, nullptr, &kWidthNum },
@@ -138,11 +147,9 @@ namespace ToolInitial {
 		return &d.forms->front();
 	}
 
-	// 该工具当前默认形态的图标（无形态时回落通用图标）
+	// 该工具当前默认形态的图标（统一逻辑：图标跟着「第一个形态 / 默认形态」走）
 	inline std::wstring iconOf(const InitialToolDef& d)
 	{
-		// 高亮固定沿用工具原图标（不随默认形态变化）
-		if (wcscmp(d.id, L"highlight") == 0) return std::wstring(d.icon);
 		const auto* c = currentForm(d);
 		return c ? std::wstring(c->glyph) : std::wstring(d.icon);
 	}
@@ -150,9 +157,11 @@ namespace ToolInitial {
 	// 工具栏槽位应显示的图标（空 = 保持原图标）
 	inline std::wstring iconForSlot(const std::wstring& slotId)
 	{
+		// 高亮有专用的马克笔字形：矩形/椭圆形态只在属性栏里区分，
+		// 槽位图标保持工具自身图标，不被默认形态的矩形/椭圆图标盖掉。
+		if (slotId == L"highlight") return {};
 		const auto* d = find(defIdOfSlot(slotId));
 		if (!d || !d->formKey) return {};
-		if (wcscmp(d->id, L"highlight") == 0) return {};   // 高亮：保持原图标
 		return iconOf(*d);
 	}
 

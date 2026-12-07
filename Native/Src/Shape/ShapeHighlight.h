@@ -4,6 +4,8 @@
 class ShapeHighlight : public ShapeArea
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 8;
+	virtual uint64_t typeMask() const override { return kTag | ShapeArea::kTag; }
 	ShapeHighlight(AnnotHost* win);
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override
 	{

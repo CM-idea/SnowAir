@@ -5,6 +5,8 @@
 class ShapeText : public ShapeBase
 {
 public:
+	static constexpr uint64_t kTag = 1ull << 7;
+	virtual uint64_t typeMask() const override { return kTag | ShapeBase::kTag; }
 	// bubble=true：标注里的「对话气泡」——圆角矩形+尾巴；burst=true：爆裂（同一套文字交互，换外框）
 	explicit ShapeText(AnnotHost* win, bool bubble = false, bool burst = false);
 	bool isBubble() const { return bubble_; }

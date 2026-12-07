@@ -32,6 +32,7 @@ class WinClipboard : public Ling::WinBase
 {
 private:
 	struct Entry;
+	struct Category;
 
 public:
 	~WinClipboard();
@@ -40,6 +41,8 @@ public:
 	static void toggle();
 	static void closeIfOpenUnlessPinned();
 	static bool isOpen();
+	// 后台自动识别更新了某条的隐藏搜索标签：面板开着就刷新该条，关着只靠数据库。
+	static void onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags);
 
 private:
 	WinClipboard();
@@ -87,8 +90,10 @@ private:
 	int RowAt(POINT pos) const;
 	int ChipAt(POINT pos) const;
 	void EnsureChipVisible(int chip);   // 点中被裁掉的导航胶囊：自动横向滚动让它完整露出
+	void SelectCategory(int chip);      // 点导航胶囊：切分类、清标签筛选、回到顶部
 	int ActionAt(POINT pos, int row) const;
 	D2D1_RECT_F TagPlusRectForShown(int shownIndex) const;
+	D2D1_RECT_F TagPinRectForShown(int shownIndex) const;
 	D2D1_RECT_F RowRectForShown(int shownIndex) const;
 	// 停悬预览（大图 / 文字 / 文件）：和设置页历史记录的停悬预览同一套窗口
 	void UpdateHoverPreview();
@@ -96,30 +101,28 @@ private:
 
 	// —— 分类设置（漏斗图标）——
 	void BuildCategories();
+	// 内置分类的当前显示名：用户改过就用改后的，否则跟语言走
+	std::wstring BuiltinName(int builtin) const;
 	// 首个可见分类 = 默认分类；任何排序/隐藏后都保证至少有一个可见分类。
 	int FirstVisibleCategory() const;
 	void EnsureVisibleCategory();
 	void LoadCategoryPrefs();
 	void SaveCategoryPrefs();
-	void SyncCustomCategories();
 	void ToggleCategorySettings();
 	void ToggleTagFilter();
 	void SetFilterOpen(bool open);
-	void SetSettingsOpen(bool open);
 	void ReloadTagFilterData();                     // 重新收集筛选胶囊（名称 + 条数）
 	int TagFilterRowAt(POINT pos) const;
 	D2D1_RECT_F TagFilterCloseRect(const D2D1_RECT_F& chip) const;   // 悬停时右上角的删除小 ×
 	int TagFilterCloseAt(POINT pos) const;          // 命中删除小 × 的胶囊下标
 	void DeleteTagEverywhere(const std::wstring& name);   // 从所有条目（及自定义分类）里删掉标签
-	void ToggleCategoryHidden(int index);
-	void CreateCategory(const std::wstring& name);
+	// 新建分类：name 为空时什么都不做；icon 为空表示不选图标（禁止），此时一定显示文字
+	void CreateCategory(const std::wstring& name, const std::wstring& icon = L"", bool showTitle = true);
 	void DeleteCategory(int index);
 	// 删除分类：空分类直接删；分类下还有条目时先弹确认
 	int CountCategoryItems(int index) const;
 	void BeginDeleteCategory(int index);
 	void CancelDeleteCategory();
-	void BeginCreateCategory();
-	void FinishCreateCategory(bool save);
 	int ManagerChipAt(POINT pos) const;
 	bool IsAddCategoryAt(POINT pos) const;
 	bool ManagerDeleteAt(int index, POINT pos) const;
@@ -137,7 +140,7 @@ private:
 	// 「新建分类 / 重命名分类」仍然是小号的输入模态，留在面板内。
 	void OpenTagEditor(int shownIndex);
 	void CloseTagEditor(bool save, bool restoreFocus = true);
-	// 统一「临时层」判断与关闭：标签编辑窗 / 分类弹窗 / 标签菜单 / 筛选卡片。
+	// 统一「临时层」判断与关闭：标签编辑窗 / 分类弹窗 / 筛选卡片。
 	// 面板内点击只收临时层；面板外未固定时一起收面板，固定时只收临时层。
 	bool HasTransientUi() const;
 	bool DismissTransientUi();
@@ -147,12 +150,16 @@ private:
 	void SaveModal();
 	void LayoutModal();
 	int ModalButtonAt(POINT pos) const;
+	// 图标选择层里点中的 emoji 下标（-1 = 没点中；0 = 禁止/无图标）
+	int ModalEmojiAt(POINT pos) const;
+	// 图标选择层：把分组 emoji 排进选择层（只记录可见的格子），并算出总高度
+	void LayoutEmojiGrid();
+	// 当前系统的 emoji 字体是否有这个 emoji 的字形（老版本 Windows 缺新 emoji，避免画成方框）
+	bool EmojiGlyphAvailable(const std::wstring& emoji) const;
+	// 画一个 emoji（尺寸可调；color=false 时按单色字形画，颜色用 brush）
+	void DrawEmojiGlyph(ID2D1DeviceContext* ctx, const std::wstring& emoji,
+		const D2D1_RECT_F& rect, ID2D1Brush* brush, float size, bool color = true);
 	int TagAt(POINT pos) const;
-	// 旧标签菜单（保留实现，当前由标签编辑窗替代）
-	void OpenTagMenu(int shownIndex);
-	void CloseTagMenu();
-	int TagMenuRowAt(POINT pos) const;
-	void ToggleItemTag(int shownIndex, const std::wstring& categoryName);
 
 	// —— 交互 ——
 	void SetQuery(const std::wstring& query);
@@ -183,6 +190,8 @@ private:
 	void DrawIconGlyph(ID2D1DeviceContext* ctx, const wchar_t* glyph,
 		const D2D1_RECT_F& rect, ID2D1Brush* brush, float size);
 	ID2D1Bitmap* ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path, int& outW, int& outH);
+	// 来源应用图标（按 exe 路径缓存；取不到返回 nullptr）
+	ID2D1Bitmap* SourceIconFor(ID2D1DeviceContext* ctx, const std::wstring& path);
 
 	static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
 	static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
@@ -201,11 +210,30 @@ private:
 	D2D1_RECT_F modalCardRect_{};
 	D2D1_RECT_F modalFieldRect_{};
 	D2D1_RECT_F modalCancelRect_{};
-	// 「新建分类 / 重命名」小弹窗：标题 + 一行输入框 + 取消/确定
+	// 「新建分类 / 重命名」小弹窗：标题（右侧胶囊开关）+ 图标按钮 + 输入框 + 取消/确定
 	D2D1_RECT_F modalTitleRect_{};
 	D2D1_RECT_F modalEditRect_{};
+	D2D1_RECT_F modalIconRect_{};
+	D2D1_RECT_F modalSwitchRect_{};
 	D2D1_RECT_F modalSaveRect_{};
 	int hoverModalButton_{ 0 };
+	// 标题右侧的「显示标题」开关（复用设置页的胶囊开关，尺寸小一号）
+	Ling::Button* modalSwitchBtn_{ nullptr };
+	// 弹窗里的图标 / 标题显示状态（确定时写回分类）
+	std::wstring modalIcon_;
+	bool modalShowTitle_{ true };
+	bool hoverModalIcon_{ false };
+	bool hoverModalSwitch_{ false };
+	int hoverModalEmoji_{ -1 };   // 图标选择层里悬停的格子（modalEmojiRects_ 下标，-1 = 无）
+	// 图标选择层（分组 emoji + 第一个「禁止/无图标」格子）
+	bool modalEmojiOpen_{ false };
+	float modalEmojiScroll_{ 0.f };
+	D2D1_RECT_F modalEmojiPanelRect_{};
+	float modalEmojiContentH_{ 0.f };
+	float modalEmojiViewH_{ 0.f };   // 选择层可视高度（滚轮/滚动条共用）
+	std::vector<D2D1_RECT_F> modalEmojiRects_;        // 与 modalEmojiTexts_ 对齐（可见格子）
+	std::vector<std::wstring> modalEmojiTexts_;       // 空 = 禁止/无图标
+	std::vector<std::pair<D2D1_RECT_F, std::wstring>> modalEmojiHeaders_;
 
 	std::vector<int> shown_;
 	std::vector<float> rowHeights_;   // 逻辑像素
@@ -220,12 +248,21 @@ private:
 		const Setting::ClipboardItem* clip{ nullptr };
 		std::wstring kind;        // screenshot / text / image / files / record
 		std::wstring typeTag;     // 截图 / 文字 / 图片 / 文件 / 屏幕录制
+		// 第二枚类型标签：图片文件同时又命中贴图 / 截图等来源时，与「图片」并列显示
+		//（例如「图片」「贴图」）；没有就为空。
+		std::wstring typeTag2;
 		std::wstring imagePath;   // 图片/截图/录屏缩略图
 		std::wstring meta;        // 录屏/视频：1920×1080 · 00:32
 		std::vector<std::wstring> tags;
+		// 历史条目的隐藏 OCR 标签（只参与搜索，不显示）
+		std::vector<std::wstring> searchTags;
 		bool clipboard{ false };  // true: 标签/删除走 getClipboard*；false: 走 getHistory*
+		// 动图录屏（GIF/动画 WebP）：分类上算「图片」，不算「文件」
+		bool animatedRecord{ false };
 		// 纯色值条目：卡片按「贴屏」的色值卡样式画（色块 + HEX/RGB 两行）
 		bool isColor{ false };
+		// 整段就是一条链接的文字条目：「链接」分类按它筛，类型标签也写「链接」
+		bool isLink{ false };
 		uint32_t colorRgb{ 0 };
 		bool colorRgbFirst{ false };   // 原文是 rgb(...) 就把 RGB 放上面
 		// 正文实测高度（逻辑像素，-1 = 还没量）。打开面板时只估算，滚动到可见再实测并回填。
@@ -250,7 +287,7 @@ private:
 
 	struct TagCache
 	{
-		std::wstring image, text, file, video, color;
+		std::wstring image, text, file, video, color, link;
 		std::unordered_map<std::wstring, std::wstring> bySource;
 	};
 	Entry MakeClipboardEntry(const Setting::ClipboardItem& c, TagCache& tags);
@@ -267,12 +304,20 @@ private:
 	struct Category
 	{
 		std::wstring name;
-		int builtin{ -1 };   // 0 全部 / 1 截图 / 2 文字 / 3 图片 / 4 文件 / -1 自定义标签
+		// 0 全部 / 1 截图 / 2 文字 / 3 图片 / 4 文件 / 5 录屏 / 6 其他 / 7 贴图 / 8 收藏
+		// 9 色值 / 10 链接；-1 = 自定义标签分类
+		int builtin{ -1 };
 		bool hidden{ false };
+		// 分类图标：emoji / 空 = 没选图标（弹窗里显示禁止图标）。
+		std::wstring icon;
+		// 胶囊上是否显示分类文字；false = 只显示图标（此时 icon 一定非空，悬停气泡显示文字）。
+		bool showTitle{ true };
 	};
 	std::vector<Category> categories_;
 	std::vector<std::wstring> customCategories_;
-	std::wstring newCategoryName_;
+	// 内置分类被改名后的显示名（未改名的走 Lang::get(BuiltinLangKey)）。
+	// clipCategories.names 里按稳定 key 持久化，语言切换不影响用户改过的名字。
+	std::unordered_map<int, std::wstring> renamedBuiltins_;
 
 	int filter_{ 0 };                 // categories_ 下标
 	std::wstring query_;
@@ -305,6 +350,8 @@ private:
 	float chipDragScroll_{ 0.f };
 	int hoverManagerChip_{ -1 };
 	int hoverTagPlus_{ -1 };
+	int hoverTagPin_{ -1 };             // 悬停的「置顶」按钮（shown 下标，-1 无）
+	bool hoverTagBar_{ false };         // 鼠标是否在悬停卡片的底部标签栏（置顶按钮只在标签栏悬停时显示）
 	int hoverTagChip_{ -1 };           // 悬停的标签胶囊（rowTagRects_ 下标，-1 无）
 	int hoverColorLine_{ -1 };         // 悬停的色值行（colorLineRects_ 下标，-1 无）
 	bool hoverAddCategory_{ false };
@@ -327,10 +374,6 @@ private:
 	bool hoverTagFilter_{ false };
 	bool hoverSearch_{ false };
 	bool settingsOpen_{ false };
-	bool creatingCategory_{ false };
-	bool tagMenuOpen_{ false };
-	int tagMenuShown_{ -1 };
-	int tagMenuRow_{ -1 };
 	bool pinned_{ false };
 	bool closeQueued_{ false };
 	bool activated_{ false };
@@ -342,6 +385,10 @@ private:
 	ULONGLONG suppressBlurUntil_{ 0 };
 	HWND prevForeground_{ nullptr };
 	bool consumedKey_[256]{};
+	// 面板自己的低级键盘钩子里按事件流维护的修饰键状态（MOD_*）：
+	// 不能再用 GetAsyncKeyState——带 Win 的组合键会被全局热键钩子先吞掉 Win 按下，
+	// GetAsyncKeyState 这时查不到 Win，面板就会把 V 当成搜索输入吞掉，热键也跟着失效。
+	unsigned liveMods_{ 0 };
 
 	// 命中区（物理像素，绘制时更新）
 	D2D1_RECT_F searchRect_{};
@@ -370,13 +417,11 @@ private:
 	D2D1_RECT_F visibleCardRect_{};
 	D2D1_RECT_F hiddenCardRect_{};
 	D2D1_RECT_F addCategoryRect_{};
-	D2D1_RECT_F tagMenuRect_{};
 	D2D1_RECT_F listRect_{};
 	std::vector<D2D1_RECT_F> chipRects_;
 	std::vector<int> chipIndices_;
 	std::vector<D2D1_RECT_F> managerChipRects_;
 	std::vector<int> managerChipIndices_;
-	std::vector<D2D1_RECT_F> tagMenuRects_;
 	std::vector<D2D1_RECT_F> rowRects_;
 	std::vector<int> rowRectIndex_;
 	std::vector<D2D1_RECT_F> rowTagRects_;
@@ -405,6 +450,7 @@ private:
 	ULONGLONG colorFlashStart_{ 0 }; // 色值行文字开始变绿的时间
 
 	std::vector<D2D1_RECT_F> rowPlusRects_;
+	std::vector<D2D1_RECT_F> rowPinRects_;
 	D2D1_RECT_F actionRects_[4]{};
 	// 滚动条（轨道用于命中，滑块用于绘制/拖拽）
 	D2D1_RECT_F scrollTrackRect_{};
@@ -423,12 +469,16 @@ private:
 		int height{ 0 };
 	};
 	std::unordered_map<std::wstring, ThumbEntry> thumbs_;
+	std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> sourceIcons_;   // 来源应用图标
 
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> bodyFormat_;
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> metaFormat_;
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> chipFormat_;
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> tagFormat_;
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> emojiFormat_;   // Segoe UI Emoji（分类图标 / 选择层）
+	mutable Microsoft::WRL::ComPtr<IDWriteFont> emojiFont_;   // 系统 emoji 字体（判断字形是否可用）
+	mutable std::unordered_map<std::wstring, bool> emojiAvailable_;   // emoji → 当前系统字体是否有字形
 	IDWriteTextFormat* iconFormat_{ nullptr };
 	float formatScale_{ 0.f };
 

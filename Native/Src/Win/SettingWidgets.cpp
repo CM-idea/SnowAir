@@ -119,7 +119,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
         if (w && w->hwnd) {
             float sy = 0.f;
             for (Ling::Node* p = btn->parent; p; p = p->parent)
-                if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) sy += sb->getScrollY();
+                if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
             POINT tl{ static_cast<LONG>(btn->x), static_cast<LONG>(btn->y - sy) };
             ClientToScreen(w->hwnd, &tl);
             MONITORINFO mi{ sizeof(MONITORINFO) };
@@ -200,7 +200,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             // 有些下拉的触发框会显示加过前缀的文案（如「保留 7 天」），列表项仍是「7 天」。
             std::wstring shown = (cur >= 0 && cur < (int)options.size()) ? options[cur] : L"";
             for (auto& c : btn->children) {
-                if (auto* lab = dynamic_cast<Ling::Label*>(c.get())) { shown = lab->getText(); break; }
+                if (auto* lab = castAs<Ling::Label>(c.get())) { shown = lab->getText(); break; }
             }
             val->setText(shown);
             if (compact) {
@@ -479,7 +479,7 @@ void Popup::place()
     // 得按钮当前可见物理位置，再经 ClientToScreen 转成屏幕物理坐标。
     float sy = 0.f;
     for (Ling::Node* p = anchor->parent; p; p = p->parent) {
-        if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) sy += sb->getScrollY();
+        if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
     }
     // 顶部吸附（下拉一体展开）：浮层左缘/上缘与锚定按钮完全对齐，直接盖住按钮，
     //  两者同宽 + 面板首行复刻按钮 → 展开后看起来就是一整块面板，不做底部翻转。
@@ -548,7 +548,7 @@ LRESULT CALLBACK Popup::lowLevelProc(int code, WPARAM wParam, LPARAM lParam)
                         if (!btn) return false;
                         float sy = 0.f;
                         for (auto* p = btn->parent; p; p = p->parent)
-                            if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) sy += sb->getScrollY();
+                            if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
                         POINT tl{ static_cast<LONG>(btn->x), static_cast<LONG>(btn->y - sy) };
                         ClientToScreen(sOpen->host->hwnd, &tl);
                         RECT rc{ tl.x, tl.y, tl.x + (LONG)btn->w, tl.y + (LONG)btn->h };
@@ -758,7 +758,7 @@ void HoverTip::settleAtAnchor()
     if (!host || !anchor || !host->hwnd) return;
     float scrollY = 0.f;
     for (Ling::Node* p = anchor->parent; p; p = p->parent)
-        if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) scrollY += sb->getScrollY();
+        if (auto* sb = castAs<Ling::ScrollerBox>(p)) scrollY += sb->getScrollY();
     POINT anchorScreen{ static_cast<LONG>(anchor->x),
                         static_cast<LONG>(anchor->y - scrollY) };
     ClientToScreen(host->hwnd, &anchorScreen);
@@ -814,7 +814,7 @@ void HoverTip::place()
     // anchor->x/y 是"未滚动"的客户区物理坐标：扣掉祖先 ScrollerBox 的滚动偏移才是可见位置
     float sy = 0.f;
     for (Ling::Node* p = anchor->parent; p; p = p->parent)
-        if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p)) sy += sb->getScrollY();
+        if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
     POINT tl{ static_cast<LONG>(anchor->x), static_cast<LONG>(anchor->y - sy) };
     POINT br{ static_cast<LONG>(anchor->x + anchor->w), static_cast<LONG>(anchor->y - sy + anchor->h) };
     ClientToScreen(host->hwnd, &tl);
@@ -1274,13 +1274,19 @@ void grid2Cells(Ling::Node* grid)
 // ============================================================================
 // 轨道色随主题（关：浅色 E5E5E5 / 深色 3A3A3A；开：0FDC78）—— 见 SettingTheme
 
-void styleToggle(Ling::Button* btn, bool on)
+void styleToggle(Ling::Button* btn, bool on, float height)
 {
     // 44×24 轨道 + 20×20 滑块；无描边。轨道：关闭 #E5E5E5(浅)/#424242(深)，开启恒为 #0FDC78；
     // 滑块恒为纯白（两种状态、两种主题都一样），悬停不产生任何颜色变化。
-    // 半径 12 是轨道整圆（胶囊形），不参与"圆角统一 10"。
-    btn->setSize(44.f, kToggleH);
-    btn->setBorderRadius(12.f);
+    // 半径 = 高度一半（胶囊形），不参与"圆角统一 10"。
+    // height 可传更小的值（分类弹窗里的小开关 20），其余尺寸按比例缩。
+    if (height < 12.f) height = 12.f;
+    const float scale = height / kToggleH;
+    const float width = 44.f * scale;
+    const float thumbSize = 20.f * scale;
+    const float pad = 2.f * scale;
+    btn->setSize(width, height);
+    btn->setBorderRadius(height * 0.5f);
     btn->setBorderWidth(0.f);
     btn->setText(L"");
     btn->setPadding(0, 0, 0, 0);
@@ -1293,14 +1299,14 @@ void styleToggle(Ling::Button* btn, bool on)
     if (btn->children.size() >= 2) thumb = btn->children.back().get();
     if (!thumb) {
         thumb = btn->makeChild<Ling::Node>();
-        thumb->setSize(20.f, 20.f);
-        thumb->setBorderRadius(10.f);
-        thumb->setPositionType(Ling::Position::Absolute);
     }
+    thumb->setSize(thumbSize, thumbSize);
+    thumb->setBorderRadius(thumbSize * 0.5f);
+    thumb->setPositionType(Ling::Position::Absolute);
     thumb->setBorderWidth(0.f);              // 兼容旧构建已带描边的滑块
     thumb->setBg(0xFFFFFFFF);                // 纯白：开/关、浅色/深色都一样
-    thumb->setPosition(Ling::Edge::Left, on ? 22.f : 2.f);
-    thumb->setPosition(Ling::Edge::Top,  2.f);   // (24-20)/2=2，垂直居中
+    thumb->setPosition(Ling::Edge::Left, on ? width - thumbSize - pad : pad);
+    thumb->setPosition(Ling::Edge::Top, pad);   // (height-thumb)/2 与 2px 在 24 高时一致
 }
 
 Ling::Button* toggleRow(Ling::Node* parent,
@@ -2131,7 +2137,7 @@ void Modal::buildContentLayer()
     if (!host_ || !host_->hwnd) return;
 
     Ling::Node* parent = nullptr;
-    if (dynamic_cast<WinSetting*>(host_)) parent = WinSetting::modalContentHost();
+    if (castAs<WinSetting>(host_)) parent = WinSetting::modalContentHost();
     if (!parent) parent = host_->body.get();
     if (!parent) return;
 
@@ -2208,7 +2214,7 @@ void Modal::updateInputBlocker()
 {
     if (!host_ || !host_->hwnd || !layer_) return;
     RECT rc{};
-    if (dynamic_cast<WinSetting*>(host_)) {
+    if (castAs<WinSetting>(host_)) {
         const D2D1_RECT_F r = WinSetting::modalContentRect();
         rc.left = static_cast<LONG>(std::lround(r.left));
         rc.top = static_cast<LONG>(std::lround(r.top));
@@ -2261,7 +2267,7 @@ bool Modal::hitContentArea(POINT pos) const
 {
     if (!host_ || !host_->hwnd) return false;
     RECT rc{};
-    if (dynamic_cast<WinSetting*>(host_)) {
+    if (castAs<WinSetting>(host_)) {
         const D2D1_RECT_F r = WinSetting::modalContentRect();
         rc.left = static_cast<LONG>(std::lround(r.left));
         rc.top = static_cast<LONG>(std::lround(r.top));
