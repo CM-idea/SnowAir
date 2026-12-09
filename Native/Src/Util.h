@@ -18,13 +18,20 @@ struct CodeHit
 class Util
 {
 public:
-	// 同时写入 CF_DIBV5（原生办公程序认）和 "PNG" 注册格式
-	//（浏览器 / Electron 程序认），两份都带 alpha
+	// 打开剪贴板；被其他进程（Win11 剪贴板历史 / 云同步、输入法、资源管理器等）短暂占用时
+	// 有限次重试。默认 15 次 × 10ms（约 150ms），失败返回 false。
+	static bool openClipboardWithRetry(HWND owner = nullptr, int attempts = 15, DWORD delayMs = 10);
+	// 小图写 CF_DIBV5 + 24bpp CF_DIB + "PNG" 注册格式（兼容老软件 / 浏览器）；
+	// 大图（>=8MP，含 4K）只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制
 	static void saveToClipboard(const int w, const int h, BYTE* data);
-	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效，PNG 忽略）；
-	// 0 = 用默认质量（其它调用方不用关心）
+	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效；PNG 的 1~99 色深量化
+	// 只有图片编辑的合并导出会传）；0 = 默认质量，截图保存与剪贴板都固定走 0。
+	// 1080×1080 以上的 PNG 自动走 fpng，小图仍用 WIC。
 	static bool saveToFile(const std::wstring& path, const int w, const int h, BYTE* data,
 		int qualityPercent = 0);
+	// 大图判定统一按像素总量（不是文件大小）：>= 8MP（4K）走大图剪贴板快路径，
+	// 只放一份 32bpp CF_DIB。文件大小要看内容，无法在编码前知道，所以不能用它当分界。
+	static bool isLargeImage(const int w, const int h);
 	// 弹系统另存为对话框，返回空串表示用户取消。defaultName 非空时作为默认文件名（不含扩展名），
 	// defaultDir 非空时作为对话框的初始目录（每次都强制从这里开始，不留用"上次保存过的目录"）
 	static std::wstring getSaveFilePath(HWND hwnd, const std::wstring& ext = L"png",
@@ -49,8 +56,9 @@ public:
 	static void addFileToClipboard(const std::wstring& filePath);
 	// 同上，但带「剪切」语义（Preferred DropEffect = MOVE）：粘到资源管理器是移动文件
 	static void addFileToClipboardCut(const std::wstring& filePath);
-	// 多文件版本（剪切板历史里的「N 个文件」条目复制回剪切板）
-	static void addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut = false);
+	// 多文件版本（剪切板历史里的「N 个文件」条目复制回剪切板）。
+	// 只写入实际存在的路径；返回是否成功写入 CF_HDROP。
+	static bool addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut = false);
 	// 剪切板里能当图片用的内容 → 文件路径列表：
 	//   · 资源管理器里复制的图片文件 → 原路径（和拖放完全一样）；
 	//   · 位图（PNG / CF_DIBV5 / CF_DIB / CF_BITMAP）→ 落到 %TEMP%\SnowAir 下的 PNG。

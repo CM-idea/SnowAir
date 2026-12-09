@@ -33,6 +33,9 @@ public:
 		chromeDown_ = std::move(down);
 	}
 	void repaintChrome() { if (hwnd) refresh(); }
+	// 「以图片复制」：截图宿主要把当前译文画面拍成图片时，临时收起面板自己的
+	// 按钮 / 提示条 / 对比浮窗，只保留译文与底色块（截图后再恢复）。
+	void setExporting(bool on);
 	void applyTranslate(const std::vector<std::wstring>& lines);
 	// 翻译模式专用：把"识别出的区域 + 译文"一次性装上并重绘一次 —— 中间不显示识别出来的原文，
 	// 避免"先闪一下原文、再被译文替换"。
@@ -98,6 +101,9 @@ private:
 	void refreshCompareBtnState();
 	// 悬停轮询：鼠标进入选区时显示右上角按钮，离开则隐藏
 	void updateButtonsHover();
+	// 结果栏长按：按住临时隐藏结果层，露出下面的原图；松开恢复
+	void cancelLongPress();
+	void resetLongPress();
 	// —— 跨行选区（每行是独立控件，选中范围由本类统一算）——
 	struct SelPoint { int line{ -1 }; int index{ 0 }; };
 	SelPoint hitSelPoint(POINT client) const;
@@ -164,6 +170,7 @@ private:
 	Ling::Button* copyBtn{ nullptr };
 	Ling::Button* compareBtn{ nullptr };
 	bool buttonsShown_{ false };
+	bool exporting_{ false };   // 「以图片复制」抓图期间收起按钮/提示条/对比浮窗
 	std::unique_ptr<Tip> tip;
 	// 与其它窗口的定时器 id 错开（属性栏 0x5000 / 系统按键 0x5100）
 	static constexpr UINT kHoverTimerId{ 0x5200 };
@@ -175,6 +182,13 @@ private:
 	// 贴图叠加的透明文本层：识别完成后给一条短提示，过几秒自动收起
 	static constexpr UINT kHintTimerId{ 0x5400 };
 	static constexpr UINT kHintMs{ 2600 };
+	// 结果栏长按看原图
+	static constexpr UINT kLongPressTimerId{ 0x5500 };
+	static constexpr UINT kLongPressMs{ 250 };
+	bool mouseDown_{ false };
+	bool longPressArmed_{ false };
+	bool showingOriginal_{ false };
+	POINT longPressPos_{};
 	int hostX_{ 0 }, hostY_{ 0 };   // 宿主窗口位置（覆盖矩形是宿主客户坐标）
 	// 上次建编辑框时的 dpi：换屏 / 改缩放后 DPI 变了，字号和坐标都得按新 dpi 重排。
 	float builtDpi_{ 0.f };

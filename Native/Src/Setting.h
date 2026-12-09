@@ -44,6 +44,13 @@ public:
 	// 全局热键「重复截图」：记住的上一块选区（屏幕坐标）。无记录返回 false。
 	bool getLastCaptureRect(int& x, int& y, int& w, int& h);
 	void setLastCaptureRect(int x, int y, int w, int h);
+	// 全局热键「延时截图」：等待若干秒后进入区域截图（范围与默认值集中在这里，
+	// 设置页的输入框和读取逻辑共用，避免各处再写一遍范围 / 默认值）
+	static constexpr int kCaptureDelayMinSeconds{ 1 };
+	static constexpr int kCaptureDelayMaxSeconds{ 13 };
+	static constexpr int kCaptureDelayDefaultSeconds{ 3 };
+	int getCaptureDelaySeconds();
+	void setCaptureDelaySeconds(int seconds);
 	void setAutoStart(bool autoStart);
 	bool getAutoStart();
 	// 启动时调用：开了「开机自启」就确保登记项指向当前这个 exe。换了安装目录 / 升级更换版本后，
@@ -92,6 +99,9 @@ public:
 	// 1 = 文本重排（整段可编辑文本框）
 	int getOcrResultMode();
 	void setOcrResultMode(int v);
+	// 贴图时同时复制 OCR/翻译面板里的文字（默认关闭）
+	bool getPinCopyOcrText();
+	void setPinCopyOcrText(bool on);
 
 	// 前台窗口里拖选的文字（UIA TextPattern，不碰剪贴板）。
 	// hasTextPattern 回传前台元素是否提供 TextPattern：false 表示"这个程序读不到"，
@@ -106,6 +116,9 @@ public:
 	void setTranslateTargetLang(const std::wstring& v);
 	bool getTranslateDictMode();
 	void setTranslateDictMode(bool on);
+	// 翻译完成（截图里的「完成」）时复制译文画面而不是文字
+	bool getTranslateCopyImage();
+	void setTranslateCopyImage(bool on);
 	// 每次打开快捷翻译页都从空白会话开始（默认关）
 	bool getQuickTranslateNewSession();
 	void setQuickTranslateNewSession(bool on);
@@ -303,12 +316,13 @@ public:
 	// 剪切板记录保留天数：-1 = 永久保留（默认），1-3333 = 自定义天数（7 / 30 / 60 为预设档位）。
 	int getClipboardRetentionDays();
 	void setClipboardRetentionDays(int days);
-	// 图片自动识别：复制图片后在本机快速 OCR，只提取身份证 / 银行卡等隐藏搜索标签，
-	// 不保存 OCR 全文、卡号或身份证号。
+	// 图片自动识别：复制 / 截图后在本机 OCR，把特征标签和全文写进隐藏搜索数据，
+	// 搜剪切板时能按图里的文字找到这张图（不在卡片显示、不参与复制）。
 	bool getClipboardAutoOcr();
 	void setClipboardAutoOcr(bool on);
 	// 给指定剪贴板条目追加隐藏搜索标签（去重；不写标签行，只参与搜索）。
-	bool addClipboardSearchTags(const std::wstring& id, const std::vector<std::wstring>& tags);
+	bool addClipboardSearchTags(const std::wstring& id, const std::vector<std::wstring>& tags,
+		const std::wstring& ocrText = {});
 	// 移除一个隐藏搜索标签（例如发票自动识别后不再保留「二维码」）。
 	bool removeClipboardSearchTag(const std::wstring& id, const std::wstring& tag);
 	// 读取指定条目的隐藏搜索标签（后台 OCR 写完后的最终值，供面板刷新）。
@@ -371,6 +385,8 @@ public:
 		long long createdAt{ 0 };  // ms epoch
 		// 隐藏 OCR 标签（身份证/银行卡/合同/发票等）：不显示，只参与历史搜索
 		std::vector<std::wstring> searchTags;
+		// 隐藏 OCR 全文：不显示，只在搜索时做包含匹配（截图里的任意文字都能搜到这张图）
+		std::wstring ocrText;
 		// 仅剪切板条目的界面数据（不落盘）
 		std::wstring text;
 		std::vector<std::wstring> files;
@@ -409,14 +425,20 @@ public:
 	std::vector<std::vector<std::wstring>> getHistoryTagsForPaths(
 		const std::vector<std::wstring>& paths);
 	void setHistoryTags(const std::wstring& filePath, const std::vector<std::wstring>& tags);
-	// 隐藏 OCR 标签：按真实文件路径写进历史条目，只参与搜索，不在卡片/标签面板显示
-	void addHistorySearchTags(const std::wstring& filePath, const std::vector<std::wstring>& tags);
+	// 隐藏 OCR 结果：按真实文件路径写进历史条目，只参与搜索，不在卡片/标签面板显示。
+	// tags 是特征词（身份证/银行卡等），ocrText 是识别全文（只用于包含匹配）。
+	void addHistorySearchTags(const std::wstring& filePath, const std::vector<std::wstring>& tags,
+		const std::wstring& ocrText = {});
 	// 所有可用标签（去重 + 字典序，只保留文件仍存在的条目）
 	std::vector<std::wstring> getAllHistoryTags();
 	void pruneExpiredHistory();
 	// 收藏：收藏项不参与保留天数清理，也不参与「清空」。
 	bool isFavoriteItem(const HistoryItem& item);
 	void setItemFavorite(const HistoryItem& item, bool on);
+	// 置顶（剪切板面板里把任意卡片固定到面板顶部）：和收藏同一套 key，存在历史索引的
+	// pinned 数组里。图片 / 截图这类只在历史里的卡片也能置顶，不参与保留天数清理。
+	bool isHistoryItemPinned(const HistoryItem& item);
+	void setHistoryItemPinned(const HistoryItem& item, bool on);
 	// 视频/录屏文件已删除（或历史条目已删）时，清掉 ThumbCache 里对应的封面缓存。
 	void pruneOrphanThumbCache();
 	// deleteFile=false：只删历史记录/索引，不动磁盘上的文件（设置页单条删除用）；
@@ -443,6 +465,8 @@ public:
 		// 只参与搜索、不在卡片上显示的隐藏关键词（如二维码图片加「二维码」）。
 		// 搜索框命中它即可找到条目，但标签行 / 标签筛选面板都不显示。
 		std::vector<std::wstring> searchTags;
+		// 隐藏 OCR 全文：只参与搜索的包含匹配，不在卡片/标签面板显示。
+		std::wstring ocrText;
 		// 来源进程的 exe 完整路径（仅剪贴板条目；用来在卡片上显示来源应用图标）。
 		// 老数据 / 取不到来源时为空。
 		std::wstring sourceApp;
@@ -541,8 +565,12 @@ public:
 	bool clipboardStoreUnreadable() const { return clipboardUnreadable_.load(); }
 	// 本软件自己往剪切板写入内容后调用：记住当前序列号，监听端不再把这次写入记成新条目
 	void markOwnClipboardWrite();
-	// 剪切板历史变化通知：设置页停在「剪切板」页时据此即时刷新列表
+	// 剪切板历史变化通知：设置页停在「剪切板」页时据此即时刷新列表。
+	// 删除 / 改标签 / 置顶 / 复制历史条目等任何写入都会触发。
 	std::function<void()> clipboardChanged;
+	// 系统剪贴板监听到新内容并写入历史后触发：浮层据此即时刷新。
+	// 面板自己的复制 / 改标签 / 删除不走这里，避免无谓重建。
+	winrt::event<winrt::delegate<>> clipboardContentAdded;
 	std::vector<std::function<void()>> toolbarSizeListeners;
 	void addToolbarSizeListener(std::function<void()> listener);
 private:
@@ -606,6 +634,9 @@ private:
 	bool favoriteCacheLoaded_{ false };
 	// 首次访问收藏时从历史索引加载 favoriteCache_
 	void ensureFavoriteCache();
+	std::vector<std::wstring> pinnedCache_;
+	bool pinnedCacheLoaded_{ false };
+	void ensurePinnedCache();
 	unsigned long long historyUiCacheAt_{ 0 };
 	bool historyUiCacheDirty_{ true };
 	// —— 全局热键 ——
@@ -619,6 +650,10 @@ private:
 	static void CALLBACK onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD);
 	void startHotkeyRetry();
 	void stopHotkeyRetry();
+	// 「延时截图」使用 UI 线程的无窗口一次性定时器，不依赖设置窗口存活
+	static void CALLBACK onCaptureDelay(HWND, UINT, UINT_PTR id, DWORD);
+	void startCaptureDelay();
+	void cancelCaptureDelay();
 	JsonObject featuresObj();
 	JsonObject getToolObj(const std::wstring& tool);
 	std::filesystem::path initDataPath();
@@ -658,6 +693,7 @@ private:
 	bool configReadOnly{ false };
 	UINT_PTR hotkeyRetryTimer{ 0 };
 	int hotkeyRetryTick{ 0 };
+	UINT_PTR captureDelayTimer{ 0 };
 	// 全屏窗口检测把全局热键临时摘掉了（退出全屏后自动恢复）
 	bool hotkeysSuppressed_{ false };
 };

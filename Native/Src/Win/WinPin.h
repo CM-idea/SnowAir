@@ -38,6 +38,7 @@ public:
 	void pulseDuplicate();
 	// 太小的贴图放不下悬停控件（锁/编辑/关闭），只保留右键菜单
 	bool hidesHoverChrome() const;
+	bool hidesEditClose() const;
 	bool isEditing() const { return editing; }
 	bool isBorderVisible() const { return borderVisible; }
 	int getOpacityPercent() const { return opacityPercent; }
@@ -203,6 +204,9 @@ private:
 	PinShake::State shakeState;       // 「重复」抖动提示
 	// 窗口短边小于这个值就收起悬停控件；控件本身按 dpi 缩放，阈值也跟着缩放
 	static constexpr float kChromeMinSide{ 50.f };
+	// 小贴图只保留锁按钮：编辑/关闭在右键菜单里都有，悬停按钮会挡住内容
+	static constexpr float kEditCloseMinWidth{ 200.f };
+	static constexpr float kEditCloseMinHeight{ 120.f };
 
 	static constexpr float kBtn{ 32.f };
 	static constexpr float kBtnGap{ 8.f };

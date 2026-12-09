@@ -2790,6 +2790,11 @@ void CapLong::copyToClipboard()
 		Util::saveToClipboard(imgW, outH, pixels.data());
 		return;
 	}
+	// 0 = 保存并复制图片：剪贴板必须在窗口关闭前就有图，不能等后台 PNG 落盘。
+	// 大图 PNG 编码 + 写文件要 1~3 秒，窗口又是点完 Done 立刻关；如果只在落盘回调里
+	// 复制，用户马上 Ctrl+V 会粘不出来（Win10 上这个时序尤其明显）。
+	if (action == 0)
+		Util::saveToClipboard(imgW, outH, pixels.data());
 	// 其余三档都要落盘：路径先在 UI 线程算好（要读设置），编码 + 写文件丢后台。
 	// 窗口马上就能关掉，用户不会再对着"完成"按钮卡几秒。
 	const std::wstring focus = win ? win->focusAppName() : L"";
@@ -2800,8 +2805,9 @@ void CapLong::copyToClipboard()
 	const int w = imgW;
 	savePixelsInBackground(path, w, outH, buf, [buf, w, outH, action](const std::wstring& saved) {
 		if (saved.empty()) {
-			// 落盘失败：退回原来的兜底，至少把图放进剪贴板（和以前"存失败就复制图片"一致）
-			Util::saveToClipboard(w, outH, buf->data());
+			// 落盘失败：退回原来的兜底，至少把图放进剪贴板（和以前"存失败就复制图片"一致）。
+			// action 0 上面已经复制过图，不重复覆盖剪贴板。
+			if (action != 0) Util::saveToClipboard(w, outH, buf->data());
 			return;
 		}
 		// 已回到 UI 线程

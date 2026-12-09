@@ -605,22 +605,12 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	changelogText->setFontSize(11.5f);
 	changelogText->setColor(SettingTheme::textTertiary);
 
-	// 外链提示：文字右侧一个小箭头（字库里 e637「箭头」）
-	auto* changelogArrow = changelog->makeChild<Ling::Label>();
-	changelogArrow->setText(Icon::Arrow);
-	changelogArrow->setFontFamily(Icon::Family);
-	changelogArrow->setFontSize(11.f);
-	changelogArrow->setColor(SettingTheme::textTertiary);
-	changelogArrow->setMarginLeft(4.f);
-
-	// 两个 Label 不在 Button 的 hover 变色链上，手动跟随
-	changelog->onEnter.add([changelogText, changelogArrow](Ling::Button*) {
+	// Label 不在 Button 的 hover 变色链上，手动跟随
+	changelog->onEnter.add([changelogText](Ling::Button*) {
 		changelogText->setColor(SettingTheme::textPrimary);
-		changelogArrow->setColor(SettingTheme::textPrimary);
 	});
-	changelog->onLeave.add([changelogText, changelogArrow](Ling::Button*) {
+	changelog->onLeave.add([changelogText](Ling::Button*) {
 		changelogText->setColor(SettingTheme::textTertiary);
-		changelogArrow->setColor(SettingTheme::textTertiary);
 	});
 
 	changelog->onClick.add([](Ling::Button*) {
@@ -644,12 +634,21 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	communityLabel->setText(Lang::get(L"about.community"));
 	communityLabel->setFontSize(11.5f);
 	communityLabel->setColor(SettingTheme::textTertiary);
-	communityBtn_->onEnter.add([this, communityLabel](Ling::Button* b) {
+	// 外链提示：文字右侧一个小箭头（字库里 e637「箭头」）
+	auto* communityArrow = communityBtn_->makeChild<Ling::Label>();
+	communityArrow->setText(Icon::Arrow);
+	communityArrow->setFontFamily(Icon::Family);
+	communityArrow->setFontSize(11.f);
+	communityArrow->setColor(SettingTheme::textTertiary);
+	communityArrow->setMarginLeft(4.f);
+	communityBtn_->onEnter.add([this, communityLabel, communityArrow](Ling::Button* b) {
 		communityLabel->setColor(SettingTheme::textPrimary);
+		communityArrow->setColor(SettingTheme::textPrimary);
 		showCommunityTip(b);
 	});
-	communityBtn_->onLeave.add([this, communityLabel](Ling::Button* b) {
+	communityBtn_->onLeave.add([this, communityLabel, communityArrow](Ling::Button* b) {
 		communityLabel->setColor(SettingTheme::textTertiary);
+		communityArrow->setColor(SettingTheme::textTertiary);
 		if (communityTip_) communityTip_->hideFor(b);
 	});
 

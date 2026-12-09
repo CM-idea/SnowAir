@@ -21,6 +21,9 @@
 //     右上角的复制·置顶·删除 / Enter 也都只做事，不会把面板收掉；
 //     以前点卡片就等于「复制并关闭」，误点一下面板就没了；
 //   · 标题栏「窗口固定」后连「点外」也不收（失焦也不收），直到点关闭、Esc 或再按 Alt+V。
+//     固定面板会长期保留，因此点击卡片 / 按钮同样不应抢前台：只有点击搜索框或打开
+//     分类弹窗时才临时摘掉 WS_EX_NOACTIVATE，失焦或归还焦点后立即恢复；否则下一次
+//     点击卡片会先激活面板，Ctrl+V 将落到面板而不是原输入框。
 //
 // 外观：与晾衣架信封气泡同一套视觉 —— 标题栏 + 搜索框 + 分类设置（漏斗图标）+ 分类胶囊 + 卡片列表
 //   （卡片：顶部时间 / 右上悬停操作 / 正文预览 / 图片缩略图 / 文件信息 / 底部类型与标签）。
@@ -42,7 +45,10 @@ public:
 	static void closeIfOpenUnlessPinned();
 	static bool isOpen();
 	// 后台自动识别更新了某条的隐藏搜索标签：面板开着就刷新该条，关着只靠数据库。
-	static void onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags);
+	static void onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags,
+		const std::wstring& ocrText);
+	// 截图历史的隐藏搜索数据更新了：面板开着就重读历史条目，让刚识别的文字马上能搜到。
+	static void onHistoryOcrUpdated();
 
 private:
 	WinClipboard();
@@ -58,12 +64,20 @@ private:
 	void StartFadeOut(bool restoreFocus);
 	void DoClose(bool restoreFocus);
 	void ActivateForInput(bool focusInput = true);
+	// WS_EX_NOACTIVATE 只在需要真实键盘焦点（搜索框 / 分类弹窗）时临时摘掉，
+	// 面板失焦或归还焦点后立即恢复：固定面板会长期保留，若未恢复，下一次点击
+	// 卡片时 Windows 会先激活面板，补发的 Ctrl+V 将落到面板而不是原输入框。
+	void SetNoActivate(bool on);
 	void RestorePreviousFocus();
 	void InstallHooks();
 	void UninstallHooks();
 
 	// —— 数据 ——
 	void ReloadItems();
+	// 捕获到新的剪切板内容：浮层开着就即时重载当前剪切板分页。
+	// 面板自己的复制 / 改标签 / 置顶 / 删除已有局部更新，不走这条路径。
+	void OnClipboardContentAdded();
+	void RefreshAfterClipboardContentAdded();
 	void RebuildShown();
 	bool MatchesFilter(const Entry& item) const;
 	bool MatchesQuery(const Entry& item, const std::wstring& needleLower) const;
@@ -74,18 +88,35 @@ private:
 	// 固定面板（pinned_）不参与这个自动关闭。
 	void ScheduleOutputClose();
 	void CancelOutputClose();
+	// 点卡片 / 色值行输出后共用的收尾：安排面板收起、把焦点还给原窗口、稍后补一次 Ctrl+V。
+	void BeginPaste();
 	void PasteShown(int shownIndex);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
+	// 自适应托边：拖窗口边缘改大小，内容按栏数重排（不是把单栏等比拉宽）。
+	// 面板是自绘的，没有原生边框：边缘命中自己算，缩放用 SetCapture 跟手。
+	int ResizeEdgesAt(POINT pos) const;   // 1 左 / 2 右 / 4 上 / 8 下，边角按位或
+	void BeginResize(POINT pos, int edges);
+	void UpdateResize();
+	void EndResize();
 	float ColorLineFlashFactor() const;   // 色值行文字变绿的强度 0..1
 	int ColorLineAt(POINT pos) const;
 	void PasteSelected();
 	void DeleteShown(int shownIndex);
+	// 自适应用：正文按当前栏内容宽折行（逻辑像素），不是按固定的面板宽。
 	int MeasurePreviewLines(const std::wstring& text, float* outHeight = nullptr);
 	// 估算正文行数（不建 DWrite layout）：打开面板时给所有卡一个高度，实测只做可见行。
-	int EstimatePreviewLines(const std::wstring& text) const;
+	int EstimatePreviewLines(const std::wstring& text, float contentW) const;
 	// 可见行的正文实测并回填（含后续行 top 的前缀和修正），返回修正后的卡高。
 	float MeasureVisibleRow(int shownIndex);
 	float CardHeightLogical(const Entry& item, float textContentH) const;
+	// 按当前窗口尺寸算头部/列表矩形、栏数与栏宽；宽度变化时作废旧的字号测量。
+	void UpdateMetrics();
+	// 只算栏数 / 栏宽 / 卡片正文宽（头部与卡片重排共用同一份）。
+	void ComputeColumns();
+	// 依 shown_ 与当前栏宽重排所有卡的列位置与高（行优先瀑布流：第 k 张进第 k%栏 栏，
+	// 第一行从左到右就是第 1、2、3 张；各栏独立向下堆，列尾高低不齐）。
+	void RelayoutRows();
+	void ClampScroll();
 	float ContentHeightLogical() const;
 	int RowAt(POINT pos) const;
 	int ChipAt(POINT pos) const;
@@ -256,7 +287,12 @@ private:
 		std::vector<std::wstring> tags;
 		// 历史条目的隐藏 OCR 标签（只参与搜索，不显示）
 		std::vector<std::wstring> searchTags;
+		// 隐藏 OCR 全文（图片自动识别）：只参与搜索的包含匹配，不在卡片显示
+		std::wstring ocrText;
 		bool clipboard{ false };  // true: 标签/删除走 getClipboard*；false: 走 getHistory*
+		// 置顶到列表顶部：剪贴板条目用库里的 pinned 标志，历史/截图条目用
+		// Setting 的 pinned 列表（两者都允许置顶，图片卡也在内）。
+		bool pinned{ false };
 		// 动图录屏（GIF/动画 WebP）：分类上算「图片」，不算「文件」
 		bool animatedRecord{ false };
 		// 纯色值条目：卡片按「贴屏」的色值卡样式画（色块 + HEX/RGB 两行）
@@ -267,6 +303,9 @@ private:
 		bool colorRgbFirst{ false };   // 原文是 rgb(...) 就把 RGB 放上面
 		// 正文实测高度（逻辑像素，-1 = 还没量）。打开面板时只估算，滚动到可见再实测并回填。
 		float measuredH{ -1.f };
+		// measuredH 是在哪个「卡片内容宽」下量的：栏宽变了就作废，否则会把上一档的
+		// 折行高度带进新的栏宽里（窄栏正文被截掉、宽栏留一大片空）。
+		float measuredW{ -1.f };
 
 		const std::wstring& body() const { return clip ? clip->text : item.text; }
 	};
@@ -278,12 +317,18 @@ private:
 	std::unordered_map<std::wstring, std::wstring> sourceByPath_;   // 历史路径 → 来源（文件卡标签用）
 	Setting::ClipboardQuery clipQuery_;
 	size_t clipTotal_{ 0 };        // 当前筛选/搜索下 SQL 里的总条数
+	size_t droppedClipboardDupes_{ 0 };   // 本次 RebuildEntries 丢掉的「历史已有」剪贴板文件条目
 	size_t clipScanOffset_{ 0 };   // 已从库里扫过的行数（含被丢弃的失效条目）
 	size_t totalShown_{ 0 };       // 右下角「共 N 条」：SQL 总数 + 命中的历史条目数
 	bool clipPaged_{ false };      // true = SQL 分页；false = 加密/库不可用时的整份回退
 	bool clipHasMore_{ false };
 	bool clipLoading_{ false };
 	bool clipboardCategoryEmpty_{ false };   // 当前分类只有历史条目（截图/录屏/贴图/其他）
+	// 新剪切板内容通知：窗口在构造时订阅、析构时退订；事件只标脏并合到下一拍，
+	// 避免在剪贴板写入路径里同步重建列表。
+	winrt::event_token clipboardContentToken_{};
+	bool clipboardContentSubscribed_{ false };
+	bool clipboardRefreshQueued_{ false };
 
 	struct TagCache
 	{
@@ -298,6 +343,9 @@ private:
 	void BuildClipboardQuery();
 	void ReloadClipboardPage();
 	void RebuildEntries();
+	// 剪贴板文件条目是否已被历史条目覆盖（本软件产出的截图 / 录屏）：
+	// 是则面板不再重复显示文件名卡，只保留历史中带缩略图的那一张。
+	bool ClipboardFileCoveredByHistory(const Entry& item) const;
 	void MaybeLoadMore();
 	void RefreshForQueryChange();
 
@@ -326,6 +374,7 @@ private:
 	int sel_{ -1 };
 	int hover_{ -1 };
 	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发
+	int pasteRetries_{ 0 };          // 前台仍是面板时的重试次数（有限次，超时放弃）
 	bool fadeIn_{ true };             // 当前这段动画是淡入还是淡出
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
@@ -461,6 +510,22 @@ private:
 	POINT titleDragStart_{};
 	int titleDragWinX_{ 0 };
 	int titleDragWinY_{ 0 };
+
+	// —— 自适应托边（逻辑像素；绘制与命中共用同一套几何）——
+	int cardCols_{ 1 };              // 当前栏数（1 / 2 / 3 …，随宽度增加）
+	float cardColW_{ 0.f };          // 单栏宽
+	float cardContentW_{ 0.f };      // 卡片正文可用宽（栏宽 - 左右内边距）
+	float measuredContentW_{ -1.f }; // 正文精确测量时的内容宽；变宽/变窄后 measuredH 作废
+	float cardsContentH_{ 0.f };     // 瀑布流内容总高 = 最长那一列的底
+	float metricsPanelW_{ 0.f };     // 上次算几何时的面板逻辑宽（宽度变了才重排栏）
+	bool headerSingleRow_{ false };  // 宽屏头部：搜索 / 分类 / 分类设置+筛选 并成一行
+	float searchNodeW_{ 0.f };       // 搜索 TextBox 当前逻辑宽（没变就不碰节点，避免反复标脏）
+	bool resizing_{ false };
+	int resizeEdges_{ 0 };           // 1 左 / 2 右 / 4 上 / 8 下
+	int hoverResizeEdges_{ 0 };      // 悬停在边缘时给缩放光标
+	POINT resizeStartScreen_{};
+	int resizeStartX_{ 0 }, resizeStartY_{ 0 };
+	float resizeStartW_{ 0.f }, resizeStartH_{ 0.f };
 
 	struct ThumbEntry
 	{

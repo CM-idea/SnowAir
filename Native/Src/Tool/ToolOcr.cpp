@@ -1156,6 +1156,13 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		// 必须放在最前面：文本重排分支里也有双击判定，会把它盖掉。
 		if (buttonsShown_ && ((copyBtn && copyBtn->isPosIn(pos)) || (compareBtn && compareBtn->isPosIn(pos))))
 			return;
+		// 结果栏长按看原图：先记录按下，超过阈值且没拖动才隐藏结果层
+		if (!pinOverlay_) {
+			mouseDown_ = true;
+			longPressArmed_ = true;
+			longPressPos_ = pos;
+			setTimer(kLongPressMs, kLongPressTimerId);
+		}
 		// 文本重排：单击/拖选交给普通 TextBox；双击仍然是「完成」。
 		if (reflow_) {
 			if (!pinOverlay_ && onConfirm_) {
@@ -1173,8 +1180,23 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		// 两种交互并存：框选不会抢文字上的按下，文字拖选也不会在空白处误触发。
 		const int hitLine = textLineAt(pos);
 		if (hitLine < 0) {
-			const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-			if (ctrl || nearTextBand(pos)) beginBoxSelection(pos);
+			if (pinOverlay_) {
+				// 贴图要留空白给拖动/缩放，只有 Ctrl 或贴着文字行才起手框选
+				const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+				if (ctrl || nearTextBand(pos)) beginBoxSelection(pos);
+				return;
+			}
+			// 截图宿主：结果面板铺满整个选区，框选内任意空白都能起手拖选文字
+			if (onConfirm_) {
+				const auto now = GetTickCount64();
+				const bool dbl = (now - lastDownTick_ <= GetDoubleClickTime())
+					&& std::abs(pos.x - lastDownPt_.x) <= GetSystemMetrics(SM_CXDOUBLECLK)
+					&& std::abs(pos.y - lastDownPt_.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+				lastDownTick_ = now;
+				lastDownPt_ = pos;
+				if (dbl) { onConfirm_(L""); return; }
+			}
+			beginBoxSelection(pos);
 			return;
 		}
 		// 截图宿主：双击译文/识别文字 = 「完成」（复制整段并退出）。
@@ -1202,6 +1224,11 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		applySelection();
 	});
 	onMouseMove.add([this](POINT pos) {
+		// 一旦开始拖动（拖选文字/框选），就取消长按并恢复原图；
+		// 松手之前不再触发，避免把"按住拖选"误判成"长按看原图"。
+		if ((longPressArmed_ || showingOriginal_)
+			&& std::abs(pos.x - longPressPos_.x) + std::abs(pos.y - longPressPos_.y) > 6)
+			resetLongPress();
 		if (boxSelecting_) {
 			updateBoxSelection(pos);
 			return;
@@ -1215,6 +1242,16 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		applySelection();
 	});
 	onMouseUp.add([this](POINT, bool) {
+		const bool wasShowingOriginal = showingOriginal_;
+		resetLongPress();
+		if (wasShowingOriginal) {
+			// 长按只是看原图：不要把这次按下当成文本点选/框选/完成
+			boxSelecting_ = false;
+			boxMoved_ = false;
+			selDragging_ = false;
+			ReleaseCapture();
+			return;
+		}
 		if (boxSelecting_) {
 			finishBoxSelection(boxMoved_);
 			return;
@@ -1224,8 +1261,23 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		ReleaseCapture();
 		applySelection();
 	});
+	// 丢捕获 / 窗口失焦：长按状态要收掉，否则结果层会一直透明
+	onCaptureLost.add([this]() { resetLongPress(); });
+	onBlur.add([this]() { resetLongPress(); });
 	onKeyDown.add([this](UINT key) {
 		const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		// 「以图片复制」：没有选中文字时，译文区 Ctrl+C 等同「完成」，复制译文画面。
+		// 有选中文字时仍走下面的文本复制；重排模式下选区在 TextBox 自己身上，单独查。
+		if (ctrl && key == 'C' && !pinOverlay_ && translateMode_ && onConfirm_
+			&& Setting::get() && Setting::get()->getTranslateCopyImage()) {
+			bool hasSelection = !selectedText().empty();
+			if (reflow_ && !editors.empty() && editors[0] && editors[0]->isFocused())
+				hasSelection = editors[0]->hasTextSelection();
+			if (!hasSelection) {
+				onConfirm_(L"");
+				return;
+			}
+		}
 		// 文本重排且文本框已聚焦：编辑键、Ctrl+A/C/V 全归 TextBox，只把 Esc 透给宿主。
 		if (reflow_ && !editors.empty() && editors[0] && editors[0]->isFocused()) {
 			if (key == VK_ESCAPE && this->host) this->host->onKeyDown(key);
@@ -1299,6 +1351,17 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 			killTimer(kHintTimerId);
 			clearBanner();
 		}
+		else if (id == kLongPressTimerId) {
+			killTimer(kLongPressTimerId);
+			if (!longPressArmed_ || pinOverlay_ || !mouseDown_) return;
+			// 鼠标已经松开但 up 没落到本窗口（切窗/丢捕获）：按松开处理，别把结果层留在透明态
+			if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) { resetLongPress(); return; }
+			longPressArmed_ = false;
+			if (!body) return;
+			try { body->visual.Opacity(0.f); } catch (...) { return; }
+			showingOriginal_ = true;
+			refresh();
+		}
 		else if (id == kScanTimerId) {
 			// 推进扫描线相位：一轮 kScanSweepMs 扫到底，然后从头再来
 			scanPhase_ += (float)kScanTickMs / kScanSweepMs;
@@ -1322,6 +1385,7 @@ ToolOcr::~ToolOcr()
 	// 其 WndProc 仍指向已释放的对象 —— 鼠标划过即重入已释放内存，反复开关几次就闪退。
 	if (hwnd) killTimer(kHoverTimerId);
 	if (hwnd) killTimer(kScanTimerId);
+	if (hwnd) killTimer(kLongPressTimerId);
 	if (scanLineOn_) timeEndPeriod(1);   // 关窗前还在扫：把提高过的定时器节拍还回去
 	if (hwnd) { close(); hwnd = nullptr; }
 }
@@ -1361,9 +1425,7 @@ void ToolOcr::onCreated()
 		copyBtn->setPosition(Ling::Edge::Right, 10.f);
 		styleTopBtn(copyBtn);
 		copyBtn->onClick.add([this](Ling::Button*) {
-			// 截图宿主：右上角复制 = 「完成」（复制整段文字结果并退出截图）；
-			// 贴图宿主没有 onConfirm，维持原来的"只复制、不关窗"。
-			if (!pinOverlay_ && onConfirm_) { onConfirm_(L""); return; }
+			// 「复制」按钮只复制文字；翻译的「完成」才走 onConfirm（工具栏完成 / 双击空白）。
 			copyAll();
 		});
 
@@ -1417,8 +1479,27 @@ void ToolOcr::onCreated()
 	}
 }
 
+void ToolOcr::cancelLongPress()
+{
+	longPressArmed_ = false;
+	if (hwnd) killTimer(kLongPressTimerId);
+}
+
+void ToolOcr::resetLongPress()
+{
+	cancelLongPress();
+	mouseDown_ = false;
+	if (!showingOriginal_) return;
+	showingOriginal_ = false;
+	if (body) {
+		try { body->visual.Opacity(1.f); } catch (...) {}
+		refresh();
+	}
+}
+
 void ToolOcr::updateButtonsHover()
 {
+	if (exporting_) return;
 	if (pinOverlay_) {
 		// 贴图模式：把光标（换算成宿主客户区坐标）交给宿主，由宿主决定控件显隐与高亮
 		if (!hwnd || !chromeHover_) return;
@@ -1444,6 +1525,37 @@ void ToolOcr::updateButtonsHover()
 		copyBtn->hide();
 		if (compareBtn) compareBtn->hide();
 	}
+}
+
+void ToolOcr::setExporting(bool on)
+{
+	if (exporting_ == on) return;
+	exporting_ = on;
+	if (on) {
+		// 抓图前先把长按看原图的状态收掉，避免抓到的是原图
+		resetLongPress();
+		// 复制的是"实时画面"：按钮、状态提示条、对比浮窗、文字选区/光标都不该进图
+		clearSelection();
+		for (auto* e : editors) if (e) e->blur();
+		for (auto* b : trBoxes_) if (b) b->blur();
+		if (tip) tip->hide();
+		if (copyBtn) copyBtn->hide();
+		if (compareBtn) compareBtn->hide();
+		if (bannerNode) bannerNode->hide();
+		if (compare_ && compare_->hwnd && IsWindowVisible(compare_->hwnd))
+			ShowWindow(compare_->hwnd, SW_HIDE);
+	}
+	else {
+		if (bannerNode) {
+			if (banner_.empty()) bannerNode->hide();
+			else bannerNode->show();
+		}
+		if (compare_ && compare_->hwnd)
+			ShowWindow(compare_->hwnd, SW_SHOWNOACTIVATE);
+		buttonsShown_ = false;
+		updateButtonsHover();
+	}
+	refresh();
 }
 
 void ToolOcr::toggleCompare()
@@ -3859,6 +3971,8 @@ LRESULT ToolOcr::onHitTest(const POINT screenPos)
 {
 	POINT client = screenPos;
 	ScreenToClient(hwnd, &client);
+	// 截图宿主：结果面板铺满选区，整块都归 OCR —— 空白处也能起手拖选文字。
+	if (!pinOverlay_) return HTCLIENT;
 	// 贴图拖动和框选要兼顾：
 	//   · 文字行本身 + 8px 外扩 → 归 OCR（文字拖选 / 行边起手框选）；
 	//   · 远处空白 → 穿透给贴图，正常拖动移位、缩放；

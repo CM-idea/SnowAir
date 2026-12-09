@@ -449,40 +449,31 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     }
     mp4Param->f = recordTempPath(L"mp4");
     mp4Param->EndMS = 0;
-    // 「功能设置 → 录制」：分辨率 / 帧率 / 码率质量 / 硬件加速
+    // 「功能设置 → 录制」：分辨率 / 帧率 / 编码质量 / 硬件加速
     static const int kMaxOutH[]{ 480, 720, 1080, 1440, 2160 };
     mp4Param->MaxOutHeight = kMaxOutH[std::clamp(st->getVideoQuality(), 0, 4)];
     // 「视频帧率」：0/1/2 保持原来的 24/30/60，后面追加低帧率（体积更小）
     static const int kFps[]{ 24, 30, 60, 15, 10, 5 };
     mp4Param->fps = kFps[std::clamp(st->getVideoFps(), 0, 5)];
-    // 质量档（0~100）：录屏走 Quality 模式 —— 静止画面只花很少码率，动态画面优先保画质。
-    // ★ 必须显式设 vbrm=2，否则 VideoMp4 里"按 vbrq 定质量"的分支不会执行，
-    //   编码器会走驱动默认码控（经常是 CBR），体积既大又不听这个选项的。
-    // ★ 质量值按「屏幕内容」定：文字边缘对量化最敏感，原来的 40/50/60 太软，实测 80 起步才不糊。
+    // 质量分：只在编码器不支持恒定 QP 时的质量模式分支里用，按「屏幕内容」定
+    // （文字边缘对量化最敏感，40/50/60 太软，实测 80 起步才不糊）。
     static const int kQuality[]{ 80, 88, 95 };
+    // 「编码质量」= 恒定 QP，和参考实现同一套口径：x264 用 CRF、NVENC 用 constqp、
+    // AMF 用 cqp(qp_i/qp_p)。之前走 Quality 模式让硬件 MFT 自己分配比特，拖动窗口
+    // 这种「大量块都要重画」的画面会被省比特，旧位置的擦除残差编不出来，就留在参考帧里
+    // 形成拖影/残影（要等下一个 I 帧才清）。QP 钉死后残差必须编出来，静止画面照样只花
+    // 几 KB，动态画面按需涨到几十 Mbps。数值参考 CRF 22/25/28 的观感档位。
+    static const int kQP[]{ 28, 25, 22 };
     const int speed = std::clamp(st->getEncodeSpeed(), 0, 2);
-    // 码率是**唯一一定能到达编码器**的旋钮：它写在媒体类型上（MF_MT_AVG_BITRATE），
-    // 不像 ICodecAPI 那套质量参数会被硬件 MFT 静默忽略。
-    // 它同时是 Quality 模式的**硬上限**（见 VideoMp4 里的 AVEncCommonMaxBitRate），
-    // 所以这里算出来的就是"每秒最多花多少比特"，直接决定文件大小。
-    // 系数按"屏幕内容"标定：0.10/0.18/0.30 分别约等于 1080p30 的 6.2/11.2/18.7 Mbps。
-    // 实测 0.05 这档在白底黑字的网页上已经有可见块状伪影，往上一档就干净了。
-    // 注意它按像素线性缩放：录很小的区域时文件会很小（448x320@24「高」仅 1.3 MB/10 秒），
-    // 录满屏 1080p60 时「高」会很大（约 25 MB/10 秒）—— 大画幅建议用低/中档。
-    // 系数按 A/B 实测标定（同一段 1088x608@24 素材，VBR+max+mean）：
-    //   2.5 Mbps 与 3.8 Mbps 的画面差异要在 3 倍放大下才看得出（仅白字边缘轻微振铃），
-    //   所以「中」取 0.16 —— 该画幅约 2.5 Mbps / 3.0 MB per 10s，比 0.22 省三分之一。
-    // 按像素线性缩放：录小区域文件很小，录满屏 1080p60「高」约 30 MB/10 秒，大画幅请用低/中档。
+    // BR 不再是质量旋钮，只做两件事：写进媒体类型（MF_MT_AVG_BITRATE 必填，播放器/编辑器
+    // 也用它估算体积），以及给不支持 QP 上下限的 MFT 当兜底平均码率。
     static const double kBitsPerPixel[]{ 0.09, 0.16, 0.26 };
     const double bits = kBitsPerPixel[speed] * (double)rcW * (double)rcH * (double)mp4Param->fps;
     mp4Param->BR = (int)std::clamp(bits / 1000.0, 400.0, 50000.0);   // kbps，400~50000
-    // 实测（同一段素材重编对比）：Quality 模式**只认质量分**，MaxBitRate / MeanBitRate
-    // 都被忽略，实际只花掉预算的 25% —— 这就是"有预算却还是糊"的根因。
-    // 换成 UnconstrainedVBR 后它才认 mean/max，实测能用到目标的 91%，
-    // 且静止画面照样省（不像 CBR 那样恒定烧码率）。
     mp4Param->vbrq = kQuality[speed];
-    mp4Param->vbrm = 1;                                  // UnconstrainedVBR（会用 mean/max）
-    mp4Param->Qu = 0;                                    // 0 = 编码器尽量做慢做细
+    mp4Param->vbrm = 2;                                  // 质量模式：给不支持恒定 QP 的编码器兜底
+    mp4Param->QP = kQP[speed];                           // 恒定 QP（MinQP==MaxQP），画质的主旋钮
+    mp4Param->Qu = 100;                                  // CODECAPI_AVEncCommonQualityVsSpeed：0=低画质/快，100=高画质/慢
     mp4Param->HwTransforms = st->getHwAccel();
     mp4Param->MustEnd = false;
     // 麦克风：设置为「关闭」时，无视工具条上的麦克风开关
@@ -505,7 +496,9 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
         // COM 与 Media Foundation 的初始化/清理顺序必须相反：
         // 初始化先 CoInitializeEx 后 MFStartup，退出先 MFShutdown 后 CoUninitialize。
         // 否则 MF 的清理线程可能在 COM 已反初始化后访问 COM 状态。
-        const HRESULT coHr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+        // 采集线程和 MediaWriter 线程都在 MTA：SinkWriter 由采集线程创建，
+        // writer 线程直接使用同一个 MTA 接口，不需要跨 apartment marshal。
+        const HRESULT coHr = CoInitializeEx(0, COINIT_MULTITHREADED);
         if (FAILED(coHr)) {
             showRecordError(otherText, errTitle);
             return;
@@ -698,6 +691,20 @@ std::wstring CapVideo::stop(bool hideHost, bool userAbort)
     if (mp4Param && (mp4Param->framesWritten == 0 || mp4Param->Failed)) {
         DeleteFile(filePath.data());
         filePath.clear();
+    }
+    // 动图：编码/抓帧失败或没抓到帧时只会留下 0 字节/半截文件，
+    // 交给保存流程还会再触发一次解码失败，这里直接丢弃。
+    if (gifParam) {
+        bool bad = gifParam->failed.load();
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!bad && (!GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)
+            || (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0))) {
+            bad = true;
+        }
+        if (bad) {
+            DeleteFile(filePath.c_str());
+            filePath.clear();
+        }
     }
     // 清空参数表示已停止；stopIfRecording / dispose 再次调用时不会重复 join。
     mp4Param.reset();

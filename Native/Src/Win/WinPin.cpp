@@ -781,6 +781,13 @@ bool WinPin::hidesHoverChrome() const
 	return w < kChromeMinSide * dpi || h < kChromeMinSide * dpi;
 }
 
+bool WinPin::hidesEditClose() const
+{
+	// 小贴图只留左上角锁按钮：编辑/关闭在右键菜单里都有，
+	// 这两个按钮靠右排开，尺寸一小就把画面挡掉大半。
+	return w < kEditCloseMinWidth * dpi || h < kEditCloseMinHeight * dpi;
+}
+
 WinPin::HoverBtn WinPin::hitHoverBtn(POINT pos) const
 {
 	if (editing || thumbnail || !isMouseIn) return HoverBtn::None;
@@ -814,7 +821,7 @@ WinPin::HoverBtn WinPin::hitHoverBtnAt(POINT pos) const
 	// 小尺寸贴图不画控件，也不能点中看不见的按钮（右键要能落到菜单上）
 	if (hidesHoverChrome()) return HoverBtn::None;
 	if (ptInRect(lockBtnRect(), pos)) return HoverBtn::Lock;
-	if (!locked) {
+	if (!locked && !hidesEditClose()) {
 		if (ptInRect(editBtnRect(), pos)) return HoverBtn::Edit;
 		if (ptInRect(closeBtnRect(), pos)) return HoverBtn::Close;
 	}
@@ -887,7 +894,7 @@ void WinPin::paintHoverChrome(ID2D1DeviceContext* ctx)
 	if (hidesHoverChrome()) return;
 	paintHoverBtn(ctx, lockBtnRect(), locked ? iconLock.Get() : iconUnlock.Get(),
 		locked ? Icon::ColorActive : 0xFFFFFFFFu, hoverBtn == HoverBtn::Lock);
-	if (!locked) {
+	if (!locked && !hidesEditClose()) {
 		paintHoverBtn(ctx, editBtnRect(), iconEdit.Get(), 0xFFFFFFFFu, hoverBtn == HoverBtn::Edit);
 		paintHoverBtn(ctx, closeBtnRect(), iconClose.Get(), Icon::ColorCancel, hoverBtn == HoverBtn::Close);
 	}
@@ -1784,6 +1791,10 @@ void WinPin::applyOcrResult(unsigned gen, OcrResult result, std::vector<BYTE> px
 {
 	if (gen != ocrGen_ || isClosed) return;   // 取消 / 关了窗：这份结果作废
 	ocrPending_ = false;
+	// 「贴图并复制文字」+「自动文本识别」：贴图后 OCR 出结果时，把整段文字放进剪贴板。
+	// 手动点「文本识别」也走这里；开关是显式开启的，按同一规则处理。
+	if (Setting::get() && Setting::get()->getPinCopyOcrText() && !result.text.empty())
+		Ling::Util::setTextToClipboard(result.text);
 	toolOcr = std::make_unique<ToolOcr>(this, result, false, std::move(px), imgW, imgH);
 	// 贴图叠加：不显示右上角复制按钮；只有识别文本框接收鼠标事件（可选中/复制），其余穿透。
 	// 必须在建窗之前设置。

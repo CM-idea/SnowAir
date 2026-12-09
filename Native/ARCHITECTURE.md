@@ -304,9 +304,14 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
     **窗口固定后**若前台不是本窗口，键盘钩子直接放行 —— 固定窗是浮动窗，不能继续吞用户的全局输入。
   - `WH_MOUSE_LL`：点面板外关闭（不吞点击，点击照常落到目标窗口；窗口固定时不关闭）；滚轮在面板上时滚动列表并吞掉，
     避免滚轮落到后面的程序（未激活的窗口收不到 `WM_MOUSEWHEEL`）。
-- **点搜索框才临时激活窗口**：去掉 `WS_EX_NOACTIVATE` + `SetForegroundWindow` + `SetFocus`，
+- **点搜索框 / 分类弹窗才临时激活窗口**：先 `SetNoActivate(false)` 摘掉 `WS_EX_NOACTIVATE`，再 `SetForegroundWindow` + `SetFocus`，
   让 Ling `TextBox` 拿到真实焦点与输入法上下文（中文搜索）；关闭/复制后 `SetForegroundWindow(prevForeground)` 把焦点还给原窗口。
+  每次从面板以外的前台切回来都会重新记录 `prevForeground_`（固定面板可能开很久，不能只记第一次）。
   点面板外关闭时不还原焦点（点击本身已经激活了目标窗口）。
+- **面板失焦 / 还完焦点后立刻 `SetNoActivate(true)` 装回 `WS_EX_NOACTIVATE`**：固定面板会一直开着，
+  不装回去的话下一次点卡片 Windows 会先激活面板，`Ctrl+V` 就打到面板自己身上（表现为点了没反应、要再点一下目标窗口才粘贴）。
+  因此卡片 / 按钮点击永远不会抢前台；未激活的窗口收不到 `WM_MOUSEWHEEL`，滚轮仍由 `WH_MOUSE_LL` 转给面板。
+- `Ctrl+V` 补发有上限：前台仍是面板时每 `kPasteDelayMs * 3` 重试，最多 8 次后放弃，避免迟到的粘贴打到别的窗口。
 - 未固定时，已激活的浮层若焦点被别的程序拿走（`onBlur`）会自动收起；固定后不收起。
 
 ### 数据与复制
@@ -317,10 +322,21 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
   （截图 / 长截图 / 屏幕录制 / 贴图 / 截取全屏 / 焦点窗口 / 自动保存，见 `SourceTypeTag`），
   剪切板里复制自本软件历史目录的文件也按它在历史里的来源显示，不再一律写「图片」；截图直接按图片卡片渲染，
   不再出现「自己的截图算文件」。
-  `getClipboardItems()` 里的文件条目如果路径命中历史截图（或 `isOwnHistoryFile()`），直接剔掉，避免同一张图重复成文件卡。
-- 复制回剪切板：文本 `Ling::Util::setTextToClipboard`；图片/截图 `Util::loadImagePixels` + `Util::saveToClipboard`；
-  文件 `Util::addFilesToClipboard`。复制后 `markOwnClipboardWrite()`（避免监听端再记一条）；
-  只有 `source == "clipboard"` 的条目才 `touchClipboardItem(id)`，历史文件不挪索引。
+  剪贴板里的**文件**条目如果每个路径都能在历史里找到（本软件产出的截图 / 录屏），面板直接丢掉这张剪贴板卡：
+  历史里已经有一条带缩略图的条目，否则录一段视频会同时出现「文件名卡 + 预览卡」两张。
+- 复制回剪切板：文本 `Ling::Util::setTextToClipboard`；文件 `Util::addFilesToClipboard`；
+  截图工具 / 图片编辑等通用图片输出走 `Util::saveToClipboard`。`Util::saveToClipboard` /
+  `Util::addFilesToClipboard` 内部会 `markOwnClipboardWrite()`（避免监听端再记一条，
+  录屏收尾把成片放进剪贴板时尤其重要）；只有 `source == "clipboard"` 的条目才
+  `touchClipboardItem(id)`，历史文件不挪索引。
+- 面板内复制图片/截图：`Util::loadImagePixels` 解码一次，`PutBgraOnClipboard()` 只写一份 32bpp `CF_DIB`
+  （不重新 PNG 编码，最快）。所有 `OpenClipboard` 统一走 `Util::openClipboardWithRetry()`
+  （15 次 × 10ms），被 Win11 剪贴板历史 / 云同步 / 输入法短暂占用时不会一次失败就整次复制失败。
+  图片卡片复制失败时**不会**把文件路径当文字贴出去。
+- **列表即时刷新**：系统剪贴板捕获到新内容后触发 `Setting::clipboardContentAdded`，浮层开着就重载当前剪贴板分页并回到顶部，
+  让新条目立即可见；旧下标上的键盘选中 / 悬停一并清掉。
+  标签编辑窗开着时跳过这次刷新（它按卡片下标保存标签，提前重排会指到别的条目）。
+  面板自己的复制 / 改标签 / 置顶 / 删除只做局部更新，不经过这条通知。
 - 删除（悬停卡片右上角垃圾桶）：剪切板条目 `removeClipboardItem(id)`；历史文件 `removeHistoryItem(id, true)`
   （截图文件也一起删，否则目录扫描又会出现）。
 - 分类胶囊：内置（全部/截图/文字/图片/文件；收藏/录屏/其他/贴图/色值/链接默认隐藏）+ 自定义（按标签匹配）；

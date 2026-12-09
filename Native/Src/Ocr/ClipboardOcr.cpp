@@ -42,12 +42,7 @@ std::wstring utf8ToW(const char* s, size_t len)
 	return out;
 }
 
-bool hasMarker(const std::vector<std::wstring>& tags)
-{
-	return std::find(tags.begin(), tags.end(), kClipboardOcrMarker) != tags.end();
-}
-
-// OCR 文本只用来提炼隐藏标签，不落盘、不打印、不保存任何号码。
+// OCR 文本用来提炼隐藏标签并写全文索引，不显示、不参与复制。
 // bigText：按行高筛出来的大字（标题、印章、卡号等），发票/银行卡只认大字，
 // 避免发票里的开户行、纳税人识别号这类小字把整张发票误判成银行卡。
 // hasQr：这张图另外还有二维码（发票上的二维码可以作为发票的辅助特征）。
@@ -203,6 +198,9 @@ struct Job {
 	bool history{ false };
 };
 
+// 写进隐藏搜索索引的全文上限：够覆盖一屏/一页文字，避免超长截图把库撑大。
+constexpr size_t kOcrIndexCap{ 20000 };
+
 } // namespace
 
 struct ClipboardOcr::Impl {
@@ -215,13 +213,12 @@ struct ClipboardOcr::Impl {
 	HMODULE mod{ nullptr };
 	Api api;
 	lw_ocr* ocr{ nullptr };
+	OcrPackVariant engineVariant{ OcrPackVariant::Tiny };
 	std::vector<lw_ocr_line> lines;
 	std::vector<char> textBuf;
 	std::vector<BYTE> bgr;
-	bool tinyChecked{ false };
-	bool tinyReady{ false };
 
-	~Impl() { releaseTiny(); if (mod) { FreeLibrary(mod); mod = nullptr; } }
+	~Impl() { releaseEngine(); if (mod) { FreeLibrary(mod); mod = nullptr; } }
 
 	bool loadModule()
 	{
@@ -249,22 +246,35 @@ struct ClipboardOcr::Impl {
 		return true;
 	}
 
-	bool tinyInstalled()
+	// 某一档的 4 个模型文件是否齐全。只查文件、不做缓存：用户可能刚下载/删除过，
+	// 缓存一次"没装"会让自动识别在本次运行里永远不再生效。
+	static bool hasModelFiles(OcrPackVariant v)
 	{
-		if (tinyChecked) return tinyReady;
-		tinyChecked = true;
-		if (!loadModule()) return false;
-		const auto dir = PluginPaths::ocrModels() / OcrPack::folderName(OcrPackVariant::Tiny);
+		const auto dir = PluginPaths::ocrModels() / OcrPack::folderName(v);
 		std::error_code ec;
 		for (const wchar_t* name : { L"det.lwm", L"cls.lwm", L"rec.lwm", L"ppocr_keys.txt" }) {
 			const auto file = dir / name;
 			if (!std::filesystem::is_regular_file(file, ec)) return false;
 		}
-		tinyReady = true;
 		return true;
 	}
 
-	void releaseTiny()
+	// 已装好模型的档位：设置里选中的优先，另一档兜底。两档都装时优先用户选的那档；
+	// 只装了标准（或只装了轻量）时也能用，不再硬编码只认轻量。
+	static std::vector<OcrPackVariant> installedVariants()
+	{
+		OcrPackVariant pref = OcrPackVariant::Tiny;
+		if (auto* s = Setting::get()) pref = OcrPack::clampVariant(s->getOcrPackVariant());
+		const OcrPackVariant other = pref == OcrPackVariant::Tiny
+			? OcrPackVariant::Small : OcrPackVariant::Tiny;
+		std::vector<OcrPackVariant> out;
+		for (OcrPackVariant v : { pref, other }) {
+			if (hasModelFiles(v)) out.push_back(v);
+		}
+		return out;
+	}
+
+	void releaseEngine()
 	{
 		if (ocr) {
 			if (api.free_) api.free_(ocr);
@@ -275,11 +285,14 @@ struct ClipboardOcr::Impl {
 		bgr.clear();
 	}
 
-	bool ensureTiny()
+	bool ensureEngine(OcrPackVariant v)
 	{
-		if (ocr) return true;
-		if (!tinyInstalled()) return false;
-		const auto dir = PluginPaths::ocrModels() / OcrPack::folderName(OcrPackVariant::Tiny);
+		if (ocr) {
+			if (engineVariant == v) return true;
+			releaseEngine();
+		}
+		if (!hasModelFiles(v) || !loadModule()) return false;
+		const auto dir = PluginPaths::ocrModels() / OcrPack::folderName(v);
 		lw_ocr_options options;
 		api.optionsInit(&options);
 		options.classifier_threshold = 0.7f;
@@ -305,14 +318,15 @@ struct ClipboardOcr::Impl {
 			return false;
 		}
 		ocr = handle;
+		engineVariant = v;
 		lines.assign(info.max_line_capacity, lw_ocr_line{});
 		textBuf.assign((size_t)info.max_text_capacity, 0);
 		return true;
 	}
 
-	OcrText runTiny(int w, int h, const BYTE* bgra)
+	OcrText runEngine(int w, int h, const BYTE* bgra)
 	{
-		if (!ensureTiny()) return {};
+		if (!ocr) return {};
 		const size_t pixels = (size_t)w * (size_t)h;
 		bgr.resize(pixels * 3);
 		for (size_t i = 0; i < pixels; ++i) {
@@ -380,11 +394,12 @@ struct ClipboardOcr::Impl {
 	OcrText recognize(int w, int h, const BYTE* bgra, bool& ran)
 	{
 		ran = false;
-		if (tinyInstalled()) {
+		// 装了哪一档就用哪一档：两档都装时优先设置里选中的，另一档兜底。
+		// 引擎自己初始化失败时不写标记（ran 保持 false），等模型修好还能再试。
+		for (OcrPackVariant v : installedVariants()) {
+			if (!ensureEngine(v)) continue;
 			ran = true;
-			OcrText text = runTiny(w, h, bgra);
-			if (!text.all.empty() || ocr) return text;
-			// 轻量引擎自己初始化失败：才回退系统 OCR。
+			return runEngine(w, h, bgra);
 		}
 		if (SystemOcr::isAvailable()) {
 			ran = true;
@@ -436,21 +451,29 @@ struct ClipboardOcr::Impl {
 		const auto tags = analyzeTags(text.all, text.big, job.hasQr);
 		Setting* setting = Setting::get();
 		if (!setting) return;
+		// 识别全文只进隐藏搜索索引（不显示、不复制），搜剪切板时能按图里的任意文字找到它。
+		std::wstring indexText = text.all;
+		if (indexText.size() > kOcrIndexCap) indexText.resize(kOcrIndexCap);
 		if (job.history) {
-			// 截图历史：隐藏标签写进历史条目，只在历史页搜索里用，卡片不显示。
-			setting->addHistorySearchTags(job.path, tags);
+			// 截图历史：隐藏标签/全文写进历史条目，只参与搜索，卡片不显示。
+			setting->addHistorySearchTags(job.path, tags, indexText);
+			// 面板可能已经开着（截图后立刻搜）：让它在下一拍重读历史条目。
+			if (auto* app = Ling::App::get())
+				app->dq.TryEnqueue([]() { WinClipboard::onHistoryOcrUpdated(); });
 			return;
 		}
 		const bool invoice = std::find(tags.begin(), tags.end(), L"发票") != tags.end();
 		// 发票上的二维码算发票特征，不再同时占「二维码」标签；只对自动识别成功/确认无字的写回。
 		if (invoice) setting->removeClipboardSearchTag(job.id, L"二维码");
-		setting->addClipboardSearchTags(job.id, tags);
+		setting->addClipboardSearchTags(job.id, tags, indexText);
 		const auto finalTags = setting->getClipboardSearchTags(job.id);
 
-		// 通知已经打开的剪贴板面板刷新这一条的隐藏标签；面板没开就只落库。
+		// 通知已经打开的剪贴板面板刷新这一条的隐藏标签/全文；面板没开就只落库。
 		if (auto* app = Ling::App::get()) {
 			const std::wstring id = job.id;
-			app->dq.TryEnqueue([id, finalTags]() { WinClipboard::onSearchTagsUpdated(id, finalTags); });
+			app->dq.TryEnqueue([id, finalTags, indexText]() {
+				WinClipboard::onSearchTagsUpdated(id, finalTags, indexText);
+			});
 		}
 	}
 
@@ -471,10 +494,10 @@ struct ClipboardOcr::Impl {
 			process(job);
 			{
 				std::lock_guard<std::mutex> lock(mtx);
-				if (queue.empty()) releaseTiny();
+				if (queue.empty()) releaseEngine();
 			}
 		}
-		releaseTiny();
+		releaseEngine();
 	}
 };
 
@@ -519,5 +542,5 @@ void ClipboardOcr::dispose()
 	}
 	d->cv.notify_all();
 	if (d->worker.joinable()) d->worker.join();
-	d->releaseTiny();
+	d->releaseEngine();
 }

@@ -4,7 +4,7 @@
 #include "KeyCapture.h"
 /**
  * 热键设置页 —— 分组结构（AI 对话组已随 AI 功能移除）：
- *   截图组(6) / 翻译组(2) / 其他组(4) = 共 12 项
+ *   截图组(7) / 剪切板组(2) / 翻译组(1) / 其他组(6) = 共 16 项
  * 旧版只有 1 项，现扩展为 3 分组。
  */
 class WinSettingHotkeys :public Ling::Node
@@ -28,12 +28,23 @@ private:
 		bool firstGroup = false);
 	// 「恢复默认」的置灰：键位都还是出厂值 → 灰字且点击不做事
 	void syncRestoreState();
+	// 延时秒数：输入过滤/提交、滚轮增减，以及输入框与外层滚动区的路由
+	void applyDelaySecondsText(const std::wstring& text, bool restoreEmpty);
+	void setDelaySeconds(int seconds);
+	// 出厂默认秒数（Setting::kCaptureDelayDefaultSeconds）用灰色显示，表示「还没改过」
+	void updateDelayNumberColor(int value);
+	void updateDelayWheel(POINT pos);
 private:
 	KeyCapture capture_;
 	std::vector<Ling::Button*> btns;
 	std::vector<std::pair<std::wstring, std::wstring>> labelById;   // id → 行标签
 	Ling::Button* restoreBtn{ nullptr };
+	Ling::TextBox* delaySecondsBox{ nullptr };
+	Ling::ScrollerBox* delayPageScroll{ nullptr };
+	bool delayWheelHovered{ false };
+	bool delayTextSync{ false };
 	winrt::event_token onMouseMoveToken{};
+	winrt::event_token onMouseWheelToken{};
 	winrt::event_token onMouseDownToken, onKeyDownToken, onKeyUpToken, onTimerToken, onBlurToken;
 	// 与 TextBox(0x4200+) 错开，避免同窗口定时器 id 冲突
 	static constexpr UINT kSpinnerTimerId{ 0x5000 };

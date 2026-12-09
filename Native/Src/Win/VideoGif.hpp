@@ -4,6 +4,8 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include "pch.h"
@@ -18,10 +20,44 @@
 
 namespace VideoGif {
 
+    // 抓帧节拍：按绝对截止时间驱动。原来用 Sleep(帧长 - 本帧耗时)，
+    // Sleep 的粒度误差（默认 ~15.6ms）会一代代累积，动图播放速度就和真实时间对不上。
+    struct CaptureTick
+    {
+        std::chrono::steady_clock::time_point next{};
+        bool started = false;
+
+        void reset() { started = false; }
+
+        // 在每帧抓取之前调用：睡到下一拍，再把下一拍推进一个帧长。
+        // 编码/抓帧慢了超过一拍时丢掉积压的拍子，保证输出仍是真实时间。
+        template <class Rep, class Period>
+        void waitNext(std::chrono::duration<Rep, Period> interval)
+        {
+            const auto iv =
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(interval);
+            const auto now = std::chrono::steady_clock::now();
+            if (!started)
+            {
+                started = true;
+                next = now;
+            }
+            if (next > now)
+                std::this_thread::sleep_until(next);
+
+            next += iv;
+            const auto after = std::chrono::steady_clock::now();
+            if (next + iv < after)   // 落后超过一拍：不追帧，重新起拍
+                next = after + iv;
+        }
+    };
+
     struct GifParam
     {
-        std::atomic<bool> isFinish;
+        std::atomic<bool> isFinish{ false };
         std::atomic<bool> isPaused{ false };
+        // 编码/抓帧失败（含驱动访问违例被兜住）：产物不完整，停止后直接丢弃。
+        std::atomic<bool> failed{ false };
         std::wstring path;
         int w;
         int h;
@@ -103,7 +139,9 @@ namespace VideoGif {
     }
 
     // 抓一帧（区域 param->x/y/w/h）并缩放到 rgb_buffer（ow×oh）
-    inline void grabFrame(HDC hScreenDC, HDC hMemDC, HBITMAP hBitmap, BITMAPINFO& bmi, GifParam* param,
+    // dibBits 是 BitBlt 目标 DIB 区段里的像素（32 位、top-down），直接拷出来用；
+    // 不再对"已选进 DC 的位图"调用 GetDIBits——那是未定义行为，部分显卡/驱动组合下会崩。
+    inline void grabFrame(HDC hScreenDC, HDC hMemDC, const unsigned char* dibBits, GifParam* param,
         std::vector<unsigned char>& bgra_buffer, std::vector<unsigned char>& rgb_buffer, int ow, int oh)
     {
         // 录制中拖动选区：抓取区域整体平移（同上，尺寸不变）
@@ -133,7 +171,8 @@ namespace VideoGif {
         else {
             param->cursorZoom.store(1.f);
         }
-        GetDIBits(hMemDC, hBitmap, 0, param->h, (void*)bgra_buffer.data(), &bmi, DIB_RGB_COLORS);
+        // DIB 区段与屏幕都是 32 位 BGRA，行序也一致（biHeight 为负 = top-down），直接整块拷。
+        memcpy(bgra_buffer.data(), dibBits, (size_t)param->w * 4u * (size_t)param->h);
         const int originX = param->x + param->followX.load();
         const int originY = param->y + param->followY.load();
 
@@ -159,7 +198,7 @@ namespace VideoGif {
             lens.center = POINT{ anchor.x + (LONG)ox, anchor.y + (LONG)oy };
             lens.sizePx = (std::max)(32, param->localMagnifierSize.load(std::memory_order_relaxed));
             lens.zoom = param->localMagnifierZoom.load(std::memory_order_relaxed);
-            // 负 biHeight 的 GetDIBits 输出是 top-down，不能沿用 MP4 的 bottom-up 寻址。
+            // 这块帧缓冲是从负 biHeight 的 DIB 区段直接拷来的 top-down 数据，不能沿用 MP4 的 bottom-up 寻址。
             MagnifierDraw::draw(bgra_buffer, param->w, param->h, originX, originY, lens, false);
         }
         // 高亮提醒 / 线条跟随：镜头之后、光标之前（与屏幕层级一致）
@@ -361,6 +400,43 @@ namespace VideoGif {
         return true;
     }
 
+    // 32 位 top-down DIB 区段 + 内存 DC：BitBlt 直接写像素，抓帧侧只做一次整块拷贝。
+    struct GdiFrameTarget
+    {
+        HDC screen{ nullptr };
+        HDC mem{ nullptr };
+        HBITMAP bmp{ nullptr };
+        HGDIOBJ oldBmp{ nullptr };
+        unsigned char* bits{ nullptr };
+        ~GdiFrameTarget() { release(); }
+        bool create(int w, int h)
+        {
+            if (w <= 0 || h <= 0) return false;
+            screen = GetDC(nullptr);
+            if (!screen) return false;
+            mem = CreateCompatibleDC(screen);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;   // top-down：行序和屏幕一致
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+            if (!mem || !bmp || !bits) { release(); return false; }
+            oldBmp = SelectObject(mem, bmp);
+            return true;
+        }
+        void release()
+        {
+            if (mem && oldBmp) { SelectObject(mem, oldBmp); oldBmp = nullptr; }
+            if (bmp) { DeleteObject(bmp); bmp = nullptr; }
+            if (mem) { DeleteDC(mem); mem = nullptr; }
+            if (screen) { ReleaseDC(nullptr, screen); screen = nullptr; }
+            bits = nullptr;
+        }
+    };
+
     inline void createApng(GifParam* param)
     {
         const int ow = param->outW > 0 ? param->outW : param->w;
@@ -370,37 +446,37 @@ namespace VideoGif {
         IWICImagingFactory* factory = nullptr;
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IWICImagingFactory), (void**)&factory);
-        if (!factory) { CoUninitialize(); return; }
+        if (!factory) { CoUninitialize(); param->failed = true; return; }
 
         std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
         std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
         std::vector<unsigned char> ihdr;
         std::vector<std::vector<unsigned char>> frames;
 
-        HDC hScreenDC = GetDC(nullptr);
-        HDC hMemDC = CreateCompatibleDC(hScreenDC);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hScreenDC, param->w, param->h);
-        HGDIOBJ hOldBitmap = SelectObject(hMemDC, hBitmap);
-        BITMAPINFO bmi = { sizeof(BITMAPINFOHEADER), param->w, 0 - param->h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
-        const int delayMs = std::max(2, (int)(1000.0 / param->fps + 0.5));
+        GdiFrameTarget frame;
+        if (!frame.create(param->w, param->h)) {
+            factory->Release();
+            MouseFxDraw::dispose();
+            CoUninitialize();
+            param->failed = true;
+            return;
+        }
+        // APNG 的帧时长按 1/fps 精确记录，采集节拍也用同一间隔。
+        const double frameMs = 1000.0 / (param->fps > 0 ? param->fps : 16u);
+        CaptureTick tick;
         while (!param->isFinish) {
-            if (param->isPaused) { Sleep(50); continue; }
-            auto tickStart = GetTickCount64();
-            grabFrame(hScreenDC, hMemDC, hBitmap, bmi, param, bgra_buffer, rgb_buffer, ow, oh);
+            if (param->isPaused) { Sleep(50); tick.reset(); continue; }
+            tick.waitNext(std::chrono::duration<double, std::milli>(frameMs));
+            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             std::vector<unsigned char> idat;
             if (!encodePngFrame(rgb_buffer.data(), ow, oh, ihdr, idat, factory)) break;
             frames.push_back(std::move(idat));
-            int sleepTime = delayMs - (int)(GetTickCount64() - tickStart);
-            if (sleepTime > 0) Sleep(sleepTime);
         }
         // 抓完再统一封装：只有全部帧都拿到才写文件
-        if (!frames.empty())
-            assembleApng(param->path, ow, oh, (int)param->fps, ihdr, frames);
+        if (frames.empty() || !assembleApng(param->path, ow, oh, (int)param->fps, ihdr, frames))
+            param->failed = true;
 
-        SelectObject(hMemDC, hOldBitmap);
-        DeleteObject(hBitmap);
-        DeleteDC(hMemDC);
-        ReleaseDC(nullptr, hScreenDC);
+        frame.release();
         factory->Release();
         // 轨迹效果层的 WIC / D2D 工厂要在 CoUninitialize 之前放开（见 MouseFxDraw::dispose）
         MouseFxDraw::dispose();
@@ -522,31 +598,23 @@ namespace VideoGif {
         const int ow = param->outW > 0 ? param->outW : param->w;
         const int oh = param->outH > 0 ? param->outH : param->h;
 
+        GdiFrameTarget frame;
+        if (!frame.create(param->w, param->h)) { param->failed = true; return; }
         std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
         std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
         std::vector<std::vector<unsigned char>> frames;
-        HDC hScreenDC = GetDC(nullptr);
-        HDC hMemDC = CreateCompatibleDC(hScreenDC);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hScreenDC, param->w, param->h);
-        HGDIOBJ hOldBitmap = SelectObject(hMemDC, hBitmap);
-        BITMAPINFO bmi = { sizeof(BITMAPINFOHEADER), param->w, 0 - param->h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
         const int delayMs = std::max(2, (int)(1000.0 / param->fps + 0.5));
+        CaptureTick tick;
         while (!param->isFinish) {
-            if (param->isPaused) { Sleep(50); continue; }
-            auto tickStart = GetTickCount64();
-            grabFrame(hScreenDC, hMemDC, hBitmap, bmi, param, bgra_buffer, rgb_buffer, ow, oh);
+            if (param->isPaused) { Sleep(50); tick.reset(); continue; }
+            tick.waitNext(std::chrono::milliseconds(delayMs));
+            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             std::vector<unsigned char> chunks;
             if (!encodeWebpFrame(rgb_buffer.data(), ow, oh, chunks)) break;
             frames.push_back(std::move(chunks));
-            int sleepTime = delayMs - (int)(GetTickCount64() - tickStart);
-            if (sleepTime > 0) Sleep(sleepTime);
         }
-        if (!frames.empty()) assembleWebpAnim(param->path, ow, oh, (int)param->fps, frames);
-
-        SelectObject(hMemDC, hOldBitmap);
-        DeleteObject(hBitmap);
-        DeleteDC(hMemDC);
-        ReleaseDC(nullptr, hScreenDC);
+        if (frames.empty() || !assembleWebpAnim(param->path, ow, oh, (int)param->fps, frames))
+            param->failed = true;
     }
     // =====================================================================
 
@@ -554,8 +622,10 @@ namespace VideoGif {
     {
         const int ow = param->outW > 0 ? param->outW : param->w;
         const int oh = param->outH > 0 ? param->outH : param->h;
+        // GIF 的宽高字段是 16 位；超出直接判失败，免得写进错乱的尺寸。
+        if (ow < 2 || oh < 2 || ow > 65535 || oh > 65535) { param->failed = true; return; }
         FILE* file{ nullptr };
-        if (_wfopen_s(&file, param->path.data(), L"wb") != 0 || !file) return;
+        if (_wfopen_s(&file, param->path.data(), L"wb") != 0 || !file) { param->failed = true; return; }
         CGIFrgb_Config config = { 0 };
         config.pWriteFn = [](void* ctx, const uint8_t* data, const size_t size) -> int {
             return fwrite(data, 1, size, static_cast<FILE*>(ctx)) == size ? 0 : -1;
@@ -568,6 +638,7 @@ namespace VideoGif {
         CGIFrgb* pGIF = cgif_rgb_newgif(&config);
         if (!pGIF) {
             fclose(file);
+            param->failed = true;
             return;
         }
         CGIFrgb_FrameConfig fconfig = { 0 };
@@ -575,43 +646,69 @@ namespace VideoGif {
         fconfig.delay = static_cast<uint16_t>(std::max(2, static_cast<int>(100.0 / param->fps + 0.5)));
         fconfig.attrFlags = CGIF_RGB_FRAME_ATTR_NO_DITHERING;
         const int actualDelayMs = fconfig.delay * 10;
+        GdiFrameTarget frame;
+        if (!frame.create(param->w, param->h)) {
+            cgif_rgb_close(pGIF);
+            fclose(file);
+            param->failed = true;
+            return;
+        }
         std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
         std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
-        HDC hScreenDC = GetDC(nullptr);
-        HDC hMemDC = CreateCompatibleDC(hScreenDC);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hScreenDC, param->w, param->h);
-        HGDIOBJ hOldBitmap = SelectObject(hMemDC, hBitmap);
-        BITMAPINFO bmi = { sizeof(BITMAPINFOHEADER), param->w, 0 - param->h, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
+        int frameCount = 0;
+        // GIF 的帧延时只能按 10ms 量化，采集节拍必须跟最终写入的延时一致，
+        // 否则成片会比真实时间快/慢（原来按 1000/fps 睡、写入按 10ms 取整）。
+        CaptureTick tick;
         while (!param->isFinish) {
             if (param->isPaused) {
                 Sleep(50);
+                tick.reset();
                 continue;
             }
-            auto tickStart = GetTickCount64();
-            grabFrame(hScreenDC, hMemDC, hBitmap, bmi, param, bgra_buffer, rgb_buffer, ow, oh);
+            tick.waitNext(std::chrono::milliseconds(actualDelayMs));
+            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             fconfig.pImageData = rgb_buffer.data();
-            cgif_rgb_addframe(pGIF, &fconfig);
-            auto elapsed = GetTickCount64() - tickStart;
-            int sleepTime = actualDelayMs - static_cast<int>(elapsed);
-            if (sleepTime > 0) {
-                Sleep(sleepTime);
+            // 写盘失败（磁盘满/回调出错）直接收尾，别继续抓一堆编不进去的帧。
+            if (cgif_rgb_addframe(pGIF, &fconfig) < 0) {
+                param->failed = true;
+                break;
             }
+            ++frameCount;
         }
         cgif_rgb_close(pGIF);
         fclose(file);
-        SelectObject(hMemDC, hOldBitmap);
-        DeleteObject(hBitmap);
-        DeleteDC(hMemDC);
-        ReleaseDC(nullptr, hScreenDC);
+        if (frameCount == 0) param->failed = true;
     }
 
     // 入口：按「动图格式」分派
-    inline void createGif(GifParam* param) {
+    inline void createGifBody(GifParam* param) {
         if (param->format == 1) createWebp(param);
         else if (param->format == 2) createApng(param);
         else createGifInternal(param);
         // 收工：把采集线程上为轨迹效果建的 COM 对象放开。
         // APNG 已在 createApng 的 CoUninitialize 前释放过，这里不再重复调用。
         if (param->format != 2) MouseFxDraw::dispose();
+    }
+
+    // C++ 异常兜底：std::bad_alloc 等逃出采集线程会直接 std::terminate（表现为闪退）。
+    inline void createGifCpp(GifParam* param)
+    {
+        try { createGifBody(param); }
+        catch (...) { param->failed = true; param->isFinish = true; }
+    }
+
+    // 采集线程总入口：GDI / cgif / 显卡驱动里偶尔会有访问违例，录制失败可以，
+    // 整个程序不能跟着退出。用 SEH 兜住，标记 failed 由上层按"未产出"处理。
+    inline void createGif(GifParam* param)
+    {
+#if defined(_MSC_VER)
+        __try { createGifCpp(param); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            param->failed = true;
+            param->isFinish = true;
+        }
+#else
+        createGifCpp(param);
+#endif
     }
 }

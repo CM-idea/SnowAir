@@ -561,10 +561,6 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 
 	auto spacer = topBar->makeChild<Ling::Node>();
 	spacer->setFlexGrow(1.f);
-	if (!compact_) {
-		// 页面右上角的「?」：说明输入、全局热键、历史卡与固定窗口的用法
-		SettingUi::helpTipButton(topBar, Lang::get(L"quick.help"));
-	}
 
 	// 消息容器（相对定位，用于空态居中提示语覆盖）
 	auto msgWrap = panel->makeChild<Ling::Node>();

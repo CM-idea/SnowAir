@@ -140,6 +140,9 @@ public:
 	void restoreWin();
 	// 长截图：禁止选区挖洞 / WS_EX_TRANSPARENT 鼠标穿透
 	void ensureNoMousePierce();
+	// 识别/翻译结果栏长按看原图（结果面板覆盖不到的大片空白由宿主补上）
+	void beginOcrLongPress(POINT pos);
+	void cancelOcrLongPress();
 	// 选区被挪动（拖拽 / 鼠标跟随 / 方向键 / 滚轮）后由 CutMask 回调：
 	// 录制中把平移同步给采集线程的裁剪框，否则画面里选区挪了、录出来还是原地
 	void onMaskRectChanged();
@@ -175,6 +178,15 @@ public:
 	// keepOpen：演示画布用 —— 复制/保存后不关窗（画布只由 ✕ / Esc 退出）
 	void saveToFile(bool keepOpen = false);
 	void copyToClipboard(bool keepOpen = false);
+	// 「以图片复制」：把当前选区的实时画面（底图 + 识别/翻译浮层 + 标注）直接抓成图片；
+	// 抓图前临时收掉选框描边/控点/尺寸标签与浮层按钮，避免它们进图。
+	bool captureTranslatedView(std::vector<BYTE>& pixels, int& cw, int& ch);
+	// 图片收工：按「截图完成执行」存盘，并统一处理剪贴板/历史/回溯/关窗。
+	// forceImageClipboard=true 时即使设置是「复制文件」也把图片本身放进剪贴板。
+	void finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool keepOpen,
+		bool forceImageClipboard);
+	// 落盘放后台：剪贴板已经就绪后，把 PNG 编码/写盘/历史录入交给工作线程，不阻塞完成
+	void saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, bool focusedName);
 	// 本次会话是否用固定「焦点窗口_<时间>」文件名：
 	// 必须是「截取焦点窗口」热键带进来的会话，且「其他功能 → 保存窗口名」已打开。
 	bool useFocusedWindowSaveName() const;
@@ -430,6 +442,13 @@ private:
 	// 退出演示时只有它为 true 才弹确认（保存过且没改就直接退）。
 	bool demoSnapsDirty_{ false };
 	bool snapshotCapturing_{ false }; // 抓冻结画面时跳过标注/光标/高亮/按键层
+	bool hideSelChromeForCopy_{ false }; // 抓「译文实时画面」时跳过选框描边/控点/标签/光标等
+	// 结果栏长按看原图（OCR 浮层透明的大片空白由宿主处理）
+	static constexpr UINT ocrLongPressTimerId{ 0x5801 };
+	static constexpr UINT ocrLongPressMs{ 250 };
+	bool ocrLongPressArmed_{ false };
+	bool ocrOriginalShown_{ false };
+	POINT ocrLongPressPos_{};
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> grabDemoSnapshotBg();
 	void demoSnapshotReturnToLive();   // 选中快照 → 实时（标注各回各家）
 	void demoSnapshotDetachSelection(); // 切换前断开裸指针

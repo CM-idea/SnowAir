@@ -541,6 +541,8 @@ void WinSetting::loadPage(int index)
 	// 若上一页是「直挂视口容器」的页（QuickTranslate / History / Plugins / About）：它们不经 contentScroll，
 	// 切走前必须先把 contentScroll 恢复显示、并把页面从 cardNode 摘除，
 	// 否则页面残留为 cardNode 子节点、contentScroll 被 display:none 钉死。
+	// 热键页的延时秒数框会在悬停时接管滚轮；切页前恢复，避免新页面无法滚动。
+	contentScroll->setWheelEnabled(true);
 	contentScroll->show();
 	// 内容卡默认用背景色；快捷翻译页会把它改成画布色（见 case 1）
 	if (cardNode) cardNode->setBg(SettingTheme::background);

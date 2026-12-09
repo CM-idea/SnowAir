@@ -269,6 +269,7 @@ void ToolNestedPanel::openCorner(const RECT& workArea, Ling::Button* anchor)
 	addSlider(0.f, 100.f, owner->cornerRadius, [this](float nv) {
 		owner->cornerRadius = nv;
 		if (nv > 0.f) owner->lastCornerRadius = nv;
+		owner->rememberCornerRadius(nv);
 		owner->applyCornerRadiusLive();   // 选中的矩形/多边形/星形实时变
 		owner->refreshNestedTrigger();
 		owner->notifyStyleChanged();
@@ -432,6 +433,7 @@ void ToolNestedPanel::openPenOpacity(const RECT& workArea, Ling::Button* anchor)
 	sliderTip_ = Lang::get(L"tool.markerOpacity");
 	addSlider(10.f, 100.f, (float)owner->penMarkerOpacity, [this](float nv) {
 		owner->penMarkerOpacity = (int)std::lround(nv);
+		owner->rememberOpacity(owner->penMarkerOpacity);
 		// 选中/刚画完的荧光笔本体立即跟着变；没有本体时由下面的 hold 画一条半透明笔迹预览
 		owner->applyLiveHighlighterStyle();
 		owner->notifyStyleChanged();
@@ -457,6 +459,7 @@ void ToolNestedPanel::openRectOpacity(const RECT& workArea, Ling::Button* anchor
 	sliderTip_ = Lang::get(L"tool.opacity");
 	addSlider(10.f, 100.f, (float)owner->rectOpacity, [this](float nv) {
 		owner->rectOpacity = (int)std::lround(nv);
+		owner->rememberOpacity(owner->rectOpacity);
 		owner->notifyStyleChanged();
 	});
 	finishOpen(workArea, anchor,

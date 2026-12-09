@@ -87,6 +87,14 @@ namespace
 	// 面板尺寸与间距（逻辑像素，绘制时统一 × dpi）。
 	constexpr float kPanelW{ 360.f };
 	constexpr float kPanelH{ 520.f };
+	// 自适应托边：最小窗口、单栏最小宽（再宽就加一栏）、头部并成一行的宽度。
+	constexpr float kMinPanelW{ 320.f };
+	constexpr float kMinPanelH{ 280.f };
+	constexpr float kMinCardW{ 280.f };
+	constexpr float kHeaderMergeW{ 872.f };   // 恰好是三栏出现的宽度（852 内容宽 + 20 内边距）
+	constexpr float kHeaderSearchMinW{ 240.f };
+	constexpr float kHeaderSearchMaxW{ 380.f };
+	constexpr float kEdgeGrab{ 4.f };         // 拖边命中带宽（逻辑像素）
 	constexpr float kPad{ 10.f };
 	constexpr float kTitleH{ 40.f };
 	constexpr float kSearchTop{ kTitleH + 8.f };
@@ -510,10 +518,25 @@ WinClipboard::WinClipboard() : Ling::WinBase()
 	createNativeWindow(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
 	disableWinAnimation();
 	disableBorderRadius();
+	// 新剪切板内容通知：窗口两端的订阅/退订只在这里做，Open/Close 不再重复挂。
+	if (auto* setting = Setting::get())
+	{
+		clipboardContentToken_ = setting->clipboardContentAdded.add([this]()
+		{
+			OnClipboardContentAdded();
+		});
+		clipboardContentSubscribed_ = true;
+	}
 }
 
 WinClipboard::~WinClipboard()
 {
+	if (clipboardContentSubscribed_)
+	{
+		clipboardContentSubscribed_ = false;
+		if (auto* setting = Setting::get())
+			setting->clipboardContentAdded.remove(clipboardContentToken_);
+	}
 	if (hoverPreview_) hoverPreview_.reset();
 	if (tip_) tip_.reset();
 	UninstallHooks();
@@ -571,6 +594,58 @@ void WinClipboard::onCreated()
 			if (vk == VK_ESCAPE || vk == VK_RETURN) ToggleCategorySettings();
 			return;
 		}
+		// 打开面板时不预置光标；第一次输入键再把焦点交给搜索框。
+		// 同一次 onKeyDown 还会继续派发给后订阅的 TextBox（退格等编辑键不会丢），
+		// 字符则由随后的 WM_CHAR 落到已聚焦的搜索框里。
+		if (search_ && !search_->isFocused() && !TagEditorOpen()) {
+			const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+			const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+			const bool win = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+			bool textKey = !(ctrl || alt || win);
+			if (textKey) {
+				switch (vk) {
+				case VK_ESCAPE: case VK_RETURN: case VK_TAB:
+				case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
+				case VK_HOME: case VK_END:
+				case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+				case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+				case VK_MENU: case VK_LMENU: case VK_RMENU:
+				case VK_LWIN: case VK_RWIN: case VK_CAPITAL:
+				case VK_NUMLOCK: case VK_SCROLL: case VK_SNAPSHOT: case VK_PAUSE:
+					textKey = false;
+					break;
+				default:
+					if (vk >= VK_F1 && vk <= VK_F24) textKey = false;
+					break;
+				}
+			}
+			if (textKey) ActivateForInput(true);
+		}
+		// 面板激活后键盘走真实窗口消息（未激活时是 HandleCapturedKey 那条钩子路径），
+		// 列表导航键要在这里补上；输入法组字时不抢方向键，候选框要用。
+		// 不要求搜索框已聚焦：打开面板时故意不预置光标，方向键仍要能选列表。
+		if (search_ && !IsImeComposing())
+		{
+			switch (vk)
+			{
+			case VK_UP: MoveSelection(-1); return;
+			case VK_DOWN: MoveSelection(1); return;
+			case VK_PRIOR: MoveSelection(-5); return;
+			case VK_NEXT: MoveSelection(5); return;
+			case VK_HOME:
+				sel_ = shown_.empty() ? -1 : 0;
+				EnsureSelectionVisible();
+				refresh();
+				return;
+			case VK_END:
+				sel_ = shown_.empty() ? -1 : static_cast<int>(shown_.size()) - 1;
+				EnsureSelectionVisible();
+				refresh();
+				return;
+			default:
+				break;
+			}
+		}
 		if (vk == VK_RETURN)
 		{
 			if (IsImeComposing()) return;
@@ -582,6 +657,28 @@ void WinClipboard::onCreated()
 			// 输入法正在组字时，Esc 先取消组字，不要在这一下就把面板关掉。
 			if (!IsImeComposing()) RequestClose(true);
 		}
+	});
+
+	// 打开面板时搜索框故意不聚焦（保留占位文字）；中文输入的第一下可能直接以
+	// IME 组字到来、不经过 onKeyDown，这里再补一次聚焦。
+	onIME.add([this]() {
+		if (search_ && !search_->isFocused() && modalKind_ == ModalKind::None
+			&& !settingsOpen_ && !TagEditorOpen())
+			search_->focus();
+	});
+
+	// 搜索框点击的窗口激活必须抢在 search_ 构造之前订阅：
+	// TextBox 在构造时就订阅了 onMouseDown，同一次按下里它会先 focus() → SetFocus(win->hwnd)。
+	// 面板是用 SW_SHOWNOACTIVATE 弹出的 WS_EX_NOACTIVATE 浮层，进程还没有前台权限时，
+	// 这个焦点会被系统在同一拍里收回 → WM_KILLFOCUS → onBlur → 面板被直接收掉
+	// （症状：未固定时第一次点搜索框，整个面板消失；先固定再取消固定就正常）。
+	// 这里先订阅一次，命中搜索框时先把窗口真正激活（同时设置失焦豁免），
+	// TextBox 随后再取焦点才是稳定的。
+	onMouseDown.add([this](POINT pos, bool right)
+	{
+		if (right || settingsOpen_) return;
+		if (modalKind_ != ModalKind::None || TagEditorOpen() || categoryDeleteIndex_ >= 0) return;
+		if (PtInRectF(searchRect_, pos)) ActivateForInput();
 	});
 
 	search_ = body->makeChild<Ling::TextBox>();
@@ -679,6 +776,18 @@ void WinClipboard::onCreated()
 			HideTip();
 		}
 		if (closeQueued_) return;
+		// 自适应托边：窗口四周 4px 命中优先于卡片/标题拖动。弹窗 / 标签编辑 / 删除确认
+		// 期间先不缩放，免得跟这些模态抢鼠标。
+		if (!right && modalKind_ == ModalKind::None && !TagEditorOpen()
+			&& categoryDeleteIndex_ < 0)
+		{
+			const int edges = ResizeEdgesAt(pos);
+			if (edges != 0)
+			{
+				BeginResize(pos, edges);
+				return;
+			}
+		}
 		// 删除分类确认开着：只认「取消 / 删除」，点卡片外或面板其它地方都算取消
 		if (categoryDeleteIndex_ >= 0)
 		{
@@ -837,11 +946,8 @@ void WinClipboard::onCreated()
 			}
 			return;
 		}
-		if (PtInRectF(searchRect_, pos))
-		{
-			ActivateForInput();
-			return;
-		}
+		// 搜索框的窗口激活已在 onCreated 的抢先处理器里做完（必须先于 TextBox::focus），这里只吞掉点击
+		if (PtInRectF(searchRect_, pos)) return;
 		if (PtInRectF(settingsButtonRect_, pos))
 		{
 			ToggleCategorySettings();
@@ -966,16 +1072,20 @@ void WinClipboard::onCreated()
 		}
 		if (hover_ >= 0)
 		{
-			// 标签行最右边的置顶按钮：置顶/取消置顶，不复制成贴屏，面板也不收起
+			// 标签行最右边的置顶按钮：置顶/取消置顶，不复制成贴屏，面板也不收起。
+			// 剪贴板条目写库里的 pinned，历史/截图/图片条目写本地置顶表 —— 两类都能置顶。
 			const D2D1_RECT_F pin = TagPinRectForShown(hover_);
 			if (pin.right > pin.left && PtInRectF(pin, pos))
 			{
 				if (hover_ < static_cast<int>(shown_.size()))
 				{
 					const auto& entry = items_[static_cast<size_t>(shown_[static_cast<size_t>(hover_)])];
-					if (entry.clipboard && entry.clip && Setting::get())
+					if (auto* setting = Setting::get())
 					{
-						Setting::get()->setClipboardPinned(entry.item.id, !entry.clip->pinned);
+						if (entry.clipboard && entry.clip)
+							setting->setClipboardPinned(entry.item.id, !entry.pinned);
+						else
+							setting->setHistoryItemPinned(entry.item, !entry.pinned);
 						ReloadClipboardPage();
 						RebuildShown();
 						scrollY_ = 0.f;
@@ -1039,6 +1149,13 @@ void WinClipboard::onCreated()
 
 	onMouseMove.add([this](POINT pos)
 	{
+		// 拖边缩放：按屏幕坐标算新的窗口矩形（窗口自己在动，客户区坐标会跟着变形）。
+		if (resizing_)
+		{
+			UpdateResize();
+			return;
+		}
+		hoverResizeEdges_ = (pos.x == INT_MAX || pos.y == INT_MAX) ? 0 : ResizeEdgesAt(pos);
 		// 拖动 / 弹窗 / 分类设置等状态：停悬预览一律收起
 		if (TagEditorOpen() || titleDragging_ || modalKind_ != ModalKind::None
 			|| scrollDragging_ || managerDrag_ >= 0 || chipDragActive_)
@@ -1151,6 +1268,11 @@ void WinClipboard::onCreated()
 
 	onMouseUp.add([this](POINT pos, bool)
 	{
+		if (resizing_)
+		{
+			EndResize();
+			return;
+		}
 		if (chipDragActive_)
 		{
 			const bool moved = chipDragMoved_;
@@ -1198,6 +1320,9 @@ void WinClipboard::onCreated()
 
 	onCaptureLost.add([this]()
 	{
+		resizing_ = false;
+		resizeEdges_ = 0;
+		hoverResizeEdges_ = 0;
 		chipDragActive_ = false;
 		chipDragMoved_ = false;
 		scrollDragging_ = false;
@@ -1213,6 +1338,17 @@ void WinClipboard::onCreated()
 	// 光标：只有可点的控件/按钮给手型，卡片本体用普通箭头
 	onCursor.add([this](bool* handled)
 	{
+		// 拖边：悬停在窗口边缘 / 正在缩放时给缩放箭头（优先于控件手型）
+		const int edgeCursor = resizing_ ? resizeEdges_ : hoverResizeEdges_;
+		if (edgeCursor != 0)
+		{
+			LPCTSTR id = (edgeCursor == 1 || edgeCursor == 2) ? IDC_SIZEWE
+				: (edgeCursor == 4 || edgeCursor == 8) ? IDC_SIZENS
+				: (edgeCursor == 5 || edgeCursor == 10) ? IDC_SIZENWSE : IDC_SIZENESW;
+			SetCursor(LoadCursorW(nullptr, id));
+			*handled = true;
+			return;
+		}
 		if (TagEditorOpen()) return;   // 标签编辑窗叠在面板上，面板本体不参与悬停
 		if (hoverSearch_ && !settingsOpen_) return;   // 搜索框自己会给 I 形光标
 		// 分类弹窗里的图标按钮 / 标题开关 / emoji 选择层都给手型
@@ -1250,7 +1386,25 @@ void WinClipboard::onCreated()
 	{
 		if (HasTransientUi()) return;   // 标签窗/分类弹窗/筛选卡片开着：面板只是背景
 		if (GetTickCount64() < suppressBlurUntil_) return;
+		// 鼠标正按在面板里（典型是点搜索框）：这次失焦是窗口抢焦点被系统收回引起的，
+		// 不是用户切走，不能把面板收掉。点面板外的关闭由 WH_MOUSE_LL 负责。
+		if (GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+		{
+			POINT pt{};
+			RECT rc{};
+			if (GetCursorPos(&pt) && GetWindowRect(hwnd, &rc) && PtInRect(&rc, pt)) return;
+		}
 		if (!pinned_ && !closeQueued_ && !suppressBlurClose_) RequestClose(false);
+	});
+	// 面板失去激活（用户切换到其他程序 / 焦点被标签编辑窗接管）后，立即恢复
+	// “点击面板不抢前台”。固定面板会长期保留，若未恢复，下一次点击卡片时
+	// Windows 会先激活面板，Ctrl+V 将落到面板而不是原输入框。
+	// 注意不要在这里清除 activated_：标签编辑窗 / 分类弹窗关闭时会把前台还给面板，
+	// 之后点击卡片仍需把焦点归还给打开面板前的窗口。
+	onActivate.add([this](bool active)
+	{
+		if (active) return;
+		SetNoActivate(true);
 	});
 	// 定时器：复制闪绿 / 色值行闪绿 / Ctrl+V 补发 / 淡入淡出
 	onTimer.add([this](UINT id)
@@ -1289,10 +1443,19 @@ void WinClipboard::onCreated()
 			if (!pastePending_) return;
 			if (GetForegroundWindow() == hwnd)
 			{
-				setTimer(kPasteDelayMs * 3, kPasteTimerId);
+				// 面板仍是前台：此时发送 Ctrl+V 会落到搜索框。有限次等待目标窗口
+				// 重新取得前台；超时则放弃，避免用户之后切换到其他窗口时收到迟到的粘贴。
+				if (++pasteRetries_ < 8)
+				{
+					setTimer(kPasteDelayMs * 3, kPasteTimerId);
+					return;
+				}
+				pastePending_ = false;
+				pasteRetries_ = 0;
 				return;
 			}
 			pastePending_ = false;
+			pasteRetries_ = 0;
 			SendCtrlV();
 			return;
 		}
@@ -1412,19 +1575,28 @@ bool WinClipboard::isOpen()
 	return gClip && gClip->hwnd;
 }
 
-void WinClipboard::onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags)
+void WinClipboard::onSearchTagsUpdated(const std::wstring& id, const std::vector<std::wstring>& tags,
+	const std::wstring& ocrText)
 {
 	if (!gClip || !gClip->hwnd) return;
 	bool changed = false;
 	for (auto& item : gClip->clipStore_) {
 		if (item.id != id) continue;
 		item.searchTags = tags;
+		if (!ocrText.empty()) item.ocrText = ocrText;
 		changed = true;
 		break;
 	}
 	if (!changed) return;
 	gClip->RebuildEntries();
 	gClip->RebuildShown();
+	gClip->refresh();
+}
+
+void WinClipboard::onHistoryOcrUpdated()
+{
+	if (!gClip || !gClip->hwnd || gClip->closeQueued_ || gClip->TagEditorOpen()) return;
+	gClip->ReloadItems();
 	gClip->refresh();
 }
 
@@ -1461,6 +1633,8 @@ void WinClipboard::OpenPanel()
 	ShowAtCursor();
 	StartFadeIn();
 	InstallHooks();
+	// 呼出时不激活窗口：前台仍是原来的程序，输入光标也不移动（见文件头）。
+	// 需要真实键盘焦点（中文输入法 / 弹窗输入）时，由点击搜索框或 ActivateForInput() 显式激活。
 	refresh();
 }
 
@@ -1517,17 +1691,35 @@ void WinClipboard::ActivateForInput(bool focusInput)
 {
 	if (!hwnd) return;
 	activated_ = true;
-	if (!prevForeground_)
+	// 每次「从面板以外的前台切回来」都重新记下目标窗口：固定面板可能开着很久，
+	// 只记第一次会把内容贴回很久以前那个窗口（用户就会觉得要再点一下对话框才行）。
+	const HWND fgNow = GetForegroundWindow();
+	if (fgNow && fgNow != hwnd) prevForeground_ = fgNow;
+	// 激活这一下 Windows 会在同一拍里做焦点切换：面板从"不激活"变成前台窗口时，
+	// onBlur 可能被先投递过来（尤其是点搜索框首次激活）。这不是用户切走，
+	// 若按失焦处理会把面板直接收掉，所以激活期间给 onBlur 一段豁免。
+	suppressBlurUntil_ = GetTickCount64() + kEditorDismissBlurGraceMs;
+	// 只有需要真实键盘焦点（输入法）的这段时间才摘掉 WS_EX_NOACTIVATE。
+	// 失焦 / 把焦点还回去时由 SetNoActivate(true) 装回去（见 onActivate 订阅）。
+	SetNoActivate(false);
+	// 热键呼出的浮层没有前台权限：首次点搜索框时 SetForegroundWindow 可能被前台锁拒绝，
+	// 于是 SetFocus 把焦点给了一个"非前台窗口"，随后系统把焦点还给前台程序，
+	// 触发 WM_KILLFOCUS → onBlur → 面板被收掉。借前台线程的输入队列后再抢前台，
+	// 保证第一次激活就真正成功（第二次点击之所以正常，是因为第一次点击已经让本进程拿到前台权限）。
+	const HWND fgBefore = GetForegroundWindow();
+	if (fgBefore != hwnd)
 	{
-		prevForeground_ = GetForegroundWindow();
-		if (prevForeground_ == hwnd) prevForeground_ = nullptr;
+		const DWORD fgTid = fgBefore ? GetWindowThreadProcessId(fgBefore, nullptr) : 0;
+		const DWORD myTid = GetCurrentThreadId();
+		const bool attached = fgTid && fgTid != myTid && AttachThreadInput(fgTid, myTid, TRUE) != FALSE;
+		SetForegroundWindow(hwnd);
+		SetFocus(hwnd);
+		if (attached) AttachThreadInput(fgTid, myTid, FALSE);
 	}
-	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
-	SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-		SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
-	SetForegroundWindow(hwnd);
-	SetFocus(hwnd);
+	else
+	{
+		SetFocus(hwnd);
+	}
 	if (!focusInput) return;
 	if (modalKind_ != ModalKind::None)
 	{
@@ -1539,13 +1731,30 @@ void WinClipboard::ActivateForInput(bool focusInput)
 	}
 }
 
+void WinClipboard::SetNoActivate(bool on)
+{
+	if (!hwnd) return;
+	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	const LONG_PTR next = on
+		? (ex | static_cast<LONG_PTR>(WS_EX_NOACTIVATE))
+		: (ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+	if (next == ex) return;   // 已经是目标状态：不额外触发 WM_STYLECHANGED / 焦点抖动
+	SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+	SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+}
+
 void WinClipboard::RestorePreviousFocus()
 {
 	const bool wasActivated = activated_;
 	activated_ = false;
-	if (!wasActivated) return;
-	if (hwnd && GetForegroundWindow() == hwnd && prevForeground_ && IsWindow(prevForeground_))
+	// 固定面板通常会在归还焦点后继续显示：立即恢复 WS_EX_NOACTIVATE。
+	// 否则下一次点击卡片时 Windows 会先激活面板，Ctrl+V 将落到面板而不是原输入框，
+	// 表现为点击无响应，需要再次点击目标窗口才能粘贴。
+	if (hwnd && GetForegroundWindow() == hwnd && wasActivated
+		&& prevForeground_ && IsWindow(prevForeground_))
 		SetForegroundWindow(prevForeground_);
+	SetNoActivate(true);
 	prevForeground_ = nullptr;
 }
 
@@ -1734,6 +1943,7 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 	e.item.createdAt = c.createdAt;
 	e.item.source = L"clipboard";
 	e.tags = c.tags;
+	e.ocrText = c.ocrText;
 
 	auto tagForFile = [&](const std::wstring& path, const std::wstring& fallback) -> std::wstring
 	{
@@ -1830,6 +2040,7 @@ WinClipboard::Entry WinClipboard::MakeHistoryEntry(const Setting::HistoryItem& h
 	e.clipboard = false;
 	e.item = h;
 	e.searchTags = h.searchTags;
+	e.ocrText = h.ocrText;
 	// 目录扫描出来的用户文件（id == 路径且不是本软件产出的）按「图片 / 视频 / 文件」；
 	// 本软件产出的沿用历史记录页的来源标签（截图 / 长截图 / 屏幕录制 / 贴图…）。
 	const bool userFile = (h.id == h.filePath) && !(setting && setting->isOwnHistoryFile(h.filePath));
@@ -1988,21 +2199,52 @@ void WinClipboard::RebuildEntries()
 {
 	TagCache tags = MakeTagCache();
 
+	droppedClipboardDupes_ = 0;
+	auto* setting = Setting::get();
 	std::vector<Entry> list;
 	list.reserve(clipStore_.size() + historyEntries_.size());
 	for (const auto& c : clipStore_)
-		list.push_back(MakeClipboardEntry(c, tags));
+	{
+		Entry entry = MakeClipboardEntry(c, tags);
+		if (ClipboardFileCoveredByHistory(entry))
+		{
+			++droppedClipboardDupes_;
+			continue;
+		}
+		entry.pinned = entry.clip && entry.clip->pinned;
+		list.push_back(std::move(entry));
+	}
 	for (const auto& h : historyEntries_)
-		list.push_back(h);
+	{
+		Entry entry = h;
+		// 历史 / 截图 / 录屏卡片也能置顶（图片卡最常见）：置顶表在本地历史索引里，
+		// 剪贴板库里的 pinned 只覆盖剪贴板条目。
+		entry.pinned = setting && setting->isHistoryItemPinned(entry.item);
+		list.push_back(std::move(entry));
+	}
 	// 置顶的卡片永远排在最上面；同组内按时间倒序（同时间保持原顺序）
 	std::stable_sort(list.begin(), list.end(), [](const Entry& a, const Entry& b)
 	{
-		const bool ap = a.clipboard && a.clip && a.clip->pinned;
-		const bool bp = b.clipboard && b.clip && b.clip->pinned;
-		if (ap != bp) return ap > bp;
+		if (a.pinned != b.pinned) return a.pinned > b.pinned;
 		return a.item.createdAt > b.item.createdAt;
 	});
 	items_ = std::move(list);
+}
+
+bool WinClipboard::ClipboardFileCoveredByHistory(const Entry& item) const
+{
+	// 只处理剪贴板来源的文件条目；图片 / 文字条目不在去重范围内。
+	if (!item.clipboard || item.item.files.empty()) return false;
+	// 手动置顶的卡片保留，不参与自动去重。
+	if (item.clip && item.clip->pinned) return false;
+	// 录屏 / 截图收尾会先把成片放进剪贴板，剪贴板监听可能再记录一条。
+	// 历史中已有同一文件的条目（带缩略图），这条文件卡属于重复项。
+	// 所有路径都能在历史中找到时才丢弃，混合文件组保持原样。
+	for (const auto& path : item.item.files)
+	{
+		if (sourceByPath_.find(LowerCopy(path)) == sourceByPath_.end()) return false;
+	}
+	return true;
 }
 
 void WinClipboard::MaybeLoadMore()
@@ -2031,6 +2273,39 @@ void WinClipboard::RefreshForQueryChange()
 	refresh();
 }
 
+// 剪贴板监听在隐藏窗的 WndProc 里同步写库：这里只标脏并投递到下一拍，
+// 不在写入路径里重排列表（否则可能和当前这次写入 / 面板点击处理交错）。
+void WinClipboard::OnClipboardContentAdded()
+{
+	if (!hwnd || closeQueued_ || !fadeIn_ || clipboardRefreshQueued_) return;
+	clipboardRefreshQueued_ = true;
+	auto weak = body ? body->getWeakThis() : std::weak_ptr<bool>{};
+	auto run = [this, weak]()
+	{
+		if (!weak.lock()) return;
+		clipboardRefreshQueued_ = false;
+		RefreshAfterClipboardContentAdded();
+	};
+	if (auto* app = Ling::App::get(); app && app->dq.TryEnqueue(run)) return;
+	clipboardRefreshQueued_ = false;   // 退出中 / App 已拆：下次打开会重新读库
+}
+
+void WinClipboard::RefreshAfterClipboardContentAdded()
+{
+	if (!hwnd || closeQueued_ || !fadeIn_) return;
+	// 标签编辑窗的保存按「卡片下标」找目标：编辑期间先别重排，避免保存到别的条目。
+	if (TagEditorOpen()) return;
+	HideTip();
+	// 只重载剪切板分页，截图 / 录屏等历史条目不用跟着重扫目录。
+	ReloadClipboardPage();
+	RebuildShown();
+	// 新内容固定出现在顶部：回到列表顶部，用户不用再滚回去找。
+	scrollY_ = 0.f;
+	// 新卡片插在最前面，原下标会整体后移：清掉键盘选中，避免 Enter 误贴到别的条目。
+	sel_ = -1;
+	refresh();
+}
+
 void WinClipboard::RebuildShown()
 {
 	// 卡片和 shown_ 下标的对应关系要从头重排了：停悬预览是按「卡片下标」缓存当前内容的
@@ -2043,7 +2318,6 @@ void WinClipboard::RebuildShown()
 	rowTops_.clear();
 	rowTextH_.clear();
 	copiedShown_ = -1;   // 下标会变，绿描边不再指向原来那条
-	float y = 0.f;
 
 	// 搜索已经在 SQL 里过滤过；这里只对当前已加载的条目做一次内存兜底。
 	const std::wstring needle = query_.empty() ? std::wstring{} : LowerCopy(query_);
@@ -2056,46 +2330,35 @@ void WinClipboard::RebuildShown()
 		if (!tagFilterTag_.empty() &&
 			std::find(item.tags.begin(), item.tags.end(), tagFilterTag_) == item.tags.end())
 			return;
-		// 打开面板时只估算：几万条时逐条建 DWrite layout 就是几百毫秒。
-		// 真正实测只做滚动到可见的那几行（见 PaintPanel）。
-		float textH = 0.f;
-		if (item.kind == L"text" && !item.isColor)
-		{
-			if (item.measuredH >= 0.f) textH = item.measuredH;
-			else textH = EstimatePreviewLines(item.body()) * kCardLineSpacing;
-		}
-		const float h = CardHeightLogical(item, textH);
 		shown_.push_back(i);
-		rowTops_.push_back(y);
-		rowHeights_.push_back(h);
-		rowTextH_.push_back(textH);
-		y += h + kCardGap;
 		if (!item.clipboard) ++historyShown;
 	};
 
 	for (int i = 0; i < static_cast<int>(items_.size()); ++i) append(i);
-	if (!rowTops_.empty()) y -= kCardGap;
 
-	// 右下角「共 N 条」：分页时用 SQL 的总数（而不是已加载的条数），历史条目按内存命中数补上
-	totalShown_ = clipPaged_ ? (clipTotal_ + historyShown)
+	// 高度、列位置、分栏都由同一处算：宽度变了只重排不重建 shown_。
+	RelayoutRows();
+
+	// 右下角「共 N 条」：分页时用 SQL 的总数（而不是已加载的条数），历史条目按内存命中数补上；
+	// 本页里被当成「历史已有」丢掉的文件条目要从剪贴板总数里减掉。
+	const size_t effectiveClipTotal = clipTotal_ > droppedClipboardDupes_
+		? clipTotal_ - droppedClipboardDupes_ : 0;
+	totalShown_ = clipPaged_ ? (effectiveClipTotal + historyShown)
 		: static_cast<size_t>(shown_.size());
 
-	const float viewport = listRect_.bottom > listRect_.top
-		? (listRect_.bottom - listRect_.top) : (kPanelH - ListTopLogical() - kPad) * dpi;
-	const float maxScroll = (std::max)(0.f, y * dpi - viewport);
-	scrollY_ = std::clamp(scrollY_, 0.f, maxScroll);
 	if (shown_.empty()) sel_ = -1;
 	else if (sel_ >= 0) sel_ = std::clamp(sel_, 0, static_cast<int>(shown_.size()) - 1);
 	hover_ = -1;
 	hoverAction_ = 0;
 }
 
-int WinClipboard::EstimatePreviewLines(const std::wstring& text) const
+int WinClipboard::EstimatePreviewLines(const std::wstring& text, float contentW) const
 {
-	// 只按字符宽度粗估：正文列宽约 (kPanelW - 左右内边距)，13px 微软雅黑下
-	// 全角≈13px、半角≈6.5px。最多算到 3 行就停 —— 超过 3 行的正文本来也只显示 3 行。
+	// 只按字符宽度粗估：13px 微软雅黑下全角≈13px、半角≈6.5px，栏宽取当前
+	// 卡片内容宽（多栏时比单栏窄，估出来的行数会相应变多）。最多算到 3 行就停 ——
+	// 超过 3 行的正文本来也只显示 3 行。
 	if (text.empty()) return 1;
-	const float lineW = kPanelW - kPad * 2.f - kCardPadX * 2.f;
+	const float lineW = (std::max)(40.f, contentW);
 	float width = 0.f;
 	int lines = 1;
 	for (size_t i = 0; i < text.size() && lines < kCardMaxLines; ++i)
@@ -2116,21 +2379,17 @@ float WinClipboard::MeasureVisibleRow(int shownIndex)
 	if (itemIndex < 0 || itemIndex >= static_cast<int>(items_.size())) return 0.f;
 	auto& item = items_[static_cast<size_t>(itemIndex)];
 	if (item.kind != L"text" || item.isColor) return rowHeights_[static_cast<size_t>(shownIndex)];
-	if (item.measuredH >= 0.f) return rowHeights_[static_cast<size_t>(shownIndex)];
+	// 只认「同一栏宽下量出来的」高度：换栏目宽度后按新宽重量一次。
+	if (item.measuredH >= 0.f && item.measuredW == cardContentW_)
+		return rowHeights_[static_cast<size_t>(shownIndex)];
 
 	float textH = 0.f;
 	MeasurePreviewLines(PreviewText(item.body()), &textH);
 	item.measuredH = textH / dpi;
-	const float newH = CardHeightLogical(item, item.measuredH);
-	const size_t k = static_cast<size_t>(shownIndex);
-	const float delta = newH - rowHeights_[k];
-	if (std::fabs(delta) > 0.01f)
-	{
-		rowHeights_[k] = newH;
-		rowTextH_[k] = item.measuredH;
-		for (size_t n = k + 1; n < rowTops_.size(); ++n) rowTops_[n] += delta;
-	}
-	return rowHeights_[k];
+	item.measuredW = cardContentW_;
+	// 高度变了会带动同列后面的卡（以及栏数里的「最长列」），整表重排最稳。
+	RelayoutRows();
+	return rowHeights_[static_cast<size_t>(shownIndex)];
 }
 
 bool WinClipboard::MatchesFilter(const Entry& item) const
@@ -2168,6 +2427,8 @@ bool WinClipboard::MatchesQuery(const Entry& item, const std::wstring& needle) c
 	if (needle.empty()) return true;
 	if (ContainsNoCase(item.body(), needle)) return true;
 	if (ContainsNoCase(item.item.filePath, needle)) return true;
+	// 图片自动识别出的全文：搜图里的任意文字都能找到这张图
+	if (ContainsNoCase(item.ocrText, needle)) return true;
 	for (const auto& path : item.item.files)
 		if (ContainsNoCase(path, needle)) return true;
 	for (const auto& tag : item.tags)
@@ -2190,7 +2451,7 @@ int WinClipboard::MeasurePreviewLines(const std::wstring& text, float* outHeight
 	auto* d2d = Ling::D2D::get();
 	if (!d2d || !d2d->dwriteFactory) return 0;
 	const float d = dpi > 0.f ? dpi : 1.f;
-	const float width = (kPanelW - kPad * 2.f - kCardPadX * 2.f) * d;
+	const float width = (std::max)(40.f, cardContentW_) * d;
 	ComPtr<IDWriteTextLayout> layout;
 	if (FAILED(d2d->dwriteFactory->CreateTextLayout(text.c_str(),
 		static_cast<UINT32>(text.size()), bodyFormat_.Get(), width, 4096.f,
@@ -2228,8 +2489,11 @@ float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) con
 		float fit = 1.f;
 		if (item.item.width > 0 && item.item.height > 0)
 		{
+			// 缩略图最大宽 = 栏内可用宽（多栏时小于 220）：卡高按实际能画出的
+			// 尺寸算，否则窄栏里图按 220 的高度占位、下面留一大块空。
+			const float maxW = (std::min)((std::max)(40.f, cardContentW_), kThumbW);
 			fit = (std::min)({ 1.f,
-				kThumbW / static_cast<float>(item.item.width),
+				maxW / static_cast<float>(item.item.width),
 				kThumbH / static_cast<float>(item.item.height) });
 			contentH = static_cast<float>(item.item.height) * fit;
 		}
@@ -2248,9 +2512,238 @@ float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) con
 
 float WinClipboard::ContentHeightLogical() const
 {
-	if (rowTops_.empty() || rowHeights_.empty()) return 0.f;
-	return rowTops_.back() + rowHeights_.back();
+	return cardsContentH_;
 }
+
+// 栏数 / 栏宽 / 卡片正文宽：只由面板宽决定，跟条目数无关的部分在这里，
+// 头部（搜索框、胶囊）和卡片重排都读同一份，避免两处算出来的栏宽不一致。
+void WinClipboard::ComputeColumns()
+{
+	const float s = dpi > 0.f ? dpi : 1.f;
+	const float L = w / s;
+	const float listW = (std::max)(kMinCardW, L - kPad * 2.f);
+	int cols = static_cast<int>(std::floor((listW + kCardGap) / (kMinCardW + kCardGap)));
+	cols = (std::max)(1, cols);
+	// 不按条目数收窄栏数：只剩两三条时也让卡片保持正常栏宽，宁可右边空着；
+	// 否则宽面板 + 少量结果会把单张卡拉成「大字报」。
+	cardCols_ = cols;
+	cardColW_ = (listW - kCardGap * (cols - 1)) / static_cast<float>(cols);
+	cardContentW_ = (std::max)(60.f, cardColW_ - kCardPadX * 2.f);
+}
+
+// 依当前窗口宽算：栏数、栏宽、头部两种排法，以及搜索/图标/胶囊/列表矩形。
+// 只依赖 w/h/dpi，绘制前调用一次即可；搜索 TextBox 的宽也在这里同步。
+void WinClipboard::UpdateMetrics()
+{
+	const float s = dpi > 0.f ? dpi : 1.f;
+	const float W = w;
+	const float H = h;
+	const float L = W / s;
+	metricsPanelW_ = L;
+	ComputeColumns();
+
+	// 宽屏：搜索框不再拉满整行，和分类、设置/筛选并成一行；窄屏保留原两行头部。
+	headerSingleRow_ = L >= kHeaderMergeW;
+
+	float searchW = kPad * 2.f;
+	if (headerSingleRow_)
+	{
+		// 搜索框正好对齐第 1 栏卡片宽：左边和卡片左缘齐、右边和第一栏右缘齐，
+		// 宽屏下看着是一条整齐的竖线；至少给胶囊留 180px。
+		const float maxSearch = L - kPad * 2.f
+			- (kFilterW * 2.f + kFilterGap * 2.f) - 8.f - 180.f;
+		searchW = (std::min)(std::clamp(cardColW_, kHeaderSearchMinW, kHeaderSearchMaxW),
+			(std::max)(kHeaderSearchMinW, maxSearch));
+	}
+	else
+	{
+		searchW = L - kPad * 2.f - kFilterW * 2.f - kFilterGap * 2.f;
+	}
+	searchRect_ = D2D1::RectF(kPad * s, kSearchTop * s,
+		(kPad + searchW) * s, (kSearchTop + kSearchH) * s);
+	filterButtonRect_ = D2D1::RectF(W - (kPad + kFilterW) * s, kSearchTop * s,
+		W - kPad * s, (kSearchTop + kSearchH) * s);
+	settingsButtonRect_ = D2D1::RectF(filterButtonRect_.left - (kFilterW + kFilterGap) * s,
+		kSearchTop * s, filterButtonRect_.left - kFilterGap * s, (kSearchTop + kSearchH) * s);
+
+	if (headerSingleRow_)
+	{
+		// 胶囊和搜索框同一行、垂直居中；右侧留 8px 再接设置/筛选图标。
+		const float chipTop = (kSearchTop + (kSearchH - kChipH) * 0.5f) * s;
+		const float chipRight = settingsButtonRect_.left - 8.f * s;
+		chipsRowRect_ = D2D1::RectF(searchRect_.right + kSearchGap * s, chipTop,
+			(std::max)(searchRect_.right + kSearchGap * s + 40.f * s, chipRight),
+			chipTop + kChipH * s);
+		listRect_ = D2D1::RectF(kPad * s, (kSearchTop + kSearchH + kListGap) * s,
+			W - kPad * s, H - kPad * s);
+	}
+	else
+	{
+		chipsRowRect_ = D2D1::RectF(kPad * s, ChipTopLogical() * s,
+			W - kPad * s, (ChipTopLogical() + kChipH) * s);
+		listRect_ = D2D1::RectF(kPad * s, ListTopLogical() * s, W - kPad * s, H - kPad * s);
+	}
+	if (listRect_.bottom < listRect_.top) listRect_.bottom = listRect_.top;
+
+	// 搜索框是真正的 Ling TextBox：宽跟着几何走，只在变化时改节点（避免反复标脏）。
+	if (search_)
+	{
+		const float nodeW = (searchRect_.right - searchRect_.left) / s;
+		if (std::fabs(nodeW - searchNodeW_) > 0.01f)
+		{
+			searchNodeW_ = nodeW;
+			search_->setSize(nodeW, kSearchH);
+		}
+	}
+}
+
+// 瀑布流重排（行优先）：先按栏宽算每张卡的高（正文按当前内容宽折行），再分列 ——
+// 第 k 张进第 k%栏 栏，第一行从左到右是第 1、2、3 张，到最右一栏后回到第 1 栏往下接。
+// 各栏独立向下堆，列尾高低不齐，滚动仍是一条。
+void WinClipboard::RelayoutRows()
+{
+	ComputeColumns();
+	const int n = static_cast<int>(shown_.size());
+	const int cols = cardCols_;
+	// 栏宽变了：上一档量出来的正文高度全部作废（下面会按新宽度重新估算/实测）。
+	if (std::fabs(cardContentW_ - measuredContentW_) > 0.5f)
+	{
+		measuredContentW_ = cardContentW_;
+		for (auto& item : items_)
+		{
+			item.measuredH = -1.f;
+			item.measuredW = -1.f;
+		}
+	}
+
+	rowTops_.assign(shown_.size(), 0.f);
+	rowHeights_.assign(shown_.size(), 0.f);
+	rowTextH_.assign(shown_.size(), 0.f);
+	cardsContentH_ = 0.f;
+	if (shown_.empty()) return;
+
+	// 行优先（laundry-line）分栏：第 1 张进第 1 栏、第 2 张进第 2 栏……到最右一栏后
+	// 回到第 1 栏、接在该栏上一张下面。于是第一行从左到右就是第 1、2、3 张，
+	// 往下继续按同样顺序流；各栏独立向下堆，列尾高低不齐，就是瀑布流。
+	std::vector<float> colY(static_cast<size_t>(cols), 0.f);
+	for (int k = 0; k < n; ++k)
+	{
+		auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(k)])];
+		float textH = 0.f;
+		if (item.kind == L"text" && !item.isColor)
+		{
+			if (item.measuredW == cardContentW_ && item.measuredH >= 0.f)
+				textH = item.measuredH;
+			else
+				textH = EstimatePreviewLines(item.body(), cardContentW_) * kCardLineSpacing;
+		}
+		rowTextH_[static_cast<size_t>(k)] = textH;
+		const float h = CardHeightLogical(item, textH);
+		rowHeights_[static_cast<size_t>(k)] = h;
+		const int col = k % cols;
+		rowTops_[static_cast<size_t>(k)] = colY[static_cast<size_t>(col)];
+		colY[static_cast<size_t>(col)] += h + kCardGap;
+	}
+	for (size_t c = 0; c < colY.size(); ++c)
+	{
+		const float h = colY[c] > 0.f ? colY[c] - kCardGap : 0.f;
+		cardsContentH_ = (std::max)(cardsContentH_, h);
+	}
+	ClampScroll();
+}
+
+void WinClipboard::ClampScroll()
+{
+	const float viewport = listRect_.bottom > listRect_.top
+		? (listRect_.bottom - listRect_.top) : 0.f;
+	const float maxScroll = (std::max)(0.f, cardsContentH_ * (dpi > 0.f ? dpi : 1.f) - viewport);
+	scrollY_ = std::clamp(scrollY_, 0.f, maxScroll);
+}
+
+// 拖边命中：窗口四周 4 逻辑像素。面板无原生边框，命中自己算。
+int WinClipboard::ResizeEdgesAt(POINT pos) const
+{
+	if (w <= 0.f || h <= 0.f) return 0;
+	const float m = kEdgeGrab * (dpi > 0.f ? dpi : 1.f);
+	int edges = 0;
+	if (pos.x <= m) edges |= 1;
+	if (pos.x >= w - m) edges |= 2;
+	if (pos.y <= m) edges |= 4;
+	if (pos.y >= h - m) edges |= 8;
+	return edges;
+}
+
+void WinClipboard::BeginResize(POINT pos, int edges)
+{
+	(void)pos;
+	if (!hwnd) return;
+	resizing_ = true;
+	resizeEdges_ = edges;
+	GetCursorPos(&resizeStartScreen_);
+	resizeStartX_ = x;
+	resizeStartY_ = y;
+	resizeStartW_ = w;
+	resizeStartH_ = h;
+	// 缩放期间不该再有卡片的悬停态/气泡/停悬预览
+	hover_ = -1;
+	hoverAction_ = 0;
+	hoverResizeEdges_ = edges;
+	HideTip();
+	HideHoverPreview();
+	SetCapture(hwnd);
+}
+
+void WinClipboard::UpdateResize()
+{
+	if (!resizing_ || !hwnd) return;
+	POINT cur{};
+	GetCursorPos(&cur);
+	const float dx = static_cast<float>(cur.x - resizeStartScreen_.x);
+	const float dy = static_cast<float>(cur.y - resizeStartScreen_.y);
+	float nx = static_cast<float>(resizeStartX_);
+	float ny = static_cast<float>(resizeStartY_);
+	float nw = resizeStartW_;
+	float nh = resizeStartH_;
+	if (resizeEdges_ & 1) { nx += dx; nw -= dx; }
+	if (resizeEdges_ & 2) { nw += dx; }
+	if (resizeEdges_ & 4) { ny += dy; nh -= dy; }
+	if (resizeEdges_ & 8) { nh += dy; }
+
+	const float minW = kMinPanelW * (dpi > 0.f ? dpi : 1.f);
+	const float minH = kMinPanelH * (dpi > 0.f ? dpi : 1.f);
+	if (nw < minW) { if (resizeEdges_ & 1) nx -= (minW - nw); nw = minW; }
+	if (nh < minH) { if (resizeEdges_ & 4) ny -= (minH - nh); nh = minH; }
+
+	const int ix = static_cast<int>(std::lround(nx));
+	const int iy = static_cast<int>(std::lround(ny));
+	const int iw = static_cast<int>(std::lround(nw));
+	const int ih = static_cast<int>(std::lround(nh));
+	// 一次 SetWindowPos 同时改位置和大小：WM_SIZE / WM_MOVE 会分别把 w/h、x/y 写回并重排。
+	SetWindowPos(hwnd, nullptr, ix, iy, iw, ih,
+		SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+	SetCursor(LoadCursorW(nullptr,
+		(resizeEdges_ == 1 || resizeEdges_ == 2) ? IDC_SIZEWE
+		: (resizeEdges_ == 4 || resizeEdges_ == 8) ? IDC_SIZENS
+		: (resizeEdges_ == 5 || resizeEdges_ == 10) ? IDC_SIZENWSE : IDC_SIZENESW));
+}
+
+void WinClipboard::EndResize()
+{
+	if (!resizing_) return;
+	resizing_ = false;
+	resizeEdges_ = 0;
+	if (GetCapture() == hwnd) ReleaseCapture();
+	// 拖拽过程中为保持跟手只做了逐行估算；松手按最终栏宽把正文全部重量一遍。
+	for (auto& item : items_)
+	{
+		item.measuredH = -1.f;
+		item.measuredW = -1.f;
+	}
+	measuredContentW_ = -1.f;
+	RelayoutRows();
+	refresh();
+}
+
 
 int WinClipboard::RowAt(POINT pos) const
 {
@@ -2272,7 +2765,8 @@ void WinClipboard::EnsureChipVisible(int chip)
 	if (idx <= 0) return;
 	const float bandLeft = chipRects_.empty() ? kPad * dpi
 		: chipRects_[0].right + kChipGap * dpi;      // 首个可见分类右侧就是可视区左界
-	const float bandRight = (kPanelW - kPad) * dpi;
+	const float bandRight = chipsRowRect_.right > chipsRowRect_.left
+		? chipsRowRect_.right : (w - kPad * dpi);
 	const D2D1_RECT_F& r = chipRects_[static_cast<size_t>(idx)];
 	const float margin = 4.f * dpi;
 	float delta = 0.f;
@@ -2333,47 +2827,34 @@ float WinClipboard::ColorLineFlashFactor() const
 
 namespace
 {
-	// 把图片文件放进剪贴板（CF_DIB），这样点图片卡片再 Ctrl+V 贴的是图，不是地址
-	bool PutImageFileOnClipboard(const std::wstring& path)
+	// 把一张 BGRA（top-down、行紧凑）位图放进剪贴板（CF_DIB），
+	// 这样点图片卡片再 Ctrl+V 贴的是图片本身，而不是文件地址。
+	// 只写一份 32bpp CF_DIB，不做 PNG / 24bpp 转换，是图片复制里最快的一条路。
+	bool PutBgraOnClipboard(int width, int height, const BYTE* bgra)
 	{
-		auto wic = WicFactory();
-		if (!wic || path.empty()) return false;
-		ComPtr<IWICBitmapDecoder> decoder;
-		if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-			WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) || !decoder)
-			return false;
-		ComPtr<IWICBitmapFrameDecode> frame;
-		if (FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || !frame) return false;
-		UINT width = 0, height = 0;
-		if (FAILED(frame->GetSize(&width, &height)) || !width || !height) return false;
-		ComPtr<IWICFormatConverter> converter;
-		if (FAILED(wic->CreateFormatConverter(converter.GetAddressOf())) || !converter) return false;
-		if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
-			WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
-			return false;
-		const UINT stride = width * 4;
-		const UINT size = stride * height;
-		std::vector<BYTE> pixels(size);
-		if (FAILED(converter->CopyPixels(nullptr, stride, size, pixels.data()))) return false;
-
+		if (width <= 0 || height <= 0 || !bgra) return false;
+		const size_t stride = static_cast<size_t>(width) * 4u;
+		const size_t pixelsSize = stride * static_cast<size_t>(height);
+		if (pixelsSize > 0xFFFFFFFFull - sizeof(BITMAPINFOHEADER)) return false;
 		const UINT headerSize = sizeof(BITMAPINFOHEADER);
-		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerSize + size);
+
+		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, headerSize + pixelsSize);
 		if (!mem) return false;
 		auto* base = static_cast<BYTE*>(GlobalLock(mem));
 		if (!base) { GlobalFree(mem); return false; }
 		auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(base);
-		ZeroMemory(bi, headerSize);
+		*bi = {};
 		bi->biSize = headerSize;
-		bi->biWidth = static_cast<LONG>(width);
-		bi->biHeight = -static_cast<LONG>(height);   // 自上而下
+		bi->biWidth = width;
+		bi->biHeight = -height;   // 负 = 自上而下
 		bi->biPlanes = 1;
 		bi->biBitCount = 32;
 		bi->biCompression = BI_RGB;
-		bi->biSizeImage = size;
-		memcpy(base + headerSize, pixels.data(), size);
+		bi->biSizeImage = static_cast<DWORD>(pixelsSize);
+		memcpy(base + headerSize, bgra, pixelsSize);
 		GlobalUnlock(mem);
 
-		if (!OpenClipboard(nullptr)) { GlobalFree(mem); return false; }
+		if (!Util::openClipboardWithRetry()) { GlobalFree(mem); return false; }
 		EmptyClipboard();
 		const bool ok = SetClipboardData(CF_DIB, mem) != nullptr;
 		if (!ok) GlobalFree(mem);
@@ -2381,75 +2862,34 @@ namespace
 		return ok;
 	}
 }
-namespace
-{
-	// 把文件本体放进剪贴板（CF_HDROP）：粘贴到对话框是文件，而不是路径字符串
-	bool PutFilesOnClipboard(const std::vector<std::wstring>& paths)
-	{
-		std::vector<std::wstring> list;
-		for (const auto& path : paths)
-		{
-			std::error_code ec;
-			if (!path.empty() && std::filesystem::exists(path, ec)) list.push_back(path);
-		}
-		if (list.empty()) return false;
-
-		size_t chars = 1;   // 结尾双 \0
-		for (const auto& path : list) chars += path.size() + 1;
-		const size_t headerSize = sizeof(DROPFILES);
-		const size_t bytes = headerSize + chars * sizeof(wchar_t);
-		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
-		if (!mem) return false;
-		auto* base = static_cast<BYTE*>(GlobalLock(mem));
-		if (!base) { GlobalFree(mem); return false; }
-		auto* df = reinterpret_cast<DROPFILES*>(base);
-		df->pFiles = static_cast<DWORD>(headerSize);
-		df->fWide = TRUE;
-		wchar_t* dst = reinterpret_cast<wchar_t*>(base + headerSize);
-		for (const auto& path : list)
-		{
-			memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
-			dst += path.size() + 1;
-		}
-		*dst = L'\0';
-		GlobalUnlock(mem);
-
-		if (!OpenClipboard(nullptr)) { GlobalFree(mem); return false; }
-		EmptyClipboard();
-		const bool ok = SetClipboardData(CF_HDROP, mem) != nullptr;
-		if (!ok) GlobalFree(mem);
-		CloseClipboard();
-		return ok;
-	}
-}
 bool WinClipboard::CopyItem(const Entry& entry)
 {
-	// 图片 / 截图：直接放位图进剪贴板，粘贴到对话框就是图片本身
-	if ((entry.kind == L"image" || entry.kind == L"screenshot") && !entry.imagePath.empty())
+	// 图片 / 截图：把像素放进剪贴板，粘贴到对话框就是图片本身。
+	// 图片不存在或解码失败时返回失败，不回退成「把路径当文字贴出去」——
+	// 那会让用户以为截图只复制出了一串路径。
+	if (entry.kind == L"image" || entry.kind == L"screenshot")
 	{
-		std::error_code ec;
-		if (std::filesystem::exists(entry.imagePath, ec) && PutImageFileOnClipboard(entry.imagePath))
+		auto [width, height, pixels] = Util::loadImagePixels(entry.imagePath);
+		if (width <= 0 || height <= 0 || pixels.empty()) return false;
+		if (!PutBgraOnClipboard(width, height, pixels.data())) return false;
+
+		if (auto* setting = Setting::get())
 		{
-			if (auto* setting = Setting::get())
-			{
-				setting->markOwnClipboardWrite();
-				if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
-			}
-			return true;
+			setting->markOwnClipboardWrite();
+			if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
 		}
+		return true;
 	}
 	// 文件卡片：放文件本体（CF_HDROP），粘贴出来是文件而不是路径
 	if (entry.kind == L"files" || entry.kind == L"record")
 	{
 		std::vector<std::wstring> paths = entry.item.files;
 		if (paths.empty() && !entry.item.filePath.empty()) paths.push_back(entry.item.filePath);
-		if (!paths.empty() && PutFilesOnClipboard(paths))
+		if (!paths.empty() && Util::addFilesToClipboard(paths))
 		{
-			if (auto* setting = Setting::get())
-			{
-				setting->markOwnClipboardWrite();
-				if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
-			}
+			// Util::addFilesToClipboard() 内部已 markOwnClipboardWrite()，这里只更新索引。
+			if (auto* setting = Setting::get(); setting && entry.clipboard)
+				setting->touchClipboardItem(entry.item.id);
 			return true;
 		}
 	}
@@ -2544,13 +2984,19 @@ bool WinClipboard::CopyShown(int shownIndex)
 	return true;
 }
 
-void WinClipboard::PasteShown(int shownIndex)
+void WinClipboard::BeginPaste()
 {
-	if (!CopyShown(shownIndex)) return;
 	ScheduleOutputClose();
 	if (activated_) RestorePreviousFocus();
 	pastePending_ = true;
+	pasteRetries_ = 0;
 	if (hwnd) setTimer(kPasteDelayMs, kPasteTimerId);
+}
+
+void WinClipboard::PasteShown(int shownIndex)
+{
+	if (!CopyShown(shownIndex)) return;
+	BeginPaste();
 }
 
 void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineIndex)
@@ -2571,10 +3017,7 @@ void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineI
 	colorFlashStart_ = GetTickCount64();
 	if (hwnd) setTimer(kFlashTickMs, kFlashTickId);
 	refresh();
-	ScheduleOutputClose();
-	if (activated_) RestorePreviousFocus();
-	pastePending_ = true;
-	if (hwnd) setTimer(kPasteDelayMs, kPasteTimerId);
+	BeginPaste();
 }
 
 void WinClipboard::PasteSelected()
@@ -3190,11 +3633,12 @@ void WinClipboard::UpdateHoverPreview()
 	RECT cellScreen{};
 	cellScreen.top = tl.y;
 	cellScreen.bottom = tl.y + static_cast<LONG>(card.bottom - card.top);
-	// 横向按「面板可见边缘」算间距：用卡片的左右边 + 面板内边距反推可见边缘，
-	// 不依赖窗口矩形 / 客户区 —— 它们可能包含阴影、DWM 隐形边框，算出来会多出几十像素。
-	const LONG padPx = static_cast<LONG>(std::lround(kPad * dpi));
-	cellScreen.left = tl.x - padPx;
-	cellScreen.right = tl.x + static_cast<LONG>(card.right - card.left) + padPx;
+	// 横向一律按「面板可见边缘」算间距：多栏时卡片在中间某一列，预览仍贴在面板
+	// 外侧（否则会盖住旁边那一列的卡）。窗口客户区就是面板本体，直接用 0..w。
+	POINT panelTL{ 0, 0 };
+	ClientToScreen(hwnd, &panelTL);
+	cellScreen.left = panelTL.x;
+	cellScreen.right = panelTL.x + static_cast<LONG>(w);
 
 	// 间距 = kHoverPreviewGap × DPI（ShotPreview 内部 gapLogical*dpi）；图片 / 文字 / 文件同一口径。
 	if (!hoverPreview_) hoverPreview_ = std::make_unique<ShotPreview>(dpi, kHoverPreviewGap);
@@ -4420,9 +4864,11 @@ void WinClipboard::HandleWheel(POINT pos, float space)
 	// 导航（分类胶囊行）：横向滚动，首个可见分类固定
 	if (!settingsOpen_)
 	{
-		const float bandTop = ChipTopLogical() * dpi;
-		const float bandBottom = bandTop + kChipH * dpi;
-		if (chipScrollMax_ > 0.f && pos.y >= bandTop && pos.y <= bandBottom)
+		// 胶囊带随头部一起走：宽屏时它在搜索框同一行，不能再用固定的逻辑高度判断。
+		const float bandTop = chipsRowRect_.top;
+		const float bandBottom = chipsRowRect_.bottom;
+		if (chipScrollMax_ > 0.f && pos.y >= bandTop && pos.y <= bandBottom
+			&& pos.x >= chipsRowRect_.left && pos.x <= chipsRowRect_.right)
 		{
 			// 反向：滚轮向下 = 往右看后面的分类
 			const float step = 48.f * dpi * (space > 0.f ? -1.f : 1.f);
@@ -4780,10 +5226,45 @@ LRESULT CALLBACK WinClipboard::MouseHookProc(int code, WPARAM wParam, LPARAM lPa
 
 void WinClipboard::layout()
 {
+	const float oldL = metricsPanelW_;
+	// 先按窗口尺寸算头部/列表/栏位；搜索框的宽也在这里同步给 TextBox。
+	UpdateMetrics();
 	Ling::WinBase::layout();
 	if (!canvas_) return;
 	// 首次 layout 或 DPI 变化时把文字格式建好/重建；行高按逻辑像素估算，不需要重算。
 	EnsureFormats();
+	// 宽度变了（拖边缩放）：以当前滚到顶部、离视口上缘最近的那张卡为锚，重排后它仍停在
+	// 原来的位置，免得从 1 栏变 2 栏时视野一跳。首次 layout 没有旧宽度，不锚。
+	// 行优先分栏后 rowTops_ 不再是「下标越大越往下」，所以不能取第一个可见项，要取最近的。
+	if (oldL > 0.f && std::fabs(metricsPanelW_ - oldL) > 0.01f)
+	{
+		int anchor = -1;
+		float anchorOffset = 0.f;
+		float bestDist = 3.4e38f;
+		for (size_t k = 0; k < rowTops_.size() && k < rowHeights_.size(); ++k)
+		{
+			const float top = rowTops_[k] * dpi;
+			const float bottom = top + rowHeights_[k] * dpi;
+			if (bottom <= scrollY_ + 0.5f) continue;
+			const float dist = std::fabs(top - scrollY_);
+			if (dist >= bestDist) continue;
+			bestDist = dist;
+			anchor = static_cast<int>(k);
+			anchorOffset = scrollY_ - top;
+		}
+		RelayoutRows();
+		if (anchor >= 0 && anchor < static_cast<int>(rowTops_.size()))
+		{
+			const float viewport = listRect_.bottom - listRect_.top;
+			const float maxScroll = (std::max)(0.f, cardsContentH_ * dpi - viewport);
+			scrollY_ = std::clamp(rowTops_[static_cast<size_t>(anchor)] * dpi + anchorOffset,
+				0.f, maxScroll);
+		}
+	}
+	else
+	{
+		ClampScroll();
+	}
 	PaintPanel();
 }
 
@@ -5192,16 +5673,8 @@ void WinClipboard::PaintPanel()
 	if (panelBrush) ctx->FillRoundedRectangle(panelRect, panelBrush.Get());
 	if (borderBrush) ctx->DrawRoundedRectangle(panelRect, borderBrush.Get(), 1.f);
 
-	// 命中区基准（搜索框是绝对定位的 TextBox，位置要跟它一致）
-	searchRect_ = D2D1::RectF(kPad * s, kSearchTop * s,
-		W - (kPad + kFilterW * 2.f + kFilterGap * 2.f) * s, (kSearchTop + kSearchH) * s);
-	// 最右 = 漏斗（筛选自定义标签）；它左边 = 插件集成图标（分类设置）
-	filterButtonRect_ = D2D1::RectF(W - (kPad + kFilterW) * s, kSearchTop * s,
-		W - kPad * s, (kSearchTop + kSearchH) * s);
-	settingsButtonRect_ = D2D1::RectF(filterButtonRect_.left - (kFilterW + kFilterGap) * s,
-		kSearchTop * s, filterButtonRect_.left - kFilterGap * s, (kSearchTop + kSearchH) * s);
-	listRect_ = D2D1::RectF(kPad * s, ListTopLogical() * s,
-		W - kPad * s, H - kPad * s);
+	// 命中区基准由 UpdateMetrics 按当前窗口尺寸算好（搜索框是绝对定位的 TextBox，
+	// 位置跟 searchRect_ 一致）；宽屏时头部并成一行，这里只管画。
 
 	// —— 标题栏：左「SnowAir 剪切板」，右「置顶 / 关闭」——
 	{
@@ -5318,10 +5791,10 @@ void WinClipboard::PaintPanel()
 	chipIndices_.clear();
 	if (!settingsOpen_ && !tagFilterOpen_)
 	{
-		const float chipTop = ChipTopLogical() * s;
+		const float chipTop = chipsRowRect_.top;
 		const float chipH = kChipH * s;
-		const float rowLeft = kPad * s;
-		const float rowRight = W - kPad * s;
+		const float rowLeft = chipsRowRect_.left;
+		const float rowRight = chipsRowRect_.right;
 		auto chipWidth = [&](const Category& category)
 		{
 			const float h = kChipH * s;
@@ -5432,6 +5905,8 @@ void WinClipboard::PaintPanel()
 
 	// 三个卡片（分类设置的上/下两张 + 筛选的一张）在这里用同一套几何算一次；
 	// 绘制、命中都只读这些矩形。底边额外缩 4px，避开窗口 DWM 圆角的裁切弧。
+	// 顶边固定在「搜索行下方」：宽屏头部并成一行时这里正好是列表顶，两行头部时
+	// 正好占掉胶囊行 —— 两种头部的列表顶和卡片顶都差 0，不用分支。
 	const float cardAreaTop = ChipTopLogical() * s;
 	const float cardAreaBottom = H - kPad * s;
 	{
@@ -5714,7 +6189,8 @@ void WinClipboard::PaintPanel()
 		float itemTop = listRect_.top + rowTops_[k] * s - scrollY_;
 		float itemH = rowHeights_[k] * s;
 		if (itemTop + itemH < listRect_.top - 1.f) continue;
-		if (itemTop > listRect_.bottom + 1.f) break;
+		// 多栏时后面的卡可能回到上面（另一列），不能 break，只能跳过这一张。
+		if (itemTop > listRect_.bottom + 1.f) continue;
 
 		const int shownIndex = static_cast<int>(k);
 		// 进入可见区的文本卡才做真正的折行测量（每帧最多几行），
@@ -5726,8 +6202,12 @@ void WinClipboard::PaintPanel()
 			itemH = rowHeights_[k] * s;
 		}
 		const auto& item = items_[static_cast<size_t>(shown_[k])];
-		const D2D1_RECT_F card = D2D1::RectF(kPad * s, itemTop,
-			W - kPad * s, itemTop + itemH);
+		// 瀑布流（行优先）：第 k 张进第 k%栏数 栏（见 RelayoutRows），第一行从左到右
+		// 就是第 1、2、3 张；列宽固定，卡片在各自列里贴左。
+		const int col = cardCols_ > 0 ? static_cast<int>(k) % cardCols_ : 0;
+		const float cardLeft = (kPad + col * (cardColW_ + kCardGap)) * s;
+		const D2D1_RECT_F card = D2D1::RectF(cardLeft, itemTop,
+			cardLeft + cardColW_ * s, itemTop + itemH);
 		rowRects_.push_back(card);
 		rowRectIndex_.push_back(shownIndex);
 
@@ -5755,7 +6235,7 @@ void WinClipboard::PaintPanel()
 
 		// 置顶卡片：一圈半透明绿边。照截图工具栏：线宽内缩半个像素、圆角同步减小，描边整条落在卡片内；
 		// 绿色先用卡片底色混成不透明色再画，避免圆角处半透明描边 alpha 叠加而显得格外亮。
-		if (item.clipboard && item.clip && item.clip->pinned)
+		if (item.pinned)
 		{
 			const uint32_t ringBase = cardBg;   // 卡片真实底色（不是 SettingTheme::card）
 			// 主题色是 RRGGBBAA（低字节是 alpha），混合时按 24/16/8 取 R/G/B，结果保持不透明
@@ -6102,35 +6582,41 @@ void WinClipboard::PaintPanel()
 		ctx->DrawLine(D2D1::Point2F(plusCx, plusCy - 4.f * s),
 			D2D1::Point2F(plusCx, plusCy + 4.f * s), plusInk, 1.3f * s);
 
-		// 标签行最右边：置顶按钮。只有鼠标进入右下角这块按钮区域才显示（平时不占视觉）
+		// 标签行最右边：置顶按钮。光标进入这张卡底部标签栏（或正好压在按钮上）才露出来，
+		// 置顶之后也不常驻 —— 是否置顶看卡片外圈那圈绿边，图钉只在悬停时出现。
 		rowPinRects_.push_back(pinRect);
-		if (item.clipboard && hoverTagPin_ == shownIndex)
 		{
-			const bool pinned = item.clip && item.clip->pinned;
-			ID2D1Brush* pinBg = nullptr;
-			ComPtr<ID2D1SolidColorBrush> greenBg;
-			if (pinned)
+			const bool pinned = item.pinned;
+			const bool pinHovered = hoverTagPin_ == shownIndex;
+			const bool revealed = pinHovered || (hover_ == shownIndex && hoverTagBar_);
+			// 悬停才显示（置顶后也不常驻，只靠卡片绿边表示状态）
+			if (revealed)
 			{
-				greenBg = makeBrush(SettingTheme::accentGreen);
-				pinBg = greenBg.Get();
-			}
-			else
-			{
-				pinBg = hoverTagPin_ == shownIndex ? chipHoverBrush.Get() : tagBgBrush.Get();
-			}
-			if (pinBg)
-				ctx->FillRoundedRectangle(
-					D2D1::RoundedRect(pinRect, 4.f * s, 4.f * s), pinBg);
-			if (pinned)
-			{
-				auto whiteInk = makeBrush(0xFFFFFFFFu);
-				DrawIconGlyph(ctx, Icon::PinTop, pinRect,
-					whiteInk ? whiteInk.Get() : fgBrush.Get(), 12.f * s);
-			}
-			else
-			{
-				DrawIconGlyph(ctx, Icon::PinTop, pinRect,
-					hoverTagPin_ == shownIndex ? fgBrush.Get() : mutedBrush.Get(), 12.f * s);
+				ID2D1Brush* pinBg = nullptr;
+				ComPtr<ID2D1SolidColorBrush> greenBg;
+				if (pinned)
+				{
+					greenBg = makeBrush(SettingTheme::accentGreen);
+					pinBg = greenBg.Get();
+				}
+				else
+				{
+					pinBg = pinHovered ? chipHoverBrush.Get() : tagBgBrush.Get();
+				}
+				if (pinBg)
+					ctx->FillRoundedRectangle(
+						D2D1::RoundedRect(pinRect, 4.f * s, 4.f * s), pinBg);
+				if (pinned)
+				{
+					auto whiteInk = makeBrush(0xFFFFFFFFu);
+					DrawIconGlyph(ctx, Icon::PinTop, pinRect,
+						whiteInk ? whiteInk.Get() : fgBrush.Get(), 12.f * s);
+				}
+				else
+				{
+					DrawIconGlyph(ctx, Icon::PinTop, pinRect,
+						pinHovered ? fgBrush.Get() : mutedBrush.Get(), 12.f * s);
+				}
 			}
 		}
 	}

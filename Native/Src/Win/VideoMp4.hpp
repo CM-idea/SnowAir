@@ -13,6 +13,8 @@
 #include <memory>
 #include <functional>
 #include "../compat/CComPtr.h"
+#include "RecorderClock.h"
+#include "MediaWriter.h"
 #include "ScreenCapture.h"   // 竖屏旋转映射（与截图共用同一份实现）
 #include "MagnifierDraw.h"
 #include "CursorDraw.h"
@@ -38,8 +40,11 @@
 #include <shlobj.h>
 #include <propvarutil.h>
 #include <audioclient.h>
+#include <avrt.h>
+#include <timeapi.h>
 #include <mmdeviceapi.h>
 #include <chrono>
+#pragma comment(lib, "winmm.lib")
 #include <audiosessiontypes.h>
 #include <atomic>
 #include <array>
@@ -390,6 +395,46 @@ public:
         gdiMode = true;
         InHDR = DXGI_FORMAT_UNKNOWN;   // GDI 只有 8 位 SDR
         return true;
+    }
+
+    // 完全不动的桌面，桌面复制可能一直不返回第一帧（AcquireNextFrame 一直超时）。
+    // 用一次 GDI 抓屏做种子，保证录像至少有一帧画面，也避免 MP4 音频一直在等视频交错。
+    // 只用于 SDR：HDR 帧是 FP16，GDI 拿到的 BGRA 不能混进同一条色调映射通路。
+    bool SeedGdi(const RECT& deskRect)
+    {
+        const int w = (int)(deskRect.right - deskRect.left);
+        const int h = (int)(deskRect.bottom - deskRect.top);
+        if (w <= 0 || h <= 0) return false;
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        HDC mem = CreateCompatibleDC(screen);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = h;   // 正高度 = 自下而上，和 MFVideoFormat_RGB32 一致
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        bmi.bmiHeader.biSizeImage = (DWORD)w * (DWORD)h * 4u;
+        void* bits = nullptr;
+        HBITMAP bmp = mem ? CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        bool ok = false;
+        if (bmp && bits)
+        {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            if (BitBlt(mem, 0, 0, w, h, screen, deskRect.left, deskRect.top, SRCCOPY | CAPTUREBLT))
+            {
+                const size_t need = (size_t)w * (size_t)h * 4u;
+                if (buf.size() != need) buf.resize(need);
+                memcpy(buf.data(), bits, need);
+                ok = true;
+            }
+            SelectObject(mem, old);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return ok;
     }
 
     // 抓一帧（deskRect 是桌面坐标）。光标不在这里画：它统一由采集出口的
@@ -878,6 +923,15 @@ public:
     }
 
 };
+
+// 录制期间把系统定时器精度提到 1ms：采集节拍靠 QPC + Sleep/超时等待，
+// 默认 ~15.6ms 的粒度会让 30/60fps 的槽位忽早忽晚（视频抖动的来源之一）。
+struct TimerResolutionGuard
+{
+    TimerResolutionGuard() { timeBeginPeriod(1); }
+    ~TimerResolutionGuard() { timeEndPeriod(1); }
+};
+
 // 一个要录的音频端点：id 取自 IMMDevice::GetId，loopback=true 表示「系统声音」
 // （播放端点 + AUDCLNT_STREAMFLAGS_LOOPBACK），false 表示麦克风。
 struct AUDIOSOURCE
@@ -902,6 +956,11 @@ struct DESKTOPCAPTUREPARAMS
     int Qu = -1;
     int vbrm = 0;
     int vbrq = 0;
+    // 恒定 QP（0 = 不干预，交给码控）。MinQP / MaxQP 取同一个值就是 CQP，
+    // 与参考实现的画质口径一致（x264 crf / NVENC constqp / AMF cqp 都是这条路线）。
+    // 靠「质量模式」让硬件 MFT 自己分配比特时，拖动窗口这种大量块需要重画的画面
+    // 会被省比特，旧内容的擦除残差编不出来，就留在参考帧里形成残影。
+    int QP = 0;
     int BR = 4000;
     // 输出分辨率上限（高度像素；0 = 按选区原生分辨率直出）。超过时按比例缩到该高度
     int MaxOutHeight = 0;
@@ -959,7 +1018,8 @@ struct DESKTOPCAPTUREPARAMS
     bool MustEnd = false;
     // 用户主动取消（✕ / Esc / 退出）：这段录制本来就要丢弃，收尾阶段再失败也不必弹框
     bool UserAbort = false;
-    bool Pause = false;
+    // UI 线程写、采集线程读：必须是原子量，否则暂停/恢复在采集循环里可能读不到最新值。
+    std::atomic<bool> Pause{ false };
 
     // 真正 WriteSample 成功的视频帧数。一帧都没写就不是有效视频，函数末尾据此报错 ——
     // 循环里所有失败都是 break，跟"用户点停止"走同一个出口，光看返回值分不出这两种情况
@@ -1282,6 +1342,9 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         std::vector<float> tempf;
         std::vector<std::shared_ptr<REBUFFER>> buffer;
         HANDLE hEv = 0;
+        // 最近一个 WASAPI 包结束位置的 QPC（100ns）。主循环用它给音频块定 PTS，
+        // 而不是用“当前墙钟”。0 表示这个包没有可用的设备时间戳。
+        std::atomic<UINT64> lastQpc{ 0 };
 
 
 
@@ -1353,6 +1416,12 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         void ThreadLoopCapture()
         {
             UINT64 up, uq;
+#ifdef _WIN32
+            // 参考 OBS 的做法：把音频采集线程交给 MMCSS 的 Audio 类别，
+            // 4K 编码把 CPU 吃满时，系统仍会优先调度音频线程，避免长时间录制时掉样。
+            DWORD mmTaskIndex = 0;
+            HANDLE mmTask = AvSetMmThreadCharacteristicsW(L"Audio", &mmTaskIndex);
+#endif
             while (Capturing.load(std::memory_order_relaxed))
             {
                 if (hEv)
@@ -1368,9 +1437,25 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
                 auto ThisAudioBytes = framesAvailable * wfx.nChannels * wfx.wBitsPerSample/8 ;
 
+                if (uq != 0 && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
+                    && wfx.nSamplesPerSec != 0)
+                {
+                    const UINT64 endQpc = uq +
+                        (UINT64)framesAvailable * 10000000ull / wfx.nSamplesPerSec;
+                    lastQpc.store(endQpc, std::memory_order_relaxed);
+                }
+                else
+                {
+                    lastQpc.store(0, std::memory_order_relaxed);
+                }
+
                 AudioDataX->PushX((const char*)pData, ThisAudioBytes);
                 cap->ReleaseBuffer(framesAvailable);
             }
+#ifdef _WIN32
+            if (mmTask)
+                AvRevertMmThreadCharacteristics(mmTask);
+#endif
             CapturingFin1.store(true, std::memory_order_relaxed);
         }
     };
@@ -1752,18 +1837,67 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                     v7.vt = VT_UI4;
                     v7.ulVal = dp.vbrq;
                     ca->SetValue(&CODECAPI_AVEncCommonQuality, &v7);
+                }
 
-                    // 实测（同素材重编对比）：Quality 模式不看码率参数，只花掉预算的 25%。
-                    // 上限与平均目标一起压进去，让编码器把这段预算用掉；
-                    // 注意只有在 VBR/CBR 下它们才生效（CapVideo 里已把 vbrm 设为 UnconstrainedVBR）。
-                    VARIANT vmax = {};
-                    vmax.vt = VT_UI4;
-                    vmax.ulVal = (ULONG)dp.BR * 1000u;   // bps
-                    ca->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vmax);
+                // 码率上限只当保险丝：恒定 QP 下码率随画面浮动，这里兜住异常场景
+                // （整屏闪烁、大段渐变），避免个别帧把文件拉爆。
+                // 质量模式（vbrm==2）下 MeanBitRate 会把码率钉死，所以只给峰值不设平均；
+                // UnconstrainedVBR 才用 mean 收敛平均码率，峰值给 4 倍余量。
+                VARIANT vmax = {};
+                vmax.vt = VT_UI4;
+                const ULONGLONG peakMul = (dp.vbrm == 2) ? 8000ull : 4000ull;
+                vmax.ulVal = (ULONG)std::min<ULONGLONG>(
+                    (ULONGLONG)dp.BR * peakMul, 120000000ull);
+                ca->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vmax);
+
+                if (dp.vbrm != 2)
+                {
                     VARIANT vmean = {};
                     vmean.vt = VT_UI4;
-                    vmean.ulVal = (ULONG)dp.BR * 1000u;
+                    vmean.ulVal = (ULONG)std::min<ULONGLONG>(
+                        (ULONGLONG)dp.BR * 1000ull, 120000000ull);
                     ca->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vmean);
+                }
+            }
+
+            // 「编码质量」档 = 恒定 QP：MinQP 与 MaxQP 取同一个值就是 CQP，量化步长被钉死，
+            // 拖动窗口时每个块都必须把残差编出来，旧位置的内容不会留在参考帧里形成残影。
+            // 参考实现都是这个口径：x264 用 CRF、NVENC 用 constqp、AMF 用 cqp(qp_i/qp_p)。
+            if (dp.QP > 0)
+            {
+                VARIANT vqp = {};
+                vqp.vt = VT_UI4;
+                vqp.ulVal = (ULONG)dp.QP;
+                const HRESULT minHr = ca->SetValue(&CODECAPI_AVEncVideoMinQP, &vqp);
+                const HRESULT maxHr = ca->SetValue(&CODECAPI_AVEncVideoMaxQP, &vqp);
+                // QP 上下限不是所有 MFT 都认（微软软编就不认，硬件编码器通常认）。
+                if (FAILED(minHr) || FAILED(maxHr))
+                {
+                    // 硬件编码器（AMD AMF / NVENC）：质量模式本身按画面给比特，保持现状即可。
+                    // 微软软编（Microsoft H.264 Encoder MFT）：质量模式会把「擦掉旧内容」的残差
+                    // 省掉，拖动窗口时留下一片残影 —— 换成按码率给足的 UnconstrainedVBR，
+                    // 平均码率 3 倍余量、VBV 缓冲 1 秒，峰值沿用上面的 8 倍保险丝。
+                    if (!dp.HwTransforms)
+                    {
+                        VARIANT vrc = {};
+                        vrc.vt = VT_UI4;
+                        vrc.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+                        ca->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vrc);
+
+                        const ULONGLONG brBits =
+                            (ULONGLONG)dp.BR * 1000ull;
+                        VARIANT vmean = {};
+                        vmean.vt = VT_UI4;
+                        vmean.ulVal = (ULONG)std::min<ULONGLONG>(
+                            brBits * 3ull, 120000000ull);
+                        ca->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vmean);
+
+                        VARIANT vbuf = {};
+                        vbuf.vt = VT_UI4;
+                        vbuf.ulVal = (ULONG)std::min<ULONGLONG>(
+                            brBits * 3ull, 120000000ull);
+                        ca->SetValue(&CODECAPI_AVEncCommonBufferSize, &vbuf);
+                    }
                 }
             }
         }
@@ -1801,22 +1935,56 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
     const LONG cbWidth = multi * encW;
     DWORD VideoBufferSize = cbWidth * encH;
+    // 编码器输入缓冲池：采集线程拿一帧，writer 线程写完后归还。
+    // 池空时采集线程等待，形成有界背压，不会无限堆 4K 帧。
+    VideoFramePool videoPool;
+    if (dp.HasVideo && !dp.Framer)
+    {
+        if (!videoPool.Init(VideoBufferSize, 3))
+            return -16;
+    }
+    MediaWriter mediaWriter;
+    if (!dp.Framer && pSinkWriter)
+    {
+        if (!mediaWriter.Start(pSinkWriter, OutVideoStreamIndex, OutAudioStreamIndex, &videoPool))
+            return -17;
+    }
+    // Framer 路径不走 SinkWriter，仍需要一个临时 BGRA 缓冲。
     CComPtr<IMFMediaBuffer> pVideoBuffer = NULL;
-    CComPtr<IMFSample> pVideoSampleS = NULL;
 
+    // 会话时间轴：视频采集、音频包、暂停恢复都走同一个 QPC 时钟。
+    RecorderClock clock;
+    clock.Start();
+    // 音频最小时间单位：10ms 一块。不足一块补静音；多块在同一轮全部消费。
+    const size_t audioBlockFrames = (dp.SR > 0)
+        ? (std::max)(size_t{ 1 }, (size_t)dp.SR / 100)
+        : size_t{ 1 };
+    struct AudioBlock
+    {
+        std::vector<char> data;
+        UINT64 endQpc = 0;   // 0 = 没有设备时间戳，写 sample 时用当前会话时钟
+        unsigned long long dur = 0;
+    };
+    std::vector<AudioBlock> audioBlocks;
+    int64_t mediaOriginPts = -1;   // 第一帧视频的会话 PTS，音频/视频都从这里开始算 0
     unsigned long long rtA = 0;
     unsigned long long rtV = 0;
     std::chrono::system_clock::time_point last_frame_time_point;
     bool isFirstFrame = true;
 
-    [[maybe_unused]] unsigned long long msloop = 1000 / dp.fps;
+    // 视频固定槽位：时间轴按 1/fps 前进，采集也按同一节拍取样。
+    // 旧实现每轮循环都写一帧（超时写重复帧）、PTS 每帧 +1/fps，
+    // 循环速度（音频开着时约 50~100 次/秒）远高于目标帧率，视频就被压成快进。
+    const int64_t frameDur100ns = 10000000ll / (dp.fps > 0 ? (int64_t)dp.fps : 25ll);
+    int64_t nextTickPts = -1;      // 下一个视频槽位的会话 PTS（100ns）；-1 = 还没对齐
+    TimerResolutionGuard timerGuard;
 
-    std::vector<char> AudioData;
     std::vector<std::vector<float>> v(dp.NCH);
     std::vector<MIXBUFFER<float>> mixv(dp.NCH);
     CursorDraw::Tracker cursorTracker;   // 形状不变时不重复解析光标位图
-    // 音频启用后一直拿不到样本的起点（0 = 这一轮音频是正常的）。见循环里 ThisDurA == 0 的分支。
-    ULONGLONG audioStarvedSince = 0;
+    // 暂停期间不采帧；恢复后重新对齐节拍，不能把暂停时长算进视频时间轴。
+    bool wasPaused = false;
+    bool resumeFrame = false;
     // 停用音频端点：置停止位并唤醒音频线程，后续只编码视频
     auto stopAudio = [&]() {
         for (auto& a : ains)
@@ -1827,177 +1995,344 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     };
     for (;;)
     {
-        if (!dp.HasAudio && !dp.Framer)
-            Sleep((DWORD)msloop);
         if (dp.MustEnd)
             break;
+
+        // 暂停状态在本轮开头取一次。暂停期间循环仍会排空音频队列（样本不写），
+        // 恢复后重新对齐节拍，避免把暂停那段墙钟时间算进视频时间线。
+        const bool paused = dp.Pause.load(std::memory_order_relaxed);
+        if (paused)
+        {
+            if (!clock.IsPaused())
+                clock.Pause();
+            wasPaused = true;
+        }
+        else
+        {
+            if (clock.IsPaused())
+                clock.Resume();
+            if (wasPaused)
+            {
+                wasPaused = false;
+                resumeFrame = true;
+                nextTickPts = -1;   // 恢复后从当前时刻重新起拍
+                last_frame_time_point = std::chrono::system_clock::now();
+            }
+        }
 
         // Windows 的「SDR 内容亮度」可能在录制中被调整；定期刷新，避免整段录屏沿用旧白点。
         if (cap.InHDR != DXGI_FORMAT_UNKNOWN
             && GetTickCount64() - cap.lastWhiteRefresh > 2000)
             cap.refreshSdrWhite();
 
-        unsigned long long ThisDurA = 0;
-        unsigned long long ThisDurV = 0;
-        size_t FinalAudioBytes = 0;
-
-        if (dp.HasAudio)
+        // 还没到下一个视频槽位：本轮只等音频/睡到节拍，不取帧。
+        // 这样采集速度严格等于设定帧率，PTS 也就不会被循环速度带快。
+        DWORD tickWaitMs = 0;
+        if (paused)
         {
-            // 等待所有音频端点产生数据，最多 2s。端点可能被移除或驱动停止回调，
-            // 此时对应事件不会置位；超时后停用音频并继续视频编码。
-            // MustEnd 置位时应立即退出等待。
-            if (!AudioEvents.empty())
+            // 暂停时只排空音频，不取帧；给一个短等待，避免空转把 CPU 吃满。
+            tickWaitMs = 20;
+        }
+        else if (dp.HasVideo && !dp.Framer)
+        {
+            const int64_t nowPts = clock.NowPts();
+            if (nowPts >= 0)
             {
-                const ULONGLONG waitStart = GetTickCount64();
-                for (;;)
+                if (nextTickPts < 0)
+                    nextTickPts = nowPts;   // 第一帧立即取，不额外等
+                if (nowPts < nextTickPts)
                 {
-                    if (dp.MustEnd) break;
-                    const DWORD wr = WaitForMultipleObjects((DWORD)AudioEvents.size(),
-                        AudioEvents.data(), TRUE, 100);
-                    if (wr == WAIT_FAILED)
-                    {
-                        // 事件句柄失效：停用音频并继续视频编码。
-                        stopAudio();
-                        dp.HasAudio = 0;
-                        break;
-                    }
-                    if (wr != WAIT_TIMEOUT) break;
-                    if (GetTickCount64() - waitStart >= 2000)
-                    {
-                        // 停止音频线程，后续仅编码视频。
-                        stopAudio();
-                        dp.HasAudio = 0;
-                        break;
-                    }
+                    const int64_t remain = nextTickPts - nowPts;
+                    tickWaitMs = (DWORD)(std::min<int64_t>(remain / 10000 + 1, 15));
                 }
             }
-            if (!dp.HasAudio)
-                continue;   // 音频已停用，后续仅编码视频。
+        }
 
-            size_t AvailableSamples = 0;
+        unsigned long long ThisDurV = 0;
+        UINT64 audioEndQpc = 0;
+        audioBlocks.clear();
+
+        // 先等音频事件（或等到视频槽位），但这一步只等不排空：
+        // 排空/落盘要等确定这一拍要写视频之后再做，保证写盘顺序是「先视频、后音频」。
+        // MF 的 MP4 sink 在缺视频样本时会把 WriteSample 堵住；音频独走会把队列填满，
+        // 停止录制时采集线程就卡在 Enqueue/join 上（表现为整个软件卡死、托盘无响应）。
+        if (dp.HasAudio && !AudioEvents.empty())
+        {
+            const DWORD wr = WaitForMultipleObjects((DWORD)AudioEvents.size(),
+                AudioEvents.data(), FALSE, tickWaitMs);
+            if (wr == WAIT_FAILED)
+            {
+                // 事件句柄失效才是真的没救，停掉音频端点，视频继续。
+                stopAudio();
+                dp.HasAudio = 0;
+            }
+        }
+        else if (tickWaitMs > 0)
+        {
+            Sleep(tickWaitMs);
+        }
+
+        // 把音频队列排空到 audioBlocks（只混音，不写盘）。
+        auto drainAudio = [&]()
+        {
+            if (!dp.HasAudio)
+                return;
+            size_t totalAvailable = 0;
             for (auto& ain : ains)
             {
                 auto frm = ain->AvFrames();
-                if (frm < AvailableSamples || AvailableSamples == 0)
-                    AvailableSamples = frm;
+                if (frm < totalAvailable || totalAvailable == 0)
+                    totalAvailable = frm;
             }
 
-            // Pop 出来按声道拆成 float；样本统一是 16bit，混音端不再分位深
-            int TotalBuffers = 0;
-            for (auto& ain : ains)
+            // 这一轮音频的“总结束时刻”取所有音源里最早的包尾 QPC。
+            // 用包自带的设备时间戳，而不是主循环此刻的墙钟；编码器卡顿时
+            // 音频 PTS 不会被写盘时间拖走。
+            if (totalAvailable > 0)
             {
-                if (AvailableSamples == 0)
-                    break;
-                const size_t ThisAudioBytes = AvailableSamples * dp.NCH * sizeof(short);
-
-                ain->PopBuffer.resize(ThisAudioBytes);
-                ain->AudioDataX->PopX(ain->PopBuffer.data(), ThisAudioBytes);
-
-                const short* s = (const short*)ain->PopBuffer.data();
-                ain->buffer.resize(dp.NCH);
-                for (int ch = 0; ch < dp.NCH; ch++)
-                {
-                    auto& aa = ain->buffer[ch];
-                    if (!aa)
-                        aa = std::make_shared<REBUFFER>();
-                    ain->tempf.resize(AvailableSamples);
-                    for (size_t j = 0; j < AvailableSamples; j++)
-                        ain->tempf[j] = s[j * dp.NCH + ch] / 32768.0f;
-
-                    aa->PushX((const char*)ain->tempf.data(), AvailableSamples * sizeof(float));
-                    TotalBuffers++;
-                }
-            }
-
-            for (int i = 0; i < dp.NCH; i++)
-                v[i].resize(AvailableSamples);
-
-            if (TotalBuffers == dp.NCH)
-            {
-                // 只有一路音源（最常见：系统声音），按声道直接拷贝
-                int ib = 0;
                 for (auto& ain : ains)
                 {
-                    for (auto& b : ain->buffer)
-                    {
-                        if (!AvailableSamples)
-                            continue;
-                        b->PopX((char*)v[ib].data(), AvailableSamples * sizeof(float));
-                        ib++;
-                    }
+                    const UINT64 q = ain->lastQpc.load(std::memory_order_relaxed);
+                    if (q != 0 && (audioEndQpc == 0 || q < audioEndQpc))
+                        audioEndQpc = q;
                 }
             }
-            else
-            {
-                // 麦克风 + 系统声音：各路都摊到每个声道上再合回去
-                for (int ich = 0; ich < dp.NCH; ich++)
-                {
-                    mixv[ich].Set(v[ich].data());
-                    mixv[ich].Reset(AvailableSamples);
-                }
 
+            size_t remaining = totalAvailable;
+            while (remaining > 0)
+            {
+                const size_t take = (std::min)(remaining, audioBlockFrames);
+                const size_t pad = audioBlockFrames - take;
+                std::vector<char> blockData(audioBlockFrames * (size_t)dp.NCH * 2, 0);
+
+                // Pop 出来按声道拆成 float；样本统一是 16bit，混音端不再分位深
+                int TotalBuffers = 0;
                 for (auto& ain : ains)
                 {
-                    if (AvailableSamples == 0)
-                        continue;
-                    for (auto& b : ain->buffer)
+                    const size_t ThisAudioBytes = take * dp.NCH * sizeof(short);
+
+                    ain->PopBuffer.resize(ThisAudioBytes);
+                    ain->AudioDataX->PopX(ain->PopBuffer.data(), ThisAudioBytes);
+
+                    const short* s = (const short*)ain->PopBuffer.data();
+                    ain->buffer.resize(dp.NCH);
+                    for (int ch = 0; ch < dp.NCH; ch++)
                     {
-                        if (!AvailableSamples)
-                            continue;
-                        b->PopX((char*)ain->tempf.data(), AvailableSamples * sizeof(float));
-                        for (int ich = 0; ich < dp.NCH; ich++)
-                            mixv[ich].Put(ain->tempf.data(), AvailableSamples);
+                        auto& aa = ain->buffer[ch];
+                        if (!aa)
+                            aa = std::make_shared<REBUFFER>();
+                        ain->tempf.resize(take);
+                        for (size_t j = 0; j < take; j++)
+                            ain->tempf[j] = s[j * dp.NCH + ch] / 32768.0f;
+
+                        aa->PushX((const char*)ain->tempf.data(), take * sizeof(float));
+                        TotalBuffers++;
                     }
                 }
-                for (int ich = 0; ich < dp.NCH; ich++)
-                    mixv[ich].Fin(AvailableSamples);
-            }
 
-            // 混音结果是 ±1 的 float，这里转回 16bit 样本
-            FinalAudioBytes = AvailableSamples * dp.NCH * 2;
-            AudioData.resize(FinalAudioBytes);
-            short* ad = (short*)AudioData.data();
-            for (size_t i = 0; i < AvailableSamples; i++)
-            {
-                for (int nch = 0; nch < dp.NCH; nch++)
+                for (int i = 0; i < dp.NCH; i++)
+                    v[i].resize(take);
+
+                if (TotalBuffers == dp.NCH)
                 {
-                    float V = v[nch][i];
-                    short S = (short)(V * 32768.0f);
-                    ad[i * dp.NCH + nch] = S;
+                    // 只有一路音源（最常见：系统声音），按声道直接拷贝
+                    int ib = 0;
+                    for (auto& ain : ains)
+                    {
+                        for (auto& b : ain->buffer)
+                        {
+                            if (!take)
+                                continue;
+                            b->PopX((char*)v[ib].data(), take * sizeof(float));
+                            ib++;
+                        }
+                    }
                 }
+                else
+                {
+                    // 麦克风 + 系统声音：各路都摊到每个声道上再合回去
+                    for (int ich = 0; ich < dp.NCH; ich++)
+                    {
+                        mixv[ich].Set(v[ich].data());
+                        mixv[ich].Reset(take);
+                    }
+
+                    for (auto& ain : ains)
+                    {
+                        if (take == 0)
+                            continue;
+                        for (auto& b : ain->buffer)
+                        {
+                            if (!take)
+                                continue;
+                            b->PopX((char*)ain->tempf.data(), take * sizeof(float));
+                            for (int ich = 0; ich < dp.NCH; ich++)
+                                mixv[ich].Put(ain->tempf.data(), take);
+                        }
+                    }
+                    for (int ich = 0; ich < dp.NCH; ich++)
+                        mixv[ich].Fin(take);
+                }
+
+                // 混音结果是 ±1 的 float，这里转回 16bit 样本；pad 部分保持 0。
+                short* ad = (short*)blockData.data();
+                for (size_t i = 0; i < take; i++)
+                {
+                    for (int nch = 0; nch < dp.NCH; nch++)
+                    {
+                        float V = v[nch][i];
+                        short S = (short)(V * 32768.0f);
+                        ad[i * dp.NCH + nch] = S;
+                    }
+                }
+
+                AudioBlock block;
+                block.data = std::move(blockData);
+                block.dur = (unsigned long long)audioBlockFrames * 10000000ull
+                    / (unsigned long long)dp.SR;
+                block.endQpc = audioEndQpc;
+                if (block.endQpc != 0 && dp.SR > 0)
+                {
+                    const size_t after = remaining - take;
+                    if (after > 0)
+                        block.endQpc -= (UINT64)after * 10000000ull / (UINT64)dp.SR;
+                    if (pad > 0)
+                        block.endQpc += (UINT64)pad * 10000000ull / (UINT64)dp.SR;
+                }
+                audioBlocks.push_back(std::move(block));
+                remaining -= take;
             }
+        };
 
-            // 样本数 → 100ns：SR 个样本算 1 秒
-            unsigned long long  ms = 1000 * AvailableSamples;
-            ms *= 10000;
-            ms /= dp.SR;
-            ThisDurA = ms;
-        }
-
-        ThisDurV = 10 * 1000 * 1000 / dp.fps;
-        if (ThisDurA)
-            ThisDurV = ThisDurA;
-
-        if (dp.HasAudio && ThisDurA == 0)
+        if (paused)
         {
-            // 音频已启用但本轮没有样本：不能裸 continue，否则会空转占满一个核且一帧都不写。
-            // 每轮 Sleep(1)；连续 2s 无样本则停用音频，仅继续编码视频。
-            if (audioStarvedSince == 0)
-                audioStarvedSince = GetTickCount64();
-            else if (GetTickCount64() - audioStarvedSince >= 2000)
-            {
-                stopAudio();
-                dp.HasAudio = 0;
-                audioStarvedSince = 0;
-            }
-            else
-                Sleep(1);
+            // 暂停期间音频不写，但继续排空，避免音频缓冲一直涨。
+            drainAudio();
+            audioBlocks.clear();
             continue;
         }
-        audioStarvedSince = 0;
 
-        if (dp.Pause)
+        // 本轮是否到了视频槽位。到点就推进槽位；没到点直接下一轮（音频留在缓冲里）。
+        bool tickDue = true;
+        int64_t tickPts = -1;
+        if (dp.HasVideo && !dp.Framer && nextTickPts >= 0)
+        {
+            const int64_t nowPts = clock.NowPts();
+            if (nowPts >= 0 && nowPts < nextTickPts)
+                tickDue = false;
+        }
+        if (tickDue && dp.HasVideo && !dp.Framer)
+        {
+            tickPts = nextTickPts;
+            nextTickPts += frameDur100ns;
+            const int64_t nowPts = clock.NowPts();
+            if (nowPts >= 0 && nextTickPts + frameDur100ns < nowPts)
+                nextTickPts = nowPts;   // 采集/编码落后超过一个槽位：丢掉积压槽位，重新对齐
+            ThisDurV = (unsigned long long)frameDur100ns;
+        }
+
+        if (!tickDue)
             continue;
+
+        // 到槽位才排空音频：视频 sample 先入队，音频随后，MP4 交错不会等视频。
+        drainAudio();
+
+        BYTE* pData = NULL;
+        // 音频落盘（静音补齐 + 这一拍排空的样本）；必须在视频 sample 入队之后调用。
+        auto flushAudio = [&]() -> bool
+        {
+            // 还没有任何一帧画面时不要把音频先写进 sink：
+            // MP4 交错器等不到视频样本就会把 WriteSample 堵住。
+            if (cap.buf.empty())
+            {
+                audioBlocks.clear();
+                return true;
+            }
+            // 整轮都没有音频样本时，按这一轮的视频时长补静音块（仍然是 10ms 一块）。
+            if (dp.HasAudio && audioBlocks.empty() && ThisDurV > 0
+                && dp.SR > 0 && dp.NCH > 0)
+            {
+                size_t needBlocks = (size_t)((ThisDurV * (unsigned long long)dp.SR
+                    + 10000000ull - 1) / 10000000ull);
+                if (needBlocks == 0)
+                    needBlocks = 1;
+                const unsigned long long blockDur =
+                    (unsigned long long)audioBlockFrames * 10000000ull
+                    / (unsigned long long)dp.SR;
+                while (needBlocks-- > 0)
+                {
+                    AudioBlock silence;
+                    silence.data.assign(audioBlockFrames * (size_t)dp.NCH * 2, 0);
+                    silence.endQpc = 0;
+                    silence.dur = blockDur;
+                    audioBlocks.push_back(std::move(silence));
+                }
+            }
+
+            for (auto& block : audioBlocks)
+            {
+                CComPtr<IMFMediaBuffer> pAudioBuffer = NULL;
+                hr = MFCreateMemoryBuffer((DWORD)block.data.size(), &pAudioBuffer);
+                if (FAILED(hr))
+                    return false;
+
+                hr = pAudioBuffer->Lock(&pData, NULL, NULL);
+                if (FAILED(hr))
+                    return false;
+
+                memcpy(pData, block.data.data(), block.data.size());
+
+                hr = pAudioBuffer->Unlock();
+                if (FAILED(hr))
+                    return false;
+
+                hr = pAudioBuffer->SetCurrentLength((DWORD)block.data.size());
+                if (FAILED(hr))
+                    return false;
+
+                CComPtr<IMFSample> pAudioSample = NULL;
+                hr = MFCreateSample(&pAudioSample);
+                if (FAILED(hr))
+                    return false;
+
+                hr = pAudioSample->AddBuffer(pAudioBuffer);
+                if (FAILED(hr))
+                    return false;
+
+                // 音频 PTS 用会话时钟：优先包尾 QPC，没有时间戳再用当前时间。
+                // 起点 = 块尾 - 本块时长；多块连续写时用 rtA 保证单调。
+                int64_t audioEndPts = block.endQpc
+                    ? clock.ToPts100ns((int64_t)block.endQpc)
+                    : clock.NowPts();
+                if (audioEndPts < 0)
+                    audioEndPts = mediaOriginPts >= 0
+                        ? mediaOriginPts + (int64_t)rtV
+                        : 0;
+                if (mediaOriginPts < 0)
+                    mediaOriginPts = audioEndPts;
+
+                int64_t audioRel = audioEndPts - mediaOriginPts - (int64_t)block.dur;
+                if (audioRel < 0)
+                    audioRel = 0;
+                if ((unsigned long long)audioRel > rtA)
+                    rtA = (unsigned long long)audioRel;
+
+                hr = pAudioSample->SetSampleTime(rtA);
+                if (FAILED(hr))
+                    return false;
+
+                hr = pAudioSample->SetSampleDuration(block.dur);
+                if (FAILED(hr))
+                    return false;
+
+                if (!mediaWriter.WriteAudio(pAudioSample, block.data.size()))
+                    return false;
+
+                rtA += block.dur;
+            }
+            audioBlocks.clear();
+            return true;
+        };
 
         // 「光标放大 / 光标波纹组合」：采集线程自己按帧轮询按键并驱动放大动画。
         // 不依赖 UI 的全局钩子或定时器 —— 那些在权限/远程桌面/多实例环境下不一定可用。
@@ -2030,10 +2365,14 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         CComPtr<IDXGIResource> lDesktopResource;
         DXGI_OUTDUPL_FRAME_INFO lFrameInfo;
 
-        // 取下一帧；超时不算失败，没有新画面就继续循环
-        BYTE* pData = NULL;
+        // 取下一帧；超时说明桌面这一拍没有新画面。旧实现会拿上一帧再写一遍，
+        // 时间轴按循环速度前进，拖动窗口就会在成片里“一瞬间过去”。
         HRESULT hrf = S_FALSE;
-        if (dp.HasVideo)
+        bool gotFrame = false;
+        // 视频池没有空槽时直接跳过这一帧采集，不阻塞主循环；音频继续走，
+        // writer 端也会丢旧视频保最新帧。这样编码慢时不会把采集/音频一起拖死。
+        bool videoWritten = false;
+        if (dp.HasVideo && (dp.Framer || videoPool.HasFree()))
         {
             if (cap.gdiMode)
             {
@@ -2061,6 +2400,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 }
                 if (!cap.GrabGdi(cap.gdiRect))
                     break;
+                gotFrame = true;
             }
             else
             {
@@ -2151,10 +2491,23 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
 
                 // 抓帧并拷进内存；有裁剪区时只拷选区那一块
-                if (lDesktopResource
-                    && !cap.Get(lDesktopResource, dp.rx.right && dp.rx.bottom ? &dp.rx : 0,
-                        dp.lensTap.get()))
-                    break;
+                if (lDesktopResource)
+                {
+                    if (!cap.Get(lDesktopResource, dp.rx.right && dp.rx.bottom ? &dp.rx : 0,
+                            dp.lensTap.get()))
+                        break;
+                    gotFrame = true;
+                }
+            }
+
+            // 还没拿到任何一帧画面：桌面复制在完全静止的屏幕上不会返回首帧，
+            // 先用一次 GDI 抓屏做种子；拿不到才跳过这一拍。
+            if (!gotFrame && cap.buf.empty())
+            {
+                if (cap.InHDR == DXGI_FORMAT_UNKNOWN && cap.SeedGdi(dp.rxDesk))
+                    gotFrame = true;
+                else
+                    continue;
             }
 
             // 一帧只取一次光标快照：镜头圆心、光标叠加、单击层都用同一时刻的状态，
@@ -2168,31 +2521,63 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             POINT cursorPos{};
             if (!GetCursorPos(&cursorPos)) cursorPos = POINT{};
 
+            // PTS 用本节拍的会话时间（tickPts），不是“处理完这一帧的现在”：
+            // 采集节拍已和 1/fps 对齐，成片时间轴就和真实时间一致。
+            int64_t framePts = tickPts >= 0 ? tickPts : clock.NowPts();
+            if (framePts < 0)
+                framePts = 0;
+            if (mediaOriginPts < 0)
+                mediaOriginPts = framePts;
+
+            const unsigned long long relv = framePts > mediaOriginPts
+                ? static_cast<unsigned long long>(framePts - mediaOriginPts)
+                : 0ull;
             if (isFirstFrame)
             {
                 isFirstFrame = false;
-                rtV = 0;
-                last_frame_time_point = std::chrono::system_clock::now();
+                resumeFrame = false;
+                rtV = relv;
             }
             else
             {
-                // 用与上一帧的实际间隔当帧时长：掉帧时累计时长也不会漂移
-                auto current_frameTimePoint = std::chrono::system_clock::now();
-                auto frameDuration = current_frameTimePoint - last_frame_time_point;
-                last_frame_time_point = current_frameTimePoint;
-                ThisDurV = frameDuration.count();
-                rtV += ThisDurV;
+                // 同一槽位重复进来时兜底 +1 帧，保证时间戳严格单调；
+                // 正常情况 relv 就是真实间隔（画面静止会自然留出空档，播放器保持上一帧）。
+                const unsigned long long minNext =
+                    rtV + static_cast<unsigned long long>(frameDur100ns);
+                rtV = relv > minNext ? relv : minNext;
             }
+            ThisDurV = static_cast<unsigned long long>(frameDur100ns);
+            last_frame_time_point = std::chrono::system_clock::now();
 
 
-            if (!pVideoBuffer)
+            int videoSlot = -1;
+            CComPtr<IMFMediaBuffer> frameBuffer;
+            CComPtr<IMFSample> frameSample;
+            if (!dp.Framer && dp.HasVideo)
             {
-                hr = MFCreateMemoryBuffer(VideoBufferSize, &pVideoBuffer);
-                if (FAILED(hr))
+                videoSlot = videoPool.Acquire();
+                if (videoSlot < 0)
                     break;
+                frameBuffer = videoPool.Buffer(videoSlot);
+                frameSample = videoPool.Sample(videoSlot);
+                if (!frameBuffer || !frameSample)
+                {
+                    videoPool.Release(videoSlot);
+                    break;
+                }
+            }
+            else
+            {
+                if (!pVideoBuffer)
+                {
+                    hr = MFCreateMemoryBuffer(VideoBufferSize, &pVideoBuffer);
+                    if (FAILED(hr))
+                        break;
+                }
+                frameBuffer = pVideoBuffer;
             }
 
-            hr = pVideoBuffer->Lock(&pData, NULL, NULL);
+            hr = frameBuffer->Lock(&pData, NULL, NULL);
             if (FAILED(hr))
                 break;
 
@@ -2248,140 +2633,96 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 lens.zoom = dp.LocalMagnifierZoom.load(std::memory_order_relaxed);
             }
             const float cursorZoom = (std::max)(1.f, cap.CursorZoom);
+            // 先把这一帧整理成一份干净的 BGRA 输出缓冲（cap.sdrBuf）：HDR 走色调映射，
+            // SDR 直接拷原图。之后所有叠画只写这份缓冲，抓到的原图（cap.buf）保持只读 ——
+            // 遇到「这一拍没有新帧」（AcquireNextFrame 超时跳拍）重新合成时，才不会把上一拍
+            // 已经画好的特效再叠一次；镜头也不会从自己刚画出来的结果取景（越拖越糊）。
             if (cap.InHDR != DXGI_FORMAT_UNKNOWN)
             {
                 if (!cap.toneMapHdrToBgra(wi, he))
                     break;
-                // 屏幕上那个圆形镜头也从这帧干净画面取景（见 LensSceneTap.h），
-                // 它必须发生在叠光标/镜头之前，否则预览里会出现"镜头套镜头"。
-                // 桌面复制那条已经在 Get 里按整屏取景；只有 GDI 兜底还只有裁剪块。
-                if (cap.gdiMode && dp.lensTap)
-                    dp.lensTap->publish(cap.sdrBuf.data(), wi, he, frameOriginX, frameOriginY, true);
-                if (localMagnifier)
-                    MagnifierDraw::draw(cap.sdrBuf, wi, he, frameOriginX, frameOriginY, lens, true);
-                // 高亮/线条在镜头之上、光标之下（与屏幕上的层级一致）
-                drawMouseFx(cap.sdrBuf);
-                // 光标在镜头之后按 1:1 补画：屏幕上是系统光标、视频里是这一份，两边一致。
-                if (drawCursor)
-                    CursorDraw::blend(cap.sdrBuf, wi, he, frameOriginX, frameOriginY, true,
-                        cursorShot.pos, cursorShot, cursorZoom);
-                // 单击层被排除在桌面捕获外，必须最后补画；旧系统回退时 enabled=false，不会重画。
-                MagnifierDraw::drawClickOverlay(cap.sdrBuf, wi, he,
-                    frameOriginX, frameOriginY, clickOverlay, true);
-                if (encW != wi || encH != he)
-                    scaleBGRABox(cap.sdrBuf.data(), wi, he, (BYTE*)pData, encW, encH);
-                else
-                    memcpy(pData, cap.sdrBuf.data(), (size_t)VideoBufferSize);
             }
             else
             {
-                // 桌面复制那条已在 Get 里按整屏取景；GDI 兜底没有整屏表面，只能给裁剪块。
-                if (cap.gdiMode && dp.lensTap)
-                    dp.lensTap->publish(cap.buf.data(), wi, he, frameOriginX, frameOriginY, true);
-                if (localMagnifier)
-                    MagnifierDraw::draw(cap.buf, wi, he, frameOriginX, frameOriginY, lens, true);
-                drawMouseFx(cap.buf);
-                if (drawCursor)
-                    CursorDraw::blend(cap.buf, wi, he, frameOriginX, frameOriginY, true,
-                        cursorShot.pos, cursorShot, cursorZoom);
-                MagnifierDraw::drawClickOverlay(cap.buf, wi, he,
-                    frameOriginX, frameOriginY, clickOverlay, true);
-                if (encW != wi || encH != he)
-                {
-                    // 「视频质量」缩到目标分辨率后再交给编码器
-                    scaleBGRABox(cap.buf.data(), wi, he, (BYTE*)pData, encW, encH);
-                }
-                else
-                {
-                    memcpy(pData, cap.buf.data(), (size_t)VideoBufferSize);
-                }
+                if (cap.sdrBuf.size() != cap.buf.size())
+                    cap.sdrBuf.resize(cap.buf.size());
+                memcpy(cap.sdrBuf.data(), cap.buf.data(), cap.buf.size());
             }
+            // 屏幕上那个圆形镜头也从这帧干净画面取景（见 LensSceneTap.h），
+            // 它必须发生在叠光标/镜头之前，否则预览里会出现"镜头套镜头"。
+            // 桌面复制那条已经在 Get 里按整屏取景；只有 GDI 兜底还只有裁剪块。
+            if (cap.gdiMode && dp.lensTap)
+                dp.lensTap->publish(cap.sdrBuf.data(), wi, he, frameOriginX, frameOriginY, true);
+            if (localMagnifier)
+                MagnifierDraw::draw(cap.sdrBuf, wi, he, frameOriginX, frameOriginY, lens, true);
+            // 高亮/线条在镜头之上、光标之下（与屏幕上的层级一致）
+            drawMouseFx(cap.sdrBuf);
+            // 光标在镜头之后按 1:1 补画：屏幕上是系统光标、视频里是这一份，两边一致。
+            if (drawCursor)
+                CursorDraw::blend(cap.sdrBuf, wi, he, frameOriginX, frameOriginY, true,
+                    cursorShot.pos, cursorShot, cursorZoom);
+            // 单击层被排除在桌面捕获外，必须最后补画；旧系统回退时 enabled=false，不会重画。
+            MagnifierDraw::drawClickOverlay(cap.sdrBuf, wi, he,
+                frameOriginX, frameOriginY, clickOverlay, true);
+            if (encW != wi || encH != he)
+                // 「视频质量」缩到目标分辨率后再交给编码器
+                scaleBGRABox(cap.sdrBuf.data(), wi, he, (BYTE*)pData, encW, encH);
+            else
+                memcpy(pData, cap.sdrBuf.data(), (size_t)VideoBufferSize);
             if (dp.Framer)
                 hrf = dp.Framer(DXGI_FORMAT_B8G8R8A8_UNORM, wi, he, pData, (size_t)VideoBufferSize, dp.cb);
-            hr = pVideoBuffer->Unlock();
-            if (FAILED(hr)) break;
-
-            hr = pVideoBuffer->SetCurrentLength(VideoBufferSize);
-            if (FAILED(hr)) break;
-
-            CComPtr<IMFSample> pVideoSample = NULL;
-
-            if (!pVideoSampleS)
+            hr = frameBuffer->Unlock();
+            if (FAILED(hr))
             {
-                hr = MFCreateSample(&pVideoSampleS);
-                if (FAILED(hr)) break;
+                if (videoSlot >= 0) videoPool.Release(videoSlot);
+                break;
             }
-            pVideoSample = pVideoSampleS;
 
-
-            pVideoSample->RemoveAllBuffers();
-            hr = pVideoSample->AddBuffer(pVideoBuffer);
-            if (FAILED(hr)) break;
+            hr = frameBuffer->SetCurrentLength(VideoBufferSize);
+            if (FAILED(hr))
+            {
+                if (videoSlot >= 0) videoPool.Release(videoSlot);
+                break;
+            }
 
             if (cap.lDeskDupl)
                 cap.lDeskDupl->ReleaseFrame();
 
-
-
-
-            if (pVideoSample && dp.HasVideo && !dp.Framer)
+            if (frameSample && dp.HasVideo && !dp.Framer)
             {
-                hr = pVideoSample->SetSampleTime(rtV);
-                if (FAILED(hr)) break;
-
-                hr = pVideoSample->SetSampleDuration(ThisDurV);
-                if (FAILED(hr)) break;
-                hr = pSinkWriter->WriteSample(OutVideoStreamIndex, pVideoSample);
+                hr = frameSample->SetSampleTime(rtV);
                 if (FAILED(hr))
+                {
+                    videoPool.Release(videoSlot);
                     break;
+                }
+
+                hr = frameSample->SetSampleDuration(ThisDurV);
+                if (FAILED(hr))
+                {
+                    videoPool.Release(videoSlot);
+                    break;
+                }
+                if (!mediaWriter.WriteVideo(frameSample, videoSlot, (size_t)VideoBufferSize))
+                {
+                    videoPool.Release(videoSlot);
+                    break;
+                }
+                videoWritten = true;
                 dp.framesWritten++;
             }
         }
 
-        // 音频：本帧有可写样本时才建缓冲
-        CComPtr<IMFMediaBuffer> pAudioBuffer = NULL;
-        if (dp.HasAudio && FinalAudioBytes)
+        // 视频 sample 已经先入队，现在把这一拍排空的音频写进去。
+        // 这一拍因为视频池满没写视频时，音频也一起丢掉：MP4 交错器等不到视频会堵。
+        if (!dp.HasVideo || videoWritten)
         {
-            hr = MFCreateMemoryBuffer((DWORD)FinalAudioBytes, &pAudioBuffer);
-            if (FAILED(hr))
+            if (!flushAudio())
                 break;
-
-            hr = pAudioBuffer->Lock(&pData, NULL, NULL);
-            if (FAILED(hr))
-                break;
-
-            memcpy(pData, AudioData.data(), FinalAudioBytes);
-
-            hr = pAudioBuffer->Unlock();
-            if (FAILED(hr))
-                break;
-
-            hr = pAudioBuffer->SetCurrentLength((DWORD)FinalAudioBytes);
-            if (FAILED(hr))
-                break;
-
-            CComPtr<IMFSample> pAudioSample = NULL;
-            hr = MFCreateSample(&pAudioSample);
-            if (FAILED(hr))
-                break;
-
-            hr = pAudioSample->AddBuffer(pAudioBuffer);
-            if (FAILED(hr))
-                break;
-
-            hr = pAudioSample->SetSampleTime(rtA);
-            if (FAILED(hr))
-                break;
-
-            hr = pAudioSample->SetSampleDuration(ThisDurA);
-            if (FAILED(hr))
-                break;
-
-            hr = pSinkWriter->WriteSample(OutAudioStreamIndex, pAudioSample);
-            if (FAILED(hr))
-                break;
-
-            rtA += ThisDurA;
+        }
+        else
+        {
+            audioBlocks.clear();
         }
 
         // EndMS 是毫秒，rtV 是 100ns，换算后再比
@@ -2403,10 +2744,16 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     // 轨迹效果在采集线程上建的 WIC / D2D 工厂：趁 COM 还活着先放开（见 MouseFxDraw::dispose）
     MouseFxDraw::dispose();
 
+    videoPool.Stop();
     if (pSinkWriter)
-        hr = pSinkWriter->Finalize();
-    if (FAILED(hr))
-        return -14;
+    {
+        // 一帧视频都没有时不要走 Finalize：MP4 sink 会等视频流的第一帧来交错音频，
+        // 一直等不到就卡住，stop() 里的 join 会把整个界面拖死。
+        if (dp.HasVideo && !dp.Framer && dp.framesWritten == 0)
+            mediaWriter.Abort();
+        else if (!mediaWriter.Finish())
+            return -14;
+    }
     // 循环里每一处失败都是 break，跟"用户点了停止"走同一个出口，之后照样 Finalize ——
     // 而 Finalize 一个没写过样本的 MP4 是会成功的，于是调用方拿到 0 却得到个 0 字节文件，
     // 一句报错都没有。既然一帧都没写就不可能是有效视频，这里明确报错。

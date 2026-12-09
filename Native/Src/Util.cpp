@@ -11,7 +11,9 @@
 #include <cstring>
 #include <cwctype>
 #include <cwchar>
+#include <mutex>
 #include "Util.h"
+#include "ThirdParty/fpng/fpng.h"
 #include "Image/WebpCodec.h"
 #include "Lang.h"
 #include "Setting.h"
@@ -183,6 +185,44 @@ namespace {
 		return encodeImage(stream, w, h, data, GUID_ContainerFormatPng, -1.f);
 	}
 
+	// 1080×1080（约 117 万像素）以内 WIC 已经够快；更大的截图才切 fpng。
+	// 再小的图继续用原编码，避免为极小图付 fpng 的初始化开销。
+	bool useFpngForImage(const int w, const int h)
+	{
+		return w > 0 && h > 0 && (long long)w * (long long)h > 1080ll * 1080ll;
+	}
+
+	// 大图 PNG 用 fpng：fpng 只认 R 在前的 RGB/RGBA，这里先把 BGRA 转成 RGBA。
+	// 转换是一遍内存带宽，远低于 WIC 在大图上做逐行自适应滤波的开销。
+	bool encodePngFpngToMemory(const int w, const int h, const BYTE* data, std::vector<uint8_t>& encoded)
+	{
+		if (w <= 0 || h <= 0 || !data) return false;
+		const size_t pixels = (size_t)w * (size_t)h;
+		if (pixels == 0 || pixels > SIZE_MAX / 4) return false;
+		static std::once_flag once;
+		std::call_once(once, []() { fpng::fpng_init(); });
+		std::vector<uint8_t> rgba(pixels * 4);
+		const uint32_t* src = reinterpret_cast<const uint32_t*>(data);
+		uint32_t* dst = reinterpret_cast<uint32_t*>(rgba.data());
+		for (size_t i = 0; i < pixels; ++i) {
+			const uint32_t v = src[i];   // 内存里是 B,G,R,A
+			dst[i] = (v & 0xFF00FF00u) | ((v & 0x000000FFu) << 16) | ((v >> 16) & 0x000000FFu);
+		}
+		// 1-pass：优先导出速度；文件比高压缩 PNG 大约 25%~35%。
+		return fpng::fpng_encode_image_to_memory(rgba.data(), (uint32_t)w, (uint32_t)h, 4, encoded, 0);
+	}
+
+	bool encodePngFpngToFile(const std::wstring& path, const int w, const int h, const BYTE* data)
+	{
+		if (path.empty()) return false;
+		std::vector<uint8_t> encoded;
+		if (!encodePngFpngToMemory(w, h, data, encoded)) return false;
+		std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+		if (!out) return false;
+		out.write(reinterpret_cast<const char*>(encoded.data()), (std::streamsize)encoded.size());
+		return out.good();
+	}
+
 	// 进程的可执行文件完整路径；取不到（受保护/权限不足/进程已退出）返回空
 	std::wstring processImagePath(DWORD pid)
 	{
@@ -269,112 +309,159 @@ namespace {
 	}
 }
 
+bool Util::openClipboardWithRetry(HWND owner, int attempts, DWORD delayMs)
+{
+	for (int attempt = 0; attempt < attempts; ++attempt)
+	{
+		if (OpenClipboard(owner)) return true;
+		Sleep(delayMs);
+	}
+	return false;
+}
+
 void Util::saveToClipboard(const int w, const int h, BYTE* data)
 {
 	if (w <= 0 || h <= 0 || !data) return;
-	DWORD rowBytes = (DWORD)w * 4;
-	DWORD imgBytes = rowBytes * (DWORD)h;
+	const DWORD rowBytes = (DWORD)w * 4;
+	const unsigned long long imgBytes64 = (unsigned long long)rowBytes * (unsigned long long)h;
+	if (imgBytes64 >= 0xFFFFFFFFull) return;   // DIB 头字段按 32 位算，超过 4GB 放不下
+	const DWORD imgBytes = (DWORD)imgBytes64;
+	// 大图快速路径：PNG 编码和 24bpp 逐像素转换是导出/复制慢的主因。
+	// 8MP（4K）以上只放一份 32bpp CF_DIB：一次行拷贝即可，现代程序（浏览器 / Office / 聊天工具）
+	// 都能粘；不再生成 PNG 和 24bpp 两份大副本。
+	const bool largeFast = isLargeImage(w, h);
 
-	// ---------- 1) PNG 编码到内存流 ----------
-	ComPtr<IStream> pngStream;
-	if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, pngStream.GetAddressOf()))) return;
-	if (!encodePng(pngStream.Get(), w, h, data)) return;
-	// 流内部的 HGLOBAL 尺寸可能大于实际字节数，拷一份精确大小的出来给剪切板
-	STATSTG stat{};
-	if (FAILED(pngStream->Stat(&stat, STATFLAG_NONAME))) return;
-	SIZE_T pngSize = (SIZE_T)stat.cbSize.QuadPart;
-	if (pngSize == 0) return;
-	HGLOBAL hPngSrc{ nullptr };
-	if (FAILED(GetHGlobalFromStream(pngStream.Get(), &hPngSrc)) || !hPngSrc) return;
-	auto srcPtr = GlobalLock(hPngSrc);
-	if (!srcPtr) return;
-	HGLOBAL hPng = GlobalAlloc(GMEM_MOVEABLE, pngSize);
-	if (!hPng) { GlobalUnlock(hPngSrc); return; }
-	auto dstPtr = GlobalLock(hPng);
-	if (!dstPtr) { GlobalUnlock(hPngSrc); GlobalFree(hPng); return; }
-	CopyMemory(dstPtr, srcPtr, pngSize);
-	GlobalUnlock(hPng);
-	GlobalUnlock(hPngSrc);
+	HGLOBAL hPng{ nullptr };
+	HGLOBAL hDibV5{ nullptr };
+	HGLOBAL hDib{ nullptr };
 
-	// ---------- 2) 构造 CF_DIBV5（带 alpha） ----------
-	HGLOBAL hDibV5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + imgBytes);
-	if (!hDibV5) { GlobalFree(hPng); return; }
-	auto pv5 = static_cast<BYTE*>(GlobalLock(hDibV5));
-	if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
-	auto bv5 = reinterpret_cast<BITMAPV5HEADER*>(pv5);
-	*bv5 = {};
-	bv5->bV5Size = sizeof(BITMAPV5HEADER);
-	bv5->bV5Width = w;
-	bv5->bV5Height = -h;                  // 负 = top-down
-	bv5->bV5Planes = 1;
-	bv5->bV5BitCount = 32;
-	bv5->bV5Compression = BI_BITFIELDS;   // 让接收端识别 alpha
-	bv5->bV5SizeImage = imgBytes;
-	bv5->bV5RedMask = 0x00FF0000;
-	bv5->bV5GreenMask = 0x0000FF00;
-	bv5->bV5BlueMask = 0x000000FF;
-	bv5->bV5AlphaMask = 0xFF000000;
-	bv5->bV5CSType = LCS_sRGB;
-	bv5->bV5Intent = LCS_GM_GRAPHICS;
-	CopyMemory(pv5 + sizeof(BITMAPV5HEADER), data, imgBytes);
-	GlobalUnlock(hDibV5);
-
-	// ---------- 3) 构造 CF_DIB（24bpp、BI_RGB、自下而上） ----------
-	// 部分老软件只认最传统的这一种 DIB：注册格式 PNG 它不查，
-	// CF_DIBV5 它不认，32bpp + BI_BITFIELDS 和 top-down 也读不了。系统虽然能从 CF_DIBV5
-	// 合成出 CF_DIB，合成出来的仍是那份带 alpha 的 32 位数据，一样不合它的要求。
-	// 所以显式再放一份最保守的：丢掉 alpha 写成 24 位，行按 4 字节对齐，自下而上排列
-	DWORD dibRowBytes = ((DWORD)w * 3 + 3) & ~3u;
-	DWORD dibImgBytes = dibRowBytes * (DWORD)h;
-	HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + dibImgBytes);
-	if (!hDib) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
-	auto pDib = static_cast<BYTE*>(GlobalLock(hDib));
-	if (!pDib) { GlobalFree(hDib); GlobalFree(hDibV5); GlobalFree(hPng); return; }
-	auto bi = reinterpret_cast<BITMAPINFOHEADER*>(pDib);
-	*bi = {};
-	bi->biSize = sizeof(BITMAPINFOHEADER);
-	bi->biWidth = w;
-	bi->biHeight = h;                     // 正 = 自下而上
-	bi->biPlanes = 1;
-	bi->biBitCount = 24;
-	bi->biCompression = BI_RGB;
-	bi->biSizeImage = dibImgBytes;
-	auto dibPixels = pDib + sizeof(BITMAPINFOHEADER);
-	for (int row = 0; row < h; row++) {
-		auto src = data + (size_t)row * rowBytes;                 //入参是 top-down
-		auto dst = dibPixels + (size_t)(h - 1 - row) * dibRowBytes;
-		for (int col = 0; col < w; col++) {
-			dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];     //BGRA -> BGR
-			src += 4;
-			dst += 3;
+	if (!largeFast)
+	{
+		// ---------- 1) PNG 编码（普通尺寸走 fpng，特别小的图仍用 WIC） ----------
+		if (useFpngForImage(w, h)) {
+			std::vector<uint8_t> png;
+			if (!encodePngFpngToMemory(w, h, data, png)) return;
+			hPng = GlobalAlloc(GMEM_MOVEABLE, png.size());
+			if (!hPng) return;
+			auto dstPtr = GlobalLock(hPng);
+			if (!dstPtr) { GlobalFree(hPng); hPng = nullptr; return; }
+			CopyMemory(dstPtr, png.data(), png.size());
+			GlobalUnlock(hPng);
 		}
+		else {
+			ComPtr<IStream> pngStream;
+			if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, pngStream.GetAddressOf()))) return;
+			if (!encodePng(pngStream.Get(), w, h, data)) return;
+			// 流内部的 HGLOBAL 尺寸可能大于实际字节数，拷一份精确大小的出来给剪切板
+			STATSTG stat{};
+			if (FAILED(pngStream->Stat(&stat, STATFLAG_NONAME))) return;
+			SIZE_T pngSize = (SIZE_T)stat.cbSize.QuadPart;
+			if (pngSize == 0) return;
+			HGLOBAL hPngSrc{ nullptr };
+			if (FAILED(GetHGlobalFromStream(pngStream.Get(), &hPngSrc)) || !hPngSrc) return;
+			auto srcPtr = GlobalLock(hPngSrc);
+			if (!srcPtr) return;
+			hPng = GlobalAlloc(GMEM_MOVEABLE, pngSize);
+			if (!hPng) { GlobalUnlock(hPngSrc); return; }
+			auto dstPtr = GlobalLock(hPng);
+			if (!dstPtr) { GlobalUnlock(hPngSrc); GlobalFree(hPng); hPng = nullptr; return; }
+			CopyMemory(dstPtr, srcPtr, pngSize);
+			GlobalUnlock(hPng);
+			GlobalUnlock(hPngSrc);
+		}
+
+		// ---------- 2) 构造 CF_DIBV5（带 alpha） ----------
+		hDibV5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + (SIZE_T)imgBytes);
+		if (!hDibV5) { GlobalFree(hPng); return; }
+		auto pv5 = static_cast<BYTE*>(GlobalLock(hDibV5));
+		if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		auto bv5 = reinterpret_cast<BITMAPV5HEADER*>(pv5);
+		*bv5 = {};
+		bv5->bV5Size = sizeof(BITMAPV5HEADER);
+		bv5->bV5Width = w;
+		bv5->bV5Height = -h;                  // 负 = top-down
+		bv5->bV5Planes = 1;
+		bv5->bV5BitCount = 32;
+		bv5->bV5Compression = BI_BITFIELDS;   // 让接收端识别 alpha
+		bv5->bV5SizeImage = imgBytes;
+		bv5->bV5RedMask = 0x00FF0000;
+		bv5->bV5GreenMask = 0x0000FF00;
+		bv5->bV5BlueMask = 0x000000FF;
+		bv5->bV5AlphaMask = 0xFF000000;
+		bv5->bV5CSType = LCS_sRGB;
+		bv5->bV5Intent = LCS_GM_GRAPHICS;
+		CopyMemory(pv5 + sizeof(BITMAPV5HEADER), data, imgBytes);
+		GlobalUnlock(hDibV5);
+
+		// ---------- 3) 构造 CF_DIB（24bpp、BI_RGB、自下而上） ----------
+		// 部分老软件只认最传统的这一种 DIB：注册格式 PNG 它不查，
+		// CF_DIBV5 它不认，32bpp + BI_BITFIELDS 和 top-down 也读不了。系统虽然能从 CF_DIBV5
+		// 合成出 CF_DIB，合成出来的仍是那份带 alpha 的 32 位数据，一样不合它的要求。
+		// 所以显式再放一份最保守的：丢掉 alpha 写成 24 位，行按 4 字节对齐，自下而上排列
+		DWORD dibRowBytes = ((DWORD)w * 3 + 3) & ~3u;
+		DWORD dibImgBytes = dibRowBytes * (DWORD)h;
+		hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (SIZE_T)dibImgBytes);
+		if (!hDib) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		auto pDib = static_cast<BYTE*>(GlobalLock(hDib));
+		if (!pDib) { GlobalFree(hDib); GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		auto bi = reinterpret_cast<BITMAPINFOHEADER*>(pDib);
+		*bi = {};
+		bi->biSize = sizeof(BITMAPINFOHEADER);
+		bi->biWidth = w;
+		bi->biHeight = h;                     // 正 = 自下而上
+		bi->biPlanes = 1;
+		bi->biBitCount = 24;
+		bi->biCompression = BI_RGB;
+		bi->biSizeImage = dibImgBytes;
+		auto dibPixels = pDib + sizeof(BITMAPINFOHEADER);
+		for (int row = 0; row < h; row++) {
+			auto src = data + (size_t)row * rowBytes;                 //入参是 top-down
+			auto dst = dibPixels + (size_t)(h - 1 - row) * dibRowBytes;
+			for (int col = 0; col < w; col++) {
+				dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];     //BGRA -> BGR
+				src += 4;
+				dst += 3;
+			}
+		}
+		GlobalUnlock(hDib);
 	}
-	GlobalUnlock(hDib);
+	else
+	{
+		// 大图只放 32bpp CF_DIB：每行 memcpy 到自下而上的 DIB，不做 PNG、也不做 24bpp 转换。
+		hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (SIZE_T)imgBytes);
+		if (!hDib) return;
+		auto pDib = static_cast<BYTE*>(GlobalLock(hDib));
+		if (!pDib) { GlobalFree(hDib); return; }
+		auto bi = reinterpret_cast<BITMAPINFOHEADER*>(pDib);
+		*bi = {};
+		bi->biSize = sizeof(BITMAPINFOHEADER);
+		bi->biWidth = w;
+		bi->biHeight = h;
+		bi->biPlanes = 1;
+		bi->biBitCount = 32;
+		bi->biCompression = BI_RGB;
+		bi->biSizeImage = imgBytes;
+		auto dibPixels = pDib + sizeof(BITMAPINFOHEADER);
+		for (int row = 0; row < h; row++)
+			CopyMemory(dibPixels + (size_t)(h - 1 - row) * rowBytes,
+				data + (size_t)row * rowBytes, rowBytes);
+		GlobalUnlock(hDib);
+	}
 
 	// ---------- 4) 写入剪切板 ----------
-	// OpenClipboard 可能被别的进程短暂占用：单次失败就会"复制不上"，这里有限次重试（最多约 100ms）
-	bool opened = false;
-	for (int attempt = 0; attempt < 10; ++attempt) {
-		if (OpenClipboard(nullptr)) { opened = true; break; }
-		Sleep(10);
-	}
-	if (!opened) {
-		GlobalFree(hDib);
-		GlobalFree(hDibV5);
-		GlobalFree(hPng);
+	if (!Util::openClipboardWithRetry()) {
+		if (hPng) GlobalFree(hPng);
+		if (hDibV5) GlobalFree(hDibV5);
+		if (hDib) GlobalFree(hDib);
 		return;
 	}
 	EmptyClipboard();
 	// SetClipboardData 成功后 HGLOBAL 归剪切板所有，不能再 GlobalFree；失败了才要自己释放
-	if (!SetClipboardData(CF_DIBV5, hDibV5)) {
-		GlobalFree(hDibV5);
-	}
-	if (!SetClipboardData(CF_DIB, hDib)) {
-		GlobalFree(hDib);
-	}
-	UINT cfPng = RegisterClipboardFormatW(L"PNG");
-	if (cfPng == 0 || !SetClipboardData(cfPng, hPng)) {
-		GlobalFree(hPng);
+	if (hDibV5 && !SetClipboardData(CF_DIBV5, hDibV5)) GlobalFree(hDibV5);
+	if (hDib && !SetClipboardData(CF_DIB, hDib)) GlobalFree(hDib);
+	if (hPng) {
+		UINT cfPng = RegisterClipboardFormatW(L"PNG");
+		if (cfPng == 0 || !SetClipboardData(cfPng, hPng)) GlobalFree(hPng);
 	}
 	CloseClipboard();
 	if (auto* s = Setting::get()) s->markOwnClipboardWrite();
@@ -488,13 +575,8 @@ namespace {
 bool Util::clipboardImagePaths(std::vector<std::wstring>& paths)
 {
 	paths.clear();
-	// OpenClipboard 可能被别的进程短暂占用：和写剪贴板一样有限次重试（最多约 100ms）
-	bool opened = false;
-	for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
-		if (OpenClipboard(nullptr)) opened = true;
-		else Sleep(10);
-	}
-	if (!opened) return false;
+	// OpenClipboard 可能被别的进程短暂占用：与写剪贴板共用 openClipboardWithRetry()。
+	if (!Util::openClipboardWithRetry()) return false;
 
 	// 1) 资源管理器里复制的图片文件：和拖放完全一样，直接把路径交出去（可以有多个）
 	const bool hasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
@@ -579,6 +661,13 @@ bool Util::clipboardImagePaths(std::vector<std::wstring>& paths)
 	return true;
 }
 
+bool Util::isLargeImage(const int w, const int h)
+{
+	// 统一分界：按像素总量，不按文件大小。8MP（4K 8.3MP）起走大图剪贴板快路径，
+	// 只放一份 32bpp CF_DIB；更小的图仍带 PNG 和 24bpp DIB 以兼容老软件。
+	return w > 0 && h > 0 && (long long)w * (long long)h >= 8'000'000ll;
+}
+
 bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* data, int qualityPercent)
 {	if (path.empty() || w <= 0 || h <= 0 || !data) return false;
 	std::wstring ext = std::filesystem::path(path).extension().wstring();
@@ -594,6 +683,13 @@ bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* 
 		if (!file) return false;
 		file.write(reinterpret_cast<const char*>(encoded.data()), (std::streamsize)encoded.size());
 		return file.good();
+	}
+	// 1080×1080 以上的 PNG 统一走 fpng（快），这个尺寸以内仍用 WIC。
+	// qualityPercent 1~99 是 PNG 色深量化，只有图片编辑的合并导出会传；截图/剪贴板固定走默认质量。
+	if (ext == L".png" && useFpngForImage(w, h)
+		&& (qualityPercent <= 0 || qualityPercent >= 100)) {
+		if (encodePngFpngToFile(path, w, h, data)) return true;
+		// fpng 失败（内存/参数异常）时退回 WIC，不把导出直接判死
 	}
 	// PNG「输出质量」= 色深量化：按质量把 RGB 低位清零（有损，颜色数变少、体积更小），
 	// 100 或默认时原样输出；透明通道不动，保留画板透明背景。
@@ -866,56 +962,57 @@ std::vector<BYTE> Util::scaleBGRA(const BYTE* src, int sw, int sh, int dw, int d
 
 void Util::addFileToClipboard(const std::wstring& filePath)
 {
-	addFilesToClipboard({ filePath });
+	(void)addFilesToClipboard({ filePath });
 }
 
 void Util::addFileToClipboardCut(const std::wstring& filePath)
 {
-	addFilesToClipboard({ filePath }, true);
+	(void)addFilesToClipboard({ filePath }, true);
 }
 
-void Util::addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut)
+bool Util::addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut)
 {
-	if (paths.empty()) return;
-	// 同「复制图片」：OpenClipboard 可能被别的进程短暂占用，有限次重试
-	bool opened = false;
-	for (int attempt = 0; attempt < 10; ++attempt) {
-		if (OpenClipboard(nullptr)) { opened = true; break; }
-		Sleep(10);
+	if (paths.empty()) return false;
+	std::vector<std::wstring> list;
+	list.reserve(paths.size());
+	for (const auto& path : paths) {
+		std::error_code ec;
+		if (!path.empty() && std::filesystem::exists(path, ec)) list.push_back(path);
 	}
-	if (!opened) return;
+	if (list.empty()) return false;
+	// 与图片复制共用同一套 OpenClipboard 重试。
+	if (!Util::openClipboardWithRetry()) return false;
 	EmptyClipboard();
 	// DROPFILES 之后紧跟「路径\0路径\0…\0」：最后再补一个 \0 结束整个列表
 	size_t chars = 0;
-	for (const auto& p : paths) chars += p.length() + 1;
+	for (const auto& path : list) chars += path.length() + 1;
 	auto totalSize = sizeof(DROPFILES) + (chars + 1) * sizeof(wchar_t);
 	auto hGlobal = GlobalAlloc(GMEM_MOVEABLE, totalSize);
 	if (!hGlobal) {
 		CloseClipboard();
-		return;
+		return false;
 	}
 	auto pDropFiles = static_cast<DROPFILES*>(GlobalLock(hGlobal));
 	if (!pDropFiles) {
 		GlobalFree(hGlobal);
 		CloseClipboard();
-		return;
+		return false;
 	}
 	pDropFiles->pFiles = sizeof(DROPFILES);
 	pDropFiles->fWide = TRUE;
 	auto dest = reinterpret_cast<wchar_t*>(pDropFiles + 1);
-	for (const auto& p : paths) {
-		wcscpy_s(dest, p.length() + 1, p.c_str());
-		dest += p.length() + 1;
+	for (const auto& path : list) {
+		wcscpy_s(dest, path.length() + 1, path.c_str());
+		dest += path.length() + 1;
 	}
 	*dest = L'\0';
 	GlobalUnlock(hGlobal);
 	// 成功后 HGLOBAL 归剪切板所有，只在失败时自己释放
-	if (!SetClipboardData(CF_HDROP, hGlobal)) {
-		GlobalFree(hGlobal);
-	}
+	const bool wrote = SetClipboardData(CF_HDROP, hGlobal) != nullptr;
+	if (!wrote) GlobalFree(hGlobal);
 	// 「剪切」：资源管理器读这个私有格式决定粘贴是移动还是复制。
 	// 注意必须在 CF_HDROP 之后写，且同样交给剪切板管理内存。
-	if (cut) {
+	if (wrote && cut) {
 		const UINT effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
 		if (effectFormat != 0) {
 			if (auto hEffect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) {
@@ -930,6 +1027,12 @@ void Util::addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut)
 		}
 	}
 	CloseClipboard();
+	if (!wrote) return false;
+	// 与 saveToClipboard 一致：这是本软件自己写剪贴板，监听端不应再记录一条。
+	// 录屏收尾需要先把成片放进剪贴板；此前缺少此标记时，面板会多出一张「文件名」卡
+	// （历史中已有录屏卡，预览图与文件名重复成两条）。
+	if (auto* s = Setting::get()) s->markOwnClipboardWrite();
+	return true;
 }
 
 bool Util::openWithImageReader(const int w, const int h, BYTE* data)

@@ -11,7 +11,7 @@
 #include <cctype>
 
 namespace {
-    // 不配修饰键、单独按下也能当快捷键的那一类（F1~F12、PrintScreen、ScrollLock、Pause）
+    // 不配修饰键、单独按下也能当快捷键的那一类（F1~F24、PrintScreen、ScrollLock、Pause）
     bool canBeUsedAlone(const std::wstring& key)
     {
         if (key.size() >= 2 && key[0] == L'F') {
@@ -92,12 +92,13 @@ namespace {
         return Ling::Util::strToKey(lowerKey) != 0;
     }
 
-    // 每一项的「?」说明（目前快速贴屏、图片编辑 Beta 需要；其余行不给问号）
+    // 每一项的「?」说明（目前快速贴屏、快捷翻译、图片编辑、延时截图需要；其余行不给问号）
     std::wstring hotkeyHelpTipOf(const std::wstring& id)
     {
         if (id == L"quick_pin") return Lang::get(L"shortcut.quickPinTip");
         if (id == L"quick_translate") return Lang::get(L"shortcut.quickTranslateTip");
         if (id == L"make_collage") return Lang::get(L"shortcut.imageEditBetaTip");
+        if (id == L"capture_delay") return Lang::get(L"shortcut.captureDelayTip");
         return std::wstring{};
     }
 
@@ -152,17 +153,18 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
         restoreBtn->setMarginLeft(SettingTheme::sp3);
     }
 
-    // 4 分组 14 项（AI 对话组已随 AI 功能一并移除）
+    // 4 分组 16 项（AI 对话组已随 AI 功能一并移除）
     // 注：滚动已由外层 WinSetting 的内容 ScrollerBox 统一管理，本页不再自建滚动容器。
     struct Group { std::wstring title; std::vector<std::pair<std::wstring, std::wstring>> items; };
     std::vector<Group> groups = {
-        // 0 截图组 6 项
+        // 0 截图组 7 项
         {Lang::get(L"setting.hotkeyGrpCapture"),{
             { L"capture",               Lang::get(L"shortcut.capture") },
             { L"record",                Lang::get(L"shortcut.record") },
             { L"fullscreen_canvas",     Lang::get(L"shortcut.fullscreen_canvas") },
             { L"capture_fullscreen",    Lang::get(L"shortcut.capture_fullscreen") },
             { L"capture_repeat",        Lang::get(L"shortcut.capture_repeat") },
+            { L"capture_delay",         Lang::get(L"shortcut.capture_delay") },
             { L"capture_focused_window",Lang::get(L"shortcut.capture_focused_window") },
         }},
         // 1 剪切板组 2 项（紧跟在截图下面）：「快速贴屏」「打开剪切板」都已实现
@@ -237,6 +239,10 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
     onMouseDownToken = win->onMouseDown.add([this, weakThis](POINT pos, bool) {
         if (!weakThis.lock()) return;
         capture_.handleMouseDown(pos);
+        // 延时秒数框：点进去就全选，新敲的数字直接替换；
+        // 避免光标落在数字左边时变成「追加」，把输入拼成意料之外的秒数。
+        if (this->delaySecondsBox && this->delaySecondsBox->isFocused())
+            this->delaySecondsBox->selectAll();
         });
     onTimerToken = win->onTimer.add([this, weakThis](UINT id) {
         if (!weakThis.lock()) return;
@@ -249,9 +255,20 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
         });
     // 键位改动发生在各按钮自己的录制流程里、不触发本页重建：「恢复默认」的置灰借
     // 鼠标移动这个现成的高频回调同步（值没变时 setColor 不产生多余重绘）
-    onMouseMoveToken = win->onMouseMove.add([this, weakThis](POINT) {
+    onMouseMoveToken = win->onMouseMove.add([this, weakThis](POINT pos) {
         if (!weakThis.lock()) return;
         this->syncRestoreState();
+        this->updateDelayWheel(pos);
+        });
+    onMouseWheelToken = win->onMouseWheel.add([this, weakThis](POINT pos, float space) {
+        if (!weakThis.lock()) return;
+        if (this->delayWheelHovered && space != 0.f) {
+            const int step = space > 0.f ? 1 : -1;
+            this->setDelaySeconds(Setting::get()->getCaptureDelaySeconds() + step);
+            return;
+        }
+        // 页面滚动可能把输入框移到静止的指针下：本次先建立路由，下一次滚轮再改数
+        this->updateDelayWheel(pos);
         });
     syncRestoreState();
 }
@@ -262,6 +279,76 @@ void WinSettingHotkeys::syncRestoreState()
     const bool grey = Setting::get()->shortcutKeyAtDefaults();
     restoreBtn->setColor(grey ? SettingTheme::textMuted : SettingTheme::textPrimary);
     restoreBtn->setHoverColor(grey ? SettingTheme::textMuted : SettingTheme::textPrimary);
+}
+
+void WinSettingHotkeys::setDelaySeconds(int seconds)
+{
+    const int value = std::clamp(seconds, Setting::kCaptureDelayMinSeconds, Setting::kCaptureDelayMaxSeconds);
+    // 值没变（例如已在 13 还继续往上滚）就不再写一次配置文件
+    if (Setting::get()->getCaptureDelaySeconds() != value)
+        Setting::get()->setCaptureDelaySeconds(value);
+    if (!delaySecondsBox) return;
+    // 先刷新颜色：输入框里刚敲出来的文本可能已经等于目标值，不能因为下面提前 return
+    // 就沿用上一次的颜色（默认 3 秒是灰字，改成别的秒数必须变回正文色，反之亦然）。
+    updateDelayNumberColor(value);
+    // 数值框只放数字
+    const std::wstring text = std::to_wstring(value);
+    if (delaySecondsBox->getText() == text) return;
+    delayTextSync = true;
+    delaySecondsBox->setText(text);
+    delayTextSync = false;
+}
+
+void WinSettingHotkeys::updateDelayNumberColor(int value)
+{
+    if (!delaySecondsBox) return;
+    // 还是出厂值 → 灰字（表示默认）；改成别的秒数 → 正文色
+    delaySecondsBox->setColor(value == Setting::kCaptureDelayDefaultSeconds
+        ? SettingTheme::textMuted : SettingTheme::textPrimary);
+}
+
+void WinSettingHotkeys::applyDelaySecondsText(const std::wstring& text, bool restoreEmpty)
+{
+    if (delayTextSync || !delaySecondsBox) return;
+    // 只认数字，范围 1~13（最多两位）。把输入里的数字整体解析成数值，
+    // 超出范围就夹到 13；不能像一位数时那样只取最后一位，否则输入 10~13 会被读成 0~3。
+    std::wstring digits;
+    for (wchar_t ch : text) if (ch >= L'0' && ch <= L'9') digits.push_back(ch);
+    if (digits.empty()) {
+        // 编辑中允许暂时为空；Enter/失焦时恢复最后一次有效值
+        if (!text.empty()) {
+            delayTextSync = true;
+            delaySecondsBox->setText(L"");
+            delayTextSync = false;
+        }
+        if (restoreEmpty) setDelaySeconds(Setting::get()->getCaptureDelaySeconds());
+        return;
+    }
+    int value = 0;
+    for (wchar_t ch : digits) {
+        value = value * 10 + (ch - L'0');
+        if (value >= Setting::kCaptureDelayMaxSeconds) {
+            value = Setting::kCaptureDelayMaxSeconds;
+            break;
+        }
+    }
+    setDelaySeconds(value);
+}
+
+void WinSettingHotkeys::updateDelayWheel(POINT pos)
+{
+    if (!delaySecondsBox) return;
+    // 页面构造时还没挂进 contentScroll，首次鼠标事件再查祖先
+    if (!delayPageScroll) {
+        for (auto* p = parent; p; p = p->parent) {
+            if (p->typeMask() & Ling::ScrollerBox::kTag) {
+                delayPageScroll = static_cast<Ling::ScrollerBox*>(p);
+                break;
+            }
+        }
+    }
+    delayWheelHovered = delaySecondsBox->isPosIn(pos);
+    if (delayPageScroll) delayPageScroll->setWheelEnabled(!delayWheelHovered);
 }
 
 void WinSettingHotkeys::buildGroup(const std::wstring& grpTitle,
@@ -275,7 +362,7 @@ void WinSettingHotkeys::buildGroup(const std::wstring& grpTitle,
     // 每个选项为独立的浅灰圆角卡片行，行间由 optionGap 自然留出间距
     for (size_t i = 0; i < items.size(); i++) {
         const auto& it = items[i];
-        // 行标题后的「?」说明：只有快速贴屏给了文案，其余行为空 → 不显示问号
+        // 行标题后的「?」说明：只有上面列出的几行给了文案，其余行为空 → 不显示问号
         auto r = SettingUi::optionRow(p, it.second, L"", true,
             SettingTheme::ctrlH, hotkeyHelpTipOf(it.first));
         // 样式与其余设置页统一：白底 + 描边（去掉旧的浅灰底覆盖）；卡片高 50
@@ -283,6 +370,41 @@ void WinSettingHotkeys::buildGroup(const std::wstring& grpTitle,
         // 行高改过之后，右侧内边距要跟着重算：与按钮的上下留白 (50-32)/2 取齐
         r.row->setPadding(SettingTheme::sp4, 0,
                           (SettingTheme::hotkeyRowH - SettingTheme::ctrlH) * 0.5f, 0);
+
+        if (it.first == L"capture_delay") {
+            // 最多两位数字（1~13）：方框居中显示，和图片编辑的数值框同字号
+            constexpr float kFieldW{ 38.f };
+            auto* field = r.ctrlBox->makeChild<Ling::Node>();
+            field->setWidth(kFieldW);
+            field->setFlexShrink(0.f);
+            field->setHeight(SettingTheme::ctrlH);
+            field->setBg(SettingTheme::inputBg);
+            field->setBorder(1.f, SettingTheme::input);
+            field->setBorderRadius(SettingTheme::radiusCtl);
+            field->setMarginRight(SettingTheme::sp2);
+
+            delaySecondsBox = field->makeChild<Ling::TextBox>();
+            delaySecondsBox->setPositionType(Ling::Position::Absolute);
+            delaySecondsBox->setPosition(Ling::Edge::Left, 0.f);
+            delaySecondsBox->setPosition(Ling::Edge::Top, 0.f);
+            delaySecondsBox->setSize(kFieldW, SettingTheme::ctrlH);
+            delaySecondsBox->setBg(0);
+            delaySecondsBox->setPadding(0.f);
+            delaySecondsBox->setSingleLine(true);   // 单行模式本身就会隐藏滚动条
+            delaySecondsBox->setFontSize(SettingTheme::fontSm);   // 与图片编辑的数值同字号
+            delaySecondsBox->setTextAlignCenter(true);
+            delaySecondsBox->setVerticalCenter(true);
+            const int initialSeconds = Setting::get()->getCaptureDelaySeconds();
+            delaySecondsBox->setText(std::to_wstring(initialSeconds));
+            updateDelayNumberColor(initialSeconds);
+
+            delaySecondsBox->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text) {
+                applyDelaySecondsText(text, false);
+                });
+            delaySecondsBox->onFocusChanged.add([this](Ling::TextBox* box, bool focused) {
+                if (!focused) applyDelaySecondsText(box->getText(), true);
+                });
+        }
 
         auto* btn = r.ctrlBox->makeChild<Ling::Button>();
         btn->setId(it.first);
@@ -304,6 +426,7 @@ WinSettingHotkeys::~WinSettingHotkeys()
     // 页面在录制中途被销毁（切走/关窗）时，热键仍是挂起状态，这里兜底恢复
     capture_.shutdown();
     win->onMouseMove.remove(onMouseMoveToken);
+    win->onMouseWheel.remove(onMouseWheelToken);
     win->onMouseDown.remove(onMouseDownToken);
     win->onKeyDown.remove(onKeyDownToken);
     win->onKeyUp.remove(onKeyUpToken);

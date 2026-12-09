@@ -372,21 +372,34 @@ namespace {
 				box->fitHeightToText(SettingTheme::ctrlH * 3.5f, SettingTheme::ctrlH);   // 长路径折行显示，不加滚动条
 				return;
 			}
-			// 失焦：自动填入的默认值原样收回（不落盘）→ 回到灰占位符
-			bool doCommit = true;
-			if (*autoFilled) {
-				*autoFilled = false;
-				box->setText(L"");
-				doCommit = false;
-			}
-			else if (_wcsicmp(box->getText().c_str(), defaultValue.c_str()) == 0) {
-				// 手打了一遍默认值 = 没改过
-				box->setText(L"");
-				doCommit = false;
-			}
-			syncButtons();
-			box->setHeightAndReflow(SettingTheme::ctrlH);   // 失焦收回单行高度
-			if (doCommit && onCommit) onCommit(box->getText());
+			// 失焦：自动填入的默认值原样收回（不落盘）→ 回到灰占位符。
+			// 注意：点行尾「选择文件夹 / 重置」按钮时，mousedown 会先让输入框失焦，
+			// 若同拍就隐藏按钮并把输入框收回单行高度，按钮会在随后的 onDown 判定前
+			// 消失/移位，点击被吞掉（表现为点文件夹等同于取消）。把失焦处理延后一拍，
+			// 让本次点击先落到按钮上，再由 TextBox 自身状态决定按钮显隐。
+			auto weak = box->getWeakThis();
+			auto applyBlur = [weak, box, defaultValue, autoFilled, syncButtons, onCommit]() {
+				if (!weak.lock()) return;
+				// 延后执行期间可能已经重新聚焦（例如选完文件夹回填后 focus()），
+				// 这种就不该再按失焦收回高度。
+				if (box->isFocused()) return;
+				bool doCommit = true;
+				if (*autoFilled) {
+					*autoFilled = false;
+					box->setText(L"");
+					doCommit = false;
+				}
+				else if (_wcsicmp(box->getText().c_str(), defaultValue.c_str()) == 0) {
+					// 手打了一遍默认值 = 没改过
+					box->setText(L"");
+					doCommit = false;
+				}
+				syncButtons();
+				box->setHeightAndReflow(SettingTheme::ctrlH);   // 失焦收回单行高度
+				if (doCommit && onCommit) onCommit(box->getText());
+			};
+			if (auto* app = Ling::App::get(); app && app->dq.TryEnqueue(applyBlur)) return;
+			applyBlur();
 		});
 		box->onTextChanged.add([box, autoFilled, syncButtons](Ling::TextBox*, const std::wstring&) {
 			*autoFilled = false;   // 内容被改过 → 不再是"自动填入的默认值"
@@ -1440,6 +1453,12 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 				std::clamp(s->getOcrResultMode(), 0, 1),
 				[](int i, const std::wstring&) { Setting::get()->setOcrResultMode(i); }, true);
 		};
+		auto addPinCopyText = [s](Ling::Node* parent) {
+			SettingUi::toggleRow(parent, Lang::get(L"setting.pinCopyOcrText"), L"",
+				s->getPinCopyOcrText(),
+				[](bool on) { Setting::get()->setPinCopyOcrText(on); }, true,
+				Lang::get(L"setting.pinCopyOcrTextTip"));
+		};
 
 		const bool tierShown = (s->getOcrEngine() == 0 && installed.size() > 1);
 
@@ -1458,7 +1477,7 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 			// 识别结果版式放第一行右列（与文本识别模型并排）
 			addResultRow(halfCol(row1, true));
 
-			// 模型规格独占第二行左列（半栏）
+			// 第二行：模型规格 | 贴图并复制文字
 			std::vector<std::wstring> tiers;
 			std::vector<int> tierIds;
 			for (auto v : installed) {
@@ -1468,10 +1487,11 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 			int curTier = 0;
 			for (int i = 0; i < (int)tierIds.size(); ++i)
 				if (tierIds[i] == s->getOcrPackVariant()) { curTier = i; break; }
+			auto* tierRow = halfRow(p);
 			// 「?」放在标题「模型规格」右侧（optionRow 的 helpText 就是干这个的）
-			auto tierRow = SettingUi::optionRow(halfCol(halfRow(p), false), Lang::get(L"setting.fnOcrTier"), L"", true,
+			auto tierOpt = SettingUi::optionRow(halfCol(tierRow, false), Lang::get(L"setting.fnOcrTier"), L"", true,
 				SettingTheme::ctrlH, Lang::get(L"setting.plugOcrTierTip"));
-			auto* ddl = SettingUi::selectDdl(tierRow.ctrlBox, tiers, curTier,
+			auto* ddl = SettingUi::selectDdl(tierOpt.ctrlBox, tiers, curTier,
 				[tierIds](int i, const std::wstring&) {
 					if (i < 0 || i >= (int)tierIds.size()) return;
 					Setting::get()->setOcrPackVariant(tierIds[i]);
@@ -1479,10 +1499,13 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 				});
 			ddl->setWidth(SettingTheme::dropdownWidth);
 			ddl->setFlexShrink(0.f);
+			addPinCopyText(halfCol(tierRow, true));
 		}
 		else {
 			// 系统 OCR：没有模型规格，识别结果版式直接并到第一行右列
 			addResultRow(halfCol(row1, true));
+			auto* copyRow = halfRow(p);
+			addPinCopyText(halfCol(copyRow, false));
 		}
 	}
 }
@@ -1524,10 +1547,14 @@ void WinSettingFeatures::buildTranslate(Ling::Node* p)
 	SettingUi::toggleRow(halfCol(row1, true), Lang::get(L"setting.fnDictMode"), s->getTranslateDictMode(),
 		[](bool on) { Setting::get()->setTranslateDictMode(on); }, true);
 
-	// 第二行左列：每次打开新建会话（右列留空，保持半栏）
+	// 第二行：每次打开新建会话 | 以图片复制
 	auto* row2 = halfRow(p);
 	SettingUi::toggleRow(halfCol(row2, false), Lang::get(L"setting.quickNewSession"), s->getQuickTranslateNewSession(),
 		[](bool on) { Setting::get()->setQuickTranslateNewSession(on); }, true);
+	SettingUi::toggleRow(halfCol(row2, true), Lang::get(L"setting.fnTransCopyImage"), L"",
+		s->getTranslateCopyImage(),
+		[](bool on) { Setting::get()->setTranslateCopyImage(on); }, true,
+		Lang::get(L"setting.fnTransCopyImageTip"));
 }
 
 void WinSettingFeatures::showTrailDepthDialog(std::function<void(int)> onConfirm,

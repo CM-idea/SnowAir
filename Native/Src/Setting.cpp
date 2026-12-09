@@ -59,6 +59,7 @@ namespace {
         { L"open_screenshot_dir",    107 },
         { L"open_history",           108 },
         { L"capture_repeat",         109 },
+        { L"capture_delay",          117 },
         { L"quick_pin",              110 },
         { L"rack_quick_hang",        111 },
         { L"rack_toggle",            112 },
@@ -827,6 +828,9 @@ namespace {
         else if (snap.hasText) s->addClipboardText(snap.text, true, g_clipSource.imagePath);
         else if (snap.hasImage)
             s->addClipboardImage(snap.width, snap.height, snap.pixels, g_clipSource.imagePath);
+        // 新内容已写入历史（同内容会挪到最前）：通知开着的剪切板浮层即时重载列表。
+        // 面板自己的复制 / 改标签 / 置顶 / 删除也会写库，但界面已经局部更新过，不在这里通知。
+        s->clipboardContentAdded();
     }
 
     LRESULT CALLBACK clipboardWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -938,6 +942,7 @@ void Setting::dispose()
     // 先停掉图片自动识别后台线程，避免它在数据库关闭后还来写 searchTags。
     ClipboardOcr::instance().dispose();
     uninstallClipboardWatch();
+    if (setting) setting->cancelCaptureDelay();   // 退出后不再迟弹区域截图
     if (setting) setting->closeClipboardDb();   // checkout WAL，退出后只剩单个 clipboard.db
     setting.reset();
 }
@@ -2011,6 +2016,8 @@ int Setting::getOcrPackVariant() { return std::clamp(featInt(L"ocrPackVariant", 
 void Setting::setOcrPackVariant(int v) { setFeatInt(L"ocrPackVariant", std::clamp(v, 0, 1)); }
 int Setting::getOcrResultMode() { return featInt(L"ocrResultMode", 0); }
 void Setting::setOcrResultMode(int v) { setFeatInt(L"ocrResultMode", std::clamp(v, 0, 1)); }
+bool Setting::getPinCopyOcrText() { return featBool(L"pinCopyOcrText", false); }
+void Setting::setPinCopyOcrText(bool on) { setFeatBool(L"pinCopyOcrText", on); }
 std::wstring Setting::getTranslateProvider() { return featStr(L"translateProvider", L"youdao"); }
 void Setting::setTranslateProvider(const std::wstring& v) { setFeatStr(L"translateProvider", v); }
 std::wstring Setting::getTranslateSourceLang() { return featStr(L"translateSourceLang", L"auto"); }
@@ -2019,6 +2026,8 @@ void Setting::setTranslateSourceLang(const std::wstring& v) { setFeatStr(L"trans
 std::wstring Setting::getTranslateTargetLang() { return featStr(L"translateTargetLang", L"en"); }
 void Setting::setTranslateTargetLang(const std::wstring& v) { setFeatStr(L"translateTargetLang", v); }
 bool Setting::getTranslateDictMode() { return featBool(L"translateDictMode", false); }
+bool Setting::getTranslateCopyImage() { return featBool(L"translateCopyImage", false); }
+void Setting::setTranslateCopyImage(bool on) { setFeatBool(L"translateCopyImage", on); }
 bool Setting::getQuickTranslateNewSession() { return featBool(L"quickTranslateNewSession", false); }
 void Setting::setQuickTranslateNewSession(bool on) { setFeatBool(L"quickTranslateNewSession", on); }
 // 微软翻译语气（仅微软在线翻译用）：standard 标准 / informal 非正式 / formal 正式
@@ -2071,6 +2080,16 @@ void Setting::addToolbarSizeListener(std::function<void()> listener)
 }
 bool Setting::getSilentCapture() { return featBool(L"silentCapture", true); }
 void Setting::setSilentCapture(bool on) { setFeatBool(L"silentCapture", on); }
+int Setting::getCaptureDelaySeconds()
+{
+	return std::clamp(featInt(L"captureDelaySeconds", kCaptureDelayDefaultSeconds),
+		kCaptureDelayMinSeconds, kCaptureDelayMaxSeconds);
+}
+void Setting::setCaptureDelaySeconds(int seconds)
+{
+	setFeatInt(L"captureDelaySeconds",
+		std::clamp(seconds, kCaptureDelayMinSeconds, kCaptureDelayMaxSeconds));
+}
 bool Setting::getPauseHotkeysFullscreen() { return featBool(L"pauseHotkeysFullscreen", false); }
 void Setting::setPauseHotkeysFullscreen(bool on) { setFeatBool(L"pauseHotkeysFullscreen", on); }
 void Setting::setHotkeysSuppressed(bool on)
@@ -2286,7 +2305,7 @@ void Setting::restoreFunctionRecordDefaults()
 	setRecordMic(0);
 	setVideoEncoder(0);
 	setEncodeSpeed(1);
-	setHwAccel(false);
+	setHwAccel(true);
 	setHideToolbarInRecord(true);
 	setKeyOverlayPos(kKeyOverlayNone);
 	setSelFollowMouse(false);
@@ -2316,6 +2335,7 @@ void Setting::restoreFunctionOcrDefaults()
 {
 	setOcrEngine(0);
 	setOcrResultMode(0);
+	setPinCopyOcrText(false);
 }
 
 // 翻译：回到默认在线服务与「非」字典模式；语种不在本子页里，不动
@@ -2325,6 +2345,7 @@ void Setting::restoreFunctionTranslateDefaults()
 	setTranslateDictMode(false);
 	setTranslateMsTone(L"standard");
 	setQuickTranslateNewSession(false);
+	setTranslateCopyImage(false);
 }
 
 // 其他功能：功能提示开、快捷键提示关、记忆工具样式关、悬停预览关、静默截图开、保存窗口名关
@@ -2363,7 +2384,7 @@ bool Setting::functionRecordAtDefaults()
 {
 	return getVideoQuality() == 4 && getVideoFps() == 0 && getGifQuality() == 1
 		&& getGifFps() == 1 && getGifFormat() == 0 && getRecordMic() == 0
-		&& getVideoEncoder() == 0 && getEncodeSpeed() == 1 && !getHwAccel()
+		&& getVideoEncoder() == 0 && getEncodeSpeed() == 1 && getHwAccel()
 		&& getHideToolbarInRecord() && getKeyOverlayPos() == kKeyOverlayNone && !getSelFollowMouse()
 		&& !getRecordToolbarPeek() && !getRecordDefaultPierce()
 		&& getMouseTrailEffect() == kMouseTrailNone
@@ -2381,13 +2402,14 @@ bool Setting::functionOutputAtDefaults()
 
 bool Setting::functionOcrAtDefaults()
 {
-	return getOcrEngine() == 0 && getOcrResultMode() == 0;
+	return getOcrEngine() == 0 && getOcrResultMode() == 0 && !getPinCopyOcrText();
 }
 
 bool Setting::functionTranslateAtDefaults()
 {
 	return getTranslateProvider() == L"youdao" && !getTranslateDictMode()
-		&& getTranslateMsTone() == L"standard" && !getQuickTranslateNewSession();
+		&& getTranslateMsTone() == L"standard" && !getQuickTranslateNewSession()
+		&& !getTranslateCopyImage();
 }
 
 bool Setting::functionOtherAtDefaults()
@@ -2415,7 +2437,19 @@ int Setting::getVideoEncoder() { return featInt(L"videoEncoder", 0); }
 void Setting::setVideoEncoder(int v) { setFeatInt(L"videoEncoder", v); }
 int Setting::getEncodeSpeed() { return featInt(L"encodeSpeed", 1); }
 void Setting::setEncodeSpeed(int v) { setFeatInt(L"encodeSpeed", v); }
-bool Setting::getHwAccel() { return featBool(L"hwAccel", false); }
+bool Setting::getHwAccel()
+{
+	// 编码器默认改成硬件（AMD AMF / NVENC）。微软软编（Microsoft H.264 Encoder MFT）
+	// 在「质量模式」下会把擦掉旧内容的残差省掉，快速拖动窗口时整屏残影，
+	// 参考实现（OBS / SnowShot）用的也都是硬件编码器的恒定 QP。
+	// 老配置（包括以前显式关掉的）一次性迁移到硬件编码；之后用户仍可在设置里关掉。
+	if (!featBool(L"recHwAccelDefault", false))
+	{
+		setFeatBool(L"recHwAccelDefault", true);
+		setFeatBool(L"hwAccel", true);
+	}
+	return featBool(L"hwAccel", true);
+}
 void Setting::setHwAccel(bool on) { setFeatBool(L"hwAccel", on); }
 bool Setting::getHideToolbarInRecord() { return featBool(L"hideToolbarInRecord", true); }
 void Setting::setHideToolbarInRecord(bool on) { setFeatBool(L"hideToolbarInRecord", on); }
@@ -2993,6 +3027,7 @@ void Setting::runHotkeyAction(const std::wstring& id)
     }
     if (id == L"capture") { WinCap::init(); return; }
     if (id == L"capture_repeat") { if (auto* app = App::get()) app->captureLastRegionSilent(); return; }
+    if (id == L"capture_delay") { startCaptureDelay(); return; }
     if (id == L"capture_fullscreen") { if (auto* app = App::get()) app->captureFullScreenSilent(); return; }
     if (id == L"capture_focused_window") { if (auto* app = App::get()) app->captureFocusedWindowSilent(); return; }
     if (id == L"fullscreen_canvas") { WinCap::beginDemoCanvas(); return; }
@@ -3058,6 +3093,39 @@ void Setting::stopHotkeyRetry()
     KillTimer(nullptr, hotkeyRetryTimer);
     hotkeyRetryTimer = 0;
     hotkeyRetryTick = 0;
+}
+
+void Setting::startCaptureDelay()
+{
+    // 已有一次等待时忽略重复触发，避免连按/长按排队多个截图或不断重置倒计时
+    if (captureDelayTimer) return;
+    const UINT delayMs = static_cast<UINT>(getCaptureDelaySeconds()) * 1000u;
+    // 无窗口定时器由系统分配实际 ID，回调按 SetTimer 的返回值识别；失败时保持不等待
+    captureDelayTimer = SetTimer(nullptr, 0, delayMs, &Setting::onCaptureDelay);
+}
+
+void Setting::cancelCaptureDelay()
+{
+    if (!captureDelayTimer) return;
+    KillTimer(nullptr, captureDelayTimer);
+    captureDelayTimer = 0;
+}
+
+void CALLBACK Setting::onCaptureDelay(HWND, UINT, UINT_PTR id, DWORD)
+{
+    auto* self = get();
+    if (!self) {
+        KillTimer(nullptr, id);
+        return;
+    }
+    if (id != self->captureDelayTimer) {
+        KillTimer(nullptr, id);
+        return;
+    }
+    KillTimer(nullptr, id);
+    // 先清等待状态再进截图，避免 WinCap::init() 期间的重入仍被当成等待中
+    self->captureDelayTimer = 0;
+    WinCap::init();
 }
 
 void CALLBACK Setting::onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD)
@@ -3589,6 +3657,8 @@ static JsonObject historyItemToJson(const Setting::HistoryItem& it)
         for (const auto& t : it.searchTags) tags.Append(JsonValue::CreateStringValue(t));
         o.SetNamedValue(L"searchTags", tags);
     }
+    if (!it.ocrText.empty())
+        o.SetNamedValue(L"ocrText", JsonValue::CreateStringValue(it.ocrText));
     return o;
 }
 static Setting::HistoryItem historyItemFromJson(const JsonObject& o)
@@ -3609,6 +3679,7 @@ static Setting::HistoryItem historyItemFromJson(const JsonObject& o)
             }
         }
     }
+    it.ocrText = o.GetNamedString(L"ocrText", L"").c_str();
     return it;
 }
 
@@ -3716,6 +3787,48 @@ void Setting::setItemFavorite(const HistoryItem& item, bool on)
     JsonArray arr;
     for (const auto& k : favoriteCache_) arr.Append(JsonValue::CreateStringValue(k.c_str()));
     store.SetNamedValue(L"favorites", arr);
+    saveHistoryStore(store);
+}
+
+// ================ 历史置顶（剪切板面板把任意卡片固定到顶部） ================
+namespace {
+std::vector<std::wstring> pinnedKeysFromStore(const JsonObject& store)
+{
+    std::vector<std::wstring> keys;
+    if (!store.HasKey(L"pinned") || store.GetNamedValue(L"pinned").ValueType() != JsonValueType::Array)
+        return keys;
+    const auto arr = store.GetNamedArray(L"pinned");
+    for (uint32_t i = 0; i < arr.Size(); ++i) {
+        const auto v = arr.GetAt(i);
+        if (v.ValueType() == JsonValueType::String) keys.emplace_back(v.GetString().c_str());
+    }
+    return keys;
+}
+} // namespace
+
+void Setting::ensurePinnedCache()
+{
+    if (pinnedCacheLoaded_) return;
+    pinnedCache_ = pinnedKeysFromStore(loadHistoryStore());
+    pinnedCacheLoaded_ = true;
+}
+
+bool Setting::isHistoryItemPinned(const HistoryItem& item)
+{
+    ensurePinnedCache();
+    return favoriteKeysContain(pinnedCache_, favoriteKeyForItem(item));
+}
+
+void Setting::setHistoryItemPinned(const HistoryItem& item, bool on)
+{
+    ensurePinnedCache();
+    const auto key = favoriteKeyForItem(item);
+    pinnedCache_.erase(std::remove(pinnedCache_.begin(), pinnedCache_.end(), key), pinnedCache_.end());
+    if (on) pinnedCache_.push_back(key);
+    auto store = loadHistoryStore();
+    JsonArray arr;
+    for (const auto& k : pinnedCache_) arr.Append(JsonValue::CreateStringValue(k.c_str()));
+    store.SetNamedValue(L"pinned", arr);
     saveHistoryStore(store);
 }
 
@@ -3905,9 +4018,10 @@ void Setting::setHistoryTags(const std::wstring& filePath, const std::vector<std
     historyUiCacheDirty_ = true;
 }
 
-void Setting::addHistorySearchTags(const std::wstring& filePath, const std::vector<std::wstring>& tags)
+void Setting::addHistorySearchTags(const std::wstring& filePath, const std::vector<std::wstring>& tags,
+    const std::wstring& ocrText)
 {
-    if (filePath.empty() || tags.empty()) return;
+    if (filePath.empty() || (tags.empty() && ocrText.empty())) return;
     auto store = loadHistoryStore();
     if (!store.HasKey(L"items") || store.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
         return;
@@ -3940,6 +4054,7 @@ void Setting::addHistorySearchTags(const std::wstring& filePath, const std::vect
             if (!exists) ts.Append(JsonValue::CreateStringValue(t));
         }
         o.SetNamedValue(L"searchTags", ts);
+        if (!ocrText.empty()) o.SetNamedValue(L"ocrText", JsonValue::CreateStringValue(ocrText));
         arr.SetAt(i, o);
         store.SetNamedValue(L"items", arr);
         saveHistoryStore(store);
@@ -4204,12 +4319,15 @@ void Setting::pruneExpiredHistory()
     long long cutoff = nowMs - static_cast<long long>(days) * 24LL * 3600LL * 1000LL;
 
     historyUiCacheDirty_ = true;
-    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
+    auto historyStore = loadHistoryStore();
+    const auto favoriteKeys = favoriteKeysFromStore(historyStore);
+    const auto pinnedKeys = pinnedKeysFromStore(historyStore);
     auto list = getHistoryItems();
     std::vector<HistoryItem> keep;
     for (auto& it : list) {
-        // 收藏项永不按天数清理
-        if (it.createdAt >= cutoff || favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) {
+        // 收藏 / 置顶项永不按天数清理
+        if (it.createdAt >= cutoff || favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))
+            || favoriteKeysContain(pinnedKeys, favoriteKeyForItem(it))) {
             keep.push_back(it);
             continue;
         }
@@ -4237,6 +4355,7 @@ void Setting::pruneExpiredHistory()
                                          L"mp4", L"gif", L"apng" })) continue;
             if (!isOwnHistoryFile(path)) continue;
             if (favoriteKeysContain(favoriteKeys, favoriteKeyForPath(path))) continue;
+            if (favoriteKeysContain(pinnedKeys, favoriteKeyForPath(path))) continue;
             if (historyFileTimeMs(it->path()) >= cutoff) continue;
             deleteHistoryFile(path);
         }
@@ -4413,12 +4532,15 @@ void Setting::removeHistoryItem(const std::wstring& id, bool deleteFile)
 void Setting::clearAllHistory(int sourceTab)
 {
     historyUiCacheDirty_ = true;
-    const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
+    auto clearStore = loadHistoryStore();
+    const auto favoriteKeys = favoriteKeysFromStore(clearStore);
+    const auto pinnedKeys = pinnedKeysFromStore(clearStore);
     // 只清「本软件登记过」的历史文件：索引条目的 id 是 h<时间>-<序号>，
     // 目录扫描出来的外部文件 id 就是路径本身，这类文件不删除、也不影响登记表。
     auto list = getHistoryItemsForUi(true);
     for (auto& it : list) {
         if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) continue;   // 收藏项清空时也保留
+        if (favoriteKeysContain(pinnedKeys, favoriteKeyForItem(it))) continue;     // 置顶项同样保留
         if (it.id == it.filePath) continue;   // 目录里用户自己放的文件，跳过
         if (it.source == L"pin") continue;    // 贴图记录只记引用；由 clearPinHistory 单独清
         const bool isRecord = (it.source == L"record");
@@ -4436,6 +4558,10 @@ void Setting::clearAllHistory(int sourceTab)
             continue;
         }
         if (favoriteKeysContain(favoriteKeys, favoriteKeyForItem(it))) {
+            arr.Append(historyItemToJson(it));
+            continue;
+        }
+        if (favoriteKeysContain(pinnedKeys, favoriteKeyForItem(it))) {
             arr.Append(historyItemToJson(it));
             continue;
         }
@@ -4541,6 +4667,7 @@ namespace {
                     }
                 }
             }
+            it.ocrText = o.GetNamedString(L"ocrText", L"").c_str();
             if (!clipboardItemUsable(it)) continue;
             out.push_back(std::move(it));
         }
@@ -4582,7 +4709,9 @@ namespace {
         // 也记为 image，让「图片」分类和界面显示用同一套口径
         " kind TEXT NOT NULL DEFAULT '',"
         // 只参与搜索、不在卡片上显示的隐藏关键词（二维码图片等）：标签行/标签筛选面板不读它
-        " searchTags TEXT);"
+        " searchTags TEXT,"
+        // 隐藏 OCR 全文：只在搜索时做包含匹配，不在卡片/标签面板显示
+        " ocrText TEXT);"
         "CREATE INDEX IF NOT EXISTS idx_clip_created ON items(createdAt);"
         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v TEXT);";
 
@@ -4719,7 +4848,7 @@ namespace {
         if (a.id != b.id || a.type != b.type || a.createdAt != b.createdAt ||
             a.width != b.width || a.height != b.height || a.hash != b.hash ||
             a.filePath != b.filePath || a.files != b.files || a.tags != b.tags ||
-            a.text.size() != b.text.size())
+            a.ocrText != b.ocrText || a.text.size() != b.text.size())
             return false;
         return a.text.empty() ||
                std::memcmp(a.text.data(), b.text.data(), a.text.size() * sizeof(wchar_t)) == 0;
@@ -4727,7 +4856,7 @@ namespace {
 
     constexpr int kColId = 0, kColType = 1, kColText = 2, kColPath = 3, kColWidth = 4,
                   kColHeight = 5, kColCreated = 6, kColHash = 7, kColTags = 8, kColFiles = 9,
-                  kColSourceApp = 10, kColPinned = 11, kColSearchTags = 12;
+                  kColSourceApp = 10, kColPinned = 11, kColSearchTags = 12, kColOcrText = 13;
 
     void dbReadItem(sqlite3_stmt* st, Setting::ClipboardItem& it)
     {
@@ -4744,6 +4873,7 @@ namespace {
         it.sourceApp = dbWide(sqlite3_column_text16(st, kColSourceApp));
         it.pinned = sqlite3_column_int(st, kColPinned) != 0;
         it.searchTags = dbSplitLines(dbWide(sqlite3_column_text16(st, kColSearchTags)));
+        it.ocrText = dbWide(sqlite3_column_text16(st, kColOcrText));
     }
 
     void dbBindItem(sqlite3_stmt* st, const Setting::ClipboardItem& it)
@@ -4771,6 +4901,8 @@ namespace {
         bindText(14, clipboardKindOf(it));
         // 隐藏搜索关键词（二维码等）
         bindText(15, dbJoinLines(it.searchTags));
+        // 隐藏 OCR 全文
+        bindText(16, it.ocrText);
         // 写入时就把「纯文字 / 色值 / 链接」算好落库，「色值 / 链接」分类直接走 SQL 过滤
         const int textKind = it.type == L"text"
             ? static_cast<int>(Util::clipboardTextKind(it.text)) : 0;
@@ -4890,6 +5022,10 @@ std::filesystem::path Setting::getClipboardDbPath()
 
 bool Setting::openClipboardDb(std::wstring* error)
 {
+    // 加密模式的内容在 local.fow 里，SQLite 只是旧版明文库（开启加密时已被删）。
+    // 这里直接返回失败：所有按页/计数/写入的调用方都会走各自的“加密模式”分支
+    // （剪贴板面板退回整份内存列表），也避免把空库重新建出来、让列表读到空白数据。
+    if (getClipboardEncrypt()) return false;
     if (clipboardDb_) return true;
     const auto file = getClipboardDbPath();
     std::error_code ec;
@@ -4919,6 +5055,8 @@ bool Setting::openClipboardDb(std::wstring* error)
     dbBackfillClipboardKind(db);
     // 隐藏搜索关键词列（二维码等）：只加列，不需要回填
     dbExec(db, "ALTER TABLE items ADD COLUMN searchTags TEXT;", nullptr);
+    // 隐藏 OCR 全文列：只加列，不需要回填
+    dbExec(db, "ALTER TABLE items ADD COLUMN ocrText TEXT;", nullptr);
     clipboardDb_ = db;
     return true;
 }
@@ -5013,7 +5151,7 @@ bool Setting::clipboardDbLoadAll(std::vector<ClipboardItem>& out)
     auto* db = static_cast<sqlite3*>(clipboardDb_);
     sqlite3_stmt* st = nullptr;
     const char* sql =
-        "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags"
+        "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText"
         " FROM items ORDER BY pinned DESC, createdAt DESC, rowid DESC;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     // 原样装载：死行由 clipboardDbLoadIntoCache 统一删掉。
@@ -5079,8 +5217,9 @@ static std::wstring dbWhereClause(const Setting::ClipboardQuery& query,
         const std::wstring tagPattern = L"%\n" + dbLikeEscape(query.search) + L"\n%";
         conds.push_back(L"(text LIKE ? ESCAPE '\\' OR filePath LIKE ? ESCAPE '\\'"
                         L" OR files LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
+                        L" OR ocrText LIKE ? ESCAPE '\\'"
                         L" OR (char(10) || searchTags || char(10)) LIKE ? ESCAPE '\\')");
-        for (int i = 0; i < 4; ++i) params.push_back(pattern);
+        for (int i = 0; i < 5; ++i) params.push_back(pattern);
         params.push_back(tagPattern);
     }
     if (query.createdAfter > 0)
@@ -5130,7 +5269,7 @@ bool Setting::clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, s
     if (!clipboardDb_ && !openClipboardDb(nullptr)) return false;
     std::vector<std::wstring> params;
     const std::wstring sql =
-        L"SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags FROM items" +
+        L"SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText FROM items" +
         dbWhereClause(query, params) + L" ORDER BY pinned DESC, createdAt DESC, rowid DESC LIMIT ? OFFSET ?;";
 
     // 分页读取时顺手清理死行（文件已不在 / 正文为空）：
@@ -5285,8 +5424,8 @@ bool Setting::clipboardDbUpsert(const ClipboardItem& item)
     sqlite3_stmt* st = nullptr;
     const char* sql =
         "INSERT OR REPLACE INTO items"
-        " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags)"
-        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15);";
+        " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags,ocrText)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     dbBindItem(st, item);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
@@ -5342,8 +5481,8 @@ bool Setting::clipboardDbReplaceAll(const std::vector<ClipboardItem>& items)
     sqlite3_stmt* st = nullptr;
     if (ok && sqlite3_prepare_v2(db,
             "INSERT OR REPLACE INTO items"
-            " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags)"
-            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15);",
+            " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags,ocrText)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);",
             -1, &st, nullptr) == SQLITE_OK) {
         for (const auto& it : items) {
             sqlite3_reset(st);
@@ -5708,6 +5847,8 @@ namespace {
             JsonArray st;
             for (const auto& t : it.searchTags) st.Append(JsonValue::CreateStringValue(t));
             o.SetNamedValue(L"searchTags", st);
+            if (!it.ocrText.empty())
+                o.SetNamedValue(L"ocrText", JsonValue::CreateStringValue(it.ocrText));
             arr.Append(o);
         }
         return arr;
@@ -6451,9 +6592,10 @@ void Setting::addClipboardFiles(const std::vector<std::wstring>& files,
     enqueueClipboardAutoOcr(items.front());
 }
 
-bool Setting::addClipboardSearchTags(const std::wstring& id, const std::vector<std::wstring>& tags)
+bool Setting::addClipboardSearchTags(const std::wstring& id, const std::vector<std::wstring>& tags,
+    const std::wstring& ocrText)
 {
-    if (id.empty() || tags.empty()) return false;
+    if (id.empty() || (tags.empty() && ocrText.empty())) return false;
     auto appendUnique = [&](ClipboardItem& item) {
         bool changed = false;
         for (const auto& t : tags) {
@@ -6461,6 +6603,10 @@ bool Setting::addClipboardSearchTags(const std::wstring& id, const std::vector<s
             if (std::find(item.searchTags.begin(), item.searchTags.end(), t) != item.searchTags.end())
                 continue;
             item.searchTags.push_back(t);
+            changed = true;
+        }
+        if (!ocrText.empty() && item.ocrText != ocrText) {
+            item.ocrText = ocrText;
             changed = true;
         }
         return changed;
@@ -6806,7 +6952,7 @@ void Setting::removeClipboardReferencesToPath(const std::wstring& filePath)
         if (!clipboardDbReady()) return;
         sqlite3_stmt* st = nullptr;
         const char* sql =
-            "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags"
+            "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText"
             " FROM items WHERE type='files';";
         if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), sql, -1, &st, nullptr) != SQLITE_OK)
             return;

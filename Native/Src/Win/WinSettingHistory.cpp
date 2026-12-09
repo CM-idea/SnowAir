@@ -1148,11 +1148,6 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 
 	auto* blacklistAdd = SettingUi::btnPrimary(blacklistInputRow,
 		Lang::get(L"setting.add"), [this]() { this->addWindowBlacklistEntry(); }, 70.f);
-	blacklistAdd->setBorder(0.f, 0);
-	blacklistAdd->setBg(0x262626FFu);
-	blacklistAdd->setHoverBg(0xFAFAFAFFu);
-	blacklistAdd->setColor(SettingTheme::textPrimary);
-	blacklistAdd->setHoverColor(0x171717FFu);
 	blacklistAdd->setMarginLeft(SettingTheme::sp2);
 
 	auto* blacklistScroll = blacklistContent->makeChild<Ling::ScrollerBox>();
@@ -1191,7 +1186,8 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 		SettingTheme::ctrlH + SettingTheme::sp1);
 	blacklistSuggest->setFlexDirection(Ling::FlexDirection::Column);
 	blacklistSuggest->setPadding(4.f, 4.f, 4.f, 4.f);
-	blacklistSuggest->setBg(0x262626FFu);
+	blacklistSuggest->setBg(SettingTheme::popover);
+	blacklistSuggest->setBorder(1.f, SettingTheme::border);
 	blacklistSuggest->setBorderRadius(SettingTheme::radiusMd);
 	blacklistSuggest->hide();
 
@@ -2440,10 +2436,6 @@ void WinSettingHistory::refreshBlacklistSuggestions(const std::wstring& text)
 		item->setAlignItems(Ling::Align::Center);
 		item->setBorder(0.f, 0);
 		item->setBorderRadius(SettingTheme::radiusSm);
-		item->setBg(0x262626FFu);
-		item->setHoverBg(0x424242FFu);
-		item->setColor(SettingTheme::textPrimary);
-		item->setHoverColor(SettingTheme::textPrimary);
 		item->setPadding(8.f, 0.f, 8.f, 0.f);
 		item->setMarginBottom(2.f);
 		blacklistSuggest->show();

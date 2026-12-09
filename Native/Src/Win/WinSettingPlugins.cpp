@@ -692,7 +692,7 @@ void WinSettingPlugins::build()
 	// 「?」说明：走统一的设置项问号（圆形按钮 + 停悬气泡，受「功能提示」总开关控制）
 	SettingUi::helpTipButton(gh.titleRow, Lang::get(L"setting.plugGhTip"));
 	gh.dlBtn->onClick.add([](Ling::Button*) {
-		ShellExecute(nullptr, L"open", L"https://pic.ghxi.com/download",
+		ShellExecute(nullptr, L"open", L"https://pic.ghxi.com/",
 			nullptr, nullptr, SW_SHOWNORMAL);
 	});
 	cards.push_back({ gh.card, gh.dlBtn, gh.delBtn, false, false, false });
@@ -894,10 +894,11 @@ void WinSettingPlugins::startOcrDownload()
 	for (int i = 0; i < OcrPack::kCount; ++i) {
 		const OcrPackVariant v = OcrPack::clampVariant(i);
 		if (v == sel) continue;
+		// 只看"模型装过没有"：运行时目录是两档共用的，若把运行时算进来，
+		// 首次下载某一档时另一档也会被误判成已装而顺带下载它的模型。
+		// isInstalled 在有新版本时返回 false，所以"装过但过期"要连 hasOutdated 一起看。
 		auto& mm = OcrModelManager::instance();
-		auto& rm = OcrRuntimeManager::instance();
-		// isInstalled 在有新版本时返回 false，所以"装过但过期"要连 hasOutdated 一起看
-		if (mm.isInstalled(v) || mm.hasOutdated(v) || rm.isInstalled(v) || rm.hasOutdated(v))
+		if (mm.isInstalled(v) || mm.hasOutdated(v))
 			queue.push_back(v);
 	}
 

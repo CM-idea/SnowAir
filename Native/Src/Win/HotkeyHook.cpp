@@ -118,6 +118,9 @@ namespace
 		INPUT in{};
 		in.type = INPUT_KEYBOARD;
 		in.ki.wVk = VK_LWIN;
+		// 同时带扫描码：只填 wVk 时部分系统组合/Shell 的 Win 状态跟踪会认不出这是一次
+		// 真正的 Win 事件（录音/截图类的 Win 组合尤其明显），抬起后 Win 可能还卡着。
+		in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_LWIN, MAPVK_VK_TO_VSC));
 		in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
 		SendInput(1, &in, sizeof(INPUT));
 	}
@@ -175,8 +178,9 @@ namespace
 		if (const UINT bit = modBit(kb->vkCode)) {
 			// 记录 Win 的真实物理状态（给面板重装钩子时恢复修饰键用）
 			if (bit == MOD_WIN) g_winDown.store(!up, std::memory_order_relaxed);
-			// Win 的抬起：本次组合如果是本进程的 Win 热键，就连抬起一起吞掉，
-			// 否则系统会在松手时弹出开始菜单（快捷功能生效了，菜单也弹了）。
+			// Win 的抬起：本进程的 Win 热键（Deferred + g_winUsed）仍然连抬起一起吞掉，
+			// 否则系统会在松手时弹出开始菜单；已经放行给系统的组合（Forwarded）则
+			// 把物理抬起也交出去，避免补发抬起失败/被忽略时 Win 卡在按下。
 			if (bit == MOD_WIN && g_winDeferredOn.load(std::memory_order_relaxed)) {
 				g_liveMods &= ~bit;
 				if (up) {
@@ -185,19 +189,25 @@ namespace
 					switch (g_winState) {
 					case WinKeyState::Forwarded:
 						releaseForwardedWin();
-						break;
+						// 系统已经通过补发的 Win down 看到了这次组合；物理抬起也放过去。
+						// 补发抬起如果被新前台 / Shell 忽略，只吞物理抬起会把 Win 卡在按下
+						// （Win+I 打开设置、Win+Shift+S 打开截图工具后最容易复现）。
+						g_winUsed = false;
+						return CallNextHookEx(nullptr, code, wp, lp);
 					case WinKeyState::Deferred:
 						// 命中过组合 → 什么都不补（不弹菜单）；只按了 Win → 补发按下+抬起，开始菜单照常
 						if (!g_winUsed) { injectWin(false); injectWin(true); }
 						g_winState = WinKeyState::Idle;
-						break;
+						g_winUsed = false;
+						return 1;
 					case WinKeyState::Idle:
 					default:
-						// 没见过这次按下（钩子刚重建 / 上一次抬起丢了）：吞掉，不补任何事件
-						break;
+						// 没见过这次按下（钩子刚重建 / 上一次抬起丢了）：维持原来的吞掉逻辑。
+						// 这里不能随便放行：如果系统在钩子重建前看到过 Win 按下，会把抬起
+						// 当成一次普通 Win 松手而弹出开始菜单。
+						g_winUsed = false;
+						return 1;
 					}
-					g_winUsed = false;
-					return 1;
 				}
 				// 按下：上一次的 Forwarded 还没等到抬起就把状态弄丢了，先补抬起再重新扣住
 				releaseForwardedWin();
@@ -514,6 +524,10 @@ namespace HotkeyHook
 		// 若停在 Forwarded，系统那边还按着我们补发的 Win，必须先补回抬起；
 		// 否则钩子重建后状态丢失，Win 就永远卡在按下（之后按任何键都触发 Win 快捷键）。
 		releaseForwardedWin();
+		// Deferred 也要归零：它表示"系统还没看到 Win 按下"，钩子线程退出后这个
+		// 中间态没有意义；留着它，重建后按任意键会凭空补发一个 Win down（没有对应的
+		// Win up），同样会把 Win 卡住。
+		g_winState = WinKeyState::Idle;
 		g_winUsed = false;
 		g_winDown.store(false, std::memory_order_relaxed);
 		// 换代：把还压在消息队列里的旧 kMsgFire 全部作废

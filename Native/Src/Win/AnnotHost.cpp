@@ -1036,6 +1036,9 @@ void AnnotHost::presentSelectedAnnotStyle()
 	shapeHover->syncToolFromShape();
 	toolSub->refreshStyleToggles();
 	toolSub->selectColorByValue(shapeHover->styleColorValue());
+	// 到这一步工具状态才完全等于选中标注的样式：把它记成「载入时的基准」，
+	// 之后用户改了哪一项，取消选中时就只保留那一项（记忆工具样式）。
+	toolSub->markShapeStyleSynced();
 	// 序号：属性栏输入框显示选中标注的实际文字，编辑时回写它
 	if (auto* num = castAs<ShapeNumber>(shapeHover))
 		toolSub->showSelectedNumberValue(num->displayLabel());
@@ -1060,6 +1063,7 @@ void AnnotHost::applySelectedAnnotStyleToTool()
 	if (!toolSub->chromeVisible()) return;
 	toolSub->refreshStyleToggles();
 	toolSub->selectColorByValue(shapeHover->styleColorValue());
+	toolSub->markShapeStyleSynced();
 	if (auto* num = castAs<ShapeNumber>(shapeHover))
 		toolSub->showSelectedNumberValue(num->displayLabel());
 	else

@@ -216,6 +216,12 @@ public:
 	void stepNumber(int delta);
 	// 记忆工具样式：多边形边数 / 星形角数变化时保存
 	void rememberShapeSides(bool star, int v);
+	// 记忆工具样式（会话内）：透明度 / 圆角变化时记录，换工具回来还接着用
+	void rememberOpacity(int percent);
+	void rememberCornerRadius(float radius);
+	// 选中标注把它的样式载入工具之后调用（AnnotHost）：记下「载入时」的值，
+	// 收栏/取消选中时只保留用户真正改过的项，没动过的仍还原成工具原来的默认。
+	void markShapeStyleSynced();
 	// 记忆工具样式：把当前工具的粗细 / 字号落盘（换工具、收栏时调；滑动过程中不写盘）
 	void flushRememberedSize();
 	RECT workAreaRect() const;
@@ -385,6 +391,7 @@ private:
 		bool isTextBold{}, isTextItalic{}, isTextStroke{}, isHighlightBorder{}, isHighlightEllipse{}, isMosaicBlur{};
 		bool isNumberNoTail{};
 		int rectKind{}, polygonSides{}, starPoints{}, arrowHead{}, lineKind{}, numberStyle{};
+		int rectOpacity{}, penMarkerOpacity{};
 		float cornerRadius{}, lastCornerRadius{}, sliderVal{}, sliderMin{}, sliderMax{}, textStrokeWidth{};
 		UINT strokeColorIndex{};
 		std::wstring curSliderKey;
@@ -395,6 +402,15 @@ private:
 	};
 	bool stylePreviewActive_{ false };
 	StylePreviewSnapshot stylePreview_;
+	// 选中标注载入样式后的快照：endShapeStylePreview 时用它判断“用户改了哪几项”
+	StylePreviewSnapshot shapeSynced_;
+	bool shapeSyncedValid_{ false };
+	// 会话内数值记忆（按工具）：透明度 / 圆角；新一次截图（ToolSub 重建）时清空
+	std::unordered_map<std::wstring, int> opacityMem_;
+	std::unordered_map<std::wstring, float> cornerMem_;
+	void capturePreviewSnapshot(StylePreviewSnapshot& s) const;
+	void restorePreviewSnapshot();
+	void mergePreviewSnapshot();
 	// —— 多选批量属性 ——
 	bool multiStyleActive_{ false };
 	MultiStyleFlags multiMixed_;

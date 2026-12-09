@@ -487,6 +487,18 @@ void ToolSub::rememberShapeSides(bool star, int v)
 	saveLastInt(ToolKey::Rect, star ? DesignKey::Points : DesignKey::Sides, v);
 }
 
+void ToolSub::rememberOpacity(int percent)
+{
+	if (!rememberToolStyle() || curToolId.empty()) return;
+	opacityMem_[curToolId] = std::clamp(percent, 10, 100);
+}
+
+void ToolSub::rememberCornerRadius(float radius)
+{
+	if (!rememberToolStyle() || curToolId.empty()) return;
+	cornerMem_[curToolId] = std::clamp(radius, 0.f, 100.f);
+}
+
 void ToolSub::flushRememberedSize()
 {
 	if (!hasTools || curToolId.empty() || curSliderKey.empty()) return;
@@ -499,6 +511,15 @@ void ToolSub::showRectTools()
 {
 	if (curToolId == L"rect" && hasTools) return;
 	beginTool(L"rect");
+	// 记忆工具样式（会话内）：透明度 / 圆角回到本次截图里上次用过的值
+	if (rememberToolStyle()) {
+		if (auto it = opacityMem_.find(curToolId); it != opacityMem_.end())
+			rectOpacity = std::clamp(it->second, 10, 100);
+		if (auto it = cornerMem_.find(curToolId); it != cornerMem_.end()) {
+			cornerRadius = std::clamp(it->second, 0.f, 100.f);
+			if (cornerRadius > 0.f) lastCornerRadius = cornerRadius;
+		}
+	}
 	// 初始属性：默认形态（0 矩形 / 1 椭圆 / 2 多边形 / 3 星形）+ 边数 / 角数。
 	// defaultForm 只认「初始属性」：它决定工具栏图标、属性栏形态顺序、以及属性栏里
 	// 哪一款不再重复。「记忆工具样式」不参与默认形态/顺序，只决定下面默认选中哪一款。
@@ -807,7 +828,10 @@ void ToolSub::applyPenMarkerState(bool on)
 		// 初始属性：荧光笔自己的默认不透明度 / 默认粗细。
 		// 正在展示选中荧光笔的属性时不能用初始属性顶掉它的值（否则会当场改掉那条标注）。
 		if (!stylePreviewActive_) {
-			const int op = designInt(ToolKey::Marker, DesignKey::Opacity, -1);
+			int op = designInt(ToolKey::Marker, DesignKey::Opacity, -1);
+			if (rememberToolStyle()) {
+				if (auto it = opacityMem_.find(curToolId); it != opacityMem_.end()) op = it->second;
+			}
 			if (op >= 0) penMarkerOpacity = std::clamp(op, 10, 100);
 			const int mw = designInt(ToolKey::Marker, DesignKey::Width, -1);
 			if (mw >= 0) {
@@ -919,6 +943,7 @@ void ToolSub::setPenSlotMode(const std::wstring& slotId)
 		isPenFade = true;
 		isPenSoft = false;
 		isPenDash = false;
+		isPenMarker = false;
 	}
 	else if (slotId == L"pen") {
 		isPenFade = false;
@@ -927,21 +952,34 @@ void ToolSub::setPenSlotMode(const std::wstring& slotId)
 
 void ToolSub::showPenTools()
 {
+	const bool fresh = (curToolId != L"pen" || !hasTools);
 	beginTool(L"pen");
+	// 记忆工具样式（会话内）：荧光笔不透明度回到本次截图里上次用过的值
+	if (rememberToolStyle()) {
+		if (auto it = opacityMem_.find(curToolId); it != opacityMem_.end())
+			penMarkerOpacity = std::clamp(it->second, 10, 100);
+	}
+	auto currentPenForm = [this]() {
+		// 虚线是独立开关，不算画笔形态；记忆只记常规 / 软笔 / 荧光笔
+		if (isPenMarker) return 3;
+		if (isPenSoft) return 1;
+		return 0;
+	};
+	auto savePenForm = [this, currentPenForm]() {
+		if (!isPenFade) saveLastInt(ToolKey::Pen, DesignKey::Form, currentPenForm());
+	};
 	// 初始属性：0 普通 / 1 软笔 / 2 虚线 / 3 荧光笔（渐隐画笔不参与）
 	int defaultPen = 0;
 	if (!isPenFade) {
-		const int form = designInt(ToolKey::Pen, DesignKey::Form, -1);
-		if (form == 0 || form == 1 || form == 3) defaultPen = form;
-		if (form == 3) {
-			isPenMarker = true;
-			isPenSoft = false;
-			isPenDash = false;
-		}
-		else if (!isPenMarker) {
-			if (form == 0) { isPenSoft = false; isPenDash = false; }
-			else if (form == 1) { isPenSoft = true; isPenDash = false; }
-			else if (form == 2) { isPenSoft = false; isPenDash = true; }
+		const int designForm = designInt(ToolKey::Pen, DesignKey::Form, -1);
+		if (designForm == 0 || designForm == 1 || designForm == 3) defaultPen = designForm;
+		// 只在「重新打开工具」时套用记忆；同一栏内切形态后刷新不能把刚选的形态顶回去
+		if (fresh) {
+			const int form = rememberInt(ToolKey::Pen, DesignKey::Form, designForm);
+			const int f = (form >= 0 && form <= 3) ? form : 0;
+			isPenMarker = (f == 3);
+			isPenSoft = (f == 1);
+			isPenDash = (f == 2);
 		}
 	}
 	if (isPenSoft && isPenDash) isPenDash = false;
@@ -964,12 +1002,13 @@ void ToolSub::showPenTools()
 		syncMarkerOpacitySlider();
 	};
 	// 回到「初始属性」里配置的默认画笔形态（常规 / 软笔 / 荧光笔）
-	auto applyDefaultPenForm = [this, defaultPen]() {
+	auto applyDefaultPenForm = [this, defaultPen, savePenForm]() {
 		isPenFade = false;
 		isPenDash = false;
-		if (defaultPen == 3) { applyPenMarkerState(true); return; }
+		if (defaultPen == 3) { applyPenMarkerState(true); savePenForm(); return; }
 		isPenMarker = false;
 		isPenSoft = (defaultPen == 1);
+		savePenForm();
 	};
 	// 形态顺序跟随「初始属性」；默认形态已在工具栏，属性栏里不再重复
 	auto penForms = orderedFormsFor(L"pen", defaultPen);
@@ -983,7 +1022,7 @@ void ToolSub::showPenTools()
 			markerBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(markerBtn, isPenMarker);
 			tip->bind(markerBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.marker"));
-			markerBtn->onClick.add([this, refreshPenForms](Ling::Button* b) {
+			markerBtn->onClick.add([this, refreshPenForms, savePenForm](Ling::Button* b) {
 				const bool panelOn = nestedPanel && nestedPanel->isOpen()
 					&& nestedPanel->kind() == ToolNestedPanel::Kind::PenOpacity;
 				const bool colorOn = colorPanel && colorPanel->isOpen();
@@ -992,6 +1031,7 @@ void ToolSub::showPenTools()
 					applyPenMarkerState(false);
 					refreshPenForms();
 					updateDashAvailability();
+					savePenForm();
 					win->onToolStyleChanged();
 					return;
 				}
@@ -1000,6 +1040,7 @@ void ToolSub::showPenTools()
 				closeColorPopup();
 				refreshPenForms();
 				if (!panelOn) nestedPanel->openPenOpacity(workAreaRect(), b);
+				savePenForm();
 				win->onToolStyleChanged();
 			});
 			registerStyleToggle([this] { return isPenMarker; }, [this] { applyPenMarkerState(false); });
@@ -1012,7 +1053,7 @@ void ToolSub::showPenTools()
 			softBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(softBtn, isPenSoft);
 			tip->bind(softBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.softPen"));
-			softBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm](Ling::Button*) {
+			softBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm, savePenForm](Ling::Button*) {
 				if (isPenSoft) {
 					// 再点一次 = 回到初始属性里的默认形态（默认是荧光笔时回到荧光笔）
 					applyDefaultPenForm();
@@ -1026,6 +1067,7 @@ void ToolSub::showPenTools()
 				}
 				refreshPenForms();
 				updateDashAvailability();
+				savePenForm();
 				win->onToolStyleChanged();
 			});
 			registerStyleToggle([this] { return isPenSoft; }, [this] { isPenSoft = false; });
@@ -1039,7 +1081,7 @@ void ToolSub::showPenTools()
 			penBaseBtn->setFontSize(ToolbarTheme::iconSize);
 			applyToggleStyle(penBaseBtn, !isPenMarker && !isPenSoft);
 			tip->bind(penBaseBtn, Lang::get(c.tipKey ? c.tipKey : L"tool.penDefault"));
-			penBaseBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm](Ling::Button*) {
+			penBaseBtn->onClick.add([this, refreshPenForms, applyDefaultPenForm, savePenForm](Ling::Button*) {
 				if (!isPenMarker && !isPenSoft) {
 					// 已经是常规画笔：再点一次回到初始属性里的默认形态
 					applyDefaultPenForm();
@@ -1057,6 +1099,7 @@ void ToolSub::showPenTools()
 				if (nestedPanel && nestedPanel->isOpen()
 					&& nestedPanel->kind() == ToolNestedPanel::Kind::PenOpacity)
 					closeNestedPanel();
+				savePenForm();
 				win->onToolStyleChanged();
 			});
 		}
@@ -1070,7 +1113,7 @@ void ToolSub::showPenTools()
 	dashBtn->setFontSize(ToolbarTheme::iconSize);
 	applyToggleStyle(dashBtn, isPenDash);
 	tip->bind(dashBtn, Lang::get(L"tool.dash"));
-	dashBtn->onClick.add([this](Ling::Button*) {
+	dashBtn->onClick.add([this, savePenForm](Ling::Button*) {
 		if (isPenMarker || isPenSoft) return;   // 荧光笔/软笔不支持虚线
 		isPenDash = !isPenDash;
 		if (isPenDash) {
@@ -1081,6 +1124,7 @@ void ToolSub::showPenTools()
 		}
 		applyToggleStyle(dashBtn, isPenDash);
 		updateDashAvailability();
+		savePenForm();
 		win->onToolStyleChanged();
 	});
 	registerStyleToggle([this] { return isPenDash; }, [this] { isPenDash = false; });
@@ -1368,14 +1412,17 @@ void ToolSub::showWatermarkTools()
 
 void ToolSub::showHighlightTools()
 {
+	const bool fresh = (curToolId != L"highlight" || !hasTools);
 	beginTool(L"highlight");
 	// 初始属性：0 矩形 / 1 椭圆；边框开关单独存
 	int defaultHi = 0;
 	{
 		const int form = designInt(ToolKey::Highlight, DesignKey::Form, -1);
-		if (form >= 0) {
-			defaultHi = (form == 1) ? 1 : 0;
-			isHighlightEllipse = (form == 1);
+		if (form >= 0) defaultHi = (form == 1) ? 1 : 0;
+		// 记忆工具样式：只在重新打开工具时恢复上次形态
+		if (fresh) {
+			const int last = rememberInt(ToolKey::Highlight, DesignKey::Form, defaultHi);
+			isHighlightEllipse = (last == 1);
 		}
 		const int border = designInt(ToolKey::Highlight, DesignKey::Border, -1);
 		if (border >= 0) isHighlightBorder = (border == 1);
@@ -1386,6 +1433,9 @@ void ToolSub::showHighlightTools()
 		if (c.value == 1) {
 			hiEllipseBtn = makeToggleBtn(c.glyph ? c.glyph : Icon::Ellipse, &isHighlightEllipse,
 				c.tipKey ? c.tipKey : L"tool.highlightEllipse", L"ellipse");
+			hiEllipseBtn->onClick.add([this](Ling::Button*) {
+				saveLastInt(ToolKey::Highlight, DesignKey::Form, isHighlightEllipse ? 1 : 0);
+			});
 		}
 		else {
 			auto* b = contentNode->makeChild<Ling::Button>();
@@ -1399,6 +1449,7 @@ void ToolSub::showHighlightTools()
 			b->onClick.add([this, b](Ling::Button*) {
 				isHighlightEllipse = false;
 				applyToggleStyle(b, true);
+				saveLastInt(ToolKey::Highlight, DesignKey::Form, 0);
 				win->onToolStyleChanged();
 			});
 		}
@@ -2306,9 +2357,11 @@ void ToolSub::resetStyleToDefaults()
 	arrowHead = rememberInt(ToolKey::Arrow, DesignKey::Head, ArrowDefault);
 	isLine = false;
 	lineKind = rememberInt(ToolKey::Line, DesignKey::Form, LineDimension);
-	isPenDash = false;
-	isPenSoft = false;
-	isPenMarker = false;
+	// 画笔形态与形状/箭头同一套：记忆开启时取上次用过的形态，关闭时回初始属性
+	const int pf = rememberInt(ToolKey::Pen, DesignKey::Form, 0);
+	isPenMarker = (pf == 3);
+	isPenSoft = (pf == 1);
+	isPenDash = (pf == 2);
 	// 荧光笔透明度也要回到「初始属性」，否则关闭工具再打开会沿用上一次的临时值
 	{
 		const int markerOp = designInt(ToolKey::Marker, DesignKey::Opacity, -1);
@@ -2321,21 +2374,25 @@ void ToolSub::resetStyleToDefaults()
 	textStrokeWidth = 2.f;
 	strokeColorIndex = 5;
 	isHighlightBorder = designInt(ToolKey::Highlight, DesignKey::Border, 0) != 0;
-	isHighlightEllipse = designInt(ToolKey::Highlight, DesignKey::Form, 0) == 1;
+	isHighlightEllipse = rememberInt(ToolKey::Highlight, DesignKey::Form,
+		designInt(ToolKey::Highlight, DesignKey::Form, 0)) == 1;
 	isMosaicBlur = designInt(ToolKey::Mosaic, DesignKey::Form, 0) == 1;
 	numberStyle = rememberInt(ToolKey::Number, DesignKey::Form, NumberDigit);
 	isNumberNoTail = false;
-	// 颜色/粗细的会话记忆也清掉：重新打开按初始属性来（记忆开关开启时改从 Setting 读）
-	selectColorIndex = 0;
-	sliderMem.clear();
-	colorIndexMem.clear();
+	// 关掉「记忆工具样式」才会话记忆也清掉；开启时颜色/粗细/透明度/圆角要在
+	// 本次截图里跨工具沿用（新一次截图 ToolSub 重建，自然回到初始属性）。
+	if (!rememberToolStyle()) {
+		selectColorIndex = 0;
+		sliderMem.clear();
+		colorIndexMem.clear();
+		opacityMem_.clear();
+		cornerMem_.clear();
+	}
 	updateDashAvailability();
 }
 
-void ToolSub::beginShapeStylePreview()
+void ToolSub::capturePreviewSnapshot(StylePreviewSnapshot& s) const
 {
-	if (stylePreviewActive_) return;
-	auto& s = stylePreview_;
 	s.isEllipse = isEllipse; s.isRectFill = isRectFill; s.isRectDash = isRectDash;
 	s.isNumberNoTail = isNumberNoTail;
 	s.isArrowDash = isArrowDash; s.isArrowRound = isArrowRound; s.isLine = isLine;
@@ -2346,6 +2403,7 @@ void ToolSub::beginShapeStylePreview()
 	s.isMosaicBlur = isMosaicBlur;
 	s.rectKind = rectKind; s.polygonSides = polygonSides; s.starPoints = starPoints;
 	s.arrowHead = arrowHead; s.lineKind = lineKind; s.numberStyle = numberStyle;
+	s.rectOpacity = rectOpacity; s.penMarkerOpacity = penMarkerOpacity;
 	s.cornerRadius = cornerRadius; s.lastCornerRadius = lastCornerRadius;
 	s.sliderVal = sliderVal; s.sliderMin = sliderMin; s.sliderMax = sliderMax;
 	s.curSliderKey = curSliderKey;
@@ -2354,14 +2412,26 @@ void ToolSub::beginShapeStylePreview()
 	s.customColor = colors[customColorIndex];
 	s.sliderMem = sliderMem;
 	s.colorIndexMem = colorIndexMem;
+}
+
+void ToolSub::beginShapeStylePreview()
+{
+	if (stylePreviewActive_) return;
+	capturePreviewSnapshot(stylePreview_);
+	shapeSyncedValid_ = false;
 	stylePreviewActive_ = true;
 }
 
-void ToolSub::endShapeStylePreview()
+void ToolSub::markShapeStyleSynced()
 {
+	// 选中标注后 syncToolFromShape() 会把它的样式载入工具：此刻的值就是「没改过」的基准。
 	if (!stylePreviewActive_) return;
-	stylePreviewActive_ = false;
-	endMultiStyle();
+	capturePreviewSnapshot(shapeSynced_);
+	shapeSyncedValid_ = true;
+}
+
+void ToolSub::restorePreviewSnapshot()
+{
 	auto& s = stylePreview_;
 	isEllipse = s.isEllipse; isRectFill = s.isRectFill; isRectDash = s.isRectDash;
 	isNumberNoTail = s.isNumberNoTail;
@@ -2373,6 +2443,7 @@ void ToolSub::endShapeStylePreview()
 	isMosaicBlur = s.isMosaicBlur;
 	rectKind = s.rectKind; polygonSides = s.polygonSides; starPoints = s.starPoints;
 	arrowHead = s.arrowHead; lineKind = s.lineKind; numberStyle = s.numberStyle;
+	rectOpacity = s.rectOpacity; penMarkerOpacity = s.penMarkerOpacity;
 	cornerRadius = s.cornerRadius; lastCornerRadius = s.lastCornerRadius;
 	sliderVal = s.sliderVal; sliderMin = s.sliderMin; sliderMax = s.sliderMax;
 	curSliderKey = s.curSliderKey;
@@ -2381,6 +2452,69 @@ void ToolSub::endShapeStylePreview()
 	colors[customColorIndex] = s.customColor;
 	sliderMem = s.sliderMem;
 	colorIndexMem = s.colorIndexMem;
+}
+
+// 「记忆工具样式」打开时：收栏/取消选中不整体还原，而是逐项比较
+//「载入选中标注时的值」和「现在的值」—— 用户改过的项留着，没动过的还回工具原来的默认。
+// 这样改完颜色/粗细/边数/透明度，下一条新标注直接用新值，但随手点一下旧标注不会
+// 把它的整套样式沾到后面的新标注上。
+void ToolSub::mergePreviewSnapshot()
+{
+	if (!shapeSyncedValid_) { restorePreviewSnapshot(); return; }
+	auto& b = stylePreview_;
+	const auto& s = shapeSynced_;
+	auto pickB = [](bool cur, bool syn, bool base) { return cur != syn ? cur : base; };
+	auto pickI = [](int cur, int syn, int base) { return cur != syn ? cur : base; };
+	auto pickF = [](float cur, float syn, float base) {
+		return std::fabs(cur - syn) > 0.01f ? cur : base;
+	};
+	auto pickU = [](UINT cur, UINT syn, UINT base) { return cur != syn ? cur : base; };
+	isEllipse = pickB(isEllipse, s.isEllipse, b.isEllipse);
+	isRectFill = pickB(isRectFill, s.isRectFill, b.isRectFill);
+	isRectDash = pickB(isRectDash, s.isRectDash, b.isRectDash);
+	isNumberNoTail = pickB(isNumberNoTail, s.isNumberNoTail, b.isNumberNoTail);
+	isArrowDash = pickB(isArrowDash, s.isArrowDash, b.isArrowDash);
+	isArrowRound = pickB(isArrowRound, s.isArrowRound, b.isArrowRound);
+	isLine = pickB(isLine, s.isLine, b.isLine);
+	isPenDash = pickB(isPenDash, s.isPenDash, b.isPenDash);
+	isPenSoft = pickB(isPenSoft, s.isPenSoft, b.isPenSoft);
+	isPenMarker = pickB(isPenMarker, s.isPenMarker, b.isPenMarker);
+	isTextBold = pickB(isTextBold, s.isTextBold, b.isTextBold);
+	isTextItalic = pickB(isTextItalic, s.isTextItalic, b.isTextItalic);
+	isTextStroke = pickB(isTextStroke, s.isTextStroke, b.isTextStroke);
+	isHighlightBorder = pickB(isHighlightBorder, s.isHighlightBorder, b.isHighlightBorder);
+	isHighlightEllipse = pickB(isHighlightEllipse, s.isHighlightEllipse, b.isHighlightEllipse);
+	isMosaicBlur = pickB(isMosaicBlur, s.isMosaicBlur, b.isMosaicBlur);
+	rectKind = pickI(rectKind, s.rectKind, b.rectKind);
+	polygonSides = pickI(polygonSides, s.polygonSides, b.polygonSides);
+	starPoints = pickI(starPoints, s.starPoints, b.starPoints);
+	arrowHead = pickI(arrowHead, s.arrowHead, b.arrowHead);
+	lineKind = pickI(lineKind, s.lineKind, b.lineKind);
+	numberStyle = pickI(numberStyle, s.numberStyle, b.numberStyle);
+	rectOpacity = pickI(rectOpacity, s.rectOpacity, b.rectOpacity);
+	penMarkerOpacity = pickI(penMarkerOpacity, s.penMarkerOpacity, b.penMarkerOpacity);
+	cornerRadius = pickF(cornerRadius, s.cornerRadius, b.cornerRadius);
+	lastCornerRadius = pickF(lastCornerRadius, s.lastCornerRadius, b.lastCornerRadius);
+	sliderVal = pickF(sliderVal, s.sliderVal, b.sliderVal);
+	sliderMin = b.sliderMin; sliderMax = b.sliderMax; curSliderKey = b.curSliderKey;
+	textStrokeWidth = pickF(textStrokeWidth, s.textStrokeWidth, b.textStrokeWidth);
+	strokeColorIndex = pickU(strokeColorIndex, s.strokeColorIndex, b.strokeColorIndex);
+	selectColorIndex = pickU(selectColorIndex, s.selectColorIndex, b.selectColorIndex);
+	if (sessionCustomColor == s.sessionCustomColor) sessionCustomColor = b.sessionCustomColor;
+	colors[customColorIndex] = sessionCustomColor;
+	// 颜色/粗细的会话记忆本身就是“用户改了什么记什么”，不还原
+}
+
+void ToolSub::endShapeStylePreview()
+{
+	if (!stylePreviewActive_) return;
+	stylePreviewActive_ = false;
+	// 记忆工具样式：只保留用户改过的项；否则整体还原成选中前的工具默认值。
+	const bool keepChanges = rememberToolStyle() && shapeSyncedValid_;
+	shapeSyncedValid_ = false;
+	endMultiStyle();
+	if (keepChanges) mergePreviewSnapshot();
+	else restorePreviewSnapshot();
 	refreshStyleToggles();
 	updateSliderValueLabel();
 	if (slider) {
@@ -2398,6 +2532,7 @@ void ToolSub::commitShapeStylePreview()
 {
 	if (!stylePreviewActive_) return;
 	stylePreviewActive_ = false;
+	shapeSyncedValid_ = false;
 }
 
 ToolSub::StyleState ToolSub::captureStyleState() const
@@ -3690,6 +3825,7 @@ void ToolSub::initMarkerOpacitySlider()
 			// 当前不是荧光笔：滑条已置灰，拖动不生效
 			if (!markerOpacityActive()) { syncMarkerOpacitySlider(); return; }
 			penMarkerOpacity = std::clamp((int)std::lround(nv), 10, 100);
+			rememberOpacity(penMarkerOpacity);
 			// 选中/刚画完的荧光笔本体立即跟着变；没有本体时画一条半透明笔迹预览
 			applyLiveHighlighterStyle();
 			notifyStyleChanged();

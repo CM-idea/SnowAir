@@ -342,10 +342,12 @@ std::wstring KeyCapture::keyToStr(UINT vkCode)
     case VK_LWIN:    return L"LWin";
     case VK_RWIN:    return L"RWin";
     case VK_CAPITAL: return L"CapsLock";
-    case VK_F1: return L"F1"; case VK_F2: return L"F2"; case VK_F3: return L"F3";
-    case VK_F4: return L"F4"; case VK_F5: return L"F5"; case VK_F6: return L"F6";
-    case VK_F7: return L"F7"; case VK_F8: return L"F8"; case VK_F9: return L"F9";
-    case VK_F10: return L"F10"; case VK_F11: return L"F11"; case VK_F12: return L"F12";
+    // F1-F24 连续：F13-F24 常见于部分键盘 / 小键盘，录制后要能落盘并在 strToKey 里认回来
+    case VK_F1: case VK_F2: case VK_F3: case VK_F4: case VK_F5: case VK_F6:
+    case VK_F7: case VK_F8: case VK_F9: case VK_F10: case VK_F11: case VK_F12:
+    case VK_F13: case VK_F14: case VK_F15: case VK_F16: case VK_F17: case VK_F18:
+    case VK_F19: case VK_F20: case VK_F21: case VK_F22: case VK_F23: case VK_F24:
+        return L"F" + std::to_wstring(vkCode - VK_F1 + 1);
     case VK_UP: return L"Up"; case VK_DOWN: return L"Down";
     case VK_LEFT: return L"Left"; case VK_RIGHT: return L"Right";
     case VK_RETURN:  return L"Enter";
