@@ -28,9 +28,9 @@
 
 ## 构建说明
 
-SnowAir 本体以 **Apache License 2.0** 开源；运行依赖定制版 Ling（含未公开实现），该分支不随仓库发布，因此不提供从源码直接构建。
+SnowAir Lite 本体以 **Apache License 2.0** 开源；运行依赖定制版 Ling（含未公开实现），该分支不随仓库发布，因此不提供从源码直接构建。
 
-需要运行请使用 [Releases](https://github.com/CM-idea/SnowAir/releases) 中的 `SnowAir.exe`。
+需要运行请使用 [Releases](https://github.com/CM-idea/SnowAir/releases) 中的 `SnowAir-Lite.exe`。
 
 ## 命令行
 
@@ -38,6 +38,7 @@ SnowAir 本体以 **Apache License 2.0** 开源；运行依赖定制版 Ling（�
 
 ```text
 SnowAir.exe                     # 托盘待命（默认）
+SnowAir.exe --reset                   # 重置配置 config.json 后启动
 SnowAir.exe --auto-quit=true          # 截完即退出
 SnowAir.exe --enter=pin               # 贴图
 SnowAir.exe --enter=long              # 长截图
@@ -58,6 +59,8 @@ SnowAir.exe --enter=tray              # 仅托盘（等同于默认行为）
 默认：`%AppData%\SnowAir\`（配置、语言、插件、本机数据）
 
 用户设置在 `config.json`；本机数据（剪贴板历史、截图/录屏历史、上次选区）在 `local.json`，图片缓存在 `Clipboard\`。本机数据即使配置放在便携目录 / 同步盘，也不会跟着同步。
+
+运行日志在 `%LocalAppData%\SnowAir\Logs\`（按天一个文件，自动保留 2 天）；设置 → 关于 → 运行日志可直接打开。
 
 ## OCR 插件
 
