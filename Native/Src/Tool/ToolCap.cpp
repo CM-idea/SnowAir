@@ -560,29 +560,8 @@ void ToolCap::showToolSubForEffective(const std::wstring& eff)
 {
 	auto* host = annotHost();
 	if (!host || !host->toolSub) return;
-	if (eff == L"rect") host->toolSub->showRectTools();
-	else if (eff == L"arrow") {
-		// 记忆工具样式：还原上次用的箭头样式（大箭头 / 双箭头 …）
-		if (Setting::get()->getRememberToolStyle())
-			host->toolSub->arrowHead = Setting::get()->getLastArrowHead();
-		host->toolSub->isLine = false;
-		host->toolSub->showArrowTools();
-	}
-	else if (eff == L"line") {
-		// 标注 = 只有轴线的线段：虚线 / 圆头 / 颜色 / 粗细
-		host->toolSub->isLine = true;
-		host->toolSub->showLineTools();
-	}
-	else if (eff == L"pen") host->toolSub->showPenTools();
-	else if (eff == L"number") host->toolSub->showNumberTools();
-	else if (eff == L"text") host->toolSub->showTextTools();
-	else if (eff == L"mosaic") host->toolSub->showMosaicTools();
-	else if (eff == L"patina") host->toolSub->showPatinaTools();
-	else if (eff == L"watermark") host->toolSub->showWatermarkTools();
-	else if (eff == L"highlight") host->toolSub->showHighlightTools();
-	else if (eff == L"eraser") host->toolSub->showEraserTools();
-	else if (eff == L"opacity") host->toolSub->showOpacityTools();
-	else host->toolSub->hideTools();
+	// 属性栏内容只由宿主那一份映射决定（含收掉正在编辑的文字）
+	host->showToolPanel(eff);
 }
 
 AnnotHost* ToolCap::annotHost() const
@@ -613,13 +592,37 @@ void ToolCap::syncOcrTranslateButtons()
 void ToolCap::syncActionStates()
 {
 	syncOcrTranslateButtons();
+	syncWatermarkState();
 	if (!winCap) return;
 	const bool pierce = winCap->mouseTransparent();
 	const bool cursorOn = winCap->showCursorEnabled();
 	for (auto* b : btns) {
 		if (!b) continue;
-		if (b->id == L"show-cursor") { if (cursorOn) applySelectedStyle(b); else applyNormalStyle(b); }
+		if (b->id == L"show-cursor") {
+			if (cursorOn) applySelectedStyle(b); else applyNormalStyle(b);
+			// 提示文字同样是"状态"的一部分：开着时写"隐藏光标"，否则写"显示光标"
+			bindTip(b, Lang::get(cursorOn ? L"tool.hideCursor" : L"tool.showCursor"), b->id);
+		}
 		else if (b->id == L"mouse-through") { if (pierce) applySelectedStyle(b); else applyNormalStyle(b); }
+	}
+}
+
+// 水印槽位的亮灭 = 「这个功能是不是开着」：
+//   · 点水印 = 打开属性栏 = 正在使用 → 亮；
+//   · 再点一次 = 收起属性栏：没输入过自定义文字 → 功能关闭 → 灭；
+//   · 输入过自定义文字 → 再点只收栏，图标保持亮（看的是"有没有自定义文字"，
+//     不看画面上还有没有水印层 —— 撤销掉水印层也不会把图标弄灭）。
+void ToolCap::syncWatermarkState()
+{
+	auto* host = annotHost();
+	if (!host) return;
+	for (auto* b : btns) {
+		if (!b || b->id != L"mosaic") continue;
+		// 槽位当前显示的不是水印（马赛克 / 包浆）就没有水印图标可点
+		if (resolveToolId(b->id) != L"watermark") return;
+		if (host->watermarkActive()) applySelectedStyle(b);
+		else applyNormalStyle(b);
+		return;
 	}
 }
 
@@ -670,12 +673,23 @@ void ToolCap::selectAnnotTool(const std::wstring& id)
 
 void ToolCap::onHoverMove(POINT pos)
 {
+	onHoverMoveInner(pos);
+	raiseOpenPropPopups();
+}
+
+void ToolCap::raiseOpenPropPopups()
+{
+	if (winCap && winCap->toolSub) winCap->toolSub->bringOpenPopupsTop();
+	else if (winPin && winPin->toolSub) winPin->toolSub->bringOpenPopupsTop();
+}
+
+void ToolCap::onHoverMoveInner(POINT pos)
+{
 	if (!picker) return;
 	if (draggingBar) {
 		cancelHidePicker();
 		picker->hidePicker();
 		hoverBtn = nullptr;
-		hoverSuppress = nullptr;
 		return;
 	}
 
@@ -708,7 +722,7 @@ void ToolCap::onHoverMove(POINT pos)
 			});
 	};
 
-	// 离开主栏 HWND：在气泡（或主栏↔气泡通道）上则保持，否则延迟关以便穿过空隙
+	// 离开主栏 HWND：光标在气泡上（或主栏↔气泡通道里）就保持，否则延迟收。
 	if (pos.x == INT_MAX) {
 		POINT screen{};
 		GetCursorPos(&screen);
@@ -716,7 +730,6 @@ void ToolCap::onHoverMove(POINT pos)
 			cancelHidePicker();
 			return;
 		}
-		hoverSuppress = nullptr; // 离开主栏后再次停悬算二次
 		if (picker->isOpen()) scheduleHidePicker();
 		return;
 	}
@@ -726,38 +739,26 @@ void ToolCap::onHoverMove(POINT pos)
 		if (b->isPosIn(pos)) { found = b; break; }
 	}
 
-	// 点按关闭后：停在同按钮上不再弹，直到移开
-	if (hoverSuppress) {
-		if (found == hoverSuppress) return;
-		hoverSuppress = nullptr;
-	}
-
-	POINT screen{};
-	GetCursorPos(&screen);
-	if (picker->isOpen() && picker->hitTestScreen(screen) && !found) {
-		cancelHidePicker();
-		return;
-	}
-
-	const auto* foundSubs = found ? getSubTools(found->id) : nullptr;
-	if (foundSubs && foundSubs->size() >= 2) {
-		if (found == hoverBtn && picker->isOpen()) {
-			cancelHidePicker();
+	// 统一触发：只看当前指针下的按钮有没有子工具，与「是否已选中」完全无关。
+	if (found) {
+		const auto* subs = getSubTools(found->id);
+		if (subs && subs->size() >= 2) {
+			// 同一个按钮的气泡已经开着：只保持，不重建
+			if (found == hoverBtn && picker->isOpen()) {
+				cancelHidePicker();
+				return;
+			}
+			openFor(found);
 			return;
 		}
-		openFor(found);
-		return;
-	}
-
-	if (found) {
-		// 明确停到无子工具图标 → 立刻关
-		hoverBtn = found;
+		// 移到没有子工具的按钮上：立刻收气泡
 		cancelHidePicker();
 		if (picker->isOpen()) picker->hidePicker();
+		hoverBtn = found;
 		return;
 	}
 
-	// 主栏内但不在图标上（顶边/缝隙）：保持打开，才能移到气泡
+	// 主栏内但不在图标上（顶边/缝隙）：保持打开，才能移进气泡
 	if (picker->isOpen()) cancelHidePicker();
 }
 
@@ -780,7 +781,6 @@ void ToolCap::onPickerHideTimer()
 	if (picker->hitKeepOpen(pt)) return;
 	picker->hidePicker();
 	hoverBtn = nullptr;
-	// suppress 保留：若仍停在原按钮上，由 onHoverMove 继续挡；已离开则下次停悬可弹
 }
 
 void ToolCap::attachToPin(WinPin* pin, const std::wstring& initialTool)
@@ -952,7 +952,6 @@ void ToolCap::onDragDown(POINT pos, bool isRight)
 		picker->hidePicker();
 	}
 	hoverBtn = nullptr;
-	hoverSuppress = nullptr;
 }
 
 void ToolCap::onDragMove(POINT pos)
@@ -1129,8 +1128,7 @@ WinCap* ToolCap::maskHost() const
 // 停悬气泡：按「快捷键提示」(功能设置 > 其他功能) 决定是否把该按钮当前的键位拼进文字，
 // 如 "形状" → "形状（1）"。贴图布局不属于命令表（贴图/镜像组已取消），故不提示。
 void ToolCap::bindTip(Ling::Button* btn, const std::wstring& text, const std::wstring& lookup)
-{
-	if (!tip || !btn) return;
+{	if (!tip || !btn) return;
 	std::wstring full = text;
 	if (!winPin && Setting::get() && Setting::get()->getHotkeyTip()) {
 		const unsigned surface = demoLayout ? CommandKeys::SurfaceFullscreen : CommandKeys::SurfaceCapture;
@@ -1303,35 +1301,99 @@ void ToolCap::cycleTool()
 	for (size_t k = 0; k < tools.size(); k++) {
 		if (tools[k]->id == curId) { next = (k + 1) % tools.size(); break; }
 	}
-	onClickCap(tools[next]);
+	// 与"按这个工具的系统按键"完全同一条路（含收气泡、焦点回落）
+	activateSlot(tools[next]->id);
 }
 
-void ToolCap::onClick(Ling::Button* btn)
+// 鼠标点击与「系统按键」的公共前段：收掉悬停气泡、定好画笔槽位的模式。
+void ToolCap::prepareClick(Ling::Button* btn)
 {
-	tip->hide();
 	cancelHidePicker();
 	if (picker) picker->hidePicker();
 	hoverBtn = nullptr;
-	hoverSuppress = btn; // 点按关气泡；同按钮需移开再停悬才再弹
 	// 渐隐画笔 / 画笔：一级槽位，底层同为 pen —— 钉图路径不经过 selectAnnotTool，这里统一先定模式
 	if ((btn->id == L"laser" || btn->id == L"pen")) {
 		if (auto* host = annotHost(); host && host->toolSub) host->toolSub->setPenSlotMode(btn->id);
 	}
-	// 再次点击已选中的工具：属性栏收着时先把它打开，属性栏已打开才关闭该工具。
-	// 演示画布默认只选中渐隐画笔、不展开属性栏，所以第一下是"打开属性栏"，第二下才是关闭。
-	// 这是所有工具共用的规则，不在演示画布里单独写。
-	if (!curId.empty() && btn->id == curId) {
-		auto* host = annotHost();
-		if (host && host->toolSub && !host->toolSub->chromeVisible()) {
-			if (winPin) onClickPin(btn);
-			else onClickCap(btn);
-			return;
-		}
-		cancelSelect();
-		return;
-	}
+	// 栏是 WS_EX_NOACTIVATE 悬浮窗：点完它键盘焦点会留在栏上，窗口内按键要转发一圈才回来，
+	// 字符键还会先被输入法吃掉一次。这里先把焦点要回会话窗，之后不管走哪条动作
+	// （含"取消"弹确认框、会话关闭）都不会再多动它。
+	if (winCap) winCap->refocusSessionWindow();
+}
+
+// 选中一个槽位（点击按钮 / 命令键 / 工具循环共用这一段）
+void ToolCap::clickSlot(Ling::Button* btn)
+{
 	if (winPin) onClickPin(btn);
 	else onClickCap(btn);
+}
+
+// 再次点击已选中的工具：属性栏收着时先把它打开，属性栏已打开才关闭该工具。
+// 演示画布默认只选中渐隐画笔、不展开属性栏，所以第一下是"打开属性栏"，第二下才是关闭。
+// 这是所有工具共用的规则，不在演示画布里单独写。
+void ToolCap::onClickSelected(Ling::Button* btn)
+{
+	auto* host = annotHost();
+	if (host && host->toolSub && !host->toolSub->chromeVisible()) {
+		clickSlot(btn);
+		return;
+	}
+	// 水印输入过自定义文字：它已经留在画面上继续生效，这一槽位就该保持选中（图标常亮）。
+	// 这时再点同一按钮只收属性栏；要退出水印请选别的工具，或右键逐层退出。
+	if (host && resolveToolId(btn->id) == L"watermark" && host->watermarkHasText()) {
+		host->collapseWatermarkBar();
+		return;
+	}
+	cancelSelect();
+}
+
+void ToolCap::onClick(Ling::Button* btn)
+{
+	prepareClick(btn);
+	if (!curId.empty() && btn->id == curId) {
+		onClickSelected(btn);
+		return;
+	}
+	clickSlot(btn);
+}
+
+// 「系统按键」→「点这颗按钮」。
+// 语义必须与鼠标点击完全一致：第一次是选中（属性栏随之打开），同一个键再按一次就是关闭。
+// 唯一的差别是命令可以点名子工具（包浆 / 水印 / 高亮 共用 mosaic 槽位）：
+// 点名了**另一个**子工具时按"在气泡里换一项"处理（切换，不关闭）。
+void ToolCap::activateSlot(const std::wstring& slotId, const std::wstring& subTool)
+{
+	if (slotId.empty()) return;
+	Ling::Button* btn = nullptr;
+	for (auto* b : btns) {
+		if (b && b->id == slotId) { btn = b; break; }
+	}
+	if (!btn) return;   // 这个界面上没有该槽位（被隐藏 / 不是本栏的功能）
+	// 被「工具栏外观」隐藏 = 按钮不在栏上 = 点不到，按键同样不生效
+	if (!slotAvailable(slotId)) return;
+	// 点名了**变体**子工具（标注 / 包浆 / 水印 / 高亮）：本栏得有气泡入口才点得出来。
+	// 演示画布把子工具拆成了独立槽位、不弹气泡；录屏与长图栏也没有标注按钮 ——
+	// 那里按键不生效，和"按钮不在栏上"是同一条规则（见固定键说明）。
+	if (!subTool.empty() && subTool != slotId) {
+		bool offered = false;
+		if (!demoLayout) {
+			if (const auto* subs = getSubTools(slotId)) {
+				for (const auto& item : *subs) {
+					if (item.id == subTool) { offered = true; break; }
+				}
+			}
+		}
+		if (!offered) return;   // 气泡里没有这一项 / 本栏不弹气泡 → 按键不生效
+	}
+	prepareClick(btn);
+	const bool sameTool = !curId.empty() && curId == slotId
+		&& (subTool.empty() || resolveToolId(slotId) == subTool);
+	if (sameTool) {
+		onClickSelected(btn);
+		return;
+	}
+	if (!subTool.empty() && resolveToolId(slotId) != subTool) pickSub(slotId, subTool);
+	clickSlot(btn);
 }
 
 void ToolCap::onClickCap(Ling::Button* btn)
@@ -1353,10 +1415,9 @@ void ToolCap::onClickCap(Ling::Button* btn)
 	}
 	// 「显示光标」：截图/导出时把会话开始那一刻的系统光标一起拍进去（开关类，不参与工具排他）
 	if (btn->id == L"show-cursor") {
+		// 只管翻状态：按钮亮灭与提示文字由 syncActionStates 从状态推出来，
+		// 点按钮和按系统按键才不会各画一套（以前快捷键触发时图标不亮）。
 		if (winCap) winCap->toggleShowCursor();
-		const bool on = winCap && winCap->showCursorEnabled();
-		if (on) applySelectedStyle(btn); else applyNormalStyle(btn);
-		bindTip(btn, Lang::get(on ? L"tool.hideCursor" : L"tool.showCursor"));
 		return;
 	}
 	if (hasSubTools(btn->id)) {
@@ -1493,4 +1554,16 @@ void ToolCap::onClickPin(Ling::Button* btn)
 	winPin->presentSelectedAnnotStyle();
 	winPin->syncViewportFilters();
 	winPin->layoutTools();
+}
+// 「这颗按钮在不在栏上」：槽位存在、且当前布局没有把它隐藏。
+// 命令键 = 点那颗按钮，所以只要点不到，按键就不该有反应（和"外观设置里隐藏了"是一回事）。
+bool ToolCap::slotAvailable(const std::wstring& slotId) const
+{
+	if (slotId.empty()) return false;
+	const auto vis = visibleSlots();
+	for (size_t i = 0; i < btnIds.size(); ++i) {
+		if (btnIds[i] != slotId) continue;
+		return i < vis.size() && vis[i];
+	}
+	return false;
 }

@@ -86,6 +86,8 @@ public:
 	int lineKind() const { return kind_; }
 	bool dashed() const { return isDash; }
 	bool roundCap() const { return isRound; }
+	// 波浪线 / 角度属于「标注」组（线型读标注组的设置）；线段属于箭头组
+	bool annotKind() const { return !highlighter && (kind_ == Wave || kind_ == Angle); }
 private:
 	void ensureStrokeStyle();
 	void ensureMinLength();

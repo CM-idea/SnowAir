@@ -31,6 +31,8 @@ public:
 	// 把提示气泡从屏幕捕获里摘出去。气泡是独立的顶层窗口，宿主窗口被摘出去它不跟着走，
 	// 得单独说一声。录屏工具条（ToolVideo）用得上，别的工具条不需要
 	void excludeFromCapture();
+	// 悬停后多久弹出：截图工具栏 1000ms；图片编辑器右栏跟随编辑器气泡「进入即弹」
+	void setDelayMs(UINT ms) { delayMs = ms; }
 public:
 	// 宿主可设置：返回 true 时不弹提示（例如页面被气泡 / 遮罩盖住，下层控件不该再冒提示）
 	std::function<bool()> suppressed;
@@ -70,5 +72,6 @@ private:
 	winrt::event_token activateTok{};
 	// 定时器 id 要避开宿主窗口里其他人在用的（ToolVideo 用 100，Ling 的 TextBox 从 0x4200 起）
 	static constexpr UINT timerId{ 0x5100 };
-	static constexpr UINT delayMs{ 1000 };
+	// 悬停多久后弹出。截图工具栏 1 秒；图片编辑器右栏跟随编辑器气泡的「进入即弹」
+	UINT delayMs{ 1000 };
 };

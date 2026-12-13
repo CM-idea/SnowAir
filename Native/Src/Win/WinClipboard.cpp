@@ -7,6 +7,8 @@
 #include "WinPin.h"
 #include "../Lang.h"
 #include "../Util.h"
+#include "../ClipboardCategory.h"
+#include "../TextInitials.h"
 #include "../Tool/DpiUtil.h"
 #include "../Tool/IconCodes.h"
 #include "../ColorText.h"
@@ -135,6 +137,10 @@ namespace
 	constexpr float kActionGap{ 4.f };
 	constexpr int kQueryCap{ 128 };
 	constexpr int kPreviewCap{ 320 };
+	// 搜索输入防抖：连打 / 输入法组字时每按一键就查一次库、重建整张列表（图片条目还要读文件头），
+	// 条目一多面板就会卡住甚至被系统标成「未响应」。停手 kSearchDelayMs 再查，中间只取最后一次。
+	constexpr UINT kSearchTimerId{ 12 };
+	constexpr UINT kSearchDelayMs{ 160 };
 	// 停悬预览与面板之间的间距：24 逻辑像素，实际物理间距 = 24 × DPI。
 	// 图片 / 文字 / 文件共用同一个值、同一侧摆放（见 WinClipboard::UpdateHoverPreview +
 	// ShotPreviewWindow 的 gapPx()）；任何类型都不许单独加偏移。
@@ -776,6 +782,8 @@ void WinClipboard::onCreated()
 			HideTip();
 		}
 		if (closeQueued_) return;
+		// 打完字马上点卡片：先让防抖里的搜索落地，接下来命中的才是新列表里的那张卡
+		FlushPendingQuery();
 		// 自适应托边：窗口四周 4px 命中优先于卡片/标题拖动。弹窗 / 标签编辑 / 删除确认
 		// 期间先不缩放，免得跟这些模态抢鼠标。
 		if (!right && modalKind_ == ModalKind::None && !TagEditorOpen()
@@ -1138,6 +1146,20 @@ void WinClipboard::onCreated()
 			ScrollBy(pos.y < scrollThumbRect_.top ? -viewport * 0.9f : viewport * 0.9f);
 			return;
 		}
+		// 带图的文字卡有三个可点区域：缩略图 → 只输出图；正文 → 只输出文字；
+		// 其余部分（含标题行 / 空白）→ 整体输出（文字 + 图）。
+		for (size_t i = 0; i < rowThumbRects_.size(); ++i)
+		{
+			if (!PtInRectF(rowThumbRects_[i], pos)) continue;
+			const int owner = (i < rowThumbOwners_.size()) ? rowThumbOwners_[i] : -1;
+			if (owner >= 0) { PasteShownPart(owner, 2); return; }
+		}
+		for (size_t i = 0; i < rowBodyRects_.size(); ++i)
+		{
+			if (!PtInRectF(rowBodyRects_[i], pos)) continue;
+			const int owner = (i < rowBodyOwners_.size()) ? rowBodyOwners_[i] : -1;
+			if (owner >= 0) { PasteShownPart(owner, 1); return; }
+		}
 		const int row = RowAt(pos);
 		if (row >= 0)
 		{
@@ -1409,6 +1431,11 @@ void WinClipboard::onCreated()
 	// 定时器：复制闪绿 / 色值行闪绿 / Ctrl+V 补发 / 淡入淡出
 	onTimer.add([this](UINT id)
 	{
+		if (id == kSearchTimerId)
+		{
+			FlushPendingQuery();
+			return;
+		}
 		if (id == kOutputCloseTimerId)
 		{
 			killTimer(kOutputCloseTimerId);
@@ -1629,6 +1656,10 @@ void WinClipboard::OpenPanel()
 	if (auto* setting = Setting::get()) setting->pruneExpiredClipboard();
 	LoadCategoryPrefs();
 	filter_ = FirstVisibleCategory();
+	// 上次关闭时可能还有一次没执行的防抖查询：重开按已生效的关键词显示
+	queryPending_ = false;
+	pendingQuery_.clear();
+	killTimer(kSearchTimerId);
 	ReloadItems();   // 内部已含 RebuildShown()
 	ShowAtCursor();
 	StartFadeIn();
@@ -1645,18 +1676,36 @@ void WinClipboard::ShowAtCursor()
 	GetCursorPos(&pt);
 	dpi = DpiUtil::dpiForPoint(pt);
 	if (dpi <= 0.f) dpi = 1.f;
-	const int wpx = static_cast<int>(std::lround(kPanelW * dpi));
-	const int hpx = static_cast<int>(std::lround(kPanelH * dpi));
+	// 记住浮窗尺寸：上次拖过的大小（开关打开且有记录）优先，否则用默认 360×520
+	float panelW = kPanelW, panelH = kPanelH;
+	if (auto* st = Setting::get(); st && st->getRememberFloatSize()) {
+		const int savedW = st->getClipboardPanelW();
+		const int savedH = st->getClipboardPanelH();
+		if (savedW > 0) panelW = static_cast<float>(savedW);
+		if (savedH > 0) panelH = static_cast<float>(savedH);
+	}
+	panelW = std::clamp(panelW, kMinPanelW, 2000.f);
+	panelH = std::clamp(panelH, kMinPanelH, 2000.f);
+	const int wpx = static_cast<int>(std::lround(panelW * dpi));
+	const int hpx = static_cast<int>(std::lround(panelH * dpi));
 	MONITORINFO mi{ sizeof(MONITORINFO) };
 	if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi))
 	{
-		int x = pt.x - wpx / 2;
-		int y = pt.y - hpx / 2;
-		x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - wpx);
-		y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - hpx);
+		// 记住的尺寸比工作区还大时按工作区收：从超宽屏换回小屏也不会整块露出屏幕
+		const int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+		const int workH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+		const int useW = (std::min)(wpx, workW);
+		const int useH = (std::min)(hpx, workH);
+		int x = pt.x - useW / 2;
+		int y = pt.y - useH / 2;
+		x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - useW);
+		y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - useH);
 		setPosition(x, y);
+		setSize(static_cast<float>(useW) / dpi, static_cast<float>(useH) / dpi);
+		ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+		return;
 	}
-	setSize(kPanelW, kPanelH);
+	setSize(panelW, panelH);
 	ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
 
@@ -2028,6 +2077,16 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 			e.isLink = (textKind == Util::TextKind::Link);
 			e.typeTag = e.isLink ? tags.link : tags.text;
 		}
+		// 同一次复制里既有文字又有位图：这张卡带缩略图，正文与缩略图分别可点
+		if (!c.imagePath.empty()) {
+			e.attachedImage = c.imagePath;
+			e.attachedW = c.imageW;
+			e.attachedH = c.imageH;
+			// 标签显示「图片 + 文字」：第一个标签是图片，第二个保留原来的文字细分
+			//（普通文字 / 链接 / 色值），卡片一眼能看出这份内容两种格式都有
+			if (e.typeTag2.empty()) e.typeTag2 = e.typeTag;
+			e.typeTag = tags.image;
+		}
 	}
 	return e;
 }
@@ -2124,28 +2183,67 @@ void WinClipboard::BuildClipboardQuery()
 	if (filter_ >= 0 && filter_ < static_cast<int>(categories_.size()))
 	{
 		const auto& category = categories_[static_cast<size_t>(filter_)];
-		switch (category.builtin)
+		if (ClipboardCategory::isAll(category.builtin))
 		{
-		case 0: break;                                   // 全部
-		case 1: case 5: case 6: case 7:                  // 截图 / 录屏 / 其他 / 贴图：只有历史条目
+			// 全部：不按 kind 过滤
+		}
+		else if (ClipboardCategory::isHistoryOnly(category.builtin))
+		{
+			// 截图 / 录屏 / 其他 / 贴图：只有历史条目
 			clipboardCategoryEmpty_ = true;
-			break;
-		case 2: clipQuery_.kind = 2; break;              // 文字
-		case 3: clipQuery_.kind = 3; break;              // 图片
-		case 4: clipQuery_.kind = 4; break;              // 文件
-		case 9: clipQuery_.kind = 9; break;              // 色值（库里的 textKind=1）
-		case 10: clipQuery_.kind = 10; break;            // 链接（库里的 textKind=2）
-		case 8:                                          // 收藏
+		}
+		else if (const int kind = ClipboardCategory::kindOf(category.builtin))
+		{
+			clipQuery_.kind = kind;
+		}
+		else if (ClipboardCategory::isFavorites(category.builtin))
+		{
 			clipQuery_.favoritesOnly = true;
 			if (auto* setting = Setting::get())
 				clipQuery_.favoriteIds = setting->getFavoriteClipboardIds();
-			break;
-		default: clipQuery_.tag = category.name; break;   // 自定义分类
+		}
+		else
+		{
+			clipQuery_.tag = category.name;   // 自定义分类
 		}
 	}
 	// 标签筛选优先（分类和标签同时存在时，分页以标签为准，内存里的 MatchesFilter 会再兜一次）
 	if (!tagFilterTag_.empty()) clipQuery_.tag = tagFilterTag_;
 	clipQuery_.search = query_;
+
+	// 关键词顺带命中「分类名」：输入 tp 也能把图片类条目搜出来（和字体搜索同一套首字母）。
+	// 标签名不必在这里算：标签是逐条存在库里的，SQL 侧用 snowair_initials(tags) 直接匹配。
+	searchAll_ = false;
+	searchKinds_.clear();
+	searchFavorites_ = false;
+	const std::wstring needle = LowerCopy(query_);
+	if (!needle.empty())
+	{
+		for (const auto& category : categories_)
+		{
+			if (!TextInitials::nameHits(category.name, needle)) continue;
+			if (ClipboardCategory::isAll(category.builtin))
+			{
+				searchAll_ = true;
+				continue;
+			}
+			if (const int kind = ClipboardCategory::kindOf(category.builtin))
+			{
+				if (std::find(searchKinds_.begin(), searchKinds_.end(), kind) == searchKinds_.end())
+					searchKinds_.push_back(kind);
+				continue;
+			}
+			if (ClipboardCategory::isFavorites(category.builtin)) searchFavorites_ = true;
+			// 1/5/6/7 只属于历史页；自定义分类本身是标签，走 SQL 的标签匹配
+		}
+	}
+	clipQuery_.searchAll = searchAll_;
+	clipQuery_.searchKinds = searchKinds_;
+	if (searchFavorites_)
+	{
+		if (auto* setting = Setting::get())
+			clipQuery_.searchFavoriteIds = setting->getFavoriteClipboardIds();
+	}
 }
 
 void WinClipboard::ReloadClipboardPage()
@@ -2214,9 +2312,42 @@ void WinClipboard::RebuildEntries()
 		entry.pinned = entry.clip && entry.clip->pinned;
 		list.push_back(std::move(entry));
 	}
+	// 同一个文件可能同时有「贴图」和「截图」两条历史记录（例如把一张截图贴到屏幕上）：
+	// 先把每个路径拥有的来源收集起来，后面合并成一张卡。
+	std::unordered_map<std::wstring, std::vector<std::wstring>> sourcesByPath;
+	std::unordered_map<std::wstring, long long> newestByPath;
+	mergedIdsByPath_.clear();
+	for (const auto& h : historyEntries_)
+	{
+		if (h.item.filePath.empty() || h.item.source.empty()) continue;
+		const std::wstring key = LowerCopy(h.item.filePath);
+		auto& srcs = sourcesByPath[key];
+		if (std::find(srcs.begin(), srcs.end(), h.item.source) == srcs.end())
+			srcs.push_back(h.item.source);
+		auto& newest = newestByPath[key];
+		if (h.item.createdAt > newest) newest = h.item.createdAt;
+		if (!h.item.id.empty()) mergedIdsByPath_[key].push_back(h.item.id);
+	}
 	for (const auto& h : historyEntries_)
 	{
 		Entry entry = h;
+		const std::wstring pathKey = entry.item.filePath.empty()
+			? std::wstring{} : LowerCopy(entry.item.filePath);
+		if (!pathKey.empty())
+		{
+			const auto& srcs = sourcesByPath[pathKey];
+			const bool hasPin = std::find(srcs.begin(), srcs.end(), L"pin") != srcs.end();
+			const bool hasOther = std::any_of(srcs.begin(), srcs.end(),
+				[](const std::wstring& s) { return s != L"pin"; });
+			// 「贴图」只是同一张图的另一种用法：已有原始来源（截图 / 录屏…）时不再单独成卡
+			if (entry.item.source == L"pin" && hasOther) continue;
+			// 有贴图记录就把「贴图」并到同一张卡的第二枚标签，两个标签同时显示
+			if (entry.typeTag2.empty() && hasPin && entry.item.source != L"pin")
+				entry.typeTag2 = SourceTagOf(tags, L"pin");
+			// 合并后按这张图最近一次被用到的时刻排序（贴屏往往比截图晚）
+			if (auto found = newestByPath.find(pathKey); found != newestByPath.end())
+				entry.item.createdAt = (std::max)(entry.item.createdAt, found->second);
+		}
 		// 历史 / 截图 / 录屏卡片也能置顶（图片卡最常见）：置顶表在本地历史索引里，
 		// 剪贴板库里的 pinned 只覆盖剪贴板条目。
 		entry.pinned = setting && setting->isHistoryItemPinned(entry.item);
@@ -2384,7 +2515,10 @@ float WinClipboard::MeasureVisibleRow(int shownIndex)
 		return rowHeights_[static_cast<size_t>(shownIndex)];
 
 	float textH = 0.f;
-	MeasurePreviewLines(PreviewText(item.body()), &textH);
+	// 带图的文字卡：左边缩略图占位，正文按让位后的宽度量，避免多折一行被裁
+	const float measureW = item.attachedImage.empty()
+		? 0.f : (cardContentW_ - AttachedThumbSize(item).width - 6.f);
+	MeasurePreviewLines(PreviewText(item.body()), &textH, measureW);
 	item.measuredH = textH / dpi;
 	item.measuredW = cardContentW_;
 	// 高度变了会带动同列后面的卡（以及栏数里的「最长列」），整表重排最稳。
@@ -2392,22 +2526,13 @@ float WinClipboard::MeasureVisibleRow(int shownIndex)
 	return rowHeights_[static_cast<size_t>(shownIndex)];
 }
 
-bool WinClipboard::MatchesFilter(const Entry& item) const
+bool WinClipboard::InBuiltinCategory(const Entry& item, int builtin) const
 {
-	if (filter_ < 0 || filter_ >= static_cast<int>(categories_.size())) return true;
-	const auto& category = categories_[static_cast<size_t>(filter_)];
-	// 「全部」代表全部内容，不是普通分类：不管它被拖到第几位，都匹配所有条目。
-	if (category.builtin == 0) return true;
-	switch (category.builtin)
+	switch (builtin)
 	{
+	// 「全部」代表全部内容，不是普通分类：不管它被拖到第几位，都匹配所有条目。
+	case 0: return true;
 	case 1: return item.kind == L"screenshot";
-	// 「文字」保持包含全部文字条目（色值 / 链接也能在「文字」里找到，和以前一致）；
-	// 色值 / 链接是额外的细分分类
-	case 2: return item.kind == L"text";
-	// 「图片」包含普通图片、截图、贴图，以及动图录屏
-	case 3: return item.kind == L"image" || item.kind == L"screenshot" || item.animatedRecord;
-	// 动图录屏算图片，不再出现在「文件」；普通视频/录屏仍在文件里
-	case 4: return item.kind == L"files" || (item.kind == L"record" && !item.animatedRecord);
 	case 5: return item.item.source == L"record";
 	case 6:
 		return item.item.source != L"record" && item.item.source != L"pin"
@@ -2415,16 +2540,44 @@ bool WinClipboard::MatchesFilter(const Entry& item) const
 			&& item.kind != L"text" && item.kind != L"files";
 	case 7: return item.item.source == L"pin";
 	case 8: return Setting::get() && Setting::get()->isFavoriteItem(item.item);
-	case 9: return item.isColor;
-	case 10: return item.isLink;
 	default: break;
 	}
+	// 2/3/4/9/10：分类号与 kind 同一套映射（ClipboardCategory::kindOf）
+	switch (ClipboardCategory::kindOf(builtin))
+	{
+	// 「文字」保持包含全部文字条目（色值 / 链接也能在「文字」里找到，和以前一致）；
+	// 色值 / 链接是额外的细分分类
+	case 2: return item.kind == L"text";
+	// 「图片」包含普通图片、截图、贴图，以及动图录屏
+	case 3: return item.kind == L"image" || item.kind == L"screenshot" || item.animatedRecord;
+	// 动图录屏算图片，不再出现在「文件」；普通视频/录屏仍在文件里
+	case 4: return item.kind == L"files" || (item.kind == L"record" && !item.animatedRecord);
+	case 9: return item.isColor;
+	case 10: return item.isLink;
+	default: return false;
+	}
+}
+
+bool WinClipboard::MatchesFilter(const Entry& item) const
+{
+	if (filter_ < 0 || filter_ >= static_cast<int>(categories_.size())) return true;
+	const auto& category = categories_[static_cast<size_t>(filter_)];
+	if (category.builtin >= 0) return InBuiltinCategory(item, category.builtin);
 	return std::find(item.tags.begin(), item.tags.end(), category.name) != item.tags.end();
 }
 
 bool WinClipboard::MatchesQuery(const Entry& item, const std::wstring& needle) const
 {
 	if (needle.empty()) return true;
+	// 关键词命中了「全部」分类：等同不过滤（输入 qb 也能把全部条目搜出来）
+	if (searchAll_) return true;
+	// 关键词命中了某个分类名（tp → 图片）：该分类下的条目都算命中
+	for (const int kind : searchKinds_)
+		if (InBuiltinCategory(item, kind)) return true;
+	// 关键词命中了「收藏」：收藏条目都算命中
+	if (searchFavorites_ && Setting::get() && Setting::get()->isFavoriteItem(item.item)) return true;
+	// 卡片上的类型标签（图片 / 文字 / 文件 / 截图…）：按名字或首字母命中
+	if (!item.typeTag.empty() && TextInitials::nameHits(item.typeTag, needle)) return true;
 	if (ContainsNoCase(item.body(), needle)) return true;
 	if (ContainsNoCase(item.item.filePath, needle)) return true;
 	// 图片自动识别出的全文：搜图里的任意文字都能找到这张图
@@ -2432,7 +2585,7 @@ bool WinClipboard::MatchesQuery(const Entry& item, const std::wstring& needle) c
 	for (const auto& path : item.item.files)
 		if (ContainsNoCase(path, needle)) return true;
 	for (const auto& tag : item.tags)
-		if (ContainsNoCase(tag, needle)) return true;
+		if (ContainsNoCase(tag, needle) || TextInitials::nameHits(tag, needle)) return true;
 	// 隐藏搜索词（身份证 / 银行卡等）：要整词命中，输入「身份」「银行」不算
 	if (item.clip)
 	{
@@ -2444,14 +2597,14 @@ bool WinClipboard::MatchesQuery(const Entry& item, const std::wstring& needle) c
 	return false;
 }
 
-int WinClipboard::MeasurePreviewLines(const std::wstring& text, float* outHeight)
+int WinClipboard::MeasurePreviewLines(const std::wstring& text, float* outHeight, float widthLogical)
 {
 	if (outHeight) *outHeight = 0.f;
 	if (text.empty() || !bodyFormat_) return 0;
 	auto* d2d = Ling::D2D::get();
 	if (!d2d || !d2d->dwriteFactory) return 0;
 	const float d = dpi > 0.f ? dpi : 1.f;
-	const float width = (std::max)(40.f, cardContentW_) * d;
+	const float width = (std::max)(40.f, widthLogical > 0.f ? widthLogical : cardContentW_) * d;
 	ComPtr<IDWriteTextLayout> layout;
 	if (FAILED(d2d->dwriteFactory->CreateTextLayout(text.c_str(),
 		static_cast<UINT32>(text.size()), bodyFormat_.Get(), width, 4096.f,
@@ -2471,6 +2624,22 @@ int WinClipboard::MeasurePreviewLines(const std::wstring& text, float* outHeight
 		*outHeight = h;
 	}
 	return visible;
+}
+
+// 文字卡附带图片的缩略图尺寸（逻辑像素）：按原图比例装进 80×80 以内。
+// 极扁 / 极窄的图给一个最小边，否则缩略图会细成一条、点不中。
+D2D1_SIZE_F WinClipboard::AttachedThumbSize(const Entry& item) const
+{
+	constexpr float kMax = 80.f;
+	constexpr float kMinSide = 28.f;
+	float w = static_cast<float>(item.attachedW > 0 ? item.attachedW : 4);
+	float h = static_cast<float>(item.attachedH > 0 ? item.attachedH : 3);
+	const float fit = (std::min)(kMax / w, kMax / h);
+	float tw = w * fit;
+	float th = h * fit;
+	if (tw < kMinSide) { th *= kMinSide / tw; tw = kMinSide; }
+	if (th < kMinSide) { tw *= kMinSide / th; th = kMinSide; }
+	return D2D1::SizeF((std::min)(tw, kMax), (std::min)(th, kMax));
 }
 
 float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) const
@@ -2506,6 +2675,11 @@ float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) con
 	else
 	{
 		contentH = (std::max)(18.f, textContentH);
+		// 带图的文字卡：右侧缩略图比一行正文高，正文区一起抬到能放下缩略图的高度
+		if (!item.attachedImage.empty()) {
+			const auto thumb = AttachedThumbSize(item);
+			contentH = (std::max)(contentH, (std::max)(42.f, thumb.height + 4.f));
+		}
 	}
 	return kCardBaseH + contentH;
 }
@@ -2635,7 +2809,10 @@ void WinClipboard::RelayoutRows()
 			if (item.measuredW == cardContentW_ && item.measuredH >= 0.f)
 				textH = item.measuredH;
 			else
-				textH = EstimatePreviewLines(item.body(), cardContentW_) * kCardLineSpacing;
+				textH = EstimatePreviewLines(item.body(),
+					item.attachedImage.empty() ? cardContentW_
+						: (std::max)(40.f, cardContentW_ - AttachedThumbSize(item).width - 6.f))
+					* kCardLineSpacing;
 		}
 		rowTextH_[static_cast<size_t>(k)] = textH;
 		const float h = CardHeightLogical(item, textH);
@@ -2742,6 +2919,9 @@ void WinClipboard::EndResize()
 	measuredContentW_ = -1.f;
 	RelayoutRows();
 	refresh();
+	// 记住浮窗尺寸：拖完就把这次的大小存下来，下次呼出沿用（开关关闭时不记）
+	if (auto* st = Setting::get(); st && st->getRememberFloatSize() && dpi > 0.f)
+		st->setClipboardPanelSize((int)std::lround(w / dpi), (int)std::lround(h / dpi));
 }
 
 
@@ -2864,6 +3044,8 @@ namespace
 }
 bool WinClipboard::CopyItem(const Entry& entry)
 {
+	// 带图的文字卡：整体 = 文字 + 图（见 CopyItemPart）
+	if (!entry.attachedImage.empty()) return CopyItemPart(entry, 0);
 	// 图片 / 截图：把像素放进剪贴板，粘贴到对话框就是图片本身。
 	// 图片不存在或解码失败时返回失败，不回退成「把路径当文字贴出去」——
 	// 那会让用户以为截图只复制出了一串路径。
@@ -2876,6 +3058,8 @@ bool WinClipboard::CopyItem(const Entry& entry)
 		if (auto* setting = Setting::get())
 		{
 			setting->markOwnClipboardWrite();
+			// 同 Util::saveToClipboard：再按像素指纹记一份，别让这次复制在剪贴板历史里多出一条
+			setting->markOwnClipboardImage(width, height, pixels.data());
 			if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
 		}
 		return true;
@@ -2917,12 +3101,53 @@ bool WinClipboard::CopyItem(const Entry& entry)
 	return true;
 }
 
-namespace {
-// 动图（GIF / 动画 WebP / APNG）直接贴成会播放的 WinPin；
-// 普通图片仍走 ClipPin 卡片，保持原来的贴屏行为。
-bool pinAnimatedFile(const std::wstring& path)
+// 分区输出：part 0 = 文字 + 图一起，1 = 只要文字，2 = 只要图。
+// 只有「文字条目附带一张图」才有分区；其余条目一律按整体处理（part 1/2 也退化成整体）。
+bool WinClipboard::CopyItemPart(const Entry& entry, int part)
 {
-	if (!Util::isAnimatedImage(path)) return false;
+	if (entry.attachedImage.empty())
+	{
+		if (part == 2) return false;
+		return CopyItem(entry);
+	}
+	auto* setting = Setting::get();
+	const std::wstring& text = entry.body();
+	if (part == 1 || (part == 0 && text.empty()))
+	{
+		if (text.empty()) return false;
+		Ling::Util::setTextToClipboard(text);
+		if (setting)
+		{
+			setting->markOwnClipboardWrite();
+			if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+		}
+		return true;
+	}
+	auto [width, height, pixels] = Util::loadImagePixels(entry.attachedImage);
+	if (part == 2 || (part == 0 && (width <= 0 || height <= 0 || pixels.empty())))
+	{
+		if (width <= 0 || height <= 0 || pixels.empty()) return false;
+		if (!PutBgraOnClipboard(width, height, pixels.data())) return false;
+		if (setting)
+		{
+			setting->markOwnClipboardWrite();
+			setting->markOwnClipboardImage(width, height, pixels.data());
+			if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+		}
+		return true;
+	}
+	// 整体：一条剪贴板内容里同时放文字和图片
+	if (!Util::saveTextAndImageToClipboard(text, width, height, pixels.data())) return false;
+	if (setting && entry.clipboard) setting->touchClipboardItem(entry.item.id);
+	return true;
+}
+
+namespace {
+// 把一张图片文件直接贴成 WinPin（贴图）。// 图片条目走这里而不是 ClipPin 文件名卡片：用户点「上屏」要看到的是图本身。
+// 动图（GIF / 动画 WebP / APNG）也走同一条路，WinPin 自己会播放。
+bool pinImageFile(const std::wstring& path)
+{
+	if (path.empty()) return false;
 	auto [w, h, px] = Util::loadImagePixels(path);
 	if (w <= 0 || h <= 0 || px.empty()) return false;
 	POINT cur{};
@@ -2933,21 +3158,23 @@ bool pinAnimatedFile(const std::wstring& path)
 	else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 	const int areaW = (int)work.right - (int)work.left;
 	const int areaH = (int)work.bottom - (int)work.top;
-	WinPin::initFromData(work.left + (std::max)(0, (areaW - w) / 2),
-		work.top + (std::max)(0, (areaH - h) / 2), w, h, px, path);
-	return true;
+	return WinPin::initFromData(work.left + (std::max)(0, (areaW - w) / 2),
+		work.top + (std::max)(0, (areaH - h) / 2), w, h, px, path) != nullptr;
+}
+
+// 动图（GIF / 动画 WebP / APNG）直接贴成会播放的 WinPin；其余视频文件仍钉文件卡片。
+bool pinAnimatedFile(const std::wstring& path)
+{
+	if (!Util::isAnimatedImage(path)) return false;
+	return pinImageFile(path);
 }
 }
 
 bool WinClipboard::PinItem(const Entry& entry)
 {
+	// 图片 / 截图：点「上屏」直接贴成一枚贴图（WinPin），不再生成带文件名的卡片
 	if (entry.kind == L"image" || entry.kind == L"screenshot")
-	{
-		if (entry.imagePath.empty()) return false;
-		if (pinAnimatedFile(entry.imagePath)) return true;
-		ClipPin::showFiles({ entry.imagePath });
-		return true;
-	}
+		return pinImageFile(entry.imagePath);
 	// 录屏：动图录制直接贴成会播放的 WinPin；视频仍钉文件本身（缩略图只用于显示）
 	if (entry.kind == L"record" && !entry.item.filePath.empty())
 	{
@@ -2982,6 +3209,28 @@ bool WinClipboard::CopyShown(int shownIndex)
 	}
 	refresh();
 	return true;
+}
+
+bool WinClipboard::CopyShownPart(int shownIndex, int part)
+{
+	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return false;
+	if (!CopyItemPart(items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])], part)) return false;
+	sel_ = shownIndex;
+	copiedShown_ = shownIndex;
+	flashStart_ = GetTickCount64();
+	if (hwnd)
+	{
+		setTimer(kCopiedFlashMs, kCopiedTimerId);
+		setTimer(kFlashTickMs, kFlashTickId);
+	}
+	refresh();
+	return true;
+}
+
+void WinClipboard::PasteShownPart(int shownIndex, int part)
+{
+	if (!CopyShownPart(shownIndex, part)) return;
+	BeginPaste();
 }
 
 void WinClipboard::BeginPaste()
@@ -3022,6 +3271,8 @@ void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineI
 
 void WinClipboard::PasteSelected()
 {
+	// 刚打完字就回车：先把防抖里的关键词查出来，粘的才是当前列表里的那一条
+	FlushPendingQuery();
 	if (sel_ >= 0) PasteShown(sel_);
 }
 
@@ -3033,8 +3284,28 @@ void WinClipboard::DeleteShown(int shownIndex)
 	const auto& item = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
 	const std::wstring id = item.item.id;
 	const bool wasClipboard = item.clipboard;
+	// 同一张图可能合并了「截图」「贴图」等多条记录：删卡片时一起清掉，
+	// 否则会留下指向已删文件的死记录
+	std::vector<std::wstring> ids{ id };
+	if (!wasClipboard && !item.item.filePath.empty())
+	{
+		if (auto found = mergedIdsByPath_.find(LowerCopy(item.item.filePath));
+			found != mergedIdsByPath_.end())
+		{
+			for (const auto& other : found->second)
+				if (other != id) ids.push_back(other);
+		}
+	}
 	if (wasClipboard) setting->removeClipboardItem(id);
-	else setting->removeHistoryItem(id, true);
+	else
+	{
+		bool deleteFile = true;
+		for (const auto& each : ids)
+		{
+			setting->removeHistoryItem(each, deleteFile);
+			deleteFile = false;   // 文件只在第一条时删
+		}
+	}
 
 	// 分页时只从已加载的窗口里摘掉这一条，不回到第一页（否则删一条就跳回顶部）
 	if (clipPaged_)
@@ -3052,12 +3323,10 @@ void WinClipboard::DeleteShown(int shownIndex)
 		}
 		else
 		{
-			for (auto it = historyEntries_.begin(); it != historyEntries_.end(); ++it)
-			{
-				if (it->item.id != id) continue;
-				historyEntries_.erase(it);
-				break;
-			}
+			historyEntries_.erase(std::remove_if(historyEntries_.begin(), historyEntries_.end(),
+				[&ids](const Entry& e) {
+					return std::find(ids.begin(), ids.end(), e.item.id) != ids.end();
+				}), historyEntries_.end());
 		}
 		RebuildEntries();
 		RebuildShown();
@@ -4469,6 +4738,33 @@ void WinClipboard::TogglePin()
 void WinClipboard::SetQuery(const std::wstring& query)
 {
 	std::wstring next = query.substr(0, kQueryCap);
+	if (next == query_) {
+		// 又输回了当前生效的关键词：撤回还没执行的那次防抖查询
+		queryPending_ = false;
+		pendingQuery_.clear();
+		killTimer(kSearchTimerId);
+		return;
+	}
+	// 输入框立刻跟上（连打 / 输入法组字时要跟手）；查库 + 重建整张列表最费时间，
+	// 等停手 kSearchDelayMs 再做（见 onTimer），否则每按一键都卡一下。
+	pendingQuery_ = std::move(next);
+	queryPending_ = true;
+	if (search_) {
+		syncingSearch_ = true;
+		search_->setText(pendingQuery_);
+		syncingSearch_ = false;
+	}
+	setTimer(kSearchDelayMs, kSearchTimerId);
+}
+
+// 防抖到点，或需要立刻按最新关键词出结果（回车 / 点击卡片）时执行一次真正的查询。
+void WinClipboard::FlushPendingQuery()
+{
+	killTimer(kSearchTimerId);
+	if (!queryPending_) return;
+	queryPending_ = false;
+	std::wstring next = std::move(pendingQuery_);
+	pendingQuery_.clear();
 	if (next == query_) return;
 	query_ = std::move(next);
 	SyncSearchText();
@@ -5094,9 +5390,17 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 		break;
 	}
 
-	// 普通字符：转成文本进搜索框（不抢焦点，所以没有输入法，只能直接输入）；
-	// 其它功能键（F1 截图、Alt+Tab 等）先把面板收掉再放行，避免被一起截进图里。
+	// 普通字符：面板还没激活（刚呼出，前台仍是原来的程序，键盘走的是这条钩子路径）时，
+	// 先把面板真正激活、焦点交给搜索框，再把这一下按键原样放行 —— 只有按键回到真实窗口，
+	// 输入法才会进入组字状态，才能「唤出后不点搜索框直接打中文」。
+	// 不能在这里自己转字符：那样输入法的第一下会被吃掉，中文也就永远起不了字。
 	if (vk == VK_PROCESSKEY || vk == VK_PACKET) return false;
+	if (GetForegroundWindow() != hwnd)
+	{
+		ActivateForInput(true);
+		if (GetForegroundWindow() == hwnd) return false;   // 放行：交给输入法处理这一下
+		// 抢前台失败（极少数）：退回下面的"只转 ASCII"路径，至少不丢按键
+	}
 	wchar_t chars[8]{};
 	BYTE state[256]{};
 	GetKeyboardState(state);
@@ -6172,6 +6476,10 @@ void WinClipboard::PaintPanel()
 	rowPinRects_.clear();
 	rowTagRects_.clear();
 	rowTagTexts_.clear();
+	rowThumbRects_.clear();
+	rowThumbOwners_.clear();
+	rowBodyRects_.clear();
+	rowBodyOwners_.clear();
 	colorLineRects_.clear();
 	colorLineTexts_.clear();
 	colorLineOwners_.clear();
@@ -6528,11 +6836,54 @@ void WinClipboard::PaintPanel()
 			const float textH = (k < rowTextH_.size() && rowTextH_[k] > 0.f)
 				? rowTextH_[k] : 18.f;
 			const std::wstring preview = PreviewText(item.body());
-			DrawTextInRect(ctx, preview, bodyFormat_.Get(),
-				D2D1::RectF(contentLeft, contentTop, contentLeft + contentWidth,
-					contentTop + textH * s),
+			// 带图的文字卡：缩略图在**左**、正文在右（像一条聊天消息），正文让出缩略图的宽度。
+			// 缩略图与正文各自记下命中区，点击时分别输出「图」和「文字」。
+			float textLeft = contentLeft;
+			if (!item.attachedImage.empty())
+			{
+				const auto thumbSize = AttachedThumbSize(item);
+				const float chipW = thumbSize.width * s;
+				const float chipH = thumbSize.height * s;
+				const D2D1_RECT_F chip = D2D1::RectF(contentLeft, contentTop,
+					contentLeft + chipW, contentTop + chipH);
+				int iw = 0, ih = 0;
+				ID2D1Bitmap* thumb = ThumbnailFor(ctx, item.attachedImage, iw, ih);
+				if (thumb)
+				{
+					auto* d2d = Ling::D2D::get();
+					Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> geo;
+					Microsoft::WRL::ComPtr<ID2D1Layer> layer;
+					const bool masked = d2d && d2d->d2dFactory
+						&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(
+							D2D1::RoundedRect(chip, kThumbRadius * s, kThumbRadius * s), geo.GetAddressOf()))
+						&& geo && SUCCEEDED(ctx->CreateLayer(nullptr, layer.GetAddressOf())) && layer;
+					if (masked)
+					{
+						const D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
+							D2D1::InfiniteRect(), geo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+						ctx->PushLayer(params, layer.Get());
+						ctx->DrawBitmap(thumb, chip, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+						ctx->PopLayer();
+					}
+					else
+					{
+						ctx->DrawBitmap(thumb, chip, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+					}
+				}
+				rowThumbRects_.push_back(chip);
+				rowThumbOwners_.push_back(shownIndex);
+				textLeft = chip.right + 6.f * s;
+			}
+			const D2D1_RECT_F bodyRect = D2D1::RectF(textLeft, contentTop, contentLeft + contentWidth,
+				contentTop + textH * s);
+			DrawTextInRect(ctx, preview, bodyFormat_.Get(), bodyRect,
 				fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true,
 				kCardLineSpacing * s);
+			if (!item.attachedImage.empty())
+			{
+				rowBodyRects_.push_back(bodyRect);
+				rowBodyOwners_.push_back(shownIndex);
+			}
 		}
 
 		// 底部：类型标签 + 自定义标签（内容下面，与信封气泡一致）

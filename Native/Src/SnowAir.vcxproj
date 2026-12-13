@@ -216,6 +216,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="App.cpp" />
+    <ClCompile Include="RunLog.cpp" />
     <ClCompile Include="Plugin\PluginHost.cpp" />
     <ClCompile Include="CommandKeys.cpp" />
     <ClCompile Include="Export\ImageExport.cpp" />
@@ -249,6 +250,7 @@
     <ClCompile Include="Shape\ShapeArea.cpp" />
     <ClCompile Include="Shape\ShapeArrow.cpp" />
     <ClCompile Include="Shape\ShapeBase.cpp" />
+    <ClCompile Include="Shape\ShapeCustom.cpp" />
     <ClCompile Include="Shape\ShapeEllipse.cpp" />
     <ClCompile Include="Shape\ShapeHighlight.cpp" />
     <ClCompile Include="Shape\ShapeLine.cpp" />
@@ -267,6 +269,8 @@
     <ClCompile Include="Tool\ToolbarStore.cpp" />
     <ClCompile Include="Tool\ToolCap.cpp" />
     <ClCompile Include="Tool\ToolColorPanel.cpp" />
+    <ClCompile Include="Tool\SystemFonts.cpp" />
+    <ClCompile Include="Tool\ToolFontPanel.cpp" />
     <ClCompile Include="Tool\ToolLong.cpp" />
     <ClCompile Include="Tool\ToolNestedPanel.cpp" />
     <ClCompile Include="Tool\ToolOcr.cpp" />
@@ -312,6 +316,7 @@
     <ClCompile Include="Win\PinMenu.cpp" />
     <ClCompile Include="Win\ImageEditCollage.cpp" />
     <ClCompile Include="Win\ImageEditAnnot.cpp" />
+    <ClCompile Include="Win\ImageEditColorPopup.cpp" />
     <ClCompile Include="Win\ImageEditMerge.cpp" />
     <ClCompile Include="Win\WinImageEdit.cpp" />
     <ClCompile Include="Win\WinSetting.cpp" />
@@ -343,6 +348,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="App.h" />
+    <ClInclude Include="RunLog.h" />
     <ClInclude Include="ThirdParty\fpng\fpng.h" />
     <ClInclude Include="Win\RecorderClock.h" />
     <ClInclude Include="Win\MediaWriter.h" />
@@ -369,6 +375,7 @@
     <ClInclude Include="Ocr\OcrPackFetch.h" />
     <ClInclude Include="Ocr\SystemOcr.h" />
     <ClInclude Include="pch.h" />
+    <ClInclude Include="ClipboardCategory.h" />
     <ClInclude Include="Setting.h" />
     <ClInclude Include="Security\FowStore.h" />
     <ClInclude Include="Shape\AnnotCursor.h" />
@@ -382,6 +389,7 @@
     <ClInclude Include="Shape\ShapeArea.h" />
     <ClInclude Include="Shape\ShapeArrow.h" />
     <ClInclude Include="Shape\ShapeBase.h" />
+    <ClInclude Include="Shape\ShapeCustom.h" />
     <ClInclude Include="Shape\ShapeEllipse.h" />
     <ClInclude Include="Shape\ShapeHighlight.h" />
     <ClInclude Include="Shape\ShapeLine.h" />
@@ -403,6 +411,8 @@
     <ClInclude Include="Tool\ToolbarWindow.h" />
     <ClInclude Include="Tool\ToolCap.h" />
     <ClInclude Include="Tool\ToolColorPanel.h" />
+    <ClInclude Include="Tool\SystemFonts.h" />
+    <ClInclude Include="Tool\ToolFontPanel.h" />
     <ClInclude Include="Tool\ToolLong.h" />
     <ClInclude Include="Tool\ToolNestedPanel.h" />
     <ClInclude Include="Tool\ToolOcr.h" />
@@ -416,6 +426,7 @@
     <ClInclude Include="Translate\DictPopup.h" />
     <ClInclude Include="Translate\FreeWebTranslate.h" />
     <ClInclude Include="Translate\TranslateModelManager.h" />
+    <ClInclude Include="Translate\TranslatePackTable.h" />
     <ClInclude Include="Translate\TranslateLangs.h" />
     <ClInclude Include="Translate\TranslateService.h" />
     <ClInclude Include="Translate\TranslateTypes.h" />
@@ -454,6 +465,7 @@
     <ClInclude Include="Win\MenuTheme.h" />
     <ClInclude Include="Win\ImageEditCollage.h" />
     <ClInclude Include="Win\ImageEditAnnot.h" />
+    <ClInclude Include="Win\ImageEditColorPopup.h" />
     <ClInclude Include="Win\ImageEditMerge.h" />
     <ClInclude Include="Win\WinImageEdit.h" />
     <ClInclude Include="Win\WinSetting.h" />

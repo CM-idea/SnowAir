@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Win/AnnotHost.h"
 #include "Tool/ToolSub.h"
+#include "History.h"
 #include "ShapeWatermark.h"
 #include <algorithm>
 
@@ -32,8 +33,9 @@ void ShapeWatermark::applyStyle()
 		brush->SetColor(c);
 	}
 	format.Reset();
+	const std::wstring& fam = win->toolSub->textFontFamily;
 	Ling::D2D::get()->dwriteFactory->CreateTextFormat(
-		L"Microsoft YaHei UI", nullptr,
+		fam.empty() ? L"Microsoft YaHei UI" : fam.c_str(), nullptr,
 		DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
 		fontSize, L"zh-cn", format.GetAddressOf());
 }
@@ -41,8 +43,13 @@ void ShapeWatermark::applyStyle()
 void ShapeWatermark::paint(ID2D1DeviceContext* ctx)
 {
 	if (!format || !brush) return;
-	const float rw = rect.right - rect.left;
-	const float rh = rect.bottom - rect.top;
+	// 视口滤镜覆盖的永远是"整张底图"：这里按宿主当前画板**现算**一次，
+	// 不用等 setViewport 重新同步。否则画板尺寸一变（图片编辑器拖入布局 / 改画布），
+	// 水印还按旧矩形（甚至空画板时压根没建成）画，得再点一次工具才生效。
+	D2D1_RECT_F vp = annotImageRect(win);
+	if (vp.right - vp.left < 2.f || vp.bottom - vp.top < 2.f) vp = rect;
+	const float rw = vp.right - vp.left;
+	const float rh = vp.bottom - vp.top;
 	if (rw < 2.f || rh < 2.f) return;
 
 	// 按字宽步长 + 交错行
@@ -56,12 +63,12 @@ void ShapeWatermark::paint(ID2D1DeviceContext* ctx)
 	const float stepX = textW + fontSize * 1.6f;
 	const float stepY = fontSize * 2.1f;
 	const float half = std::hypot(rw, rh) * 0.5f + std::max(stepX, stepY);
-	const float cx = (rect.left + rect.right) * 0.5f;
-	const float cy = (rect.top + rect.bottom) * 0.5f;
+	const float cx = (vp.left + vp.right) * 0.5f;
+	const float cy = (vp.top + vp.bottom) * 0.5f;
 
 	Microsoft::WRL::ComPtr<ID2D1Layer> layer;
 	if (FAILED(ctx->CreateLayer(nullptr, layer.GetAddressOf()))) return;
-	ctx->PushLayer(D2D1::LayerParameters(rect), layer.Get());
+	ctx->PushLayer(D2D1::LayerParameters(vp), layer.Get());
 	D2D1_MATRIX_3X2_F old{};
 	ctx->GetTransform(&old);
 	ctx->SetTransform(D2D1::Matrix3x2F::Rotation(-angleDeg, { cx, cy }) * old);

@@ -2336,6 +2336,7 @@ std::wstring WinSettingAppearance::tbTipText(const std::wstring& id) const
         { L"ocr", L"cap.ocr" },
         { L"translate", L"tool.translate" },
         { L"scroll-screenshot", L"cap.long" },
+        { L"snapshot", L"tool.snapshot" },
         { L"save", L"tool.save" },
         { L"cancel", L"tool.cancel" },
         { L"confirm", L"tool.clipboard" },

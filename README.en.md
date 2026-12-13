@@ -61,11 +61,11 @@ Light and dark themes, switchable automatically with the system or set manually;
 
 | Quick Translate / Clipboard | Image Editor |
 | :---: | :---: |
-| ![Quick Translate and Clipboard](images/quick-translate.png) | ![Image Editor](images/image-editor.png) |
+| ![Quick Translate and Clipboard](images/quick-translate.png) | ![Image Editor: Collage / Merge](images/image-editor-v0.1.33.png) |
 
 ## 📣 Why SnowAir?
 
-- **Small**: a single exe at 4 MB, no service or registry entries — runs straight from a USB drive
+- **Small**: a single exe at 5 MB, no service or registry entries — runs straight from a USB drive
 - **Fast**: native C++, instant startup and millisecond-level hotkey response
 - **Light**: 0% CPU when idle, only 5 MB of resident memory, about 10 MB with the Rack
 - **Works offline**: system OCR by default, with optional offline OCR components and translation packs — works without a connection
@@ -79,7 +79,7 @@ SnowAir comes in two editions that share the same experience and feature layout:
 
 | E&#8288;d&#8288;i&#8288;t&#8288;i&#8288;o&#8288;n | Description | H&#8288;o&#8288;w&#8288; t&#8288;o&#8288; G&#8288;e&#8288;t |
 | --- | --- | --- |
-| **L&#8288;i&#8288;t&#8288;e** | A 4 MB-class ultra-small, single-file portable build covering everyday features like screenshots, scrolling capture, screen recording, demo canvas, pinning, recognition, translation, clipboard and image editing. | [G&#8288;e&#8288;t&#8288; i&#8288;t][releases-link] |
+| **L&#8288;i&#8288;t&#8288;e** | A 5 MB-class ultra-small, single-file portable build covering everyday features like screenshots, scrolling capture, screen recording, demo canvas, pinning, recognition, translation, clipboard and image editing. | [G&#8288;e&#8288;t&#8288; i&#8288;t][releases-link] |
 | **P&#8288;r&#8288;o&#8288;f&#8288;e&#8288;s&#8288;s&#8288;i&#8288;o&#8288;n&#8288;a&#8288;l** | Built on Qt6, it offers a more complete set of professional features on top of the Lite edition (AI large models, screen mirror, super action, etc.) along with ongoing update support | [G&#8288;e&#8288;t&#8288; i&#8288;t][releases-link] |
 
 ## 📦 Download and Usage

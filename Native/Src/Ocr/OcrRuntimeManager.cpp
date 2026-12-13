@@ -10,9 +10,9 @@
 namespace {
 	// lw.PPOCR.C 原生运行时包（与模型包同一个发布号）
 	const std::wstring kNativeUrl =
-		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.2.2/"
-		L"lw.PPOCR.C-1.2.2-windows-x64-msvc.zip";
-	constexpr const char* kRuntimeVersion = "1.2.2";
+		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.3.0/"
+		L"lw.PPOCR.C-1.3.0-windows-x64-msvc.zip";
+	constexpr const char* kRuntimeVersion = "1.3.0";
 	constexpr const wchar_t* kRuntimeMarker = L"runtime.id";
 
 	// 主 DLL 必须装成；其余是它依赖的 VC 运行库（包里自带，取不到就跳过，系统多半也有）。
@@ -46,7 +46,7 @@ bool OcrRuntimeManager::isInstalled(OcrPackVariant v) const
 	auto dll = PluginPaths::ocrRuntime(v) / L"lw_ppocr_c.dll";
 	if (!std::filesystem::is_regular_file(dll, ec) || std::filesystem::file_size(dll, ec) <= 100 * 1024)
 		return false;
-	// 运行时也带发布号：旧版 1.2.0 的 DLL 不满足 1.2.2，需重新下载覆盖
+	// 运行时也带发布号：旧版 1.2.0 的 DLL 不满足 1.3.0，需重新下载覆盖
 	std::ifstream marker(PluginPaths::ocrRuntime(v) / kRuntimeMarker, std::ios::binary);
 	std::string value;
 	std::getline(marker, value);

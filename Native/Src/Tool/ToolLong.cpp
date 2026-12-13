@@ -180,25 +180,27 @@ void ToolLong::onAnnotClick(const std::wstring& id)
 	if (!curAnnotId_.empty() && curAnnotId_ == id) {
 		// 已选中标注时再点同工具：保留选中，刷新属性栏
 		if (win->hasSelectedAnnot()) {
-			win->startLongAnnotate(id);
+			if (!win->startLongAnnotate(id)) return;
 			win->presentSelectedAnnotStyle();
 			return;
 		}
 		cancelAnnotSelect();
 		return;
 	}
+	// 先让宿主真的切过去，成功了再点亮按钮（理由同 ToolVideo::onAnnotClick）
+	if (!win->startLongAnnotate(id)) return;
 	applyAnnotSelect(id);
-	win->startLongAnnotate(id);
 	win->presentSelectedAnnotStyle();
 }
 
-// 「系统按键」用：绘图工具命令键（与点击按钮同一实现，但不做"再点一次取消"的切换）
+// 「系统按键」用：绘图工具命令键 —— 与点这颗按钮**同一实现**（含"再按一次取消"的切换）。
+// 同 ToolVideo：按钮不在本栏上，按键就不生效（长图栏同样没有标注按钮）
 void ToolLong::cmdAnnotTool(const std::wstring& id)
 {
 	if (id.empty()) return;
-	applyAnnotSelect(id);
-	win->startLongAnnotate(id);
-	win->presentSelectedAnnotStyle();
+	for (auto* b : annotBtns) {
+		if (b && b->id == id) { onAnnotClick(id); return; }
+	}
 }
 
 // 「系统按键」用：工具循环（Tab）—— 在可见的绘图工具按钮之间循环切换一个
@@ -422,7 +424,8 @@ void ToolLong::onClick(Ling::Button* btn)
 		return;
 	}
 	if (btn->id == L"clipboard") {
-		win->longCopyToClipboard();
+		// 导出失败（像素还没拼好/D2D 合成失败）就别关窗，让用户能重试
+		if (!win->longCopyToClipboard()) return;
 	}
 	else if (btn->id == L"save") {
 		if (!win->longSaveToFile()) return;

@@ -14,6 +14,8 @@ namespace
 	{
 		UINT mods{ 0 };
 		UINT key{ 0 };
+		// 「窗口内按键」：命中后还要问一次 g_windowAllow，为假就当没绑（不吞键）
+		bool scoped{ false };
 		bool keyDown{ false };    // 主键已按下：长按只触发一次
 		bool swallowUp{ false };  // 这一次抬起也需要消费
 		// 纯修饰键绑定：连续按两次才触发（不吞键，避免破坏 Ctrl+C 等组合）
@@ -55,6 +57,10 @@ namespace
 	// 让全局热键（注册型 / 兜底型 / 系统按键）走同一套输入法切换防护。
 	std::vector<std::wstring> g_maskChords;
 	std::vector<HookBinding> g_masks;
+	// 「窗口内按键」：会话窗口的无修饰键命令键（`、1~9、W/Q/F…）。中文输入法直接吃掉这些键，
+	// 窗口拿不到 WM_KEYDOWN，只能回到钩子上按物理键位判定；g_windowAllow 决定这一刻让不让吞。
+	std::vector<HotkeyHook::Binding> g_window;
+	std::function<bool()> g_windowAllow;
 	// 绑定换代号：换代前 Post 出去、换代后才到 UI 线程的旧 kMsgFire 一律丢弃
 	std::atomic<unsigned> g_generation{ 0 };
 	// 本钩子线程**装钩子那一刻**的代号。thread_local：hookProc 与 hookThread 跑的同一个线程。
@@ -287,6 +293,8 @@ namespace
 		for (size_t i = 0; i < g_bindings.size(); ++i) {
 			auto& b = g_bindings[i];
 			if (b.key != kb->vkCode) continue;
+			// 窗口内按键：会话窗口不在前台、或正在输入文字时当作没有这条绑定 —— 按键原样放行
+			if (b.scoped && !(g_windowAllow && g_windowAllow())) continue;
 			if (!up) {
 				// 按下：要求修饰键齐备
 				if ((g_liveMods & b.mods) != b.mods) continue;
@@ -431,19 +439,22 @@ namespace
 		HotkeyHook::uninstall();
 		std::vector<HookBinding> parsed;
 		std::vector<std::function<void()>> callbacks;
-		auto add = [&](const std::vector<HotkeyHook::Binding>& src) {
+		auto add = [&](const std::vector<HotkeyHook::Binding>& src, bool scoped) {
 			for (const auto& b : src) {
 				HookBinding hb;
 				if (!parseChord(b.chord, hb.mods, hb.key)) continue;
 				hb.doubleTap = hb.key == 0
 					&& (hb.mods == MOD_CONTROL || hb.mods == MOD_ALT || hb.mods == MOD_SHIFT);
+				hb.scoped = scoped;
 				parsed.push_back(hb);
 				callbacks.push_back(b.onFire);
 			}
 		};
+		// 窗口内按键最前：它们只在会话窗口聚焦时生效，且带 allow 闸门，不会抢别人的键
+		add(g_window, true);
 		// 会话绑定在前：录屏时的 F1 必须先归"开始/暂停录制"，不能被全局热键的"区域截图"截走
-		add(g_session);
-		add(g_main);
+		add(g_session, false);
+		add(g_main, false);
 		// 掩码绑定只参与"补掩码"，不参与派发/吞键；先解析，供 hookProc 用
 		g_masks.clear();
 		for (const auto& chord : g_maskChords) {
@@ -477,6 +488,13 @@ namespace HotkeyHook
 	void setSessionBindings(std::vector<Binding> bindings)
 	{
 		g_session = std::move(bindings);
+		installMerged();
+	}
+
+	void setWindowKeyBindings(std::vector<Binding> bindings, std::function<bool()> allow)
+	{
+		g_window = std::move(bindings);
+		g_windowAllow = std::move(allow);
 		installMerged();
 	}
 

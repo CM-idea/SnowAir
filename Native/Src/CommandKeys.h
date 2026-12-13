@@ -60,6 +60,9 @@ namespace CommandKeys
 
 	// 生效键位：落盘值优先；**用户显式清空过就保持空**（不回落默认值），从没设过才用默认值
 	std::wstring binding(const std::wstring& id);
+	// 和弦 → 修饰位 + 主键虚拟码（"`" / "1" / "Ctrl+Shift+Z" 都认）。解析失败返回 false。
+	// 低级键盘钩子用它把「窗口内按键」按**物理键位**挂上去（见 HotkeyHook::setWindowKeyBindings）。
+	bool splitChord(const std::wstring& chord, unsigned& mods, unsigned& key);
 	// 写入并落盘；chord 为空 = 清除。未登记的 id / 只读行一律不写
 	void setBinding(const std::wstring& id, const std::wstring& chord);
 	// 「恢复默认」：删掉全部用户覆盖项，binding() 于是逐条回落命令表里的默认键位。

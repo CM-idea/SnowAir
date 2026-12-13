@@ -3,6 +3,7 @@
 #include "Tool/ToolSub.h"
 #include "ShapeArrow.h"
 #include "ShapeLink.h"
+#include <algorithm>
 #include <cmath>
 #include <random>
 
@@ -16,8 +17,11 @@ ShapeArrow::ShapeArrow(AnnotHost* win, int headOverride, bool dimension) : Shape
 	strokeWidth = toolSub->getSliderVal();
 	headStyle = headOverride >= 0 ? headOverride : toolSub->arrowHead;
 	isDimension_ = dimension;
-	isDash = toolSub->isArrowDash;
-	isRound = toolSub->isArrowRound;
+	// 尺寸属于「标注」组：线型/线宽读标注组的，箭头组的曲线·圆点端点不参与
+	isDash = isDimension_ ? toolSub->isLineDash : toolSub->isArrowDash;
+	isRound = isDimension_ ? toolSub->isLineRound : toolSub->isArrowRound;
+	curved_ = isDimension_ ? false : toolSub->isArrowCurve;
+	endKind_ = isDimension_ ? 0 : toolSub->arrowEnd;
 	if (headStyle == ToolSub::ArrowFun) {
 		// 每条趣味箭头固定一套随机量（只在创建时算一次，拖动/重绘不变）
 		static std::mt19937 rng{ std::random_device{}() };
@@ -34,10 +38,10 @@ ShapeArrow::~ShapeArrow()
 
 bool ShapeArrow::penBegin(float x, float y)
 {
-	// 常规 / 双箭头可以"单击落点、逐点连成曲线"；
-	// 大箭头、趣味箭头、标注箭头仍走原来的拖拽方式
+	// 除趣味箭头外都支持"单击落点、逐点连成曲线"；
+	// 趣味箭头带手绘圈，只能两点拖拽；尺寸（标注）走自己的三点式
 	if (isDimension_) return false;
-	if (headStyle != ToolSub::ArrowDefault && headStyle != ToolSub::ArrowBoth) return false;
+	if (headStyle == ToolSub::ArrowFun) return false;
 	poly.endDrag();
 	poly.linkStart = ArrowLink{};
 	poly.linkEnd = ArrowLink{};
@@ -82,8 +86,12 @@ void ShapeArrow::applyStyle()
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
 	strokeWidth = std::max(1.f, ts->getSliderVal());
-	isDash = ts->isArrowDash;
-	isRound = ts->isArrowRound;
+	isDash = isDimension_ ? ts->isLineDash : ts->isArrowDash;
+	isRound = isDimension_ ? ts->isLineRound : ts->isArrowRound;
+	if (!isDimension_) {
+		curved_ = ts->isArrowCurve;
+		endKind_ = ts->arrowEnd;
+	}
 	brush->SetColor(ts->getSelectedColor());
 	ensureStrokeStyle();
 	win->refresh();
@@ -94,18 +102,19 @@ void ShapeArrow::syncToolFromShape() const
 {
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
-	const bool dimensionTool = (win->getCurToolId() == L"dimension");
-	if (isDimension_ || dimensionTool) {
-		// 尺寸是两点式标注箭头：属性栏保持线型/尺寸形态，不能被普通箭头的同步改成 isLine=false
-		ts->isLine = true;
+	// 尺寸属于「标注」组：只回写标注组的线型/线宽，不碰箭头组的形态与开关
+	if (isDimension_) {
 		ts->lineKind = ToolSub::LineDimension;
+		ts->isLineDash = isDash;
+		ts->isLineRound = isRound;
+		ts->setShapeSliderVal(L"line", strokeWidth);
+		return;
 	}
-	else {
-		ts->isLine = false;
-		ts->arrowHead = headStyle;
-	}
+	ts->arrowHead = headStyle;
 	ts->isArrowDash = isDash;
 	ts->isArrowRound = isRound;
+	ts->isArrowCurve = curved_;
+	ts->arrowEnd = endKind_;
 	ts->setShapeSliderVal(L"arrow", strokeWidth);
 }
 
@@ -285,6 +294,64 @@ void ShapeArrow::drawPolyline(ID2D1DeviceContext* ctx, const std::vector<D2D1_PO
 	if (path) ctx->DrawGeometry(path.Get(), brush.Get(), strokeWidth, strokeStyle.Get());
 }
 
+// 实际画出来的折线：曲线箭头把两点杆身换成一条打弯的采样折线，
+// 绘制 / 命中 / 包围盒三处共用，避免"画的是弯的、点的是直的"。
+std::vector<D2D1_POINT_2F> ShapeArrow::drawnPoints() const
+{
+	const auto base = poly.renderPoints();
+	if (!curved_ || poly.pen || poly.pts.size() != 2 || base.size() < 2) return base;
+	const auto a = base.front();
+	const auto b = base.back();
+	const float dx = b.x - a.x, dy = b.y - a.y;
+	const float len = std::hypot(dx, dy);
+	if (len < 1.f) return base;
+	const float nx = -dy / len, ny = dx / len;
+	const float bow = len * 0.22f;
+	const D2D1_POINT_2F c{ (a.x + b.x) * 0.5f + nx * bow, (a.y + b.y) * 0.5f + ny * bow };
+	const int steps = 24;
+	std::vector<D2D1_POINT_2F> out;
+	out.reserve((size_t)steps + 1);
+	for (int i = 0; i <= steps; i++) {
+		const float t = (float)i / (float)steps;
+		const float u = 1.f - t;
+		out.push_back(D2D1::Point2F(
+			u * u * a.x + 2.f * u * t * c.x + t * t * b.x,
+			u * u * a.y + 2.f * u * t * c.y + t * t * b.y));
+	}
+	return out;
+}
+
+// 线端装饰：平头 = 端部一道垂直线；圆点 = 端部一个实心圆
+void ShapeArrow::paintEnds(ID2D1DeviceContext* ctx, const std::vector<D2D1_POINT_2F>& pts)
+{
+	if (endKind_ == 0 || pts.size() < 2 || !brush) return;
+	const float w = std::max(1.f, strokeWidth);
+	auto tangentAt = [&](bool atEnd, D2D1_POINT_2F& p, D2D1_POINT_2F& n) {
+		const size_t i = atEnd ? pts.size() - 1 : 0;
+		const size_t j = atEnd ? pts.size() - 2 : 1;
+		p = pts[i];
+		const float dx = p.x - pts[j].x, dy = p.y - pts[j].y;
+		const float l = std::hypot(dx, dy);
+		n = (l < 1.f) ? D2D1::Point2F(0.f, 1.f) : D2D1::Point2F(-dy / l, dx / l);
+		};
+	auto drawOne = [&](bool atEnd) {
+		D2D1_POINT_2F p{}, n{};
+		tangentAt(atEnd, p, n);
+		if (endKind_ == 1) {
+			const float half = w * 1.6f;
+			ctx->DrawLine(D2D1::Point2F(p.x - n.x * half, p.y - n.y * half),
+				D2D1::Point2F(p.x + n.x * half, p.y + n.y * half), brush.Get(), w);
+		}
+		else {
+			// 直径 = 线宽 × 3：1px 细线也有 3px 的圆点，否则端点小到看不清
+			const float r = w * 1.5f;
+			ctx->FillEllipse(D2D1::Ellipse(p, r, r), brush.Get());
+		}
+		};
+	drawOne(false);
+	drawOne(true);
+}
+
 void ShapeArrow::paint(ID2D1DeviceContext* ctx)
 {
 	if (poly.pts.empty()) return;
@@ -301,7 +368,7 @@ void ShapeArrow::paint(ID2D1DeviceContext* ctx)
 		return;
 	}
 	// 钢笔形状按锚点生成平滑曲线；普通形状原样使用折线
-	const auto pts = poly.renderPoints();
+	const auto pts = drawnPoints();
 	if (pts.size() < 2) { popMask(); return; }
 	auto factory = Ling::D2D::get()->d2dFactory.Get();
 	const auto start = pts.front();
@@ -327,8 +394,11 @@ void ShapeArrow::paint(ID2D1DeviceContext* ctx)
 	}
 	const auto headFrom = isFun() ? funTipFrom : endPrev;
 	// 箭头头部：圆头同样作用到它，且永远实线
-	if (headStyle == ToolSub::ArrowAnnot) {
-		auto bars = ArrowParts::annotBarsPath(factory, poly.pts, strokeWidth);
+	// 圆点箭头 = 与左右箭头同一条轴线，只是两头换成实心圆（不画箭头/端杆）
+	if (endKind_ == 2) {
+	}
+	else if (headStyle == ToolSub::ArrowAnnot) {
+		auto bars = ArrowParts::annotBarsPath(factory, pts, strokeWidth);
 		if (bars) ctx->DrawGeometry(bars.Get(), brush.Get(), strokeWidth, headStrokeStyle.Get());
 	}
 	else if (headStyle == ToolSub::ArrowBoth) {
@@ -342,6 +412,8 @@ void ShapeArrow::paint(ID2D1DeviceContext* ctx)
 			isFun() ? funHeadScale : 1.1f))
 			ctx->DrawGeometry(head.Get(), brush.Get(), strokeWidth, headStrokeStyle.Get());
 	}
+	// 线端装饰（平头 / 圆点）画在头部之上，端点更清楚
+	paintEnds(ctx, pts);
 	popMask();
 }
 
@@ -353,6 +425,50 @@ void ShapeArrow::paintDragger(ID2D1DeviceContext* ctx)
 	paintArrowPolyHandles(ctx, poly, win->dpi,
 		brushHandleFill.Get(), brushHandleBorder.Get(), brushHandleShadow.Get(),
 		dragging, !isFun() && !isDimension_ && !poly.pen);
+	// 锚点模式：被选中的锚点加一圈高亮，框选范围画虚线框（与自定义形状一致）
+	if (!win->anchorModeActive() || !anchorEditable()) return;
+	if (!selAnchors_.empty()) {
+		Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> focus;
+		ctx->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.62f, 1.f, 1.f), focus.GetAddressOf());
+		if (focus) {
+			for (int i : selAnchors_) {
+				if (i < 0 || i >= (int)poly.pts.size()) continue;
+				ctx->DrawEllipse(D2D1::Ellipse(poly.pts[(size_t)i], 7.f * win->dpi, 7.f * win->dpi),
+					focus.Get(), 2.f * win->dpi);
+			}
+		}
+	}
+	if (anchorMarquee_) {
+		const auto r = marqueeRect();
+		ctx->DrawRectangle(r, brushHandleBorder.Get(), win->dpi, selectionStroke());
+	}
+}
+
+D2D1_RECT_F ShapeArrow::marqueeRect() const
+{
+	return D2D1::RectF(std::min(marqueePress_.x, marqueeCur_.x), std::min(marqueePress_.y, marqueeCur_.y),
+		std::max(marqueePress_.x, marqueeCur_.x), std::max(marqueePress_.y, marqueeCur_.y));
+}
+
+int ShapeArrow::anchorIndexAt(float x, float y, float pad) const
+{
+	int best = -1;
+	float bestD = pad;
+	for (int i = 0; i < (int)poly.pts.size(); ++i) {
+		const float d = std::hypot(x - poly.pts[(size_t)i].x, y - poly.pts[(size_t)i].y);
+		if (d <= bestD) { bestD = d; best = i; }
+	}
+	return best;
+}
+
+bool ShapeArrow::anchorMarqueeBegin(float x, float y)
+{
+	if (!win->anchorModeActive() || !anchorEditable()) return false;
+	selAnchors_.clear();
+	anchorMarquee_ = true;
+	marqueePress_ = D2D1::Point2F(x, y);
+	marqueeCur_ = marqueePress_;
+	return true;
 }
 
 int ShapeArrow::hoverFromHit(const ArrowHitInfo& h) const
@@ -400,7 +516,7 @@ bool ShapeArrow::translateBy(float dx, float dy)
 D2D1_RECT_F ShapeArrow::bounds() const
 {
 	if (poly.pts.empty()) return D2D1::RectF(0.f, 0.f, -1.f, -1.f);
-	const std::vector<D2D1_POINT_2F> drawn = poly.pen ? poly.renderPoints() : poly.pts;
+	const std::vector<D2D1_POINT_2F> drawn = (poly.pen || curved_) ? drawnPoints() : poly.pts;
 	if (drawn.empty()) return D2D1::RectF(0.f, 0.f, -1.f, -1.f);
 	float l = drawn[0].x, t = drawn[0].y, r = l, b = t;
 	for (const auto& p : drawn) {
@@ -432,6 +548,24 @@ bool ShapeArrow::scaleBy(float pivotX, float pivotY, float angleRad, float sx, f
 
 void ShapeArrow::mouseDrag(const float x, const float y)
 {
+	// 框选锚点：只更新选框，松手时才结算
+	if (anchorMarquee_) {
+		marqueeCur_ = D2D1::Point2F(x, y);
+		win->refresh();
+		return;
+	}
+	// 锚点整组拖动：按按下时的快照 + 统一位移
+	if (draggingAnchors_ && !anchorDragOrigin_.empty()) {
+		poly.pts = anchorDragOrigin_;
+		const float dx = x - anchorDragPress_.x, dy = y - anchorDragPress_.y;
+		for (int i : selAnchors_) {
+			if (i < 0 || i >= (int)poly.pts.size()) continue;
+			poly.pts[(size_t)i] = D2D1::Point2F(
+				anchorDragOrigin_[(size_t)i].x + dx, anchorDragOrigin_[(size_t)i].y + dy);
+		}
+		rebuild();
+		return;
+	}
 	if (poly.drag == ArrowPolyState::DragKind::None) return;
 	float mx = x, my = y;
 	const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -451,6 +585,23 @@ void ShapeArrow::mouseDrag(const float x, const float y)
 
 void ShapeArrow::mouseDown(const float x, const float y)
 {
+	// 锚点模式：按在锚点上拖锚点（已框选则整组一起动），按在别处起框选
+	if (win->anchorModeActive() && isSelected() && anchorEditable()) {
+		if (hoverDraggerIndex >= 100) {
+			const int ai = std::clamp(hoverDraggerIndex - 100, 0, (int)poly.pts.size() - 1);
+			if (std::find(selAnchors_.begin(), selAnchors_.end(), ai) == selAnchors_.end()) {
+				selAnchors_.clear();
+				selAnchors_.push_back(ai);
+			}
+			draggingAnchors_ = true;
+			anchorDragPress_ = D2D1::Point2F(x, y);
+			anchorDragOrigin_ = poly.pts;
+			return;
+		}
+		anchorMarqueeBegin(x, y);
+		return;
+	}
+	selAnchors_.clear();
 	// 只有"新建箭头"这一步才允许把折线重置成一个点。已选中的箭头被再点一下时，
 	// 若它的 hoverDraggerIndex 恰好是 -1（比如刚编辑过线上文字、没跑过 mouseMove），
 	// 旧代码会 setTwo(点,点) —— 整条箭头被缩成一团（只剩三个控点挤在一起）
@@ -475,6 +626,28 @@ void ShapeArrow::mouseDown(const float x, const float y)
 
 void ShapeArrow::mouseUp(const float x, const float y)
 {
+	// 框选收尾：落在框内的锚点全部选中（小框视为点空白，清空选择）
+	if (anchorMarquee_) {
+		anchorMarquee_ = false;
+		const auto r = marqueeRect();
+		selAnchors_.clear();
+		if (r.right - r.left > 2.f * win->dpi || r.bottom - r.top > 2.f * win->dpi) {
+			for (int i = 0; i < (int)poly.pts.size(); ++i) {
+				const auto& p = poly.pts[(size_t)i];
+				if (p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom)
+					selAnchors_.push_back(i);
+			}
+		}
+		win->refresh();
+		return;
+	}
+	if (draggingAnchors_) {
+		draggingAnchors_ = false;
+		anchorDragOrigin_.clear();
+		poly.endDrag();
+		rebuild();
+		return;
+	}
 	(void)x; (void)y;
 	// 点击虚中点后几乎没拖：去掉共线折点，避免无意义拐点造成外形毛刺/缺口
 	if (poly.drag == ArrowPolyState::DragKind::Break && poly.dragOrigin.size() == poly.pts.size()
@@ -526,9 +699,9 @@ bool ShapeArrow::hitFunBody(float x, float y) const
 
 bool ShapeArrow::hitBody(float x, float y)
 {
-	if (poly.pen) {
-		// 曲线偏离锚点连线，命中按实际绘制路径判
-		const auto pts = poly.renderPoints();
+	if (poly.pen || curved_) {
+		// 曲线（钢笔 / 曲线箭头）偏离锚点连线，命中按实际绘制路径判
+		const auto pts = drawnPoints();
 		const float tol = strokeWidth * 0.5f + 6.f * win->dpi;
 		for (size_t i = 1; i < pts.size(); i++) {
 			if (ArrowPolyState::pointToSegDist(x, y, pts[i - 1], pts[i]) <= tol) return true;
@@ -542,6 +715,21 @@ bool ShapeArrow::hitBody(float x, float y)
 void ShapeArrow::mouseMove(const float x, const float y)
 {
 	ShapeLink::sync(win, poly);   // 命中/悬停都按"贴回边缘之后"的端点算
+	// 锚点模式：只做锚点拖拽与框选（与自定义形状同一套），不再给端点/断点/整体移动
+	if (win->anchorModeActive() && isSelected() && anchorEditable()) {
+		const int ai = anchorIndexAt(x, y, 7.f * win->dpi);
+		if (ai >= 0) {
+			hoverDraggerIndex = 100 + ai;
+			return;
+		}
+		const auto b = bounds();
+		const float pad = 4.f * win->dpi;
+		hoverDraggerIndex = (x >= b.left - pad && x <= b.right + pad
+			&& y >= b.top - pad && y <= b.bottom + pad) ? 8 : -1;
+		return;
+	}
+	selAnchors_.clear();   // 离开锚点模式：清掉锚点高亮，下次进入不残留
+	anchorMarquee_ = false;
 	const bool dragging = poly.drag != ArrowPolyState::DragKind::None;
 	// 大箭头与普通箭头同一套命中/断点逻辑；趣味箭头、尺寸保持两点式，不响应"加点"
 	const bool allowVirtual = isSelected() && !isFun() && !isDimension_ && !poly.pen;
@@ -580,6 +768,8 @@ void ShapeArrow::setCursor()
 	// 控点（端点/断点）：点按手型；杆身：移动
 	if (hoverDraggerIndex == 0 || hoverDraggerIndex == 1 || hoverDraggerIndex >= 10)
 		SetCursor(LoadCursor(nullptr, IDC_HAND));
+	else if (hoverDraggerIndex == 8 && win->anchorModeActive())
+		SetCursor(LoadCursor(nullptr, IDC_CROSS));
 	else if (hoverDraggerIndex == 8)
 		SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
 	else

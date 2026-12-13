@@ -3,6 +3,7 @@
 #include <windows.h>
 
 class WinImageEdit;
+class ToolSub;
 
 // 图片编辑器的标注宿主：本体是一个不可见的窗口（只承载定时器、工具属性栏归属），
 // 鼠标/键盘/输入法由 ImageEditCollage 转发，标注直接画到画布的 D2D 上下文，
@@ -23,7 +24,9 @@ public:
     bool annotating() const { return !getCurToolId().empty(); }
     bool hasAnyShapes() const;
     bool canUndoAnnot() const;
+    bool canRedoAnnot() const;
     void undoAnnot();
+    void redoAnnot();
     void clearAllShapesNow();
     // 把外部（贴图）的矢量标注搬进来，继续可选中/编辑。
     // shapes 用底图像素坐标；imageRect 是底图在画板像素坐标中的矩形，scale 是底图显示倍率。
@@ -55,6 +58,8 @@ public:
 
     // —— AnnotHost ——
     HWND annotInputHwnd() const override;
+    // 图片编辑窗口里有大量输入框：输入法常驻，退出画布文字编辑也不摘
+    bool keepTextInputIme() const override { return true; }
     // 右键逐层退出：选中标注 → 取消选中；正在画的草稿 → 丢弃；样式开关 → 关闭；
     // 最后一层才收起当前工具与属性栏（与截图标注一致）
     bool annotRightClick() override;
@@ -62,12 +67,19 @@ public:
     D2D1_POINT_2F annotToClientPt(float ax, float ay) const override;
     D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const override;
     D2D1_RECT_F annotContentRect() const override;
+    // 锚点模式由图片编辑器左上角的光标按钮控制
+    bool anchorModeActive() const override;
     bool queryMainBarAnchor(MainBarAnchor& out) const override;
+    // 属性栏不走气泡：直接嵌进右栏「工具属性」栏位
     void layoutTools() override;
     void onToolChanged() override;
+    // 撤销 / 删除 / 清空后同步工具栏：水印图标的亮灭只看"画面上有没有水印"
+    void onHistoryChanged() override;
 
 private:
     void handleTimer(UINT id);
+    // 画板变化后让视口滤镜（水印 / 包浆）跟着新画板重新铺开；之前画板为空没建成的层会补建
+    void syncViewportFiltersForCanvas();
 
     WinImageEdit* editor_{ nullptr };
     winrt::event_token tokTimer_{};

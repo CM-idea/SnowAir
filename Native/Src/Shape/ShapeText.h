@@ -54,6 +54,8 @@ public:
 	void applyTextFromUndo(const std::wstring& t);
 	// 标注文字编辑：直接维护 text / caretIndex
 	void insertText(const std::wstring& s);
+	// 属性栏输入框直接改文字：整段替换（插入符落到末尾）
+	void setTextFromPanel(const std::wstring& t);
 	void backspace();
 	void deleteForward();
 	void moveCaret(int delta);
@@ -107,6 +109,8 @@ private:
 	D2D1_POINT_2F editTextOrigin() const;
 	void setAttr();
 	void syncRectFromLayout();
+	// 编辑中把当前文字推给右栏输入框（两者是同一条文字）
+	void syncEditingPanel();
 	void updateDraggers();
 	// 气泡外框：圆角矩形 + 尾巴（一条闭合路径：走到尾巴根部跳过一小段再连到尾巴尖）
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry> buildBubbleGeometry() const;
@@ -138,6 +142,10 @@ private:
 	float fontSize{ 20.f };
 	float angle{ 0.f }; // 弧度
 	bool isBold{ false }, isItalic{ false };
+	// 下划线
+	bool isUnderline{ false };
+	// 文字字体（DWrite 族名）。空 = 用 D2D 默认字体（历史标注没有这个字段）
+	std::wstring fontFamily;
 	bool bubble_{ false };
 	bool burst_{ false };
 	// 爆裂随机抖动：每段 6 个 [-1,1] 系数（c1x,c1y,c2x,c2y,ex,ey），创建时生成一次

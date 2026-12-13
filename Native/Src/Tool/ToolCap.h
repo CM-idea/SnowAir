@@ -48,6 +48,14 @@ public:
 	// 「工具循环」(系统按键 Tab)：在当前工具栏可见的绘图工具槽位之间循环切换一个。
 	// 走 onClickCap（与点击按钮同一路径），不另写选中逻辑
 	void cycleTool();
+	// 「系统按键」点某个槽位：与鼠标点击**同一套**语义（含"再按一次 = 再点一次 = 关闭"）。
+	// subTool 非空时先把该槽位切到指定子工具（包浆 / 水印 / 高亮），再按点击语义处理。
+	// 这是命令键唯一的入口 —— 以前它直接调 startAnnotate，绕开了点击里的切换逻辑，
+	// 于是"按一下打开、再按一下不会关闭"。
+	void activateSlot(const std::wstring& slotId, const std::wstring& subTool = L"");
+	// 这颗按钮此刻在不在栏上：槽位存在 **且** 没被「工具栏外观」隐藏。
+	// 命令键生效与否只看这一条 —— 与"点得到"完全等价。
+	bool slotAvailable(const std::wstring& slotId) const;
 	// 框选同表面标注：选中工具并打开属性栏（不移交窗口）
 	void selectAnnotTool(const std::wstring& id);
 	void bindOwner(HWND ownerHwnd);
@@ -59,6 +67,8 @@ public:
 	// 点按钮、按系统按键、面板被自动收起，全部走这一处 ——
 	// 以前选中态是在点击处理器里手动设的，快捷键触发只跑了动作，按钮就不亮。
 	void syncActionStates();
+	// 水印槽位：亮 = 属性栏开着，或输入过自定义文字（见 .cpp 注释），与"是否选中该工具"分开
+	void syncWatermarkState();
 	std::wstring resolveToolId(const std::wstring& slotId) const;
 	// 内置的停悬气泡候选（未经初始属性裁剪）：设置页「初始属性」编辑气泡内容时用
 	static const std::vector<ToolPickItem>* getBuiltinSubTools(const std::wstring& slotId);
@@ -78,9 +88,17 @@ private:
 	void onClick(Ling::Button* btn);
 	void onClickCap(Ling::Button* btn);
 	void onClickPin(Ling::Button* btn);
+	// 点击前后的三段，点击与命令键共用：收气泡 / 选中槽位 / 再点已选中的槽位
+	void prepareClick(Ling::Button* btn);
+	void clickSlot(Ling::Button* btn);
+	void onClickSelected(Ling::Button* btn);
 	// 「取消」：已画标注时按「功能设置 > “取消”弹窗」先确认，避免误触丢内容
 	void requestCaptureClose();
 	void onHoverMove(POINT pos);
+	void onHoverMoveInner(POINT pos);
+	// 悬停这一步可能会弹出/重置顶子工具气泡或提示条，它们会把主栏一并提到置顶组最前；
+	// 之后把已经打开的属性浮层（字体下拉等）重新压回最上面。
+	void raiseOpenPropPopups();
 	void scheduleHidePicker();
 	void cancelHidePicker();
 	void onPickerHideTimer();
@@ -136,8 +154,6 @@ private:
 	std::unique_ptr<ToolPicker> picker;
 	std::map<std::wstring, std::wstring> pickedSub;
 	Ling::Button* hoverBtn{ nullptr };
-	// 点按关闭气泡后，在离开该按钮前不再因停悬重开（二次停悬才弹）
-	Ling::Button* hoverSuppress{ nullptr };
 	static constexpr UINT pickerHideTimerId{ 210 };
 	Ling::Button* dragHandle{ nullptr };
 	inline static float btnSize{ 42.f };

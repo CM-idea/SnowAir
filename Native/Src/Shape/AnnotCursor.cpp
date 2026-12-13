@@ -41,9 +41,12 @@ HCURSOR build(wchar_t code, int angleStep)
 	auto d2d = Ling::D2D::get();
 	if (!d2d || !d2d->dwriteFactory || !d2d->d2dFactory) return nullptr;
 
-	ComPtr<IWICImagingFactory> wic;
-	if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-		IID_PPV_ARGS(&wic)))) return nullptr;
+	// WIC 工厂复用：每次造光标都 CoCreateInstance 会在拖动旋转时每 15° 卡一下
+	static ComPtr<IWICImagingFactory> wic;
+	if (!wic) {
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+			IID_PPV_ARGS(&wic)))) return nullptr;
+	}
 	ComPtr<IWICBitmap> target;
 	if (FAILED(wic->CreateBitmap(size, size, GUID_WICPixelFormat32bppPBGRA,
 		WICBitmapCacheOnLoad, &target))) return nullptr;

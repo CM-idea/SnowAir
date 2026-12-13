@@ -80,10 +80,17 @@ private:
 	void RefreshAfterClipboardContentAdded();
 	void RebuildShown();
 	bool MatchesFilter(const Entry& item) const;
+	// 是否属于某个内置分类（0 全部 / 1 截图 / 2 文字 / 3 图片 / 4 文件 / 5 录屏 / 6 其他 /
+	// 7 贴图 / 8 收藏 / 9 色值 / 10 链接）。分类筛选和「关键词命中分类名」共用。
+	bool InBuiltinCategory(const Entry& item, int builtin) const;
 	bool MatchesQuery(const Entry& item, const std::wstring& needleLower) const;
 	bool CopyItem(const Entry& item);
+	// 分区输出：part 0 = 整体（文字 + 图），1 = 只要文字，2 = 只要图。
+	// 只有「文字条目附带一张图」才有分区，其余条目一律按整体处理。
+	bool CopyItemPart(const Entry& item, int part);
 	bool PinItem(const Entry& item);
 	bool CopyShown(int shownIndex);
+	bool CopyShownPart(int shownIndex, int part);
 	// 单击卡片内容输出（复制/粘贴）后：先让绿描边提示完整显示，再收起面板。
 	// 固定面板（pinned_）不参与这个自动关闭。
 	void ScheduleOutputClose();
@@ -91,6 +98,7 @@ private:
 	// 点卡片 / 色值行输出后共用的收尾：安排面板收起、把焦点还给原窗口、稍后补一次 Ctrl+V。
 	void BeginPaste();
 	void PasteShown(int shownIndex);
+	void PasteShownPart(int shownIndex, int part);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
 	// 自适应托边：拖窗口边缘改大小，内容按栏数重排（不是把单栏等比拉宽）。
 	// 面板是自绘的，没有原生边框：边缘命中自己算，缩放用 SetCapture 跟手。
@@ -103,12 +111,17 @@ private:
 	void PasteSelected();
 	void DeleteShown(int shownIndex);
 	// 自适应用：正文按当前栏内容宽折行（逻辑像素），不是按固定的面板宽。
-	int MeasurePreviewLines(const std::wstring& text, float* outHeight = nullptr);
+	// widthLogical > 0 时按这个正文宽量（带图的文字卡右侧要给缩略图让位）；0 = 用卡片正文宽
+	int MeasurePreviewLines(const std::wstring& text, float* outHeight = nullptr,
+		float widthLogical = 0.f);
 	// 估算正文行数（不建 DWrite layout）：打开面板时给所有卡一个高度，实测只做可见行。
 	int EstimatePreviewLines(const std::wstring& text, float contentW) const;
 	// 可见行的正文实测并回填（含后续行 top 的前缀和修正），返回修正后的卡高。
 	float MeasureVisibleRow(int shownIndex);
 	float CardHeightLogical(const Entry& item, float textContentH) const;
+	// 文字卡附带图片的缩略图尺寸（逻辑像素）：按原图比例装进 100×100 以内，
+	// 极端扁 / 窄的图给一个最小边，保证还点得中。
+	D2D1_SIZE_F AttachedThumbSize(const Entry& item) const;
 	// 按当前窗口尺寸算头部/列表矩形、栏数与栏宽；宽度变化时作废旧的字号测量。
 	void UpdateMetrics();
 	// 只算栏数 / 栏宽 / 卡片正文宽（头部与卡片重排共用同一份）。
@@ -194,6 +207,8 @@ private:
 
 	// —— 交互 ——
 	void SetQuery(const std::wstring& query);
+	// 搜索防抖到点时真正执行查询；回车 / 点击卡片前也会先调一次，保证用的是最新关键词
+	void FlushPendingQuery();
 	void MoveSelection(int delta);
 	void EnsureSelectionVisible();
 	void ScrollBy(float delta);
@@ -303,6 +318,11 @@ private:
 		bool colorRgbFirst{ false };   // 原文是 rgb(...) 就把 RGB 放上面
 		// 正文实测高度（逻辑像素，-1 = 还没量）。打开面板时只估算，滚动到可见再实测并回填。
 		float measuredH{ -1.f };
+		// 文字条目附带的一张图（同一次复制里既有文字又有位图）：卡片右侧画缩略图，
+		// 点缩略图只复制图、点正文只复制文字、点卡片其余部分两者一起复制。
+		std::wstring attachedImage;
+		int attachedW{ 0 };
+		int attachedH{ 0 };
 		// measuredH 是在哪个「卡片内容宽」下量的：栏宽变了就作废，否则会把上一档的
 		// 折行高度带进新的栏宽里（窄栏正文被截掉、宽栏留一大片空）。
 		float measuredW{ -1.f };
@@ -315,6 +335,9 @@ private:
 	std::deque<Setting::ClipboardItem> clipStore_;
 	std::vector<Entry> historyEntries_;      // 历史条目（数量小，整份常驻）
 	std::unordered_map<std::wstring, std::wstring> sourceByPath_;   // 历史路径 → 来源（文件卡标签用）
+	// 同一文件合并成一张卡后，该路径下的所有历史记录 id：删除卡片时一起清掉，
+	// 不留下指向已删文件的死记录（见 RebuildEntries / DeleteShown）
+	std::unordered_map<std::wstring, std::vector<std::wstring>> mergedIdsByPath_;
 	Setting::ClipboardQuery clipQuery_;
 	size_t clipTotal_{ 0 };        // 当前筛选/搜索下 SQL 里的总条数
 	size_t droppedClipboardDupes_{ 0 };   // 本次 RebuildEntries 丢掉的「历史已有」剪贴板文件条目
@@ -369,6 +392,13 @@ private:
 
 	int filter_{ 0 };                 // categories_ 下标
 	std::wstring query_;
+	// 搜索防抖：待应用的关键词与是否还有一次没执行的查询（见 SetQuery / FlushPendingQuery）
+	std::wstring pendingQuery_;
+	bool queryPending_{ false };
+	// 关键词顺带命中的分类（见 BuildClipboardQuery）：SQL 与内存兜底都按它放行
+	bool searchAll_{ false };         // 命中「全部」：不按关键词过滤
+	std::vector<int> searchKinds_;    // 命中的内置分类（2/3/4/9/10）
+	bool searchFavorites_{ false };   // 命中「收藏」
 	bool syncingSearch_{ false };
 	float scrollY_{ 0.f };            // 物理像素
 	int sel_{ -1 };
@@ -476,6 +506,12 @@ private:
 	std::vector<D2D1_RECT_F> rowTagRects_;
 	std::vector<int> rowTagOwners_;
 	std::vector<std::wstring> rowTagTexts_;   // 与 rowTagRects_ 对齐：悬停提示用
+	// 文字卡上附带图片的两个可点区域：缩略图（只复制图）与正文（只复制文字）；
+	// 两个都没命中时点卡片按「整体」处理。
+	std::vector<D2D1_RECT_F> rowThumbRects_;
+	std::vector<int> rowThumbOwners_;
+	std::vector<D2D1_RECT_F> rowBodyRects_;
+	std::vector<int> rowBodyOwners_;
 	// 色值卡里的两行（HEX / RGB）：点哪行就输出哪一行的格式
 	std::vector<D2D1_RECT_F> colorLineRects_;
 	std::vector<std::wstring> colorLineTexts_;

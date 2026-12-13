@@ -473,6 +473,7 @@ void ImageEditMerge::paintScene(ID2D1RenderTarget* rt)
 void ImageEditMerge::onMouseDown(POINT pos, bool right)
 {
     if (right || !isPosIn(pos)) return;
+    if (inputBlocked && inputBlocked(pos)) return;
     int idx = indexAt(pos);
     bool onCard = false;
     if (idx >= 0 && idx < (int)items_.size()) {
@@ -501,6 +502,7 @@ void ImageEditMerge::onMouseDown(POINT pos, bool right)
 
 void ImageEditMerge::onMouseMove(POINT pos)
 {
+    if (inputBlocked && inputBlocked(pos)) return;
     if (marquee_) {
         marqueeX1_ = (float)pos.x - x;
         marqueeY1_ = (float)pos.y - y;
@@ -561,6 +563,7 @@ void ImageEditMerge::onMouseUp(POINT pos, bool right)
 void ImageEditMerge::onMouseWheel(POINT pos, float space)
 {
     if (!isPosIn(pos) || space == 0.f) return;
+    if (inputBlocked && inputBlocked(pos)) return;
     float dpi = win ? win->dpi : 1.f;
     const int cols = columns();
     int rows = ((int)items_.size() + cols - 1) / cols;

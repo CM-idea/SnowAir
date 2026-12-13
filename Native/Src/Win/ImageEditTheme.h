@@ -10,6 +10,7 @@ namespace ImageEditTheme {
     inline uint32_t canvasBg{ 0x171717FF };    // 工作区底
     inline uint32_t trackBg{ 0x232323FF };     // 卡片 / 次级按钮底
     inline uint32_t inputBg{ 0x232323FF };     // 输入框（尺寸 / 行列 / 数值 / 格式下拉）
+    inline uint32_t pillBg{ 0x434343FF };      // 属性行左侧标签药丸底（比行底亮一档）
     inline uint32_t navBg{ 0x232323FF };       // 模式导航胶囊 / 浮动画布胶囊的轨道底
     inline uint32_t hoverBg{ 0x333333FF };
     inline uint32_t hoverSubtle{ 0x2E2E2EFF };
@@ -30,6 +31,8 @@ namespace ImageEditTheme {
     inline uint32_t cardText{ 0xA3A3A3FF };
     inline uint32_t cellEmpty{ 0x232323FF };   // 拼图空容器底
     inline uint32_t cellEdge{ 0xFFFFFF1A };    // 空容器描边
+    inline uint32_t cellBtnBg{ 0x434343FF };   // 空容器「选择图片」按钮底
+    inline uint32_t cellBtnHover{ 0x4E4E4EFF };// 空容器「选择图片」按钮悬停底
     inline uint32_t hintText{ 0xFFFFFF99 };    // 空容器里的「+」
     inline uint32_t hintTextSoft{ 0xFFFFFF80 };// 空容器里的提示文字
     inline uint32_t snapGuide{ 0xFFFFFF80 };   // 吸附参考线
@@ -50,6 +53,7 @@ namespace ImageEditTheme {
         if (dark) {
             windowBg = 0x262626FF; canvasBg = 0x171717FF; trackBg = 0x232323FF;
             inputBg = 0x232323FF;
+            pillBg = 0x434343FF;
             navBg = 0x232323FF;
             hoverBg = 0x333333FF; hoverSubtle = 0x2E2E2EFF;
             fg = 0xFAFAFAFF; fgMuted = 0xA3A3A3FF; fgDisabled = 0x4A4A4AFF;
@@ -61,6 +65,7 @@ namespace ImageEditTheme {
             cellEmpty = 0x232323FF; gridLine = 0xFFFFFF0D; boardHint = 0x333333FF;
             boardEdge = 0xFFFFFF1F;
             cellEdge = 0xFFFFFF1A; hintText = 0xFFFFFF99; hintTextSoft = 0xFFFFFF80;
+            cellBtnBg = 0x434343FF; cellBtnHover = 0x4E4E4EFF;
             snapGuide = 0xFFFFFF80;
             floatBg = 0x232323F2; floatHover = 0x3A3A3AFF; floatFg = 0xFAFAFAFF;
             floatCard = 0x171717FF; floatCardInner = 0x232323FF; floatGhost = 0x171717C0;
@@ -68,6 +73,7 @@ namespace ImageEditTheme {
         else {
             windowBg = 0xF3F3F3FF; canvasBg = 0xFFFFFFFF; trackBg = 0xE5E5E5FF;
             inputBg = 0xFAFAFAFF;
+            pillBg = 0xE2E2E5FF;
             navBg = 0xE5E5E5FF;
             hoverBg = 0xD9D9D9FF; hoverSubtle = 0xD4D4D8FF;
             fg = 0x18181BFF; fgMuted = 0x71717AFF; fgDisabled = 0xC4C4C8FF;
@@ -79,6 +85,7 @@ namespace ImageEditTheme {
             cellEmpty = 0xF2F2F2FF; gridLine = 0x0000000D; boardHint = 0xBFBFBFFF;
             boardEdge = 0xBDBDC2FF;
             cellEdge = 0x00000014; hintText = 0x00000099; hintTextSoft = 0x00000080;
+            cellBtnBg = 0xE2E2E5FF; cellBtnHover = 0xD4D4D8FF;
             snapGuide = 0x00000080;
             // 浮层：浅色下用浅灰底 + 白卡片，压在白色工作区上仍能分清层次
             floatBg = 0xE9E9E9F2; floatHover = 0xD4D4D8FF; floatFg = 0x18181BFF;

@@ -176,9 +176,10 @@ void ToolNestedPanel::finishOpen(const RECT& workArea, Ling::Button* anchor, flo
 	// 先搬到锚点所在屏，让系统把窗口 DPI 切过去，再按真实 dpi 算尺寸；否则
 	// 「按目标 dpi 先放大一次 + WM_DPICHANGED 建议矩形再放大一次」= 首次打开大 N 倍。
 	if (!open_ && hwnd && owner && owner->hwnd && anchor) {
+		const POINT org = owner->panelScreenOrigin();
 		const POINT anchorScreen{
-			(LONG)((float)owner->x + anchor->x + anchor->w * 0.5f),
-			(LONG)((float)owner->y + anchor->y + anchor->h * 0.5f) };
+			(LONG)((float)org.x + anchor->x + anchor->w * 0.5f),
+			(LONG)((float)org.y + anchor->y + anchor->h * 0.5f) };
 		ToolbarChrome::settleDpiAt(this, anchorScreen.x, anchorScreen.y);
 	}
 	applyOwnerDpi();
@@ -196,10 +197,11 @@ void ToolNestedPanel::finishOpen(const RECT& workArea, Ling::Button* anchor, flo
 void ToolNestedPanel::place(const RECT& workArea, Ling::Button* anchor)
 {
 	applyOwnerDpi();
-	float ax = (float)owner->x + (float)owner->w * 0.5f;
+	const POINT org = owner->panelScreenOrigin();
+	float ax = (float)org.x + (float)owner->w * 0.5f;
 	if (anchor) {
 		// 与色板一致：节点坐标已是窗口客户区物理像素，勿再 *dpi
-		ax = (float)owner->x + (anchor->x + anchor->w * 0.5f);
+		ax = (float)org.x + (anchor->x + anchor->w * 0.5f);
 	}
 	const float subPad = ToolbarTheme::shadowPad * dpi;
 	const float gap = ToolbarTheme::propBubbleGap;
@@ -211,7 +213,7 @@ void ToolNestedPanel::place(const RECT& workArea, Ling::Button* anchor)
 	const bool preferBelow = !owner->tipDown();
 	// 荧光笔/水印透明度 / 多边形边数气泡：与属性栏左对齐（尖仍指向触发按钮）
 	float desiredX = (kind_ == Kind::PenOpacity || kind_ == Kind::WmOpacity || kind_ == Kind::ShapeSides)
-		? (float)owner->x : ax - w / 2.f;
+		? (float)org.x : ax - w / 2.f;
 	const auto place = ToolbarChrome::placeBubble(
 		workArea, refTop, refBottom, w, h, gap,
 		desiredX, ax, preferBelow, tipDown_, arrowX, x, y);

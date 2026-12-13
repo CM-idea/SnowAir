@@ -13,12 +13,23 @@ int clampByte(int x) { return x < 0 ? 0 : (x > 255 ? 255 : x); }
 int clampUv(int x) { return x < -128 ? -128 : (x > 127 ? 127 : x); }
 
 const wchar_t* kNames[] = {
-	L"卜卜口", L"拆家大主教", L"能不能好好说话", L"神奇海螺_0000", L"电脑玩家海螺",
-	L"电子包浆", L"阿卡梦", L"极限天空", L"夹去阳间", L"大吉山放送部",
-	L"绫波", L"樱岛麻衣俺老婆0000", L"fps爱好者", L"蒙古上单", L"黄前久美子",
-	L"凉宫春日", L"折木奉太郎", L"小鸟游六花", L"北白川玉子", L"薇尔莉特",
+	L"蒙古上单", L"轻雪截图", L"SnowAir", L"刘已然", L"Liuyiran",
+	L"神奇海螺_0527", L"梅川内库子",
+	L"贴吧_老哥_666", L"momo_摸鱼选手", L"_赛博考古家", L"熬夜冠军_2333", L"xswl_课代表本人",
+	L"打工人小张_996", L"yyds_吃瓜路人", L"emo_互联网青年", L"dddd_懂王本王", L"绷不住了_老哥asdas",
+	L"电子木鱼_007", L"赛博菩萨_541", L"退堂鼓_冠军_541", L"互联网_嘴替v2", L"吃瓜_第一线233",
+	L"热心网友_9527", L"显眼包_本包ovo",
 };
-const wchar_t kPunct[] = L"-_+~!^&、.。”“\"'|";
+// 英文 / 其它语言界面用：不带 @，英文 / 拼音迷因 ID，夹杂下划线、数字和混合大小写
+const wchar_t* kNamesLatin[] = {
+	L"QingXue", L"SnowAir", L"Liuyiran",
+	L"Based_Department", L"TouchGrassEnjoyer", L"certified_yapper",
+	L"DeluluEnjoyer", L"MainCharacter_Energy", L"NPC_Energy",
+	L"Glitch_In_The_Matrix", L"ChronicallyOnline", L"Professional_Overthinker",
+	L"MemeArchivist_2000", L"Ctrl_Alt_Defeat", L"xX_PixelGoblin_Xx", L"Chaos_Gremlin",
+	L"LowBattery_Human", L"EmotionalSupportNPC", L"Doom_Scroller", L"CopiumDealer",
+	L"MemeDealer_2000", L"Definitely_Human", L"404_NotFound", L"SegFault_Survivor",
+};
 
 struct SeedRand {
 	uint32_t h{ 2166136261u };
@@ -143,28 +154,90 @@ bool jpegRoundtrip(std::vector<BYTE>& bgra, UINT32 w, UINT32 h, UINT32 pitch, in
 	return true;
 }
 
-std::wstring pickName(SeedRand& rand)
+// 中文界面先抽 24 个中文 ID，抽完再接英文名单；英文界面先英文、再接中文。
+// 两份名单各 24 个，去重后共 46 个（SnowAir / Liuyiran 两表都有），
+// 而最高强度下最多 41 个戳记 —— 正常走不到第二份名单，更不会重复。
+class NameDeck
 {
-	const int ni = (int)(rand.next() * (double)(sizeof(kNames) / sizeof(kNames[0])));
-	std::wstring name = kNames[std::clamp(ni, 0, (int)(sizeof(kNames) / sizeof(kNames[0])) - 1)];
-	const int pi = std::clamp((int)(rand.next() * 15), 0, (int)wcslen(kPunct) - 1);
-	const wchar_t k = kPunct[pi];
-	wchar_t digits[8];
-	swprintf_s(digits, L"%04d", (int)(rand.next() * 9999));
-	for (size_t i = 0; i + 3 < name.size(); ++i) {
-		if (iswdigit(name[i]) && iswdigit(name[i + 1]) && iswdigit(name[i + 2]) && iswdigit(name[i + 3])) {
-			name.replace(i, 4, digits);
-			break;
+public:
+	// stampCount = 本次包浆要盖的戳记总数。超过 24 个时，外文 ID 只取多出来的数量，
+	// 并且**先画**（压在下面），最后再画 24 个母语 ID（在最上面）；
+	// 避免最上层看到的是外文 ID。
+	NameDeck(SeedRand& rand, bool latin, int stampCount) : rand_(rand), latin_(latin)
+	{
+		const wchar_t* const* native = latin ? kNamesLatin : kNames;
+		const wchar_t* const* foreign = latin ? kNames : kNamesLatin;
+		const size_t nativeCount = latin
+			? sizeof(kNamesLatin) / sizeof(kNamesLatin[0])
+			: sizeof(kNames) / sizeof(kNames[0]);
+		const size_t foreignCount = latin
+			? sizeof(kNames) / sizeof(kNames[0])
+			: sizeof(kNamesLatin) / sizeof(kNamesLatin[0]);
+		appendUnique(primary_, native, nativeCount, nullptr);
+		appendUnique(secondary_, foreign, foreignCount, &primary_);
+		shuffle(primary_);
+		shuffle(secondary_);
+		if (stampCount > (int)primary_.size()) {
+			secondaryUse_ = std::min((size_t)(stampCount - (int)primary_.size()), secondary_.size());
 		}
 	}
-	for (auto& c : name) {
-		if (c == L'_') c = k;
+
+	std::wstring next()
+	{
+		// 外文名单先发（画在下面），母语 24 个后发（画在最上面）
+		if (nextSecondary_ < secondaryUse_) return decorate(secondary_[nextSecondary_++]);
+		if (nextPrimary_ < primary_.size()) return decorate(primary_[nextPrimary_++]);
+		// 理论上到不了：两份名单合计 > 最大戳记数。真到这儿也用不重复的路人 ID 兜底，
+		// 绝不复用基础名。
+		for (;;) {
+			const int n = rand_.range(1000, 9999);
+			std::wstring name = (latin_ ? L"User_" : L"网友_") + std::to_wstring(n);
+			if (std::find(synthetic_.begin(), synthetic_.end(), name) == synthetic_.end()) {
+				synthetic_.push_back(name);
+				return decorate(name);
+			}
+		}
 	}
-	return L"@" + name;
-}
+
+private:
+	void appendUnique(std::vector<std::wstring>& out, const wchar_t* const* src, size_t count,
+		const std::vector<std::wstring>* alsoAvoid)
+	{
+		out.reserve(out.size() + count);
+		for (size_t i = 0; i < count; ++i) {
+			std::wstring name = src[i];
+			if (alsoAvoid && std::find(alsoAvoid->begin(), alsoAvoid->end(), name) != alsoAvoid->end())
+				continue;
+			if (std::find(out.begin(), out.end(), name) == out.end())
+				out.push_back(std::move(name));
+		}
+	}
+
+	void shuffle(std::vector<std::wstring>& out)
+	{
+		for (size_t i = out.size(); i > 1; --i) {
+			const size_t j = std::min(i - 1, (size_t)(rand_.next() * (double)i));
+			std::swap(out[i - 1], out[j]);
+		}
+	}
+
+	std::wstring decorate(const std::wstring& name) const
+	{
+		return latin_ ? name : L"@" + name;
+	}
+
+	SeedRand& rand_;
+	bool latin_;
+	std::vector<std::wstring> primary_;
+	std::vector<std::wstring> secondary_;
+	std::vector<std::wstring> synthetic_;
+	size_t nextPrimary_{ 0 };
+	size_t nextSecondary_{ 0 };
+	size_t secondaryUse_{ 0 };
+};
 
 void drawStamp(BYTE* bits, UINT32 pitch, UINT32 w, UINT32 h, int basePlan, int wmSize, SeedRand& rand,
-	IDWriteFactory* dw, ID2D1Factory* /*d2d*/)
+	IDWriteFactory* dw, ID2D1Factory* /*d2d*/, NameDeck& names)
 {
 	// CPU 侧用 GDI 画戳，避免再开 D2D target
 	int fontSize = 22 + rand.range(0, 7);
@@ -188,7 +261,7 @@ void drawStamp(BYTE* bits, UINT32 pitch, UINT32 w, UINT32 h, int basePlan, int w
 		left = w / 2.f + rand.range(-10, 10);
 		top = h / 2.f + shift + rand.range(-10, 10);
 	}
-	const auto text = pickName(rand);
+	const auto text = names.next();
 	const int fpx = std::max(8, (int)std::round(px));
 
 	BITMAPINFO bi{};
@@ -281,10 +354,15 @@ bool apply(std::vector<BYTE>& bgra, UINT32 width, UINT32 height, UINT32 pitch, c
 	scaleBilinear(bgra.data(), width, height, pitch, canvas.data(), tw, th, tp);
 
 	SeedRand rand(s.seed.empty() ? L"SnowAir" : s.seed);
+	// 没有水印时不要洗牌，避免白白消耗随机序列、改变绿色/JPEG 的分布
+	std::unique_ptr<NameDeck> names;
+	// 1 个底戳 + rounds 轮；外文 ID 只在超过 24 个时补位，并画在母语 ID 下面
+	if (s.watermark) names = std::make_unique<NameDeck>(rand, s.latinNames, rounds + 1);
 	auto stampAndGreen = [&](std::vector<BYTE>& img) {
 		if (s.watermark) {
 			drawStamp(img.data(), tp, tw, th, s.plan, s.wmSize > 0 ? s.wmSize : 20, rand,
-				Ling::D2D::get()->dwriteFactory.Get(), Ling::D2D::get()->d2dFactory.Get());
+				Ling::D2D::get()->dwriteFactory.Get(), Ling::D2D::get()->d2dFactory.Get(),
+				*names);
 		}
 		if (s.green)
 			greenify(img.data(), tp, tw, th);

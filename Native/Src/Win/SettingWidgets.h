@@ -68,7 +68,10 @@ public:
     // trigger 让全局钩子识别"点击触发按钮不算点击外部"，从而把开关切换留给按钮 onClick。
     void setTrigger(Ling::Button* t) { trigger = t; }
     // 按 anchor 当前可见位置重定位（滚动宿主内容时调用，屏幕坐标）。
-    void place();
+    // 虚函数：取色窗这类内嵌浮层要自定义落点（摆在右栏左侧的内容区，而不是行下方）。
+    virtual void place();
+    // 只改高度（宽度不变）：搜索过滤后按结果行数收缩/展开，弹层跟着变高变矮。
+    void resizeHeight(float newTotalH);
     // 完成 setSize + place + show + refresh 的打开流程。
     void open();
 protected:
@@ -86,12 +89,77 @@ private:
     Ling::WinBase* host;
     Ling::Button*  anchor{ nullptr };
     Ling::Button*  trigger{ nullptr };
-    bool attachTop{ false };   // true：顶到锚定按钮上缘（盖住按钮，合为一整块面板）
+    bool attachTop{ false };
+    float attachInset{ 1.f };   // 一体式展开时窗口相对锚点的回退量（面板外环宽度）
     float hitTransparentTop{ 0.f };   // >0：该高度（物理像素）内对命中测试返回 HTTRANSPARENT
     Ling::ScrollerBox* listBox{ nullptr };
     float pw, totalH;
     winrt::event_token mouseTok{}, wheelTok{};
 };
+
+// 窗口内下拉层：与触发按钮同属一个 HWND，搜索框可直接获得真实键盘焦点，
+// 因而 TextBox 的光标、选区和 IME 候选框都按正常输入框工作。
+class InlinePopup {
+public:
+    InlinePopup(Ling::WinBase* host, Ling::Node* anchor, float pw, float totalH);
+    ~InlinePopup();
+    Ling::Node* box() const { return panel; }
+    Ling::WinBase* hostWindow() const { return host; }
+    Ling::Node* anchorNode() const { return anchor; }
+    void setAttachTop(bool on) { attachTop = on; }
+    void setAttachInset(float px) { attachInset = px; }
+    // 与锚点之间的间距（逻辑像素）：非 attachTop 时生效，向下/向上展开都留出这段空隙
+    void setGap(float px) { gap = px; }
+    void open();
+    void hide();
+    void place();
+    void resizeHeight(float newTotalH);
+    void refresh();
+    std::function<void()> onDismiss;
+    std::function<void(UINT)> onKeyDown;
+private:
+    void installHooks();
+    Ling::WinBase* host{ nullptr };
+    Ling::Node* anchor{ nullptr };
+    Ling::Node* panel{ nullptr };
+    float pw{ 0.f }, totalH{ 0.f };
+    float attachInset{ 1.f };
+    bool attachTop{ false };
+    float gap{ 0.f };
+    bool active{ false };
+    bool hooksInstalled{ false };
+    winrt::event_token mouseTok{}, wheelTok{}, keyTok{}, blurTok{};
+};
+
+// ─── 弹层里的「搜索框 + 选项列表」──────────────────────────────────────
+//   给自建弹层（如快捷翻译的语言栏）复用：选项多时固定只露 maxRows 行，其余滚轮查看；
+//   searchable 时顶部加搜索框，输入即过滤（子串 + 汉字拼音首字母 + searchKeys）。
+//   height：先算高度再建弹层（Popup 的尺寸在构造时定死）。
+float popupOptionListHeight(int itemCount, float itemH, float itemGap, int maxRows, bool searchable,
+    float searchRowH = 0.f);
+
+struct PopupOptionList {
+    float height{ 0.f };          // 本段占用的高度（搜索框 + 列表区）
+};
+// popup：宿主窗口内的下拉层（自适应高度要改它的层尺寸）。
+// extraH：除「搜索框 + 列表」之外的高度（首行 + 内边距），过滤后算总高用。
+// onPick：点击 / 回车选中；onCancel：Esc（可为空）。
+PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
+    const std::vector<std::wstring>& items, int current,
+    float itemH, float itemGap, int maxRows, bool searchable,
+    const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
+    std::function<void(int)> onPick, std::function<void()> onCancel,
+    float searchRowH = 0.f, float searchArrowSize = 0.f);
+
+// 搜索框那一行：和选项行同高、同左右留白（插件页/快捷翻译共用）。
+// 返回 TextBox（真实键盘焦点、插入光标、选区和 IME 都由控件自身处理）。
+struct SearchRow {
+    Ling::Node* wrap{ nullptr };
+    Ling::TextBox* box{ nullptr };
+};
+SearchRow makeSearchRow(Ling::Node* parent, float rowH, float sidePad, float textPad,
+    const std::wstring& placeholder, std::function<void()> onArrow = {},
+    float arrowFontSize = 0.f);
 
 // ─── HoverTip：悬停气泡（复用工具栏停悬气泡外壳：圆角矩形 + 底部小三角）───
 //   独立 WS_POPUP 顶层窗口承载，不走系统 tooltip（没有等待延迟/淡入淡出）：
@@ -115,6 +183,9 @@ public:
     void hideTip();
     // 当前是否正显示着（调用方据此决定要不要跟着复位自己的状态）
     bool isShown() const { return isVisible; }
+    // 离开锚点就收（不等光标移到气泡上）：
+    // 卡片网格这类密集控件用——气泡会盖住旁边控件，缓冲只会让提示"粘住"。
+    void setDismissOnLeave(bool on) { dismissOnLeave_ = on; }
     // 气泡被收起时回调（任何路径收起都会触发一次）
     std::function<void()> onHidden;
     // 自定义内容：build 往内容区塞节点（图片 + 文字等），contentW/contentH 是内容区的逻辑尺寸。
@@ -154,6 +225,7 @@ private:
     bool customBuilt_{ false };   // 自定义内容是否已经建过（只建一次）
     bool custom_{ false };        // 当前显示的是自定义内容（内边距按四边等宽算）
     bool noWrap_{ false };        // 本次文本气泡是否强制单行（不按 kTipW 折行）
+    bool dismissOnLeave_{ false };   // 离开锚点立即收（不留"光标移到气泡上"的缓冲）
     float customPad_{ 12.f };     // 自定义内容的视觉内边距（气泡边缘到内容）
     // 气泡与锚点的间距：文本气泡留 4px；自定义内容（如用户交流二维码）贴紧锚点，
     // 这样光标从锚点上移能直接进到气泡里，离开则立刻收，不需要任何缓冲定时器。
@@ -395,6 +467,22 @@ inline Ling::Button* selectRow(Ling::Node* parent,
 {
     return selectRow(parent, label, L"", options, current, std::move(onChange), chrome);
 }
+// 下拉浮层的可选增强（默认都不启用，行为与历史版本完全一致）。
+// 用于「选项很多、还要能找」的下拉（如离线翻译的语言包列表）。
+struct DdlPopupOptions {
+    // >0：选项区最多显示这么多行，其余用滚轮查看（弹层高度固定，搜索时不会一跳一跳）。
+    int maxVisibleRows{ 0 };
+    // 顶部加一个搜索框：输入即按选项文字过滤（子串 + 汉字拼音首字母）。
+    bool searchable{ false };
+    // 搜索框占位文案；空 = 用通用的「搜索…」。
+    std::wstring searchPlaceholder;
+    // 可选：与 options 等长的附加搜索键（如下拉项对应的语言包 id）。命中即显示，
+    // 让中文界面里输入 en / fr 这类短代码也能搜到。
+    std::vector<std::wstring> searchKeys;
+    // 搜索无命中时的文案键；空 = 通用的 setting.noMatch。
+    std::wstring noMatchKey;
+};
+
 // 下拉按钮本体（不包含行容器/标签，用于自定义布局）
 // compact=true：更矮的选项行、居中文字，用于状态行里的小号下拉
 // hints（可选，与 options 等长）：选项行右侧的灰色附注（如下载包体积「≈45 MB」），
@@ -405,7 +493,8 @@ Ling::Button* selectDdl(Ling::Node* parent,
     std::function<void(int, const std::wstring&)> onChange,
     bool compact = false,
     const std::vector<std::wstring>& hints = {},
-    const std::wstring& displayOverride = L"");
+    const std::wstring& displayOverride = L"",
+    const DdlPopupOptions& popupOptions = {});
 void setSelectDdlDisplay(Ling::Button* ddl, const std::wstring& text);
 void setSelectDdlCurrent(Ling::Button* ddl, int current);
 

@@ -7,6 +7,7 @@
 #include "../App.h"
 #include "../Lang.h"
 #include "../Util.h"
+#include "../TextInitials.h"          // 下拉搜索框：汉字按拼音首字母也能命中
 #include "../Setting.h"              // 功能提示总开关
 #include "../Tip.h"                  // 系统 tooltip（设置项旁的「?」说明）
 #include <algorithm>
@@ -29,24 +30,88 @@ struct NodeFriendAccess {
 namespace {
 
 std::unique_ptr<SettingUi::Popup> gPopup;
+std::unique_ptr<SettingUi::InlinePopup> gInlinePopup;
 std::unordered_map<Ling::Button*, Ling::Label*> gDdlValueLabels;
 std::unordered_map<Ling::Button*, std::shared_ptr<int>> gDdlCurrent;
 
+// 搜索去重：bindPopup 与 popupOptionList 共用同一套「小写去空白 / 命中」判据。
+// 定义在本文件后段（与 popupOptionList 放在一起），这里先声明。
+std::wstring optLowerTrim(std::wstring s);
+bool optHit(const std::wstring& label, const std::wstring& extra, const std::wstring& q);
+
+// 搜索行右侧的「×」：bindPopup / popupOptionList 共用同一套尺寸、配色与位置。
+Ling::Button* makeSearchClearButton(Ling::Node* parent, float rowH)
+{
+    auto* clear = parent->makeChild<Ling::Button>();
+    clear->setText(Icon::Cancel);
+    clear->setFontFamily(Icon::Family);
+    clear->setFontSize(10.f);
+    clear->setSize(18.f, 18.f);
+    clear->setBg(0);
+    clear->setHoverBg(SettingTheme::border);
+    clear->setBorderRadius(9.f);
+    clear->setJustifyContent(Ling::Justify::Center);
+    clear->setAlignItems(Ling::Align::Center);
+    clear->setColor(SettingTheme::textMuted);
+    clear->setHoverColor(SettingTheme::popupFg);
+    clear->setPositionType(Ling::Position::Absolute);
+    clear->setPosition(Ling::Edge::Right, 34.f);
+    clear->setPosition(Ling::Edge::Top, (rowH - 18.f) * 0.5f);
+    clear->setVisible(false);
+    return clear;
+}
+
+// 搜索无命中时的一行灰字（不可点）。
+Ling::Label* makeNoMatchLabel(Ling::Node* parent, float itemH, const std::wstring& key)
+{
+    auto* none = parent->makeChild<Ling::Label>();
+    none->setText(Lang::get(key));
+    none->setFontSize(SettingTheme::fontSm);
+    none->setColor(SettingTheme::textTertiary);
+    none->setWidthPercent(100.f);
+    none->setHeight(itemH);
+    none->setJustifyContent(Ling::Justify::Center);
+    none->setAlignItems(Ling::Align::Center);
+    return none;
+}
+
+// 搜索框输入 / × 清空：两个下拉的接线一样，只是重建列表的回调不同。
+void wireSearchBox(Ling::TextBox* box, Ling::Button* clear,
+    std::shared_ptr<std::wstring> query, std::function<void()> rebuild)
+{
+    if (!box) return;
+    box->onTextChanged.add([query, rebuild, clear](Ling::TextBox*, const std::wstring& val) {
+        *query = val;
+        if (clear) clear->setVisible(!val.empty());
+        rebuild();
+    });
+    if (clear) {
+        clear->onClick.add([box](Ling::Button*) {
+            box->setText(L"");
+            box->focus();
+        });
+    }
+}
+
 void destroyPopup()
 {
-    if (!gPopup) return;
-    // 延迟销毁：浮窗经常在宿主 onMouseDown 事件的订阅回调中被销毁（点击浮窗外部关闭、
-    // 或点击触发按钮切换当前下拉）。若在这里同步 gPopup.reset()，会在宿主事件迭代中途
-    // 触发 Popup 析构 → removeHostHooks() → host->onMouseDown.remove(当前正在执行的 token)，
-    // 使 winrt::event 的订阅列表迭代器失效，多次重复后崩溃。把所有权移入 pending 推迟到
-    // 调度队列再真正析构，既避开事件迭代期间的自我销毁，又不会影响紧随其后创建的新浮窗。
+    if (!gPopup && !gInlinePopup) return;
+    // 先隐藏再恢复触发按钮，避免旧下拉与按钮短暂叠显。
+    if (gPopup) gPopup->hide();
+    if (gInlinePopup) gInlinePopup->hide();
+    // 析构会解绑宿主事件并移除节点；若关闭正发生在宿主事件派发中，必须推迟到队列，
+    // 否则移除当前事件订阅会让迭代器失效。两类下拉共用同一条安全关闭路径。
     auto* app = Ling::App::get();
     if (app) {
-        auto pending = std::make_shared<std::unique_ptr<SettingUi::Popup>>();
-        *pending = std::move(gPopup);
-        app->dq.TryEnqueue([pending]() { pending->reset(); });
+        auto pendingPopup = std::make_shared<std::unique_ptr<SettingUi::Popup>>(std::move(gPopup));
+        auto pendingInline = std::make_shared<std::unique_ptr<SettingUi::InlinePopup>>(std::move(gInlinePopup));
+        app->dq.TryEnqueue([pendingPopup, pendingInline]() mutable {
+            pendingPopup->reset();
+            pendingInline->reset();
+        });
     } else {
-        gPopup.reset();               // 无调度队列时兜底：同步析构（正常路径不会走到）
+        gPopup.reset();
+        gInlinePopup.reset();
     }
 }
 
@@ -65,36 +130,157 @@ protected:
     }
 };
 
+// 展开态的收起箭头：用 Button 承载，点击收起 + 悬停手型；字形同样垂直镜像。
+struct FlipVButton : Ling::Button
+{
+    explicit FlipVButton(Ling::WinBase* win) : Ling::Button(win) {}
+protected:
+    void layout() override
+    {
+        Ling::Button::layout();
+        visual.CenterPoint({ w * 0.5f, h * 0.5f, 0.f });
+        visual.Scale({ 1.f, -1.f, 1.f });
+    }
+};
+
+} // namespace（InlinePopup 是 SettingUi 公开类型，方法不能定义在匿名命名空间内）
+
+InlinePopup::InlinePopup(Ling::WinBase* hostWin, Ling::Node* anchorNode, float width, float height)
+    : host(hostWin), anchor(anchorNode), pw(width), totalH(height)
+{
+    panel = host->body->makeChild<Ling::Node>();
+    panel->setPositionType(Ling::Position::Absolute);
+    panel->setSize(pw, totalH);
+    panel->setFlexDirection(Ling::FlexDirection::Column);
+    panel->setVisible(false);
+}
+
+void InlinePopup::installHooks()
+{
+    if (hooksInstalled) return;
+    hooksInstalled = true;
+    mouseTok = host->onMouseDown.add([this](POINT pos, bool) {
+        if (!active) return;
+        const bool inside = panel && panel->isPosIn(pos);
+        const bool onAnchor = anchor && anchor->isPosIn(pos);
+        if (!inside && !onAnchor && onDismiss) onDismiss();
+    });
+    wheelTok = host->onMouseWheel.add([this](POINT pos, float) {
+        if (active && panel && !panel->isPosIn(pos)) place();
+    });
+    keyTok = host->onKeyDown.add([this](UINT key) {
+        if (active && onKeyDown) onKeyDown(key);
+    });
+    blurTok = host->onBlur.add([this]() {
+        if (active && onDismiss) onDismiss();
+    });
+}
+
+InlinePopup::~InlinePopup()
+{
+    if (host && hooksInstalled) {
+        host->onMouseDown.remove(mouseTok);
+        host->onMouseWheel.remove(wheelTok);
+        host->onKeyDown.remove(keyTok);
+        host->onBlur.remove(blurTok);
+    }
+    if (host) host->clearOverlayBlocker(panel);
+    if (panel && panel->parent) panel->parent->removeChild(panel);
+}
+
+void InlinePopup::place()
+{
+    if (!host || !anchor || !panel) return;
+    const float dpi = host->dpi > 0.f ? host->dpi : 1.f;
+    float sy = 0.f;
+    for (Ling::Node* p = anchor->parent; p; p = p->parent)
+        if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
+    const float anchorTop = anchor->y - sy;
+    float left = (anchor->x - attachInset) / dpi;
+    // 与被锚控件之间留出的间距（逻辑像素）：一体式展开（attachTop）时由 attachInset 处理，
+    // 其余情况用 gap —— 与顶层下拉一样"不贴着触发框"。
+    float top = attachTop
+        ? (anchorTop - attachInset) / dpi
+        : (anchorTop + anchor->h) / dpi + gap;
+    const float maxLeft = (std::max)(0.f, host->w / dpi - pw);
+    left = std::clamp(left, 0.f, maxLeft);
+    // 下方超出宿主客户区时改为向上展开；窗口内层不能越出 HWND，最后再夹一次位置。
+    const float hostH = host->h / dpi;
+    if (top + totalH > hostH) {
+        const float above = anchorTop / dpi - gap - totalH;
+        if (above >= 0.f) top = above;
+    }
+    top = std::clamp(top, 0.f, (std::max)(0.f, hostH - totalH));
+    panel->setPosition(Ling::Edge::Left, left);
+    panel->setPosition(Ling::Edge::Top, top);
+}
+
+void InlinePopup::open()
+{
+    installHooks();
+    active = true;
+    place();
+    panel->setVisible(true);
+    host->setOverlayBlocker(panel);
+    refresh();
+}
+
+void InlinePopup::hide()
+{
+    active = false;
+    if (host) host->clearOverlayBlocker(panel);
+    if (panel) panel->setVisible(false);
+    refresh();
+}
+
+void InlinePopup::resizeHeight(float newTotalH)
+{
+    totalH = newTotalH;
+    if (panel) panel->setHeight(totalH);
+    place();
+}
+
+void InlinePopup::refresh()
+{
+    if (host) host->refresh();
+}
+
+namespace {
+
 // 为下拉按钮绑定浮层（选项列表 + 回调），复用全局 gPopup 实现互斥显示
 // setValue：回写选中文本到触发按钮（按钮文本由子 Label 控制，不能用 setText 覆盖）
 // hints（可选，与 options 等长）：选项行右侧的灰色附注，空串则该行不画
+// opts：搜索框 / 最多可见行数（选项多时用；默认关闭）
 void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int current,
                std::function<void(int, const std::wstring&)> onChange,
                std::function<void(const std::wstring&)> setValue = nullptr,
                bool headerFromOptions = false, bool compact = false,
-               const std::vector<std::wstring>& hints = {})
+               const std::vector<std::wstring>& hints = {},
+               const DdlPopupOptions& opts = {})
 {
     // 选中值放进共享状态：展开时按「最新选中」渲染首行/排除项，选项被选中后即时更新。
     // 否则 current 是绑定那一刻的值，再次展开看到的还是初始默认项（首行恒为默认选项的 BUG）。
     auto sel = std::make_shared<int>(current);
     gDdlCurrent[btn] = sel;
-    btn->onClick.add([btn, options, sel, onChange, setValue, headerFromOptions, compact, hints](Ling::Button*) mutable {
+    btn->onClick.add([btn, options, sel, onChange, setValue, headerFromOptions, compact, hints, opts](Ling::Button*) mutable {
         auto* w = btn->win;
         // 开关切换：若浮层已展开且正好锚定在该按钮上，再次点击仅关闭（toggle 关），不再重开。
         // 注意顺序：全局低级鼠标钩子在消息派发前已先于按钮 onClick 运行，若它在此处关闭了浮层，
         // 这里 gPopup 已为 null，导致"点击第二下仍展开"。因此钩子对点击锚定按钮本身不干预，
         // 由本回调判断是否已展开来切换。
-        if (gPopup && gPopup->anchorButton() == btn) {
-            btn->setBorderWidth(1.f);   // 恢复触发框描边
+        if ((gPopup && gPopup->anchorButton() == btn)
+            || (gInlinePopup && gInlinePopup->anchorNode() == btn)) {
+            btn->setBorderWidth(1.f);
             destroyPopup();
             return;
         }
         destroyPopup();
         // 图标触发框（headerFromOptions）：浮层挂在按钮下方，不复刻首行、也不遮盖按钮。
         const bool below = headerFromOptions;
+        const bool searchable = opts.searchable && !below && !compact;
         // 展开期间把触发框自己的描边藏起来：浮层顶部与触发框重合，
         // 两条描边叠在一起会多出一圈边，看着"不对"。关闭时再恢复（见下方各处 destroyPopup）。
-        if (!below) btn->setBorderWidth(0.f);
+        if (!below && !searchable) btn->setBorderWidth(0.f);
 
         // ── 一体面板：浮层顶到触发框上缘并盖住它，面板首行复刻触发框
         //    （同高度/同左右内边距/同字号与箭头），下面直接接选项列表 → 视觉上就是"触发框 + 列表"
@@ -105,18 +291,24 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
         const float itemGap = compact ? 2.f : 4.f;   // 选项之间间距
         const float pad     = compact ? 0.f : 4.f;   // 选项区四周内边距
 
-        // 当前值已经显示在首行，列表里不再重复它；因此列表可能为空 → 补一行「无」。
+        // 搜索式下拉：列表包含全部选项（当前项排第一个、正常滚动）；非搜索式仍把当前值放在首行、列表里不重复。
         const int cur = *sel;   // 每次展开都取最新选中项
-        std::vector<int> rows;
-        for (int i = 0; i < (int)options.size(); i++)
-            if (i != cur) rows.push_back(i);
-        const float rowN = rows.empty() ? 1.f : (float)rows.size();
+        // 搜索框（可选）：与选项行同高、同左右留白
+        const float searchBlockH = searchable ? headerH : 0.f;
+        // 初始可见行数（不含首行里的当前项）：>0 时选项区固定这么高，其余滚轮查看。
+        const int initialRows = searchable ? std::max(1, (int)options.size())
+                                          : std::max(1, (int)options.size() - 1);
+        int shownRows = (opts.maxVisibleRows > 0)
+            ? std::min(initialRows, opts.maxVisibleRows) : initialRows;
+        const float fixedH = (below || searchable ? 0.f : headerH) + searchBlockH + pad * 2.f;
 
-        const float contentH = (below ? 0.f : headerH) + pad + itemH * rowN + itemGap * std::max(0.f, rowN - 1.f) + pad;
-        // 面板高度按内容来（不再固定砍到 280：选项多时会把内容挤出窗口，列表里就冒出滚动条）。
-        // 只在"内容确实放不下"时（顶到显示器工作区下沿）才收缩，这时滚动条才是合理的。
+        // 可用高度：窗口内下拉以宿主客户区为界（place() 还会向上翻转/夹紧），
+        // 独立窗口才沿用显示器工作区。空间不足时减少可见行数，而不是把面板压扁
+        // 把底部留白裁掉（那正是"底部间距比左右少"的来源）。
         float maxH = 4000.f;
-        if (w && w->hwnd) {
+        if (searchable && w) {
+            maxH = std::max(120.f, w->h / (w->dpi > 0.f ? w->dpi : 1.f) - 8.f);
+        } else if (w && w->hwnd) {
             float sy = 0.f;
             for (Ling::Node* p = btn->parent; p; p = p->parent)
                 if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
@@ -128,6 +320,18 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
                 maxH = std::max(120.f, (float)(mi.rcWork.bottom - tl.y) - 4.f * dpi);
             }
         }
+        if (searchable && maxH < 4000.f) {
+            const float pitch = itemH + itemGap;
+            const float availListH = std::max(0.f, maxH - fixedH);
+            const int fitRows = std::max(1, (int)std::floor((availListH + itemGap) / pitch));
+            shownRows = std::min(shownRows, fitRows);
+        }
+        const float rowN = (float)shownRows;
+        // 列表视口只装整行：滚动按整行吸附，视口上下不会露出半行选项；
+        // 上下各 4px 留白由外层间隔节点占掉（计入总高，不能堆到面板底部）。
+        const float listH = itemH * rowN + itemGap * std::max(0.f, rowN - 1.f);
+
+        const float contentH = fixedH + listH;
         const float totalH = std::min(contentH, maxH);
         // 下拉宽度跟随触发按钮实际宽度（约定：弹层与触发按钮严格等宽），避免"弹出项比下拉栏宽/窄"的错位。
         // 触发按钮未布局出宽度时才退回 dropdownWidth。btn->w 为物理像素，除以 dpi 换算回逻辑尺寸。
@@ -139,12 +343,19 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
         // 四角糊出一圈灰噪点。改成「外环 + 内底」两层实心圆角块叠出 1px 圆环。
         // 代价：窗口四周各多留 edge 个逻辑像素当外环，面板内容整体内缩同样宽度（place() 里把窗口回退对齐触发框）。
         const float edge = (w && w->dpi > 0.f) ? 1.f / w->dpi : 1.f;   // 1 个物理像素对应的逻辑长度
-        gPopup = std::make_unique<SettingUi::Popup>(w, pw + edge * 2.f, totalH + edge * 2.f);
-        if (!below) {
-            gPopup->setAttachTop(true);
-            gPopup->setHitTransparentTop(headerH * dpi + 1.f);   // 顶部那条=触发框：点击透给宿主触发框
+        Ling::Node* box = nullptr;
+        if (searchable) {
+            gInlinePopup = std::make_unique<SettingUi::InlinePopup>(w, btn, pw + edge * 2.f, totalH + edge * 2.f);
+            gInlinePopup->setAttachTop(true);
+            box = gInlinePopup->box();
+        } else {
+            gPopup = std::make_unique<SettingUi::Popup>(w, pw + edge * 2.f, totalH + edge * 2.f);
+            if (!below) {
+                gPopup->setAttachTop(true);
+                gPopup->setHitTransparentTop(headerH * dpi + 1.f);
+            }
+            box = gPopup->box();
         }
-        auto* box = gPopup->box();
         box->setBg(SettingTheme::border);   // 外壳填描边色：内底内缩后正好露出一圈 1px 外环
         box->setBorder(0.f, 0);
         // 浮层与触发框圆角必须一致：展开后首行盖在原触发框位置上，
@@ -162,7 +373,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
 
         // 首行：复刻触发框（同高/同左右内边距/同字号与箭头），左内边距用触发框自己的值。
         // 图标触发框（below）在按钮下方展开，不复刻首行。
-        if (!below) {
+        if (!below && !searchable) {
         const auto btnPad = btn->getPadding();
         auto* head = panel->makeChild<Ling::Button>();
         head->setText(L"");   // 文本/图标都交给子 Label，字体族才能与触发框一致
@@ -239,15 +450,64 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
         }
         }
 
-        // 选项区
-        auto* listWrap = panel->makeChild<Ling::Node>();
+        // ── 搜索框（可选）──────────────────────────────────────────────
+        // 与工具栏「文字工具 → 字体」那套搜索框一致：输入即过滤，× 清空，聚焦时仍显示引导文字。
+        const std::wstring searchTip = !opts.searchPlaceholder.empty()
+            ? opts.searchPlaceholder : Lang::get(L"setting.searchPlaceholder");
+        Ling::TextBox* searchBox = nullptr;
+        Ling::Button* searchClear = nullptr;
+        SearchRow searchRow;
+        if (searchable) {
+            // 与选项行同高、同左右留白的一行（与快捷翻译语言栏共用 makeSearchRow）
+            searchRow = makeSearchRow(panel, headerH, 0.f, 10.f, searchTip,
+                [btn]() { btn->setBorderWidth(1.f); destroyPopup(); });
+            searchBox = searchRow.box;
+
+            // 有输入时右侧出现「×」：单击清空（清空会经 onTextChanged 刷新列表）
+            searchClear = makeSearchClearButton(searchRow.wrap, headerH);
+        }
+
+        // ── 选项区 ─────────────────────────────────────────────────────
+        // 选项多（带搜索 / 限高）时：选项装进一个固定高度的内层滚动区，首行和搜索框不跟着滚；
+        // 普通下拉仍直接把列表挂在面板里（整块高度按内容算，行为与以前完全一致）。
+        const bool scrollList = searchable || opts.maxVisibleRows > 0;
+        Ling::ScrollerBox* listScroll = nullptr;
+        Ling::Node* listWrap = nullptr;
+        if (scrollList) {
+            // 列表上方留白：搜索行/首行与选项之间（总高里已计入）
+            if (pad > 0.f) {
+                auto* gapTop = panel->makeChild<Ling::Node>();
+                gapTop->setHeight(pad);
+                gapTop->setFlexShrink(0.f);
+            }
+            listScroll = panel->makeChild<Ling::ScrollerBox>();
+            listScroll->setWidthPercent(100.f);
+            listScroll->setHeight(listH);
+            listScroll->setFlexShrink(0.f);
+            listScroll->setScrollBarVisible(false);   // 下拉不要滚动条：滚轮照常可用
+            listScroll->setScrollStep(itemH + itemGap);   // 整行滚动，不裁剪选项
+            listWrap = listScroll->content;
+        }
+        else {
+            listWrap = panel->makeChild<Ling::Node>();
+        }
         listWrap->setWidthPercent(100.f);
         listWrap->setFlexDirection(Ling::FlexDirection::Column);
-        listWrap->setFlexShrink(1.f);
-        listWrap->setPadding(pad, pad, pad, pad);
+        listWrap->setFlexShrink(scrollList ? 0.f : 1.f);
+        // 滚动区内只留左右留白：垂直留白已由上下间隔节点提供，
+        // 内容里再加一段会让滚动区多出可滚高度，滚到底时底部空出一截。
+        listWrap->setPadding(pad, scrollList ? 0.f : pad, pad, scrollList ? 0.f : pad);
+        if (scrollList && pad > 0.f) {
+            auto* gapBottom = panel->makeChild<Ling::Node>();
+            gapBottom->setHeight(pad);
+            gapBottom->setFlexShrink(0.f);
+        }
 
-        auto addRow = [&](const std::wstring& text, const std::wstring& hint, std::function<void()> onPick) {
-            auto* item = listWrap->makeChild<Ling::Button>();
+        // 行工厂：只依赖入参（搜索重填要在弹层存活期间反复调用，不能抓栈上局部量）。
+        // sel：当前选中项 → 常态底色标出（与快捷翻译语言栏一致），否则"默认选中"看不出来。
+        auto addRow = [compact, itemH, btn](Ling::Node* host, const std::wstring& text,
+                                           const std::wstring& hint, bool sel, std::function<void()> onPick) {
+            auto* item = host->makeChild<Ling::Button>();
             item->setText(text);
             item->setHeight(itemH);
             item->setWidthPercent(100.f);
@@ -261,7 +521,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             // 悬停文字必须与常态同色：Button 悬停时会用 hoverColor 覆盖 text，
             // 不设就退回默认深灰(#333333)，在深色浮层上等于看不见。
             item->setHoverColor(SettingTheme::popupFg);
-            item->setBg(0);
+            item->setBg(sel ? SettingTheme::popupSelBg : 0);
             item->setHoverBg(SettingTheme::popupSelBg);
             // 附注（右侧、灰色小字）：把 left-对齐的按钮文本换成「名字 + 弹性空白 + 附注」两段，
             // 附注才会贴到行尾，且下拉宽度变化时名字先收缩、附注保持完整。
@@ -293,34 +553,112 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             return item;
         };
 
-        for (size_t r = 0; r < rows.size(); r++) {
-            const int i = rows[r];
-            const std::wstring hint = (i >= 0 && i < (int)hints.size()) ? hints[i] : std::wstring{};
-            auto* item = addRow(options[i], hint, [i, options, onChange, setValue, sel]() {
-                *sel = i;   // 记住新选中项：下次展开首行/排除项才对
-                if (setValue) setValue(options[i]);
-                if (onChange) onChange(i, options[i]);
-            });
-            if (r + 1 < rows.size()) item->setMarginBottom(itemGap);
-        }
-        if (rows.empty()) {
-            // 唯一选项就是当前值 → 列表空，补一行「无」：点了只收起，不改值
-            addRow(Lang::get(L"setting.none"), L"", nullptr);
-        }
-        gPopup->setAnchor(btn);
-        gPopup->onDismiss = [btn]() {
+        // 选中某一项：i < 0 = 只收起（Esc / 点首行），不改值。
+        auto pickIndex = [btn, options, onChange, setValue, sel](int i) {
             btn->setBorderWidth(1.f);   // 恢复触发框描边
             destroyPopup();
+            if (i < 0 || i >= (int)options.size()) return;
+            *sel = i;   // 记住新选中项：下次展开首行/排除项才对
+            if (setValue) setValue(options[i]);
+            if (onChange) onChange(i, options[i]);
         };
-        // 延迟 open：本回调运行在宿主 onMouseDown 的派发循环内（点触发按钮即触发），
-        // 在此把浮窗的 hook add 到宿主事件，会修改正在迭代的订阅列表；与 destroyPopup
-        // 的延迟释放同理，推迟到调度队列执行可避免事件循环中途增删订阅导致的崩溃。
+
+        if (!searchable) {
+            // 普通下拉：当前值已经在首行，列表里不再重复它；唯一选项时补一行「无」。
+            bool first = true;
+            for (int i = 0; i < (int)options.size(); i++) {
+                if (i == cur) continue;
+                const std::wstring hint = (i < (int)hints.size()) ? hints[i] : std::wstring{};
+                auto* item = addRow(listWrap, options[i], hint, false, [pickIndex, i]() { pickIndex(i); });
+                if (!first) item->setMarginTop(itemGap);
+                first = false;
+            }
+            if (first) addRow(listWrap, Lang::get(L"setting.none"), L"", false, nullptr);
+        }
+        else {
+            // 搜索态：query 与「第一条命中」共用，输入后回车即选第一条。
+            auto query = std::make_shared<std::wstring>();
+            auto firstPick = std::make_shared<int>(-1);
+            auto* popup = gInlinePopup.get();
+
+            const std::wstring noMatchKey = opts.noMatchKey.empty()
+                ? L"setting.noMatch" : opts.noMatchKey;
+            auto rebuild = [listWrap, listScroll, options, hints, cur, itemH, itemGap,
+                            addRow, pickIndex, query, firstPick, popup, opts, noMatchKey,
+                            searchable, headerH, pad, edge, maxRows = opts.maxVisibleRows]() {
+                listWrap->removeAllChildren();
+                *firstPick = -1;
+                // 输入法上屏常带空格：统一走 optLowerTrim（小写 + 去首尾空白）
+                const std::wstring q = optLowerTrim(*query);
+
+                bool first = true;
+                int shownCount = 0;
+                // 当前选中项排第一个，其余保持原顺序 —— 列表本身就是"当前值 + 其他"
+                std::vector<int> order;
+                order.reserve(options.size());
+                if (cur >= 0 && cur < (int)options.size()) order.push_back(cur);
+                for (int i = 0; i < (int)options.size(); i++)
+                    if (i != cur) order.push_back(i);
+                for (int idx : order) {
+                    const int i = idx;
+                    const std::wstring extra = (i < (int)opts.searchKeys.size())
+                        ? opts.searchKeys[i] : std::wstring{};
+                    if (!q.empty() && !optHit(options[i], extra, q)) continue;
+                    if (*firstPick < 0) *firstPick = i;
+                    const std::wstring hint = (i < (int)hints.size()) ? hints[i] : std::wstring{};
+                    auto* item = addRow(listWrap, options[i], hint, i == cur, [pickIndex, i]() { pickIndex(i); });
+                    if (!first) item->setMarginTop(itemGap);
+                    first = false;
+                    ++shownCount;
+                }
+                if (first) makeNoMatchLabel(listWrap, itemH, noMatchKey);
+                // 高度随搜索结果自适应：最多 maxRows 行，少了就收缩（整行 + 上下各 4px 留白）
+                const int rowsShown = (std::max)(1, shownCount > 0
+                    ? (maxRows > 0 ? (std::min)(shownCount, maxRows) : shownCount) : 1);
+                const float listNow = itemH * (float)rowsShown
+                    + itemGap * (float)(std::max)(0, rowsShown - 1);
+                if (listScroll) {
+                    listScroll->setHeight(listNow);
+                    listScroll->scrollTo(0.f);   // 换了结果集：滚回顶部
+                }
+                if (popup) {
+                    // 必须带上外环（edge*2）：构造时按「内容高 + 外环」定尺寸，
+                    // 这里只传内容高会让面板凭空矮 2px，底部 4px 留白被裁成 2px。
+                    popup->resizeHeight((searchable ? headerH : 0.f) + listNow + pad * 2.f + edge * 2.f);
+                    popup->refresh();
+                }
+            };
+
+            // 搜索框与宿主同属一个 HWND，输入、光标和 IME 都由 TextBox 原生处理。
+            wireSearchBox(searchBox, searchClear, query, rebuild);
+            popup->onKeyDown = [query, firstPick, pickIndex](UINT key) {
+                if (key == VK_RETURN && !query->empty() && *firstPick >= 0) pickIndex(*firstPick);
+                else if (key == VK_ESCAPE) pickIndex(-1);
+            };
+
+            rebuild();
+        }
+        auto onDismiss = [btn]() {
+            btn->setBorderWidth(1.f);
+            destroyPopup();
+        };
+        if (searchable) gInlinePopup->onDismiss = onDismiss;
+        else {
+            gPopup->setAnchor(btn);
+            gPopup->onDismiss = onDismiss;
+        }
+        // 构造窗口内层也会订阅宿主事件；延迟到本次点击派发结束后再打开和聚焦。
         auto* app = Ling::App::get();
+        auto* nativePopup = gPopup.get();
+        auto* inlinePopup = gInlinePopup.get();
         if (app) {
-            auto* popup = gPopup.get();
-            app->dq.TryEnqueue([popup]() { popup->open(); });
+            app->dq.TryEnqueue([nativePopup, inlinePopup]() {
+                if (inlinePopup) inlinePopup->open();
+                else if (nativePopup) nativePopup->open();
+            });
         } else {
-            gPopup->open();
+            if (inlinePopup) inlinePopup->open();
+            else if (nativePopup) nativePopup->open();
         }
     });
 }
@@ -488,7 +826,7 @@ void Popup::place()
         ClientToScreen(host->hwnd, &tl);
         // 面板四周各留了 1px 外环（见 bindPopup），窗口左上角相应回退 1px，
         // 面板内容（首行）才能与触发框严格对齐。
-        setPosition(tl.x - 1, tl.y - 1);
+        setPosition(tl.x - (LONG)attachInset, tl.y - (LONG)attachInset);
         return;
     }
     // 触发按钮与浮层之间留 4px（设计单位 → 物理像素）间距，不再紧贴按钮下缘。
@@ -513,6 +851,18 @@ void Popup::place()
         py = top.y - static_cast<LONG>(h) - gap;
     }
     setPosition(px, py);
+}
+
+void Popup::resizeHeight(float newTotalH)
+{
+    if (!hwnd || newTotalH <= 0.f) return;
+    if (std::abs(newTotalH - totalH) < 0.5f) return;
+    totalH = newTotalH;
+    h = totalH * dpi;
+    place();   // 重新算屏幕位置（贴底时可能翻到上面）
+    SetWindowPos(hwnd, nullptr, (int)x, (int)y, (int)w, (int)h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    refresh();
 }
 
 void Popup::removeHostHooks()
@@ -603,6 +953,236 @@ uint32_t tipBg() { return SettingTheme::isDark() ? 0xE5E5E5FF : 0x262626FF; }
 uint32_t tipFg() { return SettingTheme::isDark() ? 0x262626FF : 0xFFFFFFFF; }
 }
 
+// ============================================================================
+//  弹层里的「搜索框 + 选项列表」
+// ============================================================================
+namespace {
+constexpr float kOptSearchTop{ 4.f };     // 搜索框上边距
+constexpr float kOptSearchH{ 26.f };      // 搜索框高度
+constexpr float kOptSearchBottom{ 6.f };  // 搜索框与列表之间
+
+std::wstring optLowerTrim(std::wstring s)
+{
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    size_t b = 0, e = s.size();
+    while (b < e && iswspace(s[b])) ++b;
+    while (e > b && iswspace(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+// 命中判据：选项文字（子串 / 汉字拼音首字母）+ 附加搜索键（如语言代码）
+bool optHit(const std::wstring& label, const std::wstring& extra, const std::wstring& q)
+{
+    if (TextInitials::nameHits(label, q)) return true;
+    if (extra.empty()) return false;
+    std::wstring key = extra;
+    for (auto& c : key) c = (wchar_t)towlower(c);
+    return key.find(q) != std::wstring::npos;
+}
+}
+
+float popupOptionListHeight(int itemCount, float itemH, float itemGap, int maxRows, bool searchable,
+    float searchRowH)
+{
+    const int shown = (maxRows > 0) ? (std::max)(1, (std::min)(itemCount, maxRows))
+                                    : (std::max)(1, itemCount);
+    const float rowsH = itemH * (float)shown + itemGap * (float)(std::max)(0, shown - 1);
+    const float sH = (searchRowH > 0.f) ? searchRowH : itemH;
+    // 布局：搜索行 + 上下各 4px 留白包住「只装整行」的滚动区。
+    // 留白必须计入总高且由外层间隔节点占掉，否则会全部堆到面板底部（底边比左右宽一截）。
+    return sH * (searchable ? 1.f : 0.f) + rowsH + 8.f;
+}
+
+// 搜索框那一行（插件页下拉 / 快捷翻译语言栏共用，别再各写一份）：
+// 与选项行同高、同左右留白；与宿主同属一个 HWND，直接使用 TextBox 的光标、选区和 IME。
+SearchRow makeSearchRow(Ling::Node* parent, float rowH, float sidePad, float textPad,
+    const std::wstring& placeholder, std::function<void()> onArrow, float arrowFontSize)
+{
+    SearchRow r;
+    // 整行就是一个"触发框"：选中底色、直角（顶部圆角由面板裁剪）、左侧文字、右侧箭头
+    r.wrap = parent->makeChild<Ling::Node>();
+    r.wrap->setWidthPercent(100.f);
+    r.wrap->setHeight(rowH);
+    r.wrap->setFlexShrink(0.f);
+    r.wrap->setFlexDirection(Ling::FlexDirection::Row);
+    r.wrap->setAlignItems(Ling::Align::Center);
+    r.wrap->setPadding(sidePad, 0.f, sidePad, 0.f);
+    r.wrap->setBg(SettingTheme::popupSelBg);
+
+    r.box = r.wrap->makeChild<Ling::TextBox>();
+    r.box->setWidth(0.f);
+    r.box->setFlexGrow(1.f);
+    r.box->setFlexShrink(1.f);
+    r.box->setHeight(rowH);
+    r.box->setBg(0);
+    r.box->setBorder(0.f, 0);
+    r.box->setBorderRadius(0.f);
+    r.box->setPadding(textPad, 0.f, 0.f, 0.f);
+    r.box->setFontSize(SettingTheme::fontBase);
+    r.box->setColor(SettingTheme::popupFg);
+    r.box->setCaretColor(SettingTheme::popupFg);
+    r.box->setSelectionBgColor(Ling::Color(0x34C75966u));
+    r.box->setPlaceholder(placeholder);
+    r.box->setPlaceholderColor(SettingTheme::placeholder);
+    r.box->setSingleLine(true);
+    r.box->setVerticalCenter(true);
+
+    // 右侧箭头：与弹层首行完全同一套（FlipVLabel，展开态 = 垂直镜像的向上箭头）。
+    // 右侧留白与原下拉按钮一致，字号也可随触发按钮覆盖，避免展开后箭头横移或变大小。
+    // 用 Button 承载：点击收起、悬停手型光标（与别的可点按钮一致）。
+    auto* arrow = r.wrap->makeChild<FlipVButton>();
+    const float arrowSize = arrowFontSize > 0.f ? arrowFontSize : Icon::DropSize;
+    arrow->setText(Icon::Dropdown);
+    arrow->setFontFamily(Icon::Family);
+    arrow->setFontSize(arrowSize);
+    arrow->setColor(SettingTheme::textMuted);
+    arrow->setHoverColor(SettingTheme::popupFg);
+    arrow->setBg(0);
+    arrow->setHoverBg(0);
+    arrow->setBorder(0.f, 0);
+    arrow->setBorderRadius(0.f);
+    arrow->setPadding(0.f, 0.f, 0.f, 0.f);
+    arrow->setFlexShrink(0.f);
+    arrow->setWidth(arrowSize);
+    arrow->setHeight(16.f);
+    arrow->setMarginLeft(6.f);
+    arrow->setMarginRight(textPad);
+    if (onArrow) arrow->onClick.add([onArrow](Ling::Button*) { onArrow(); });
+    return r;
+}
+
+
+PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
+    const std::vector<std::wstring>& items, int current,
+    float itemH, float itemGap, int maxRows, bool searchable,
+    const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
+    std::function<void(int)> onPick, std::function<void()> onCancel,
+    float searchRowH, float searchArrowSize)
+{
+    PopupOptionList out;
+    out.height = popupOptionListHeight((int)items.size(), itemH, itemGap, maxRows, searchable, searchRowH);
+    Ling::Node* host = popup ? popup->box() : nullptr;
+    Ling::WinBase* win = popup ? popup->hostWindow() : nullptr;
+    if (!host) return out;
+
+    const std::wstring searchTip = !placeholder.empty()
+        ? placeholder : Lang::get(L"setting.searchPlaceholder");
+    Ling::TextBox* searchBox = nullptr;
+    Ling::Button* searchClear = nullptr;
+    SearchRow searchRow;
+
+    if (searchable) {
+        // 与插件页下拉共用 makeSearchRow / makeSearchClearButton：同高、同左右留白、同底色
+        const float rowH = (searchRowH > 0.f ? searchRowH : itemH);
+        searchRow = makeSearchRow(host, rowH, 0.f, 10.f, searchTip, onCancel, searchArrowSize);
+        searchBox = searchRow.box;
+        searchClear = makeSearchClearButton(searchRow.wrap, rowH);
+    }
+
+    // 选项多时：列表装进固定高度的内层滚动区，搜索框不跟着滚。
+    const bool limited = searchable || maxRows > 0;
+    Ling::ScrollerBox* listScroll = nullptr;
+    Ling::Node* listHost = nullptr;
+    if (limited) {
+        // 上方 4px 间隔：搜索行与选项之间（总高里已计入，不能堆到面板底部）
+        auto* gapTop = host->makeChild<Ling::Node>();
+        gapTop->setHeight(4.f);
+        gapTop->setFlexShrink(0.f);
+        const float sH = (searchable ? (searchRowH > 0.f ? searchRowH : itemH) : 0.f);
+        const float listH = out.height - sH - 8.f;   // 视口只装整行
+        listScroll = host->makeChild<Ling::ScrollerBox>();
+        listScroll->setWidthPercent(100.f);
+        listScroll->setHeight(listH);
+        listScroll->setFlexShrink(0.f);
+        listScroll->setScrollBarVisible(false);   // 下拉不要滚动条：滚轮照常可用
+        listScroll->setScrollStep(itemH + itemGap);   // 整行滚动，不裁剪选项
+        listHost = listScroll->content;
+        listHost->setWidthPercent(100.f);
+        listHost->setFlexDirection(Ling::FlexDirection::Column);
+        // 滚动区内只留左右留白：垂直留白由上下间隔节点提供
+        listHost->setPadding(4.f, 0.f, 4.f, 0.f);
+        auto* gapBottom = host->makeChild<Ling::Node>();
+        gapBottom->setHeight(4.f);
+        gapBottom->setFlexShrink(0.f);
+    }
+    else {
+        // 不滚动：单独的容器（不能直接拿 host —— 它是 ScrollerBox，清空子节点会把 content 一起删掉）
+        listHost = host->makeChild<Ling::Node>();
+        listHost->setWidthPercent(100.f);
+        listHost->setFlexDirection(Ling::FlexDirection::Column);
+        listHost->setPadding(4.f, 4.f, 4.f, 4.f);
+    }
+
+    auto addRow = [itemH](Ling::Node* parent, const std::wstring& text, int index, bool sel,
+                          std::function<void(int)> onPick) {
+        auto* it = parent->makeChild<Ling::Button>();
+        it->setText(text);
+        it->setHeight(itemH);
+        it->setWidthPercent(100.f);
+        it->setFlexDirection(Ling::FlexDirection::Row);
+        it->setJustifyContent(Ling::Justify::Start);
+        it->setAlignItems(Ling::Align::Center);
+        it->setPadding(10.f, 0, 10.f, 0);
+        it->setBorderRadius(SettingTheme::radiusInner);   // 与外框同心
+        it->setColor(SettingTheme::popupFg);
+        // 悬停文字与常态同色：不设就退回 Button 默认深灰，在深色浮层上看不见
+        it->setHoverColor(SettingTheme::popupFg);
+        it->setBg(sel ? SettingTheme::popupSelBg : 0);
+        it->setHoverBg(SettingTheme::popupSelBg);
+        it->onClick.add([onPick, index](Ling::Button*) { if (onPick) onPick(index); });
+        return it;
+    };
+
+    auto query = std::make_shared<std::wstring>();
+    auto firstPick = std::make_shared<int>(-1);
+    auto rebuild = [=]() {
+        listHost->removeAllChildren();
+        *firstPick = -1;
+        const std::wstring q = optLowerTrim(*query);
+        bool first = true;
+        int shownCount = 0;
+        // 当前项排第一个，其余保持原顺序（列表本身可正常滚动）
+        std::vector<int> order;
+        order.reserve(items.size());
+        if (current >= 0 && current < (int)items.size()) order.push_back(current);
+        for (int i = 0; i < (int)items.size(); i++)
+            if (i != current) order.push_back(i);
+        for (int idx : order) {
+            const int i = idx;
+            const std::wstring extra = (i < (int)searchKeys.size()) ? searchKeys[i] : std::wstring{};
+            if (!q.empty() && !optHit(items[i], extra, q)) continue;
+            if (*firstPick < 0) *firstPick = i;
+            auto* it = addRow(listHost, items[i], i, i == current, onPick);
+            if (!first) it->setMarginTop(itemGap);
+            first = false;
+            ++shownCount;
+        }
+        if (first) makeNoMatchLabel(listHost, itemH, L"setting.noMatch");
+        // 高度随结果自适应：最多 maxRows 行，少了就收缩
+        if (searchable || maxRows > 0) {
+            const int rowsShown = (std::max)(1, shownCount > 0 ? (std::min)(shownCount, maxRows > 0 ? maxRows : shownCount)
+                                                              : 1);
+            const float listH = itemH * (float)rowsShown + itemGap * (float)(std::max)(0, rowsShown - 1);
+            if (listScroll) listScroll->setHeight(listH);
+            if (popup) popup->resizeHeight(extraH + (searchable ? (searchRowH > 0.f ? searchRowH : itemH) : 0.f) + listH + 8.f);
+        }
+        if (listScroll) listScroll->scrollTo(0.f);   // 换了结果集：滚回顶部
+        if (win) win->refresh();
+    };
+    if (searchBox) {
+        wireSearchBox(searchBox, searchClear, query, rebuild);
+        if (popup) {
+            popup->onKeyDown = [query, firstPick, onPick, onCancel](UINT key) {
+                if (key == VK_RETURN && !query->empty() && *firstPick >= 0 && onPick) onPick(*firstPick);
+                else if (key == VK_ESCAPE && onCancel) onCancel();
+            };
+        }
+    }
+
+    rebuild();
+    return out;
+}
+
 HoverTip::HoverTip(Ling::WinBase* host) : Ling::WinBase(), host(host)
 {
     if (host) {
@@ -612,7 +1192,9 @@ HoverTip::HoverTip(Ling::WinBase* host) : Ling::WinBase(), host(host)
         moveTok = host->onMouseMove.add([this](POINT pos) {
             if (!isVisible || !anchor) return;
             if (pos.x == INT_MAX || !anchor->isPosIn(pos)) {
-                if (!cursorOverTip(kTipJoinSlack)) hideTip();
+                // 密集控件（卡片网格）不等"光标移到气泡上"的缓冲：锚点一失焦就收，
+                // 否则气泡盖住旁边卡片，鼠标移过去既收不掉旧提示、也触发不了新提示
+                if (dismissOnLeave_ || !cursorOverTip(kTipJoinSlack)) hideTip();
             }
         });
     }
@@ -696,6 +1278,11 @@ void HoverTip::showFor(Ling::Node* owner, const std::wstring& t, bool noWrap)
 void HoverTip::hideFor(Ling::Node* owner)
 {
     if (anchor != owner) return;
+    // 密集控件（卡片网格）：锚点一失焦立刻收，不等光标"移到气泡上"
+    if (dismissOnLeave_) {
+        hideTip();
+        return;
+    }
     // 光标正往气泡上挪（含跨过锚点与气泡之间那一两个像素的缝）：留着，
     // 等真的离开气泡时由气泡自身的鼠标离开事件立刻收
     if (cursorOverTip(kTipJoinSlack)) return;
@@ -838,12 +1425,13 @@ void HoverTip::place()
 // ============================================================================
 void closePopup(Ling::WinBase* win)
 {
-    if (!win || (gPopup && gPopup->hostWindow() == win)) destroyPopup();
+    if (!win || (gPopup && gPopup->hostWindow() == win)
+        || (gInlinePopup && gInlinePopup->hostWindow() == win)) destroyPopup();
 }
 
 bool hasPopup()
 {
-    return gPopup != nullptr;
+    return gPopup != nullptr || gInlinePopup != nullptr;
 }
 
 // 等价于 makeChild<T>() 的后半段：手动挂接裸节点并转移所有权
@@ -1337,7 +1925,8 @@ Ling::Button* selectDdl(Ling::Node* parent,
                         std::function<void(int, const std::wstring&)> onChange,
                         bool compact,
                         const std::vector<std::wstring>& hints,
-                        const std::wstring& displayOverride)
+                        const std::wstring& displayOverride,
+                        const DdlPopupOptions& popupOptions)
 {
     // current = -1 表示「没有对应选项的当前值」（如截图回溯的自定义张数）：
     // 触发框用 displayOverride 显示实际值，展开时列出全部选项，不排除任何一项。
@@ -1407,7 +1996,8 @@ Ling::Button* selectDdl(Ling::Node* parent,
     }
 
     bindPopup(btn, options, current, onChange,
-        [valueLab](const std::wstring& t) { valueLab->setText(t); }, false, compact, hints);
+        [valueLab](const std::wstring& t) { valueLab->setText(t); }, false, compact, hints,
+        popupOptions);
     return btn;
 }
 

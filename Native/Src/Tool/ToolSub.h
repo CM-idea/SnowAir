@@ -9,7 +9,9 @@ class AnnotHost;
 class ShapeBase;
 class Tip;
 class ToolColorPanel;
+class ToolFontPanel;
 class ToolNestedPanel;
+namespace SettingUi { class HoverTip; class InlinePopup; }
 class ToolSub : public ToolbarWindow
 {
 public:
@@ -20,11 +22,11 @@ public:
 	// 「标注」（原线段）：从箭头属性栏独立出来，只有虚线/圆头/颜色/粗细
 	// forceKind >= 0 时强制使用该形态（图片编辑器的独立「尺寸」主按钮用），否则沿用记忆/初始属性
 	void showLineTools(int forceKind = -1);
-	// 标注的形态：直线 / 波浪线 / 气泡 / 角度 / 尺寸 / 爆裂
-	enum LineKind : int { LineStraight = 0, LineWave = 1, LineBubble = 2, LineAngle = 3, LineDimension = 4, LineBurst = 5 };
+	// 标注的形态：直线 / 波浪线 / 气泡 / 角度 / 尺寸 / 爆裂 / 叉号 / 对勾
+	enum LineKind : int { LineStraight = 0, LineWave = 1, LineBubble = 2, LineAngle = 3, LineDimension = 4, LineBurst = 5, LineCross = 6, LineCheck = 7 };
 	int lineKind{ LineStraight };
-	// 矩形工具形态：矩形 / 多边形 / 星形（椭圆是单独的 isEllipse 开关）
-	enum RectKind : int { RectShape = 0, PolygonShape = 1, StarShape = 2 };
+	// 矩形工具形态：矩形 / 多边形 / 星形 / 菱形 / 自定义花形（椭圆是单独的 isEllipse 开关）
+	enum RectKind : int { RectShape = 0, PolygonShape = 1, StarShape = 2, DiamondShape = 3, CustomShape = 4 };
 	int rectKind{ RectShape };
 	int polygonSides{ 3 };   // 多边形边数（3–20）
 	int starPoints{ 5 };     // 星形角数（3–20）
@@ -64,6 +66,8 @@ public:
 	void setBoardOpacity(int percent);
 	// 白板栏已构建但可能还没 show（isVisible=false）时也要允许布局放行
 	bool boardToolsBuilt() const { return hasTools && curToolId == L"board"; }
+	// 属性栏当前显示的是哪个工具的属性（beginTool 记录）。用于「按钮 / 工具 / 属性栏」一致性自检
+	const std::wstring& currentToolId() const { return curToolId; }
 	void refreshBoardState();
 
 	void hideTools();
@@ -72,6 +76,40 @@ public:
 	// 图片编辑器等嵌入场景：固定位置的无箭头平底板属性栏（不画气泡尖角/描边）
 	void setFlatPopup(bool on);
 	bool isFlatPopup() const { return flatPopup_; }
+	// 图片编辑器右栏：按固定宽度折行（4 列网格）排布，窗口贴在右栏指定栏位里。
+	// 控件、图标、交互与截图属性栏完全同一套，只把「横向铺开」换成「折行」。
+	void setEmbedWidth(float logicW);
+	bool embedded() const { return embedW_ > 0.f; }
+	// 真正内嵌：属性栏的控件直接建进宿主窗口的节点树（不再是独立窗口）。
+	// host 属于 hostWin；传 nullptr 恢复成自窗口内容。
+	void setEmbedHost(Ling::Node* host, Ling::WinBase* hostWin);
+	// 右栏双缓冲：切工具时新内容先建在隐藏层（beginTool），全部建完调用这里一次性换上
+	void commitEmbedContent();
+	// 嵌入右栏的视觉规格（图片编辑器设计稿：42×42 卡片网格 + 整行滑轨滑条）
+	struct EmbedStyle {
+		float card{ 42.f };      // 卡片本体边长
+		// 4 列整宽 202：首卡贴左、末卡贴右（与右侧数值栏右边缘对齐），中间均分
+		float gapX{ 11.33f };    // 卡片之间的水平间距 = (202 - 4×42) / 3
+		float gapY{ 10.f };      // 卡片上下间距
+		float radius{ 10.f };    // 卡片圆角
+		float iconSize{ 22.f };  // 卡片里的图标字号
+		UINT32 cardBg{ 0 };      // 卡片常态底
+		UINT32 cardHover{ 0 };   // 卡片悬停底
+		UINT32 icon{ 0 };        // 图标常态色
+		UINT32 iconHover{ 0 };   // 图标悬停色
+		UINT32 active{ 0 };      // 选中图标色
+		UINT32 panelBg{ 0 };     // 面板底（0 = 用工具栏主题色）
+		// 整行滑条：轨道底 / 亮色本体 / 标签字 / 数值字
+		UINT32 sliderTrack{ 0 };
+		UINT32 sliderFill{ 0 };
+		UINT32 sliderLabel{ 0 };
+		UINT32 sliderText{ 0 };
+		UINT32 sliderUnit{ 0 };   // 单位（Px / % / n）的暗色
+		// 右栏窗口内下拉（字体）：面板底 / 选项悬停与选中底；0 = 沿用 sliderTrack / cardHover
+		UINT32 menuBg{ 0 };
+		UINT32 menuHover{ 0 };
+	};
+	void setEmbedStyle(const EmbedStyle& s);
 	// 图片编辑器专用：气泡保持尖角但去掉外描边
 	void setBubbleBorderless(bool on);
 	// 气泡优先摆到主栏上方（图片编辑器：主栏贴窗口底部，下方是桌面，不该往下弹）
@@ -89,6 +127,38 @@ public:
 	// 文字描边
 	bool isTextStroke{ false };
 	float textStrokeWidth{ 2.f };          // 逻辑像素，滑条值
+	// 描边颜色自己的透明度（%）：与文字颜色的 % 相乘，描边可以比文字更淡
+	int textStrokeOpacity{ 100 };
+	// 右栏「文字」输入框与画布上的这条文字双向同步：
+	// editing=true 时输入框变成正在编辑的那条文字的输入框（内容/编辑都实时同步），
+	// editing=false 时恢复只读（它不再是"下一次落笔的默认文字"）。
+	void bindEditingText(bool editing, const std::wstring& text);
+	// 图片编辑器右栏的字体下拉（窗口内浮层）是否展开：展开期间宿主窗口的
+	// 整行拖动 / 图层选中 / 滚轮微调都要让位给它
+	bool embedFontPopupOpen() const { return embedFontPopup_ != nullptr; }
+	// 右栏内嵌表情框：鼠标在它上面时滚轮归它自己（表情列表滚动），宿主别再滚右栏
+	bool embedEmojiWheelHit(POINT pos)
+	{
+		return embedEmojiBox_ && embedEmojiBox_->visual.IsVisible() && embedEmojiBox_->isPosIn(pos);
+	}
+	// —— 内嵌（图片编辑器）自绘取色窗 ——
+	// 由宿主设置后，点击右栏颜色行 / 描边颜色行都改走宿主的自绘取色窗；
+	// 截图工具栏不设置，仍用原来的 ToolColorPanel。
+	std::function<void(bool stroke, Ling::Button* anchor)> embedColorPickerHandler;
+	// 右栏颜色行 % 表示的透明度（画笔 = 颜色透明度 / 水印 = 水印不透明度 / 其它 = 形状不透明度）
+	int embedColorOpacity() const;
+	// 上面的透明度量程（形状 0–100 / 画笔 10–100 / 水印 5–50），自绘取色窗按它映射滑条
+	void embedColorOpacityRange(int& mn, int& mx) const;
+	// 设置上面的透明度（按各工具量程夹取并记忆），随后刷新颜色行并通知样式变化
+	void setEmbedColorOpacity(int percent);
+	// 自绘取色窗落值：颜色（RRGGBBAA）+ 透明度一起应用到当前工具
+	void applyEmbedColor(bool stroke, UINT32 rgba, int percent);
+	// 文字字体：传给 DWrite 的族名（见 SystemFonts）。空 = 用 D2D 默认字体。
+	std::wstring textFontFamily;
+	// 下拉选中字体 / 选中标注回填字体后调用：刷新属性栏字体框文字与混选态
+	void updateFontTrigger();
+	void onFontPicked(const std::wstring& family);
+	void getFontTriggerRect(float& left, float& top, float& w, float& h) const;
 	UINT32 getTextStrokeColorValue() const;
 	D2D1_COLOR_F getTextStrokeColor() const;
 	UINT strokeColorIndexValue() const { return strokeColorIndex; }
@@ -118,6 +188,9 @@ public:
 	// 是否置顶：截图/钉图里属性栏要压在遮罩之上；图片编辑器里它属于普通窗口，
 	// 不能浮在别的应用上面（切走时必须跟着窗口一起隐藏）
 	void setTopmost(bool on);
+	// 把当前打开的浮层（字体下拉 / 表情等气泡）重新压到置顶组最前。
+	// 主工具栏或悬停气泡被再次置顶后调用 —— 规则是"后弹出来的永远盖前面"。
+	void bringOpenPopupsTop();
 	// 复用属性栏的「颜色」色块组件（主栏填充色与二级描边色共用）
 	struct ColorTriggerUi {
 		Ling::Button* btn{ nullptr };
@@ -155,11 +228,14 @@ public:
 	// 目标集合里每个标注的样式做逐项比较：一致的可改，不一致的置灰不生效。
 	struct StyleState {
 		bool isEllipse{}, isRectFill{}, isRectDash{}, isArrowDash{}, isArrowRound{};
+		bool isLineDash{}, isLineRound{};
 		bool isLine{}, isPenDash{}, isPenSoft{}, isPenMarker{}, isPenFade{};
-		bool isTextBold{}, isTextItalic{}, isTextStroke{};
+		bool isPenRound{};
+		bool isTextBold{}, isTextItalic{}, isTextUnderline{}, isTextStroke{};
 		bool isHighlightBorder{}, isHighlightEllipse{}, isMosaicBlur{};
 		bool isArrowFill{}, isNumberFill{}, isNumberNoTail{};
 		int rectKind{}, polygonSides{}, starPoints{}, arrowHead{}, lineKind{}, numberStyle{};
+		int arrowEnd{};   // 线端装饰：0 无 / 2 圆点（随样式一起回填/下发）
 		float cornerRadius{}, lastCornerRadius{};
 		int rectOpacity{};
 		int penMarkerOpacity{};   // 荧光笔透明度也随「二次选中」载入/还原
@@ -169,12 +245,13 @@ public:
 		UINT32 sessionCustomColor{}, customColor{};
 		float textStrokeWidth{};
 		UINT strokeColorIndex{};
+		std::wstring textFontFamily;
 		std::unordered_map<std::wstring, float> sliderMem;
 		std::unordered_map<std::wstring, UINT> colorIndexMem;
 	};
 	struct MultiStyleFlags {
 		bool size{}, color{}, dash{}, round{}, fill{};
-		bool bold{}, italic{}, textStroke{};
+		bool bold{}, italic{}, underline{}, textStroke{}, font{};
 		bool form{}, corner{}, sides{};
 		bool blur{}, border{}, ellipse{}, numberStyle{}, numberNoTail{};
 	};
@@ -213,6 +290,8 @@ public:
 	void endNumberEdit();
 	// 鼠标滚轮停在序号输入框上（未处于编辑态）时加减序号，返回是否消费了这次滚轮
 	bool wheelNumberAt(int dir);
+	// 右栏颜色条右侧的百分比：悬停滚轮 ±1%（与图片编辑器固定属性行的颜色行同一套交互）
+	bool wheelEmbedColorAlpha(POINT pos, int dir);
 	void stepNumber(int delta);
 	// 记忆工具样式：多边形边数 / 星形角数变化时保存
 	void rememberShapeSides(bool star, int v);
@@ -225,6 +304,8 @@ public:
 	// 记忆工具样式：把当前工具的粗细 / 字号落盘（换工具、收栏时调；滑动过程中不写盘）
 	void flushRememberedSize();
 	RECT workAreaRect() const;
+	// 属性栏内容的屏幕原点：内嵌时是宿主窗口里的容器原点，弹窗按它换算锚点
+	POINT panelScreenOrigin() const;
 	// 去掉父气泡箭头本体后的内容区矩形（二级栏/颜色面板共用）
 	RECT bodyRectForChildPopup(const RECT& parent, bool parentAbove) const;
 	// 视窗内滚轮：按工具量程微调主滑条
@@ -243,6 +324,111 @@ private:
 	void hideExtraHoverTips() override;
 	// 外形画完后再重画自定义色块的渐变
 	void layout() override;
+	// 右栏嵌入：内容折行后按实际占位回写窗口高度
+	void syncEmbedHeight();
+	// 右栏嵌入：整行滑条（深轨 + 亮色本体可拖 + 左侧标签 + 右侧数值）。
+	// outValue / outFill 交回给调用方做数值回填与本体宽度同步；返回覆盖整行的透明滑条。
+	Ling::Slider* mountEmbedSlider(float minV, float maxV, float val,
+		std::function<void(float)> onChange, const wchar_t* labelKey, const wchar_t* unitText,
+		Ling::Label** outValue, Ling::Node** outFill, Ling::Label** outLabel = nullptr,
+		Ling::Node** outRow = nullptr);
+	// 当前工具主滑条的单位（设计稿：线宽/圆角/字号 Px，边数角数 n，透明度 %）
+	const wchar_t* sliderUnitText() const;
+	// 右栏：边数/角数与圆角的整行滑轨（与其它滑条同一套样式），随形态显隐
+	void initCornerSlider();
+	void syncCornerSlider();
+	void updateEmbedFormRows();
+	// 右栏形状属性栏：8 张卡片（椭圆/多边形/星形/自定义/菱形 + 填充/虚线/圆角）
+	void buildEmbedRectCards();
+	// 右栏箭头属性栏：8 张卡片（线段/大箭头/趣味箭头/左右箭头/标记箭头/圆点箭头/虚线/圆头）
+	void buildEmbedArrowCards();
+	// 右栏标注属性栏：8 张卡片（气泡/爆裂/角度/波浪线/错误/正确/虚线/圆头）
+	void buildEmbedLineCards();
+	// 右栏画笔属性栏：4 张卡片（荧光笔/软笔/虚线/圆头）
+	void buildEmbedPenCards();
+	// 右栏文字属性栏：4 张卡片（加粗/倾斜/下划线/描边）
+	void buildEmbedTextCards();
+	// 右栏序号属性栏：4 张卡片（字母序号 / Emoji / 取消填充 / 关闭尾巴）
+	void buildEmbedNumberCards();
+	// 右栏包浆属性栏：4 张卡片（绿幕 / 三个水印位置）
+	void buildEmbedPatinaCards();
+	// 包浆水印位置卡片的选中态刷新（非内嵌时回落到二级面板触发卡）
+	void refreshPatinaBtns();
+	// 右栏包浆第二条滑条：水印大小（8–80）
+	void initEmbedPatinaSizeSlider();
+	// 右栏水印第一条滑条：倾斜角度（0–360°）
+	void initEmbedWmAngleSlider();
+	// 右栏水印：202×90 输入框（平铺水印文字）
+	void initEmbedWatermarkBox();
+	// 右栏序号最下面一行：上一个 / 当前序号 / 下一个（42 + 98 + 42，间距 10）
+	void initEmbedNumberValueRow();
+	// 右栏 Emoji 序号：202×180 内嵌表情选择框（替代颜色条与「当前序号」行）
+	void initEmbedEmojiGrid();
+	// 表情框里高亮当前选中的表情（不重建节点，滚动位置不动）
+	void refreshEmbedEmojiSelection();
+	// 右栏文字：描边颜色整行（插在正常颜色下面，随描边开关显隐）
+	void initEmbedStrokeColorRow();
+	void updateEmbedStrokeColorRow();
+	// 右栏文字：220×100 输入框（下一次落笔的文字）
+	void initEmbedTextBox();
+	// 荧光笔透明度那一行：只在荧光笔开启时出现
+	void updateMarkerOpacityRow();
+	// 右栏标注：气泡/爆裂的文字输入框（202×90，随形态显隐）
+	void initEmbedFrameTextBox();
+	void updateEmbedFrameTextBox();
+	// 右栏分组标题（形状 / 背景）
+	void addEmbedSectionTitle(const wchar_t* textKey);
+	// 右栏颜色条：左边颜色（色块 + #RRGGBB），右边透明度（%）
+	void initEmbedColorRow();
+	void updateEmbedColorRow();
+	// 置灰：右栏卡片保留底色，只把图标本体变灰
+	void grayBtn(Ling::Button* b);
+	// 悬停提示：右栏嵌入用图片编辑器那套自绘气泡，截图栏仍用系统 tooltip
+	void bindTip(Ling::Button* b, const std::wstring& text);
+	std::unique_ptr<SettingUi::HoverTip> hoverTip_;
+	// 内嵌宿主：内容直接挂在宿主的节点里，属性栏自己的窗口只做样式状态源（不显示）
+	Ling::Node* embedHost_{ nullptr };
+	Ling::WinBase* embedHostWin_{ nullptr };
+	// 双缓冲：正在构建的新内容层（隐藏状态），commitEmbedContent 时替换旧内容
+	Ling::Node* embedStage_{ nullptr };
+	// 滑条的左右箭头光标：控件挂在宿主节点树里，鼠标事件归宿主窗口，光标也得注到宿主上
+	void bindEmbedCursor(Ling::WinBase* hostWin);
+	winrt::event_token embedCursorTok_{};
+	Ling::WinBase* embedCursorWin_{ nullptr };
+	// 属性栏整块在屏幕上的矩形（内嵌时取宿主节点）
+	RECT panelScreenRect() const;
+	// 右栏标注：气泡/爆裂文字输入框
+	Ling::TextBox* embedFrameText_{ nullptr };
+	bool updatingFrameText_{ false };
+	Ling::Node* ownContent_{ nullptr };   // initChrome 建的自窗口内容根
+	Ling::Button* customBtn{ nullptr };
+	Ling::Button* diamondBtn{ nullptr };
+	Ling::Button* dotEndBtn{ nullptr };   // 箭头属性栏：圆点端点
+	Ling::Label* embedColorSwatch{ nullptr };
+	Ling::TextBox* embedColorHex{ nullptr };
+	Ling::TextBox* embedColorAlpha{ nullptr };
+	bool updatingEmbedColor_{ false };
+	// 右栏文字：描边颜色整行（只有描边开启时出现）、文字输入框、下划线卡片
+	Ling::Node* embedStrokeColorRow_{ nullptr };
+	Ling::Label* embedStrokeSwatch_{ nullptr };
+	Ling::TextBox* embedStrokeHex_{ nullptr };
+	Ling::TextBox* embedStrokeAlpha_{ nullptr };
+	bool updatingEmbedStroke_{ false };
+	Ling::TextBox* embedTextBox_{ nullptr };
+	bool updatingEmbedText_{ false };
+	// 输入框当前是否绑在画布上正在编辑的文字（false = 只读的空框）
+	bool editingTextBound_{ false };
+	Ling::Button* underBtn{ nullptr };
+	// 值 → 整行滑条的亮色本体宽度
+	void syncEmbedSliderFill(Ling::Slider* s, Ling::Node* fill);
+	Ling::Node* sliderFill{ nullptr };
+	Ling::Node* sidesFill{ nullptr };
+	Ling::Node* markerOpacityFill{ nullptr };
+	Ling::Slider* cornerSlider{ nullptr };
+	Ling::Label* sidesEmbedLabel{ nullptr };
+	bool suppressCorner{ false };
+	// 形态选择的「记忆」取值：嵌入右栏时不预选任何形态卡片，一律用初始属性的配置款
+	int formRememberInt(const wchar_t* tool, const wchar_t* key, int def);
 public:
 	// numberStyle: 0 数字 / 1 字母 / 2 Emoji（三种序号，无中文）
 	enum NumberStyle : int { NumberDigit = 0, NumberLetter = 1, NumberEmoji = 2 };
@@ -252,13 +438,25 @@ public:
 	bool isArrowFill{ true }, isNumberFill{ true };
 	// 序号「停用尾巴」：数字/字母序号画成纯圆徽章；Emoji 形态下该属性置灰不可用
 	bool isNumberNoTail{ false };
-	bool isLine{ false }; // 箭头属性栏内切换直线（无独立主栏按钮）
+	bool isLine{ false }; // 箭头属性栏内切换「线段」（只属于箭头组，与标注无关）
 	bool isArrowDash{ false }, isArrowRound{ false };
+	// 标注组自己的线型：虚线 / 圆头（与箭头组互不影响）
+	bool isLineDash{ false }, isLineRound{ false };
+	// 箭头杆身打弯（曲线箭头）
+	bool isArrowCurve{ false };
+	// 线端样式：0 = 无 / 1 = 平头（端部加一道垂直线）/ 2 = 圆点
+	int arrowEnd{ 0 };
+	// 标注：气泡 / 爆裂内部文字（右栏输入框写这里，落笔时带进形状）
+	std::wstring lineFrameText;
 	bool isPenDash{ false }, isPenSoft{ false }, isPenFade{ false };
+	// 画笔笔迹（含荧光笔）两端的收头：圆头 / 平头（默认平头）
+	bool isPenRound{ false };
 	// 荧光笔：与普通画笔共用同一个粗细滑条（显示 4 时实际 28）、半透明
 	bool isPenMarker{ false };
 	int penMarkerOpacity{ 30 };   // 荧光笔不透明度（10–100）
 	bool isLineTransparent{ false }, isTextBold{ false }, isTextItalic{ false };
+	// 文字下划线
+	bool isTextUnderline{ false };
 	bool isMosaicBlur{ false };
 	bool isPatinaGreen{ true }, isPatinaWatermark{ true };
 	bool isHighlightEllipse{ false }, isHighlightBorder{ false };
@@ -283,6 +481,32 @@ private:
 	void updateColorTriggerSwatch();
 	void toggleColorPanel(bool stroke);
 	void closeColorPanel();
+	void closeFontPanel();
+	void initFontTrigger();
+	// 字体行底色：展开期间常亮"悬停色"，收起回到常态（下拉面板与它连成一整块）
+	void setFontTriggerActive(bool on);
+	// 图片编辑器（内嵌右栏）的字体下拉：外观照合并文档的【文件格式下拉】，
+	// 交互照快捷翻译的语言栏（展开时触发框变成搜索框）；窗口内层，不另开窗口所以不抢焦点
+	void openEmbedFontPopup();
+	void closeEmbedFontPopup();
+	// 搜索过滤后重建右栏字体下拉的列表
+	void rebuildFontList();
+	// 字体行在「显示当前字体」与「搜索框」之间切换（同一个控件，几何不变）
+	void setFontFieldSearch(bool on);
+	// 搜索态占位提示「搜索字体」：TextBox 聚焦时不画自己的 placeholder，用一条覆盖文字补上
+	void updateFontSearchHint();
+	// 展开时下拉箭头垂直镜像（同一个字形，不换图标），收起时复位
+	void setFontArrowExpanded(bool on);
+	// 选中某个系统字体（下标指向 SystemFonts::list()）并收起下拉
+	void applyFontAt(int fontIndex);
+	std::unique_ptr<SettingUi::InlinePopup> embedFontPopup_;
+	Ling::ScrollerBox* fontScroll_{ nullptr };
+	Ling::Node* fontListHost_{ nullptr };
+	std::vector<int> fontMatches_;   // 过滤后的字体下标（指向 SystemFonts::list()）
+	int fontCurrentIndex_{ 0 };   // 当前字体在 SystemFonts::list() 里的下标
+	bool updatingFontField_{ false };
+	Ling::Button* fontArrow_{ nullptr };   // 字体行右侧箭头（自己可点：展开时点它收起）
+	bool fontArrowGuard_{ false };         // 展开那一下同时落在箭头上：吃掉箭头自己的点击
 	void closeNestedPanel();
 	void initSlider();
 	// 默认形态是多边形/星形时，主栏里的「边数/角数」滑条（挂在宽度滑条前面）
@@ -311,12 +535,18 @@ private:
 	void refreshNumberStyleBtns();
 	// 切换荧光笔（与画笔共用粗细滑条，只是画出来按倍数加宽）
 	void applyPenMarkerState(bool on);
+	// 退出荧光笔：把颜色透明度还原成打开前的值（荧光笔的 30 只是临时值）
+	void restorePenAlphaAfterMarker();
+	// 打开荧光笔前的颜色透明度（临时值还原用）
+	int penAlphaBeforeMarker{ 100 };
 	// 荧光笔 / 软笔不支持虚线：把虚线按钮置灰并强制关闭
 	void updateDashAvailability();
 	// 序号输入框：日常显示下一个序号，点进去可改成数字或任意文字（含中文）
 	void buildNumberInput();
 	// 「停用尾巴」开关：紧挨在序号输入框右侧
 	void makeNumberNoTailBtn();
+	// 「停用填充」开关：排在「停用尾巴」前面（截图工具栏与右栏共用）
+	void makeNumberNoFillBtn();
 	void syncNumberInput();
 	void applyNumberInputEdited();
 	float measureNumberInputW(const std::wstring& text) const;
@@ -334,7 +564,7 @@ private:
 	void refreshRoundBtnStyle();
 	// —— 标注属性栏形态按钮的选中态 ——
 	void refreshLineKindBtns();
-	void beginTool(const std::wstring& id);
+	void beginTool(const std::wstring& id, const wchar_t* titleKey = nullptr);
 	void initSize(int btnCount, bool withColors, bool centerOnBtn = false, float extraLogicW = 0.f);
 	void refreshSize();
 	// 跨屏后按新显示器的缩放重算尺寸（ToolbarWindow::adoptMonitorDpi 的回调）
@@ -351,6 +581,11 @@ private:
 	Ling::Node* colorTriggerRing{ nullptr };
 	Ling::Label* colorTriggerSwatch{ nullptr };
 	std::unique_ptr<ToolColorPanel> colorPanel;
+	// 文字工具：字体下拉框（属性栏最前面）
+	Ling::Button* fontTrigger{ nullptr };
+	Ling::TextBox* fontFieldBox{ nullptr };   // 字体行：显示当前字体的只读框
+	Ling::Label* fontSearchHint_{ nullptr };  // 展开态「搜索字体」占位（点进搜索行后收掉）
+	std::unique_ptr<ToolFontPanel> fontPanel;
 	std::unique_ptr<ToolNestedPanel> nestedPanel;
 	Ling::Slider* slider{ nullptr };
 	Ling::Label* sliderValue{ nullptr };
@@ -365,6 +600,21 @@ private:
 	// 荧光笔是默认形态时：主栏额外的「颜色透明度」滑条（替代被省略的荧光笔形态按钮）
 	Ling::Slider* markerOpacitySlider{ nullptr };
 	Ling::Label* markerOpacityValue{ nullptr };
+	// 右栏包浆：第二条滑条「大小」（水印尺寸 8–80）
+	Ling::Slider* patinaSizeSlider_{ nullptr };
+	Ling::Label* patinaSizeValue_{ nullptr };
+	Ling::Node* patinaSizeFill_{ nullptr };
+	// 右栏包浆：三个水印位置卡片（与 patinaPlan 的 2/1/0 一一对应）
+	std::vector<Ling::Button*> patinaPlanBtns_;
+	// 右栏水印：第一条滑条「角度」与 202×90 水印输入框
+	Ling::Slider* wmAngleSlider_{ nullptr };
+	Ling::Label* wmAngleValue_{ nullptr };
+	Ling::Node* wmAngleFill_{ nullptr };
+	Ling::TextBox* embedWmBox_{ nullptr };
+	// 右栏：荧光笔透明度整行（随形态显隐）
+	Ling::Node* markerOpacityRow_{ nullptr };
+	// 右栏画笔：圆头卡片
+	Ling::Button* penRoundBtn{ nullptr };
 	bool markerOpacityHover{ false };
 	bool suppressMarkerOpacity{ false };
 	bool hasMarkerOpacityBar{ false };
@@ -387,14 +637,18 @@ private:
 	std::vector<StyleToggle> styleToggles;   // 按属性栏创建顺序登记（左→右）
 	struct StylePreviewSnapshot {
 		bool isEllipse{}, isRectFill{}, isRectDash{}, isArrowDash{}, isArrowRound{};
+		bool isLineDash{}, isLineRound{};
 		bool isLine{}, isPenDash{}, isPenSoft{}, isPenMarker{};
-		bool isTextBold{}, isTextItalic{}, isTextStroke{}, isHighlightBorder{}, isHighlightEllipse{}, isMosaicBlur{};
+		bool isPenRound{};
+		bool isTextBold{}, isTextItalic{}, isTextUnderline{}, isTextStroke{}, isHighlightBorder{}, isHighlightEllipse{}, isMosaicBlur{};
 		bool isNumberNoTail{};
 		int rectKind{}, polygonSides{}, starPoints{}, arrowHead{}, lineKind{}, numberStyle{};
+		int arrowEnd{};
 		int rectOpacity{}, penMarkerOpacity{};
 		float cornerRadius{}, lastCornerRadius{}, sliderVal{}, sliderMin{}, sliderMax{}, textStrokeWidth{};
 		UINT strokeColorIndex{};
 		std::wstring curSliderKey;
+		std::wstring textFontFamily;
 		UINT selectColorIndex{};
 		UINT32 sessionCustomColor{}, customColor{};
 		std::unordered_map<std::wstring, float> sliderMem;
@@ -429,8 +683,17 @@ private:
 	bool tipDown_{ false }; // false=在主栏下方（尖朝上）；true=上方（尖朝下）
 	AnnotHost* win;
 	bool isVisible{ false };
+	// 切工具重建内容时窗口先 hide 起来，等新箭头/尺寸算好再 show；
+	// isVisible 仍保持 true，避免宿主在 layout 前把「属性栏已显示」判成 false。
+	bool pendingShow_{ false };
 	bool hasTools{ false };
 	bool flatPopup_{ false };
+	// > 0 = 嵌入图片编辑器右栏：窗口宽度锁成该逻辑值，内容折行，高度按内容量出来
+	float embedW_{ 0.f };
+	// 嵌入时的卡片外观规格（由宿主的主题色填）
+	EmbedStyle embedStyle_{};
+	// 量高度后回写窗口尺寸期间置位，避免 layout → setSize → layout 递归
+	bool embedResizing_{ false };
 	bool bubbleBorderless_{ false };
 	bool bubbleAbove_{ false };
 	bool centerOnBtn{ false };
@@ -478,6 +741,10 @@ private:
 	Ling::Button* wmOpacityBtn{ nullptr };
 	Ling::Button* patinaWmBtn{ nullptr };
 	Ling::Button* emojiTrigger{ nullptr };
+	Ling::Button* numberNoFillBtn_{ nullptr };   // 右栏序号的「停用填充」卡片（Emoji 形态置灰）
+	Ling::Node* embedEmojiBox_{ nullptr };   // 右栏 Emoji 序号的内嵌表情选择框（202×180）
+	Ling::ScrollerBox* embedEmojiScroll_{ nullptr };   // 框内滚动区（一排 4 个，滚轮翻，不画滚动条）
+	Ling::Node* embedEmojiList_{ nullptr };            // 表情按钮的容器（高亮遍历用）
 	// 白板属性栏
 	Ling::Button* boardAdjustBtn{ nullptr };
 	Ling::Button* boardPickBtn{ nullptr };

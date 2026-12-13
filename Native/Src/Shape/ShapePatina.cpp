@@ -4,11 +4,17 @@
 #include "History.h"
 #include "PatinaEffect.h"
 #include "ShapePatina.h"
+#include "../Setting.h"
 
 using Microsoft::WRL::ComPtr;
 
 ShapePatina::ShapePatina(AnnotHost* win) : ShapeArea(win)
 {
+	// 以前固定用 "SnowAir-patina" 当种子，随机序列每次都一样，第一行戳记
+	// 永远是同一个名字（用户看到的总在最上面）。每次新建换一个盐值，
+	// 同一张包浆在调强度 / 位置时仍复用这个种子，不会一改参数就换名字。
+	static uint64_t seedSeq = 0;
+	seedSalt_ = GetTickCount64() * 1000003ull + (++seedSeq);
 	Ling::D2D::get()->deviceContext->CreateSolidColorBrush(
 		D2D1::ColorF(0.2f, 0.2f, 0.2f, 0.25f), brushBusy.GetAddressOf());
 	applyStyle();
@@ -82,6 +88,9 @@ void ShapePatina::rebuild()
 	for (auto& shape : win->history->shapes) {
 		auto* cur = shape.get();
 		if (cur == this) break;
+		// 拖动中的标注先不烘进位图：它由 paintShapes 画在包浆之上跟手，
+		// 松手后 clearPatinaSkip() 会让这里按最终位置重烘。
+		if (cur == win->patinaSkipShape()) continue;
 		if (!cur->isUndo && !cur->isViewportFilter()) cur->paint(ctx);
 	}
 	ctx->EndDraw();
@@ -109,7 +118,10 @@ void ShapePatina::rebuild()
 	st.watermark = showWm;
 	st.plan = wmPlan;
 	st.wmSize = wmSize;
-	st.seed = L"SnowAir-patina";
+	st.seed = std::to_wstring(seedSalt_);
+	// 中文界面保持「@用户名」的包浆味道；英文 / 其它语言去掉 @，换英文 / 拼音名字
+	const std::wstring lang = Setting::get() ? Setting::get()->getLang() : L"zh-CN";
+	st.latinNames = lang.rfind(L"zh", 0) != 0;
 	PatinaEffect::apply(pixels, bw, bh, mapped.pitch, st);
 
 	auto props = D2D1::BitmapProperties(

@@ -33,9 +33,13 @@ ShapePen::ShapePen(AnnotHost* win) : ShapeBase(win),
 	strokeWidth = toolSub->getSliderVal();
 	isDash = toolSub->isPenDash;
 	isSoft = toolSub->isPenSoft;
+	isRound = toolSub->isPenRound;
 	isFade = toolSub->isPenFade;
 	auto d2d = Ling::D2D::get();
-	d2d->deviceContext->CreateSolidColorBrush(toolSub->getSelectedColor(), brush.GetAddressOf());
+	// 颜色条右边的百分比就是画笔的颜色透明度（荧光笔 30，其它形态 100）
+	auto color = toolSub->getSelectedColor();
+	color.a = std::clamp(toolSub->penMarkerOpacity / 100.f, 0.05f, 1.f);
+	d2d->deviceContext->CreateSolidColorBrush(color, brush.GetAddressOf());
 	if (isFade) {
 		// 渐隐画笔：自带平滑与逐点寿命，不走软笔/虚线
 		isSoft = false;
@@ -57,7 +61,10 @@ void ShapePen::applyStyle()
 	if (!ts || isFade) return;
 	strokeWidth = std::max(1.f, ts->getSliderVal());
 	isDash = ts->isPenDash;
-	brush->SetColor(ts->getSelectedColor());
+	isRound = ts->isPenRound;
+	auto color = ts->getSelectedColor();
+	color.a = std::clamp(ts->penMarkerOpacity / 100.f, 0.05f, 1.f);
+	brush->SetColor(color);
 	ensureStrokeStyle();
 	rebuildPath();
 	win->refresh();
@@ -69,6 +76,11 @@ void ShapePen::syncToolFromShape() const
 	auto* ts = win->toolSub.get();
 	if (!ts || isFade) return;
 	ts->isPenDash = isDash;
+	ts->isPenRound = isRound;
+	// 颜色透明度回填到颜色条右边那个 %
+	D2D1_COLOR_F c{};
+	if (brush) c = brush->GetColor();
+	ts->penMarkerOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 	ts->setShapeSliderVal(L"pen", strokeWidth);
 }
 
@@ -76,6 +88,8 @@ UINT32 ShapePen::styleColorValue() const
 {
 	D2D1_COLOR_F c{};
 	if (brush) c = brush->GetColor();
+	// 透明度由「颜色透明度」单独表达：色板只认 RGB，别把半透明色当成自定义色写进色板
+	c.a = 1.f;
 	return ShapeBase::packColor(c);
 }
 
@@ -89,7 +103,7 @@ void ShapePen::ensureStrokeStyle()
 	strokeStyle.Reset();
 	if (!isDash) return;
 	auto d2d = Ling::D2D::get();
-	const auto cap = D2D1_CAP_STYLE_ROUND;
+	const auto cap = isRound ? D2D1_CAP_STYLE_ROUND : D2D1_CAP_STYLE_FLAT;
 	const auto join = D2D1_LINE_JOIN_ROUND;
 	const float sw = std::max(strokeWidth, 1.f);
 	float dashes[] = { 8.f / sw, 6.f / sw };
@@ -140,9 +154,9 @@ void ShapePen::rebuildPath()
 		rebuildDashSpine();
 		return;
 	}
-	// 实线硬笔/软笔：填充轮廓
+	// 实线硬笔/软笔：填充轮廓（收头形态跟随「圆头」）
 	auto d2d = Ling::D2D::get();
-	path = FreehandStroke::outline(d2d->d2dFactory.Get(), pts, strokeWidth, isSoft, times);
+	path = FreehandStroke::outline(d2d->d2dFactory.Get(), pts, strokeWidth, isSoft, times, isRound);
 	pathFilled = (path != nullptr);
 }
 

@@ -11,7 +11,7 @@ namespace {
 	// lw.PPOCR.C 官方模型包（det + cls + rec + 字典），按档位取不同 zip。
 	// 固定到发布号，避免与运行时版本串味（其文档明确要求"一个发布号的整套一起用"）。
 	const std::wstring kPackBase =
-		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.2.2/";
+		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.3.0/";
 
 	// 装好后模型目录里应有的文件（从包内摊平到 ocr-models/<档位目录>/）
 	const wchar_t* const kFiles[] = { L"det.lwm", L"cls.lwm", L"rec.lwm", L"ppocr_keys.txt" };

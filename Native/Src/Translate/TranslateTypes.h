@@ -17,6 +17,9 @@ namespace TranslateProvider {
 
 // 快捷翻译 / 功能设置共用的一组主流语种（按默认展示顺序排列）。
 // 代码沿用 Google/Bing 通用码：zh-CN / zh-TW 与既有设置值兼容。
+// ★ 这里列的是「在线服务普遍支持」的全量主流语种：在线服务链（有道 > 百度 > Index >
+//   微软 > 谷歌）里只要有一家认这个码就能翻；离线 Bergamot 只覆盖其中一部分
+//   （见 TranslateModelManager::allPacks），选到没装语言包的方向会自动回退到在线。
 struct TranslateLangItem {
 	const wchar_t* code;
 	const wchar_t* labelKey;   // Lang 键
@@ -25,11 +28,26 @@ struct TranslateLangItem {
 inline constexpr TranslateLangItem kPopularLangs[] = {
 	{ L"zh-CN", L"setting.fnLangZh"     },
 	{ L"zh-TW", L"setting.fnLangZhHant" },
-	{ L"ru",    L"setting.fnLangRu"     },
 	{ L"en",    L"setting.fnLangEn"     },
-	{ L"ko",    L"setting.fnLangKo"     },
 	{ L"ja",    L"setting.fnLangJa"     },
+	{ L"ko",    L"setting.fnLangKo"     },
+	{ L"ru",    L"setting.fnLangRu"     },
 	{ L"fr",    L"setting.fnLangFr"     },
+	{ L"de",    L"setting.fnLangDe"     },
+	{ L"es",    L"setting.fnLangEs"     },
+	{ L"pt",    L"setting.fnLangPt"     },
+	{ L"it",    L"setting.fnLangIt"     },
+	{ L"ar",    L"setting.fnLangAr"     },
+	{ L"th",    L"setting.fnLangTh"     },
+	{ L"vi",    L"setting.fnLangVi"     },
+	{ L"id",    L"setting.fnLangId"     },
+	{ L"ms",    L"setting.fnLangMs"     },
+	{ L"tr",    L"setting.fnLangTr"     },
+	{ L"nl",    L"setting.fnLangNl"     },
+	{ L"pl",    L"setting.fnLangPl"     },
+	{ L"uk",    L"setting.fnLangUk"     },
+	{ L"fa",    L"setting.fnLangFa"     },
+	{ L"hi",    L"setting.fnLangHi"     },
 };
 
 inline constexpr int kPopularLangCount = (int)(sizeof(kPopularLangs) / sizeof(kPopularLangs[0]));

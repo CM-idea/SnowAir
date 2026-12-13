@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ScreenCapture.h"
 #include "../Util.h"
+#include "../RunLog.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <dwmapi.h>
@@ -26,8 +27,10 @@ using Microsoft::WRL::ComPtr;
 //  1. 向系统要 R16G16B16A16_FLOAT（scRGB 线性，1.0 = 80 尼特），8 位兼容表面在 HDR 下
 //     会把 >1.0 的高光全部截成 255，这是"白成一片"的根源，所以 8 位通路一律不走。
 //  2. 会话（设备 / 复制 / 暂存纹理）按显示器长驻并复用；建设和销毁都要几十到几百毫秒。
-//  3. 复制出来的是"变化流"：新会话常常先给一张全黑空帧。这里的处理是黑帧重试、
-//     桌面静止时直接返回暂存纹理里的上一帧、ACCESS_LOST 就重建会话。
+//  3. 复制出来的是"变化流"：新会话常常先给几张全黑空帧（DWM 还没把桌面图合成进去）。
+//     全黑帧绝不当作截图返回：重建复制会话再等一帧，重建次数用完就返回失败，
+//     由调用方回退 GDI —— 宁可多花几十毫秒，也不能给用户一张整屏黑图。
+//     桌面静止时直接返回暂存纹理里的上一张好帧、ACCESS_LOST 就重建会话。
 //  4. 色调映射用 64K 查表（half 只有 65536 种位模式），像素循环里没有 pow：
 //     v / (SDR白点 / 80) → clamp → sRGB 编码。SDR 白点取 Windows 的"SDR 内容亮度"。
 //  5. 只转换请求矩形覆盖到的行，选区截图不再为整屏买单。
@@ -40,8 +43,7 @@ namespace {
 
 constexpr ULONGLONG kGrabBudgetMs = 3000;    // 单块屏拿不到画面的最长等待
 constexpr ULONGLONG kSessionIdleMs = 5000;   // 会话闲置多久释放（保住空载内存）
-constexpr int kMaxBlankFrames = 3;           // 新会话连收几张全黑才接受
-constexpr int kMaxRebuilds = 3;              // 设备丢失 / 复制失效的重建次数上限
+constexpr int kMaxRebuilds = 3;              // 设备丢失 / 复制失效 / 连续空帧的重建次数上限
 constexpr float kSdrReferenceNits = 80.f;    // scRGB 的参考白：1.0 对应 80 尼特
 
 struct DisplayInfo
@@ -224,6 +226,38 @@ struct DxgiSession
 	std::atomic<ULONGLONG> lastUse{ 0 };
 };
 
+// 抽查整块屏是不是「空的」（全黑 / 接近全黑）。
+// 复制会话刚建起来时 DWM 还没把桌面图合成进去，头几帧常常是这种图；
+// 把它当截图返回就是「按 F1 整屏黑，取消再按一次又正常」。
+// 只抽样几千个点（整屏 4K 也只要零点几毫秒）；判据是「有没有任何一个看得见的像素」，
+// 不按选区判断 —— 选区恰好落在黑色区域时不该误判。
+// FP16(scRGB 线性)：任何通道 > 1e-3 就算有内容（1e-3 线性约等于 sRGB 3/255）。
+// BGRA8：任何通道 > 8/255 就算有内容。
+bool stagingLooksBlank(const DxgiSession& s, const BYTE* base, UINT rowPitch)
+{
+	if (!base || s.width <= 0 || s.height <= 0) return true;
+	const bool halfFloat = s.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	const int rowStep = (std::max)(1, s.height / 64);
+	const int colStep = (std::max)(1, s.width / 128);
+	for (int y = 0; y < s.height; y += rowStep) {
+		const BYTE* row = base + (size_t)y * rowPitch;
+		if (halfFloat) {
+			for (int x = 0; x < s.width; x += colStep) {
+				const unsigned short* px = reinterpret_cast<const unsigned short*>(row) + (size_t)x * 4;
+				if (halfToFloat(px[0]) > 1e-3f || halfToFloat(px[1]) > 1e-3f || halfToFloat(px[2]) > 1e-3f)
+					return false;
+			}
+		}
+		else {
+			for (int x = 0; x < s.width; x += colStep) {
+				const BYTE* px = row + (size_t)x * 4;
+				if (px[0] > 8 || px[1] > 8 || px[2] > 8) return false;
+			}
+		}
+	}
+	return true;
+}
+
 bool isLost(HRESULT hr)
 {
 	return hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_ACCESS_DENIED
@@ -318,8 +352,16 @@ bool createSession(DxgiSession& s, IDXGIAdapter1* adapter, IDXGIOutput* output, 
 	}
 	hr = out5->DuplicateOutput1(s.device.Get(), 0, count, want, &s.dupl);
 	if (FAILED(hr) && count == 2) {
+		// FP16 拿不到就退 8 位（系统自己做 HDR→SDR）。这条退回路径有个已修的坑：
+		// 8 位帧以前不做"空帧"校验，新会话的头一张全黑图会被直接当成截图。
 		want[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
 		hr = out5->DuplicateOutput1(s.device.Get(), 0, 1, want, &s.dupl);
+		if (SUCCEEDED(hr)) {
+			// 只在第一次记：这类机器每次重建会话都会走到这儿，别刷日志
+			static std::atomic<bool> logged{ false };
+			if (!logged.exchange(true))
+				RunLog::info(L"capture: FP16 duplication unavailable, using BGRA8");
+		}
 	}
 	if (FAILED(hr) || !s.dupl) {
 		resetSession(s);
@@ -384,23 +426,8 @@ bool readStaging(DxgiSession& s, std::vector<BYTE>& dst, int dstW, int dstH, int
 	const int sw = s.width, sh = s.height;
 
 	// 抽查整块屏是否全黑（不是只看选区）：选区恰好落在黑色区域时不该误判，
-	// 而整屏突然全黑说明复制表面已经死了（休眠恢复后常见）
-	if (halfFloat) {
-		const int rowStep = (std::max)(1, s.height / 64);
-		const int colStep = (std::max)(1, s.width / 128);
-		bool any = false;
-		for (int y = 0; y < s.height && !any; y += rowStep) {
-			const unsigned short* row = reinterpret_cast<const unsigned short*>(base + (size_t)y * map.RowPitch);
-			for (int x = 0; x < s.width; x += colStep) {
-				const unsigned short* px = row + (size_t)x * 4;
-				if (halfToFloat(px[0]) > 1e-3f || halfToFloat(px[1]) > 1e-3f || halfToFloat(px[2]) > 1e-3f) {
-					any = true;
-					break;
-				}
-			}
-		}
-		blank = !any;
-	}
+	// 而整屏突然全黑说明复制表面已经死了 / 会话刚建还没出图（休眠恢复后也常见）
+	blank = stagingLooksBlank(s, base, map.RowPitch);
 
 	// 目标图里这块屏占的区域（桌面方向，即 desktopW/desktopH）
 	const int x0 = (std::max)(dstX, 0);
@@ -502,6 +529,7 @@ bool grabMonitor(DxgiSession& s, IDXGIAdapter1* adapter, IDXGIOutput* output, co
 
 		if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
 			if (s.haveFrame && s.staging) {
+				// haveFrame 只会在一张有内容的帧上置位，这里读到的暂存帧一定是好帧
 				bool blank = false;
 				return readStaging(s, dst, dstW, dstH, dstX, dstY, blank);
 			}
@@ -552,16 +580,25 @@ bool grabMonitor(DxgiSession& s, IDXGIAdapter1* adapter, IDXGIOutput* output, co
 		if (!readStaging(s, dst, dstW, dstH, dstX, dstY, blank)) return false;
 
 		if (blank) {
-			if (s.haveFrame) {
-				// 热会话突然全黑：复制表面多半已经死了（休眠恢复后常见），重建
-				if (++rebuilds > kMaxRebuilds) return false;
-				trace(L"warm session went black, rebuilding");
-				resetSession(s);
-				if (!createSession(s, adapter, output, monitor, info)) return false;
-				continue;
+			// 全黑帧绝不能当截图返回。
+			// 以前的做法是「新会话重试 3 帧后接受这张黑图」—— 复制会话刚建起来时 DWM
+			// 往往还没把桌面合成进去，头几帧就是全黑的（只动鼠标也会来帧），于是首次截图
+			// 偶尔整屏黑、取消再按一次又正常。热会话突然全黑则是复制表面死了（休眠恢复）。
+			// 两种都按同一个做法处理：重建会话再等一帧；重建次数用完就返回失败，
+			// 由 captureOrGdi 回退 GDI —— 至少不会把一张黑图当截图交给用户。
+			++blanks;
+			// 第一次遇到就记一条：真机上再出现「整屏黑」时，运行日志能直接看出走没走过这里
+			if (blanks == 1) RunLog::info(L"capture: desktop duplication returned a blank frame, rebuilding");
+			trace(L"blank frame #" + std::to_wstring(blanks) + L", rebuilding session ("
+				+ std::to_wstring(rebuilds + 1) + L"/" + std::to_wstring(kMaxRebuilds + 1) + L")");
+			if (++rebuilds > kMaxRebuilds) {
+				RunLog::warn(L"capture: desktop duplication keeps returning blank frames, falling back to GDI");
+				trace(L"blank frames persist, giving up");
+				return false;
 			}
-			if (++blanks < kMaxBlankFrames) continue;
-			trace(L"accepting black frame after retries");
+			resetSession(s);
+			if (!createSession(s, adapter, output, monitor, info)) return false;
+			continue;
 		}
 
 		s.haveFrame = true;
@@ -673,14 +710,77 @@ bool findOutput(IDXGIFactory1* factory, const RECT& monitor,
 	return false;
 }
 
+bool sameLuid(const LUID& a, const LUID& b)
+{
+	return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+// 这块矩形就是主屏本身？（主屏必然挂在主适配器上，GDI 一定读得到）
+bool isPrimaryMonitorRect(const RECT& r)
+{
+	MONITORINFO mi{ sizeof(MONITORINFO) };
+	if (!GetMonitorInfoW(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi))
+		return false;
+	return sameRect(mi.rcMonitor, r);
+}
+
+// 只把**这一块屏**用 GDI 抓下来贴进整张图（别的屏仍然走桌面复制）。
+// 桌面 DC（GetDC(NULL)）只保证覆盖主适配器带的那块屏：副屏接在另一块显卡上时
+// （笔记本核显 + 独显、显卡坞、部分虚拟显示器），BitBlt 取到的可能是黑块或花屏，
+// 所以它只能当兜底 —— 以前一块屏失败就把整张图推回 GDI，HDR 屏的颜色也跟着一起坏。
+bool blitGdiMonitor(const RECT& monitor, std::vector<BYTE>& dst, int dstW, int dstH, int dx, int dy)
+{
+	const int mw = (int)(monitor.right - monitor.left);
+	const int mh = (int)(monitor.bottom - monitor.top);
+	if (mw <= 0 || mh <= 0) return false;
+	std::vector<BYTE> px = Util::captureScreen((int)monitor.left, (int)monitor.top, mw, mh);
+	if (px.size() < (size_t)mw * (size_t)mh * 4) return false;
+
+	const int x0 = (std::max)(dx, 0);
+	const int y0 = (std::max)(dy, 0);
+	const int x1 = (std::min)(dx + mw, dstW);
+	const int y1 = (std::min)(dy + mh, dstH);
+	if (x1 <= x0 || y1 <= y0) return true;
+	for (int y = y0; y < y1; ++y) {
+		const BYTE* src = px.data() + ((size_t)(y - dy) * (size_t)mw + (size_t)(x0 - dx)) * 4;
+		BYTE* dp = dst.data() + ((size_t)y * (size_t)dstW + (size_t)x0) * 4;
+		memcpy(dp, src, (size_t)(x1 - x0) * 4);
+	}
+	return true;
+}
+
+// 抓屏日志的节流：长截图每滚一步就抓一次，不能每帧刷一行。
+// 同一类日志 2 秒内只记一条，但每类各有自己的闸门 —— 回退告警不能把管线摘要挤掉。
+bool logDue(std::atomic<ULONGLONG>& last)
+{
+	const ULONGLONG now = GetTickCount64();
+	const ULONGLONG prev = last.load(std::memory_order_relaxed);
+	if (prev != 0 && now >= prev && now - prev < 2000) return false;
+	last.store(now, std::memory_order_relaxed);
+	return true;
+}
+
+std::atomic<ULONGLONG> g_lastPipelineLog{ 0 };
+std::atomic<ULONGLONG> g_lastFallbackLog{ 0 };
+
 } // namespace
 
 std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
 {
 	if (w <= 0 || h <= 0) return {};
 
+	std::vector<MonitorEntry> all;
+	EnumDisplayMonitors(nullptr, nullptr, collectMonitor, reinterpret_cast<LPARAM>(&all));
+	if (all.empty()) return {};
+
+	// 只保留与请求矩形真正相交的屏（整块虚拟桌面之外的屏不参与，也不为它们建会话）
 	std::vector<MonitorEntry> mons;
-	EnumDisplayMonitors(nullptr, nullptr, collectMonitor, reinterpret_cast<LPARAM>(&mons));
+	mons.reserve(all.size());
+	for (const auto& mon : all) {
+		if (mon.rect.right <= x || mon.rect.left >= x + w
+			|| mon.rect.bottom <= y || mon.rect.top >= y + h) continue;
+		mons.push_back(mon);
+	}
 	if (mons.empty()) return {};
 
 	const auto displays = queryDisplays();
@@ -692,46 +792,108 @@ std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
 			break;
 		}
 	}
-	// 纯 SDR 屏交给调用方的 GDI：更快，也不需要色调映射
-	if (!anyAdvanced) return {};
-
-	purgeIdleSessions(GetTickCount64());
+	// 纯 SDR 且只截主屏自己：它必然在主适配器上，GDI 一定对。
+	// 这条早退保住了原快路径（放大镜、单屏小区域抓取每帧都要走这里），不建 DXGI 工厂。
+	if (!anyAdvanced && mons.size() == 1 && isPrimaryMonitorRect(mons[0].rect)) return {};
 
 	ComPtr<IDXGIFactory1> factory;
-	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return {};
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) factory = nullptr;
+
+	// 主适配器：桌面 DC（GDI）只保证覆盖它带的屏。
+	// 别的适配器上的屏必须单独走桌面复制，否则 BitBlt 拿到的可能是黑块/花屏 ——
+	// 这就是「截图里主屏正常、只有副屏颜色不对」的来源（副屏常接在独显/显卡坞上）。
+	LUID primaryLuid{};
+	bool havePrimaryLuid = false;
+	if (factory) {
+		ComPtr<IDXGIAdapter1> primary;
+		DXGI_ADAPTER_DESC1 desc{};
+		if (factory->EnumAdapters1(0, primary.GetAddressOf()) == S_OK && primary
+			&& SUCCEEDED(primary->GetDesc1(&desc))) {
+			primaryLuid = desc.AdapterLuid;
+			havePrimaryLuid = true;
+		}
+	}
+
+	// 每块屏各用哪条管线：有高级颜色（HDR / 广色域）时整张照旧走桌面复制（同一条色彩管线）；
+	// 纯 SDR 时只有「不在主适配器上」的屏才需要桌面复制，其余仍交给 GDI（更快）。
+	struct Plan
+	{
+		MonitorEntry mon;
+		DisplayInfo info;
+		bool dxgi{ false };
+	};
+	std::vector<Plan> plans;
+	plans.reserve(mons.size());
+	bool needDxgi = false;
+	for (const auto& mon : mons) {
+		Plan plan{ mon, findDisplay(displays, mon.device), anyAdvanced };
+		if (!plan.dxgi && factory && havePrimaryLuid) {
+			ComPtr<IDXGIAdapter1> adapter;
+			ComPtr<IDXGIOutput> output;
+			UINT outputIndex = 0;
+			DXGI_ADAPTER_DESC1 desc{};
+			if (findOutput(factory.Get(), mon.rect, adapter, output, outputIndex)
+				&& SUCCEEDED(adapter->GetDesc1(&desc)) && !sameLuid(desc.AdapterLuid, primaryLuid)) {
+				plan.dxgi = true;   // 不在主适配器上：GDI 不可靠，必须单独复制
+			}
+		}
+		needDxgi = needDxgi || plan.dxgi;
+		plans.push_back(std::move(plan));
+	}
+	// 纯 SDR、且都在主适配器上：交给调用方的 GDI（更快，也不需要色调映射）
+	if (!needDxgi || !factory) return {};
+
+	purgeIdleSessions(GetTickCount64());
 
 	std::vector<BYTE> dst((size_t)w * h * 4, 0);
 	for (size_t i = 3; i < dst.size(); i += 4) dst[i] = 0xFF;
 
-	for (const auto& mon : mons) {
-		const int l = (std::max)((int)mon.rect.left, x);
-		const int t = (std::max)((int)mon.rect.top, y);
-		const int r = (std::min)((int)mon.rect.right, x + w);
-		const int b = (std::min)((int)mon.rect.bottom, y + h);
-		if (r <= l || b <= t) continue;
+	int viaDxgi = 0, viaGdi = 0, failed = 0;
+	for (const auto& plan : plans) {
+		const RECT& rect = plan.mon.rect;
+		const int dx = (int)rect.left - x;
+		const int dy = (int)rect.top - y;
+		bool ok = false;
 
-		ComPtr<IDXGIAdapter1> adapter;
-		ComPtr<IDXGIOutput> output;
-		UINT outputIndex = 0;
-		if (!findOutput(factory.Get(), mon.rect, adapter, output, outputIndex)) {
-			trace(L"output not found for monitor " + mon.device);
-			return {};
+		if (plan.dxgi) {
+			ComPtr<IDXGIAdapter1> adapter;
+			ComPtr<IDXGIOutput> output;
+			UINT outputIndex = 0;
+			DXGI_ADAPTER_DESC1 desc{};
+			if (findOutput(factory.Get(), rect, adapter, output, outputIndex)
+				&& SUCCEEDED(adapter->GetDesc1(&desc))) {
+				const auto session = acquireSession({ desc.AdapterLuid, outputIndex });
+				ok = grabMonitor(*session, adapter.Get(), output.Get(), rect, plan.info,
+					dst, w, h, dx, dy);
+				if (ok) ++viaDxgi;
+				else {
+					trace(L"grab failed on " + plan.mon.device
+						+ L", advanced=" + std::to_wstring(plan.info.advanced ? 1 : 0)
+						+ L" white=" + std::to_wstring((int)plan.info.sdrWhiteNits));
+				}
+			}
 		}
-
-		DXGI_ADAPTER_DESC1 desc{};
-		if (FAILED(adapter->GetDesc1(&desc))) return {};
-
-		const auto session = acquireSession({ desc.AdapterLuid, outputIndex });
-		const DisplayInfo info = findDisplay(displays, mon.device);
-
-		// 任一块失败就整张回退：同一张截图不能混两种色彩管线（会出现色块/接缝）
-		if (!grabMonitor(*session, adapter.Get(), output.Get(), mon.rect, info,
-			dst, w, h, (int)mon.rect.left - x, (int)mon.rect.top - y)) {
-			trace(L"grab failed on " + mon.device + L", advanced=" + std::to_wstring(info.advanced ? 1 : 0)
-				+ L" white=" + std::to_wstring((int)info.sdrWhiteNits));
-			return {};
+		// 复制不出来只让这一块屏退回 GDI：别的屏还走桌面复制，颜色管线是对的。
+		// （整张一起退回会让 HDR 屏的颜色跟着一起坏，还会把好屏一起降级。）
+		if (!ok) {
+			ok = blitGdiMonitor(rect, dst, w, h, dx, dy);
+			if (ok) {
+				++viaGdi;
+				if (logDue(g_lastFallbackLog))
+					RunLog::warn(L"capture: monitor " + plan.mon.device + L" fell back to GDI");
+			}
 		}
+		if (!ok) ++failed;
 	}
+	if (viaDxgi + viaGdi == 0) {
+		trace(L"all monitors failed, falling back to whole-desktop GDI");
+		return {};
+	}
+
+	if (logDue(g_lastPipelineLog))
+		RunLog::info(L"capture: monitors=" + std::to_wstring((int)plans.size())
+			+ L" dxgi=" + std::to_wstring(viaDxgi) + L" gdi=" + std::to_wstring(viaGdi)
+			+ L" failed=" + std::to_wstring(failed) + L" advanced=" + std::to_wstring(anyAdvanced ? 1 : 0));
 
 	scheduleIdlePurge();
 	return dst;
@@ -740,7 +902,10 @@ std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
 std::vector<BYTE> ScreenCapture::captureOrGdi(int x, int y, int w, int h)
 {
 	auto data = capture(x, y, w, h);
-	if (data.empty()) data = Util::captureScreen(x, y, w, h);
+	if (data.empty()) {
+		if (logDue(g_lastPipelineLog)) RunLog::info(L"capture: pipeline=GDI");
+		data = Util::captureScreen(x, y, w, h);
+	}
 	return data;
 }
 

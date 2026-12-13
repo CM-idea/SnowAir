@@ -12,6 +12,7 @@
 #include "../Plugin/PluginHost.h"
 #include "../Update.h"
 #include "../Util.h"
+#include "../RunLog.h"
 #include "WinSetting.h"
 #include "SettingTheme.h"
 #include "SettingWidgets.h"
@@ -49,6 +50,7 @@ WinSetting::WinSetting() : Ling::WinBase()
 	//   所以要在建窗（onCreated → loadPage）之前按设置重写一遍调色板。
 	SettingTheme::apply(Setting::get()->getAppTheme());
 	onDestroy.add([uid = uid]() {
+		RunLog::info(L"settings: window destroyed");
 		Ling::App::get()->dq.TryEnqueue([uid]() {
 			// 关闭后可能已经开了新窗口，旧回调不能把新实例 reset 掉
 			if (!winSetting || winSetting->uid != uid) return;
@@ -95,6 +97,8 @@ void WinSetting::init()
 
 void WinSetting::init(int pageIndex)
 {
+	RunLog::info(wfmt(L"settings: window init page=%d existing=%d",
+		pageIndex, (winSetting && winSetting->hwnd && IsWindow(winSetting->hwnd)) ? 1 : 0));
 	// 未固定的剪切板浮层先收起；固定过的保留。
 	WinClipboard::closeIfOpenUnlessPinned();
 	// 快捷翻译是独立面板：用户点了「窗口固定」就让它留在设置窗上方，不再强制收起

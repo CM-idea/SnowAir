@@ -109,9 +109,13 @@ public:
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> getCutImg();
 	void layoutTool(ToolbarWindow* tool);
 	void layoutTools() override;
+	void onToolChanged() override;
 	void onHistoryChanged() override;
 	bool queryMainBarAnchor(MainBarAnchor& out) const override;
 	void forwardKey(UINT key) override;
+	// 点完工具栏 / 属性栏后把键盘焦点拉回会话窗口：浮栏是 WS_EX_NOACTIVATE，
+	// 点完焦点会留在栏上，窗口内按键要转发一圈才回来，字符键还会先被输入法吃掉一次。
+	void refocusSessionWindow(bool reclaimForeground = false);
 	void setMouseTransparent(bool transparent);
 	bool mouseTransparent() const { return isMouseTransparent; }
 	// 会话开始那一刻前台窗口的应用名（不含扩展名）；供 {{FOCUS_WINDOW_APP_NAME}} 用
@@ -148,6 +152,9 @@ public:
 	void onMaskRectChanged();
 	void startAnnotate(const std::wstring& toolId);
 	void startPin(const std::wstring& toolId = L"");
+	// 当前会话能否把选区直接贴图（框选/调整阶段、且不是长截图/录屏/演示画布）。
+	// 全局「快速贴屏」热键在截图会话里按下时据此改为贴当前选区。
+	bool canPinSelection() const;
 	void startLong();
 	void startVideo();
 	void startOcr();
@@ -202,14 +209,16 @@ public:
 	void layoutLongTool();
 	void longToggle();
 	bool longSaveToFile();
-	void longCopyToClipboard();
+	bool longCopyToClipboard();
 	// 真正开录：藏信息栏、洞穿选区、鼠标穿透
 	void beginVideoCapture();
 	void setRecordPaused(bool on);
-	void startVideoAnnotate(const std::wstring& toolId);
+	// 返回 false = 现在不处于录屏阶段，这次切换被拒。
+	// 调用方（工具栏）**先问结果再点亮按钮**：否则会出现"按钮亮的是箭头、工具/属性栏还是标注"。
+	bool startVideoAnnotate(const std::wstring& toolId);
 	void clearVideoAnnotTool();
 	void toggleLongEdit();
-	void startLongAnnotate(const std::wstring& toolId);
+	bool startLongAnnotate(const std::wstring& toolId);   // 同上：false = 不在长图编辑阶段
 	// 截图 / 长图 / 录屏共用：按工具 id 打开属性栏并刷新布局
 	void showAnnotToolBar(const std::wstring& toolId);
 	void clearLongAnnotTool();
@@ -227,6 +236,9 @@ public:
 	bool adjustMagnifierZoom(int wheelDelta);
 	// 有没有未撤销的标注：长截图导出时用来判断能否跳过整张合成（省一次上百 MB 的拷贝）
 	bool hasAnnotShapes() const;
+	// 有没有"真正的标注"：视口滤镜（水印 / 包浆 / 高亮）是"开启的功能"，不算标注。
+	// 拖动/调边选框时用它判断——只开了水印、没画任何东西时，选框照常可以拖。
+	bool hasRealAnnotShapes() const;
 private:
 	friend class SelectionChrome;
 	friend class CapVideo;
@@ -297,6 +309,16 @@ private:
 	// 记住本次选区（屏幕坐标），供全局热键「重复截图」重新抓同一块
 	void rememberLastRegion();
 	bool beginMaskResize(POINT pos);
+	// 当前工具下选区还能不能拖移 / 拖边：
+	// 没选工具 = 能；选了水印 / 包浆 / 高亮且画面上没有真正的标注 = 也能（滤镜跟着选区走）。
+	// 画了任何真正的标注之后就和原来一样，按下先归标注层。
+	bool selectionAdjustAllowedWithTool() const;
+	// 拖边/拖角只受"工具是否允许碰选区"限制，不受已有标注限制：
+	// 包浆/水印/高亮开启且画面上有标注时，仍然可以拖边框缩放选区。
+	bool selectionResizeAllowedWithTool() const;
+	// 拖动 / 调边过程中让"便宜的"视口滤镜实时跟手（水印只改几何）。
+	// 包浆要按新矩形整块重新取样，每帧重建会卡，留到松手后的 syncViewportFilters() 统一更新。
+	void syncViewportFiltersGeometry();
 	void applyMaskHitCursor(MaskHit hit);
 	// 双击空白处是否等于「复制并退出」：仅截图 Adjust；命中标注/控点、选区边角、
 	// 信息栏（onDown 里已先返回）、编辑/绘制中都不算空白。
@@ -429,9 +451,6 @@ private:
 	bool demoSnapBarOpen_{ false };  // 快照属性栏是否展开过
 	// 快照按钮的绿色选中态：快照栏开着，或选中了某个快照（栏收起也不取消）
 	void refreshDemoSnapshotButton();
-	// 把键盘焦点拉回演示画布：工具栏/属性栏都是 WS_EX_NOACTIVATE 悬浮窗，
-	// 点完它们之后 Delete / Backspace / Ctrl+S 这些窗口内按键可能送不到画布
-	void focusDemoCanvas();
 	// 快照编辑期间穿透不可用：进入快照时临时关掉穿透并置灰按钮，回到实时再恢复原状态
 	void suspendDemoThroughForSnapshot();
 	void restoreDemoThroughAfterSnapshot();
@@ -485,6 +504,10 @@ private:
 	// 「录制中显示按键」浮层：文本 + 过期时刻；约 1.5s 后自动清掉
 	// 录制中按键提示：最多保留最近 3 条（新的追加，同一组合补全时替换最后一条）
 	std::vector<std::wstring> keyOverlayLines_;
+	// 每条对应的重复次数：同一动作连续出现时在卡片上显示「×N」，换动作重新计数
+	std::vector<int> keyOverlayCounts_;
+	ULONGLONG keyOverlayTick_{ 0 };          // 上一次计入的时刻（判断是否属于同一串连续操作）
+	bool keyOverlayComboRestart_{ false };   // 组键已退回前缀形态：补全时数量要 +1
 	ULONGLONG keyOverlayUntil_{ 0 };
 	static constexpr UINT keyOverlayTimerId{ 0x5301 };
 	static constexpr UINT pptRaiseTimerId{ 0x5401 };   // PPT 放映出窗后把画布抬回最上层

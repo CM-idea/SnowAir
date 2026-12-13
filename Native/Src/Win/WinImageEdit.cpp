@@ -1,6 +1,7 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include <dwmapi.h>
 #include "../App.h"
+#include "../CommandKeys.h"
 #include "../Lang.h"
 #include "../Util.h"
 #include "../Setting.h"
@@ -13,6 +14,7 @@
 #include "ImageEditCollage.h"
 #include "ImageEditAnnot.h"
 #include "ImageEditMerge.h"
+#include "ImageEditColorPopup.h"
 #include "WinImageEdit.h"
 #include "../Shape/ShapeBase.h"
 #include "../Tool/IconCodes.h"
@@ -107,17 +109,47 @@ namespace {
         return s;
     }
 
-    // 延迟销毁浮层：Popup 的 open/onDismiss 都跑在事件派发链里，同步 reset 会析构正在回调的窗口
-    void deferPopupReset(std::unique_ptr<SettingUi::Popup>& popup)
+    // 12px 字号下的文字宽度估算（只用于标签药丸宽度）：全角按 12、半角按 6.5
+    float labelWidth12(const std::wstring& s)
     {
-        if (!popup) return;
-        if (auto* app = Ling::App::get()) {
-            auto pending = std::make_shared<std::unique_ptr<SettingUi::Popup>>();
-            *pending = std::move(popup);
-            app->dq.TryEnqueue([pending]() { pending->reset(); });
-        } else {
-            popup.reset();   // 无调度队列时兜底：同步析构（正常路径不会走到）
+        float w = 0.f;
+        for (wchar_t ch : s) w += (ch > 0x2E80) ? 12.f : 6.5f;
+        return w;
+    }
+
+    // 属性行尺寸（设计稿 Group 86 实测）：整行 202 = 滑轨 150 + 间距 10 + 数值栏 42
+    constexpr float kTrackRailW{ 150.f };
+    constexpr float kTrackNumGap{ 10.f };
+    constexpr float kTrackNumW{ 42.f };
+
+    // 颜色行把「#RRGGBB + 透明度%」合成一个 RGBA
+    uint32_t withAlpha(uint32_t rgba, int percent)
+    {
+        const int a = std::clamp((int)std::lround(percent * 2.55), 0, 255);
+        return (rgba & 0xFFFFFF00u) | (uint32_t)a;
+    }
+
+    int alphaPercent(uint32_t rgba)
+    {
+        return (int)std::lround((rgba & 0xFFu) / 2.55);
+    }
+
+    // "#RRGGBB" / "RRGGBB"：凑满 6 位十六进制才算有效（与取色窗同一口径）
+    bool parseHex6(const std::wstring& text, uint32_t& outRgb)
+    {
+        wchar_t digits[7]{};
+        int n = 0;
+        for (wchar_t c : text) {
+            if (c == L'#' || c == L' ' || c == L'\t') continue;
+            const bool hex = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+            if (!hex || n >= 6) return false;
+            digits[n++] = c;
         }
+        if (n != 6) return false;
+        unsigned v = 0;
+        if (swscanf_s(digits, L"%6X", &v) != 1) return false;
+        outRgb = v & 0xFFFFFFu;
+        return true;
     }
 
     // 拼图输出固定 PNG（不支持透明以外的格式选择）
@@ -130,6 +162,7 @@ namespace {
         case 1: return L".PPTX";
         case 3: return L".WEBP";
         case 4: return L".JPG";
+        case 5: return L".ICON";
         default: return L".PNG";
         }
     }
@@ -174,7 +207,11 @@ WNDPROC WinImageEdit::s_oldProc = nullptr;
 WinImageEdit::WinImageEdit() : Ling::WinBase()
 {
     uid_ = ++gImageEditUid;
-    onDestroy.add([uid = uid_]() {
+    onDestroy.add([this, uid = uid_]() {
+        // 属性栏 / 字体面板 / 颜色面板都是独立顶层窗口，不随主窗的子窗口规则一起隐藏。
+        // 主窗关闭时先在 WM_DESTROY 里同步收掉它们，不能只等下面那个延后的对象回收，
+        // 否则关掉图片编辑后属性栏还会留在屏幕上。
+        if (annot_ && annot_->toolSub) annot_->toolSub->hideTools();
         Ling::App::get()->dq.TryEnqueue([uid]() {
             // 关闭后可能已经开了新窗口，旧回调不能把新实例 reset 掉
             if (!winImageEdit || winImageEdit->uid_ != uid) return;
@@ -200,11 +237,7 @@ WinImageEdit::WinImageEdit() : Ling::WinBase()
 
 WinImageEdit::~WinImageEdit()
 {
-    // 析构不在事件回调里：直接关闭并释放格式下拉
-    if (formatPopup_) {
-        formatPopup_->close();
-        formatPopup_.reset();
-    }
+    if (annot_ && annot_->toolSub) annot_->toolSub->hideTools();
     if (s_instance == this) s_instance = nullptr;
 }
 
@@ -262,14 +295,21 @@ void WinImageEdit::onCreated()
     // 必须在 buildUi 之前创建 —— 拼图画布在 rebuildForMode 里要拿它做标注宿主。
     annot_ = std::make_unique<ImageEditAnnotHost>(this);
     // 标注文字走自绘插入符，字符与输入法都要由本窗口转给标注宿主
-    onChar.add([this](UINT ch) { if (annot_) annot_->forwardChar(ch); });
+    // （输入框聚焦时字符归输入框，不再同时插进画布上的文字）
+    onChar.add([this](UINT ch) { if (annot_ && !textInputFocused()) annot_->forwardChar(ch); });
     // Delete / Backspace 都算删除：删除合并文档里框选/单击选中的图片卡片（标注模式下交给标注）
     onKeyDown.add([this](UINT key) {
+        // 焦点在输入框里：这批快捷键（Ctrl+C/V、删除）都归输入框
+        if (textInputFocused()) return;
+        // 系统按键：撤销 / 重做 / 清除 / 工具循环 / 工具直选（与截图同一张命令表）
+        if (commandKey(key)) return;
         // Ctrl+C / Ctrl+V：选中标注时复制、粘贴标注本身（应用内缓冲，不写系统剪贴板，
-        // 因此不进剪贴板历史）。拼图模式下 Ctrl+V 仍是"贴图片"，优先于标注粘贴。
+        // 因此不进剪贴板历史）。合并文档模式下 Ctrl+V 先贴系统剪贴板里的图片，
+        // 剪贴板里没有图片时才贴标注 —— 之前这里贴图失败就直接 return，标注粘贴永远走不到。
         if ((key == 'C' || key == 'V') && (GetKeyState(VK_CONTROL) & 0x8000)) {
             if (key == 'V' && mode_ == Mode::DocMerge) {
-                pasteFromClipboard();
+                if (pasteFromClipboard()) return;
+                if (annot_) annot_->pasteShapes();
                 return;
             }
             if (annot_) {
@@ -287,15 +327,33 @@ void WinImageEdit::onCreated()
             refresh();
         }
         });
-    onIME.add([this] { if (annot_) annot_->forwardIme(); });
+    onIME.add([this] { if (annot_ && !textInputFocused()) annot_->forwardIme(); });
+    // 轻按 Ctrl 切换锚点模式（与左上角那颗按钮同一入口）：
+    // 按下 Ctrl 后期间没有按别的键、再松开才算"轻按"，Ctrl+C / Ctrl+Z 等组合键不会触发。
+    onKeyDown.add([this](UINT key) {
+        if (key == VK_CONTROL) { ctrlTapPending_ = true; return; }
+        ctrlTapPending_ = false;
+        });
+    onKeyUp.add([this](UINT key) {
+        if (key != VK_CONTROL || !ctrlTapPending_) return;
+        ctrlTapPending_ = false;
+        if (textInputFocused()) return;
+        toggleAnchorMode();
+        });
     // 窗口尺寸/位置变了：属性栏跟着底部工具栏走，图层面板高度跟着工作区重算
     onSizeChanged.add([this] {
         if (annot_) annot_->layoutTools();
         updateLayerPanelBounds();
+        updateRightViewBounds();
         });
     onMoved.add([this] { if (annot_) annot_->layoutTools(); });
     // 滚轮微调：鼠标停在尺寸/行列输入框或属性输入框上时，滚轮直接加减数字
     onMouseWheel.add([this](POINT pos, float space) { onWheelAdjust(pos, space); });
+    // 属性行：整行拖动改值（图层栏 / 画布不参与）
+    onMouseDown.add([this](POINT pos, bool right) { if (!right) onPropDragDown(pos); });
+    onMouseMove.add([this](POINT pos) { onPropDragMove(pos); });
+    onMouseUp.add([this](POINT, bool) { onPropDragUp(); });
+    onCaptureLost.add([this] { dragRow_ = nullptr; });
     // 图层栏：单击选中 / 双击换图 / 按住拖动调整图层顺序（面板内滚轮纵向滚动）
     onMouseDown.add([this](POINT pos, bool right) { onLayerMouseDown(pos, right); });
     onMouseMove.add([this](POINT pos) { onLayerMouseMove(pos); });
@@ -303,10 +361,17 @@ void WinImageEdit::onCreated()
     // 图层栏空格子上的「+」：悬停手型
     onCursor.add([this](bool* handled) {
         if (handled && *handled) return;
-        if (!layerPanelOpen_ || !hwnd) return;
+        if (!hwnd) return;
         POINT p{};
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
+        // 属性行：整行可左右拖动改值，悬停给横向调整光标
+        if (!dragRow_ && trackRowAt(p, false)) {
+            SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            if (handled) *handled = true;
+            return;
+        }
+        if (!layerPanelOpen_ || !hwnd) return;
         if (layerPlusIndexAt(p) < 0) return;
         SetCursor(LoadCursor(nullptr, IDC_HAND));
         if (handled) *handled = true;
@@ -316,6 +381,15 @@ void WinImageEdit::onCreated()
 
     // 文件拖放：子类化窗口过程，转发到 onFilesDropped
     DragAcceptFiles(hwnd, TRUE);
+    // 提权（或带 uiAccess）运行时，资源管理器是低完整性进程，它发来的拖放消息会被
+    // UIPI 直接拦掉 —— 表现就是"Ctrl+V 能贴进来、从资源管理器拖进来毫无反应"。
+    // 这里显式放行拖放相关的消息（非提权运行时调用也无副作用）。
+#ifndef WM_COPYGLOBALDATA
+#define WM_COPYGLOBALDATA 0x0049
+#endif
+    ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     s_oldProc = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
         (LONG_PTR)&WinImageEdit::dropWndProc);
 }
@@ -329,6 +403,15 @@ void WinImageEdit::buildUi()
     applyModeUi();
     updateSizeRow();
     updateEmptyState();
+
+    // 取色板浮层容器：必须最后建，保证压在左右两栏与底部工具栏之上。
+    // 取色板本身是窗口内节点（不是独立弹窗），随窗口一起裁剪/移动。
+    colorLayer_ = body->makeChild<Ling::Node>();
+    colorLayer_->setPositionType(Ling::Position::Absolute);
+    colorLayer_->setPosition(Ling::Edge::Left, 0.f);
+    colorLayer_->setPosition(Ling::Edge::Top, 0.f);
+    colorLayer_->setSizePercent(100.f, 100.f);
+    colorLayer_->setBg(0);
 }
 
 void WinImageEdit::buildLeftColumn()
@@ -393,7 +476,7 @@ void WinImageEdit::buildCanvasBar()
     canvasBar_->setPositionType(Ling::Position::Absolute);
     canvasBar_->setPosition(Ling::Edge::Left, 9.f);
     canvasBar_->setPosition(Ling::Edge::Top, 9.f);
-    canvasBar_->setSize(66.f, 36.f);
+    canvasBar_->setSize(96.f, 36.f);
     canvasBar_->setBg(ImageEditTheme::floatBg);
     canvasBar_->setBorderRadius(10.f);
     canvasBar_->setFlexDirection(Ling::FlexDirection::Row);
@@ -416,12 +499,61 @@ void WinImageEdit::buildCanvasBar()
     btnLayer_ = makeBtn(Icon::Layer);
     btnLayer_->setMarginRight(2.f);
     btnLayer_->onClick.add([this](Ling::Button*) { setLayerPanelOpen(!layerPanelOpen_); });
+    if (hoverTip_) hoverTip_->bind(btnLayer_, Lang::get(L"imageEdit.layers"));
     btnBoard_ = makeBtn(Icon::Artboard);
     btnBoard_->onClick.add([this](Ling::Button*) {
         if (!collage_) return;
         collage_->toggleLayoutLock();
         updateBoardButton();
         });
+    // 画板锁的提示跟着当前状态走（锁定 / 解锁），不能一次绑死一句话
+    btnBoard_->onEnter.add([this](Ling::Button*) {
+        if (!hoverTip_) return;
+        const bool locked = collage_ && collage_->layoutLocked();
+        hoverTip_->showFor(btnBoard_, Lang::get(locked ? L"imageEdit.unlockBoard" : L"imageEdit.lockBoard"));
+        });
+    btnBoard_->onLeave.add([this](Ling::Button*) {
+        if (hoverTip_) hoverTip_->hideFor(btnBoard_);
+        });
+    // 锚点模式：开启后自定义形状的锚点可直接拖拽、可框选多个一起移动
+    btnAnchor_ = makeBtn(Icon::Cursor);
+    btnAnchor_->setMarginLeft(2.f);
+    btnAnchor_->onClick.add([this](Ling::Button*) { toggleAnchorMode(); });
+    if (hoverTip_) hoverTip_->bind(btnAnchor_, Lang::get(L"imageEdit.anchorMode"));
+    updateAnchorButton();
+}
+
+// 锚点模式开关：按钮点击与"轻按 Ctrl"共用（两种入口行为必须一致）
+void WinImageEdit::toggleAnchorMode()
+{
+    anchorMode_ = !anchorMode_;
+    updateAnchorButton();
+    // 两种模式的控件完全不同（锚点 ↔ 选框/缩放柄）：清掉旧悬停，按当前指针位置重算，
+    // 否则会沿用切换前的控件索引，刚切完这一下点上去没反应/选错控件
+    if (annot_ && annot_->shapeHover) {
+        POINT p{};
+        if (GetCursorPos(&p)) {
+            ScreenToClient(hwnd, &p);
+            const POINT ip = annotClientToImage(p);
+            annot_->shapeHover->mouseMove((float)ip.x, (float)ip.y);
+        }
+        else {
+            annot_->shapeHover->hoverDraggerIndex = -1;
+        }
+        annot_->applyAnnotCursor();
+    }
+    refresh();
+}
+
+void WinImageEdit::updateAnchorButton()
+{
+    if (!btnAnchor_) return;
+    // 与画板锁同一套：只让图标点亮表示开启，按钮底色不变
+    const uint32_t iconColor = anchorMode_ ? ImageEditTheme::accent : ImageEditTheme::floatFg;
+    btnAnchor_->setBg(0);
+    btnAnchor_->setHoverBg(ImageEditTheme::floatHover);
+    btnAnchor_->setColor(iconColor);
+    btnAnchor_->setHoverColor(iconColor);
 }
 
 void WinImageEdit::buildLayerPanel()
@@ -560,7 +692,11 @@ void WinImageEdit::buildToolbar()
 
         btn->onClick.add([this, index](Ling::Button*) { setActiveTool(index); });
 
-        if (hoverTip_ && std::wstring(slot.id) != L"undo" && std::wstring(slot.id) != L"reset") {
+        if (hoverTip_ && std::wstring(slot.id) == L"reset") {
+            // 「清空」：只清标注画板，不动拼图/图片；措辞与"重置"区分开
+            hoverTip_->bind(btn, Lang::get(L"tool.resetCanvas"));
+        }
+        else if (hoverTip_ && std::wstring(slot.id) != L"undo") {
             // 一级工具停悬显示工具种类，不显示形态名：
             // 尺寸 → 标注，数字序号 → 序号
             const std::wstring id = slot.id;
@@ -584,14 +720,43 @@ void WinImageEdit::buildToolbar()
 void WinImageEdit::applyToolColors()
 {
     const int si = splitToolIndex_;
+    // 水印图标 = 「水印这个功能是不是开着」：
+    //   · 点水印 = 打开属性栏 = 在用 → 亮；
+    //   · 再点一次 = 收栏：没输入过自定义文字 → 关闭 → 灭；
+    //   · 输入过自定义文字 → 再点只收栏，图标保持亮（只看有没有自定义文字，
+    //     不看画面上还有没有水印层）。
+    int wmIndex = -1;
+    for (int i = 0; i < (int)toolIds_.size(); ++i) {
+        if (toolIds_[i] == L"watermark") { wmIndex = i; break; }
+    }
+    // 水印图标 = 「水印这个功能是不是开着」：当前工具是水印，或已经输入过自定义文字
+    // （图片编辑器不再有浮动属性栏，所以不能用"属性栏显示着"来判断）
+    const bool wmLit = (wmIndex >= 0) && annot_
+        && (annot_->watermarkHasText() || annot_->getCurToolId() == L"watermark");
+    // 撤销 / 重置的可用性只看"真实历史"，跟选中/悬停上色是两回事：
+    // 它们以前和普通工具按钮一起被刷成正常色，于是点一下任意工具就"取消置灰"了。
+    // 这里统一算一次，所有会刷工具栏的地方（切工具、画完标注、撤销、清空）都一致。
+    const bool canUndoAny = (mode_ == Mode::Collage)
+        && ((collage_ && collage_->canUndo()) || (annot_ && annot_->canUndoAnnot()));
+    // 「清空」只作用在标注画板上（不动拼图/图片），可用性只看画布上有没有标注
+    const bool hasAnyAnnot = (mode_ == Mode::Collage) && annot_ && annot_->hasAnyShapes();
     for (int i = 0; i < (int)toolBtns_.size(); ++i) {
         auto* b = toolBtns_[i];
         if (!b) continue;
-        const bool gray = (!splitAvailable_ && i == si);
+        bool gray = (!splitAvailable_ && i == si);
+        if (toolIds_[i] == L"undo") gray = !canUndoAny;
+        else if (toolIds_[i] == L"reset") gray = !hasAnyAnnot;
+        const bool lit = (i == wmIndex) ? wmLit : (i == activeTool_);
         // 已选中的工具悬停也保持主题绿（和截图工具栏一致），不因悬停变白
-        b->setHoverColor(gray ? ImageEditTheme::fgDisabled : (i == activeTool_ ? ImageEditTheme::accent : ImageEditTheme::fg));
-        b->setColor(gray ? ImageEditTheme::fgDisabled : (i == activeTool_ ? ImageEditTheme::accent : ImageEditTheme::fg));
+        b->setHoverColor(gray ? ImageEditTheme::fgDisabled : (lit ? ImageEditTheme::accent : ImageEditTheme::fg));
+        b->setColor(gray ? ImageEditTheme::fgDisabled : (lit ? ImageEditTheme::accent : ImageEditTheme::fg));
     }
+}
+
+// 供标注宿主在"水印层出现/消失"（输入第一个字、撤销、删除、清空）之后刷新图标
+void WinImageEdit::refreshToolbarIconState()
+{
+    applyToolColors();
 }
 
 void WinImageEdit::updateToolAvailability()
@@ -633,6 +798,10 @@ void WinImageEdit::bumpCountBox(Ling::TextBox* box, int dir)
 void WinImageEdit::onWheelAdjust(POINT pos, float space)
 {
     if (space == 0.f) return;
+    // 字体下拉展开时：滚轮归它自己（列表滚动），不再去微调被盖住的属性值
+    if (annot_ && annot_->toolSub && annot_->toolSub->embedFontPopupOpen()) return;
+    // 序号 Emoji 的内嵌表情框（没有滚动条但能滚）：滚轮归它，右栏不跟着滚
+    if (annot_ && annot_->toolSub && annot_->toolSub->embedEmojiWheelHit(pos)) return;
     // 鼠标悬停在图层栏上：滚轮纵向滚动，不进入数值微调
     if (layerPanelOpen_ && layerPanel_ && layerPanel_->visual.IsVisible() && layerPanel_->isPosIn(pos)
         && layerMaxScroll() > 0.01f) {
@@ -643,74 +812,215 @@ void WinImageEdit::onWheelAdjust(POINT pos, float space)
     const int dir = space > 0.f ? 1 : -1;
     // 鼠标停在属性栏的序号输入框上（未在编辑）：滚轮直接加减序号
     if (annot_ && annot_->toolSub && annot_->toolSub->wheelNumberAt(dir)) return;
+    // 标注属性栏颜色条右侧的百分比：悬停滚轮 ±1%（与下面固定属性行的颜色行一致）
+    if (annot_ && annot_->toolSub && annot_->toolSub->wheelEmbedColorAlpha(pos, dir)) return;
     // 尺寸：高 / 宽
     if (editH_ && editH_->isPosIn(pos)) { bumpSizeBox(editH_, dir); return; }
     if (editW_ && editW_->isPosIn(pos)) { bumpSizeBox(editW_, dir); return; }
     // 行 / 列（布局数量）：已分割的容器不允许再套布局，滚轮也不响应
     const bool countLocked = collage_ && collage_->selectionIsSplitGroup();
-    if (rowsBox_ && rowsBox_->isPosIn(pos)) { if (!countLocked) bumpCountBox(rowsBox_, dir); return; }
-    if (colsBox_ && colsBox_->isPosIn(pos)) { if (!countLocked) bumpCountBox(colsBox_, dir); return; }
-    // 边框 / 间距 / 圆角：走滑条，值变了会同步输入框并立即应用（滑条本身也支持滚轮）
-    for (auto& pb : propBoxes_) {
-        auto* box = pb.first;
-        auto* slider = pb.second;
-        if (!box || !slider) continue;
-        if (box->isPosIn(pos)) {
-            slider->setValue(slider->getValue() + (float)dir);
-            return;
-        }
+    const bool layoutShown = !collageLayoutGroup_ || collageLayoutGroup_->visual.IsVisible();
+    if (rowsBox_ && layoutShown && rowsBox_->isPosIn(pos)) { if (!countLocked) bumpCountBox(rowsBox_, dir); return; }
+    if (colsBox_ && layoutShown && colsBox_->isPosIn(pos)) { if (!countLocked) bumpCountBox(colsBox_, dir); return; }
+    // 边框 / 间距 / 圆角 等属性行：悬停整行（含标签药丸）滚轮 ±1
+    if (TrackRow* row = trackRowAt(pos, true)) {
+        applyTrackRow(*row, row->value + (float)dir, true);
+        return;
     }
+    // 颜色行右侧的透明度：悬停滚轮 ±1%（当前可见的颜色行，含各工具面板）
+    for (auto* c : colorRows_) {
+        if (!c || !c->track || !c->track->visual.IsVisible()) continue;
+        if (!c->alpha || !c->alpha->isPosIn(pos)) continue;
+        const int p = std::clamp(c->percent + dir, 0, 100);
+        c->percent = p;
+        syncingProps_ = true;
+        c->alpha->setText(std::to_wstring(p));
+        syncingProps_ = false;
+        if (c->apply) c->apply(c->color, p);
+        return;
+    }
+    // 右栏空白处：内容比视口高时纵向滚动
+    if (rightView_ && rightView_->visual.IsVisible() && rightView_->isPosIn(pos) && rightMaxScroll() > 0.01f) {
+        const float d = (dpi > 0.f) ? dpi : 1.f;
+        setRightScroll(rightScrollY_ - space / d);
+        return;
+    }
+}
+
+// ---------------------------------------------------------------- 系统按键
+
+// 按键 → 命令表 → 图片编辑器里对应的动作。与截图共用同一张表（CommandKeys），
+// 不再各写一套硬编码分支；这里只接图片编辑器确实有的能力，其余返回 false。
+bool WinImageEdit::commandKey(UINT key)
+{
+    if (textInputFocused()) return false;
+    // 正在编辑画布上的文字：键盘归文字编辑器（与截图的 commandKey 同一约定）
+    if (annot_ && annot_->textEditingActive()) return false;
+    // 图片编辑器沿用截图工具栏的界面掩码：绘图工具（1…0）、撤销/重做/清除/工具循环都在这一档
+    const std::wstring id = CommandKeys::actionForKey(key, CommandKeys::SurfaceCapture);
+    return id.empty() ? false : runCommand(id);
+}
+
+bool WinImageEdit::runCommand(const std::wstring& id)
+{
+    if (id == L"cmd_undo") {
+        // 绘制中（钢笔未收笔）：只按操作步骤回退落点，不撤整条还没画完的形状
+        if (annot_ && annot_->penPendingActive()) {
+            annot_->penPendingUndoAnchor();
+            return true;
+        }
+        undoStep();
+        return true;
+    }
+    if (id == L"cmd_redo") {
+        if (annot_ && annot_->penPendingActive()) return true;   // 绘制中没有可重做的
+        redoStep();
+        return true;
+    }
+    // 清除：截图侧 Ctrl+X 是"清空全部标注"（那边没有拼图），
+    // 图片编辑器里画布上还有图片/布局，所以这里等同「清空画板」——只清标注，可撤销
+    if (id == L"cmd_clear") { resetCanvas(); return true; }
+    // 工具循环（Tab）
+    if (id == L"cmd_quick_switch") { cycleAnnotTool(); return true; }
+    // 工具直选（矩形 / 标注 / 画笔 / 文字 / 序号 / 马赛克 / 包浆 / 水印 / 高亮 / 橡皮）
+    const std::wstring act = CommandKeys::toolbarActionForId(id);
+    if (!act.empty()) {
+        const std::wstring sub = CommandKeys::subToolForId(id);
+        pickAnnotTool(sub.empty() ? act : sub);
+        return true;
+    }
+    // 复制 / 粘贴 / 删除 / 关闭 / 完成：交给窗口原有的分支
+    return false;
+}
+
+// 撤销：标注优先（正在用标注工具、或选中了标注、或拼图没有可撤销的），否则撤拼图。
+// 工具栏的撤销键与 Ctrl+Z 都走这里 —— 只有一套规则。
+// 连点合并：撤销本身只是翻标记，重的是随后的一整套刷新（整画布导出、图层重建、
+// 滤镜重算）。连点时如果每一下都完整刷一遍，几次点击的重活叠在同一帧里就会卡死，
+// 所以这里只累计次数，等一次调度里把 N 步走完再统一刷新一次。
+void WinImageEdit::undoStep()
+{
+    queueHistoryStep(true);
+}
+
+void WinImageEdit::redoStep()
+{
+    queueHistoryStep(false);
+}
+
+void WinImageEdit::queueHistoryStep(bool undo)
+{
+    if (undo) ++pendingUndoSteps_;
+    else ++pendingRedoSteps_;
+    if (historyStepQueued_) return;
+    historyStepQueued_ = true;
+    auto* app = Ling::App::get();
+    if (!app) {
+        historyStepQueued_ = false;
+        flushHistorySteps();
+        return;
+    }
+    app->dq.TryEnqueue([this]() {
+        historyStepQueued_ = false;
+        if (s_instance != this) return;
+        flushHistorySteps();
+        });
+}
+
+void WinImageEdit::flushHistorySteps()
+{
+    const int undos = pendingUndoSteps_;
+    const int redos = pendingRedoSteps_;
+    pendingUndoSteps_ = 0;
+    pendingRedoSteps_ = 0;
+    // 连点合并：多步撤销期间先不跑拼图内容的整套刷新，走完再统一跑一次
+    historyBatching_ = true;
+    for (int i = 0; i < undos; ++i) undoOnce();
+    for (int i = 0; i < redos; ++i) redoOnce();
+    historyBatching_ = false;
+    if (collageContentDirty_) {
+        collageContentDirty_ = false;
+        onCollageContentChanged();
+    }
+    if (undos > 0 || redos > 0) {
+        updateHistoryButtons();
+        refresh();
+    }
+}
+
+void WinImageEdit::undoOnce()
+{
+    if (mode_ == Mode::Collage && collage_) {
+        const bool annotFirst = annot_ && annot_->canUndoAnnot()
+            && (annot_->annotating() || annot_->hasAnyAnnotSelection() || !collage_->canUndo());
+        if (annotFirst) annot_->undoAnnot();
+        else collage_->undo();
+        return;
+    }
+    // 合并文档模式：只有标注栈
+    if (annot_ && annot_->canUndoAnnot()) annot_->undoAnnot();
+}
+
+void WinImageEdit::redoOnce()
+{
+    if (annot_ && annot_->canRedoAnnot()) {
+        annot_->redoAnnot();
+        return;
+    }
+    if (mode_ == Mode::Collage && collage_) collage_->redo();
+}
+
+// 清空画板（工具栏「清空」与系统按键 Ctrl+X 共用）：
+// 只清标注，不动拼图/文档内容；因为可以撤销回退，所以不再弹确认。
+void WinImageEdit::resetCanvas()
+{
+    if (!annot_ || !annot_->hasAnyShapes()) return;
+    annot_->clearCanvasUndoable();
+    updateHistoryButtons();
+    refresh();
+}
+
+// Tab：在工具栏的标注工具之间循环（跳过撤销 / 重置 / 不可用的分割）
+void WinImageEdit::cycleAnnotTool()
+{
+    const int n = (int)toolIds_.size();
+    if (n <= 0) return;
+    for (int k = 1; k <= n; ++k) {
+        const int idx = ((activeTool_ + k) % n + n) % n;
+        const std::wstring& id = toolIds_[idx];
+        if (id == L"undo" || id == L"reset") continue;
+        if (id == L"split" && !splitAvailable_) continue;
+        setActiveTool(idx);
+        return;
+    }
+}
+
+bool WinImageEdit::pickAnnotTool(const std::wstring& id)
+{
+    // 图片编辑器里「标注」的工具栏 id 是 dimension
+    const std::wstring want = (id == L"line") ? L"dimension" : id;
+    for (int i = 0; i < (int)toolIds_.size(); ++i) {
+        if (toolIds_[i] == want) { setActiveTool(i); return true; }
+    }
+    return false;
 }
 
 void WinImageEdit::setActiveTool(int index)
 {
     if (index < 0 || index >= (int)toolIds_.size()) return;
+    // 切工具会重建属性栏内容，取色板锚定的行会被销毁：先收起
+    closeColorPicker();
     const std::wstring& id = toolIds_[index];
     // 多选/布局组（多格）时分割工具置灰且不可激活
     if (id == L"split" && !splitAvailable_) return;
 
     if (id == L"undo") {
-        if (mode_ == Mode::Collage) {
-            // 标注优先：正在用标注工具，或空工具下选中了某个标注时，撤销的是标注；
-            // 其余情况撤销拼图编辑。少了「选中标注」这一条，二次选中后撤销会被拼图栈吃掉。
-            const bool annotFirst = annot_ && annot_->canUndoAnnot()
-                && (annot_->annotating() || annot_->hasAnyAnnotSelection()
-                    || !collage_ || !collage_->canUndo());
-            if (annotFirst) annot_->undoAnnot();
-            else if (collage_) collage_->undo();
-            updateHistoryButtons();
-            refresh();
-        }
+        // 与系统按键 Ctrl+Z 走同一个入口，只有一套撤销规则
+        undoStep();
         return;
     }
     if (id == L"reset") {
-        if (mode_ == Mode::Collage) {
-            // 已有布局/标注：先确认，避免误触直接清空
-            const bool hasAny = (collage_ && collage_->hasContent())
-                || (annot_ && annot_->hasAnyShapes());
-            if (hasAny) {
-                SettingUi::ConfirmDialog::ask(this, Lang::get(L"imageEdit.resetConfirm"),
-                    [this](bool ok) {
-                        if (!ok) return;
-                        // 确认回调在弹窗事件链里：推迟到调度队列再清空
-                        if (auto* app = Ling::App::get()) {
-                            app->dq.TryEnqueue([this]() {
-                                if (s_instance != this) return;
-                                if (annot_) annot_->clearAllShapesNow();
-                                if (collage_) collage_->clear();
-                                updateHistoryButtons();
-                                refresh();
-                                });
-                        }
-                    });
-                return;
-            }
-            // 重置 = 清空拼图内容与标注（空画布时直接执行）
-            if (annot_) annot_->clearAllShapesNow();
-            if (collage_) collage_->clear();
-            updateHistoryButtons();
-            refresh();
-        }
+        resetCanvas();
         return;
     }
 
@@ -721,11 +1031,9 @@ void WinImageEdit::setActiveTool(int index)
 
     // 再点同一个工具 = 取消选中、收起属性栏（分割/布局同样可再次单击取消）
     if (activeTool_ == index) {
-        activeTool_ = -1;
-        if (annot_) annot_->deactivateTool();
-        if (mode_ == Mode::Collage && collage_) collage_->setToolById(L"");
-        applyToolColors();
-        refresh();
+        // 水印输入过自定义文字时它已经是"留在画面上的效果"（ShapeWatermark::sticky），
+        // 再点一下只退出工具，水印不会被 syncViewportFilters 收掉。
+        deactivateActiveToolNow();
         return;
     }
 
@@ -741,13 +1049,29 @@ void WinImageEdit::setActiveTool(int index)
     else if (annot_) {
         annot_->deactivateTool();
     }
+    // 属性栏是上面 activateTool 里才建/显示的：图标亮灭要看"栏开没开"，
+    // 所以打开之后再刷一次色（上面那次只是提前复位其它按钮）。
+    applyToolColors();
+    syncToolProps();   // 右栏切到该工具的属性面板
+    refresh();
+}
+
+void WinImageEdit::deactivateActiveToolNow()
+{
+    closeColorPicker();
+    activeTool_ = -1;
+    if (annot_) annot_->deactivateTool();
+    if (mode_ == Mode::Collage && collage_) collage_->setToolById(L"");
+    applyToolColors();
+    syncToolProps();   // 收起工具面板，恢复「布局」区
     refresh();
 }
 
 void WinImageEdit::exitAnnotTool()
 {
     if (activeTool_ < 0 || activeTool_ >= (int)toolIds_.size()) return;
-    setActiveTool(activeTool_);   // 同一工具再点一次 = 取消选中并收起属性栏
+    // 右键逐层退出的最后一层：无条件收起工具与属性栏，不受"水印输入过文字就保持选中"影响
+    deactivateActiveToolNow();
 }
 
 POINT WinImageEdit::annotClientToImage(POINT p) const
@@ -863,8 +1187,35 @@ void WinImageEdit::buildRightColumn()
     rightCol_->setMarginTop(5.f);       // 窗口 y=54（客户区不含 30px 标题栏）
     rightCol_->setFlexShrink(0.f);
 
+    // 属性区视口：窗口矮（内容比视口高）时纵向滚动；底部按钮是它的兄弟节点，画在视口之上
+    rightView_ = rightCol_->makeChild<Ling::Node>();
+    rightView_->setPositionType(Ling::Position::Absolute);
+    rightView_->setPosition(Ling::Edge::Left, 0.f);
+    rightView_->setPosition(Ling::Edge::Top, 0.f);
+    rightView_->setWidthPercent(100.f);
+    rightView_->setHeightPercent(100.f);
+    rightView_->setBorderRadius(0.01f);   // 极小圆角 = 直角裁剪（与图层栏同一手法）
+
+    rightTrack_ = rightView_->makeChild<Ling::Node>();
+    rightTrack_->setPositionType(Ling::Position::Absolute);
+    rightTrack_->setPosition(Ling::Edge::Left, 0.f);
+    rightTrack_->setPosition(Ling::Edge::Top, 0.f);
+    rightTrack_->setSize(206.f, 1.f);
+
+    // 工具属性栏宿主：属性栏的控件由 ToolSub 直接建在这个节点里（真内嵌，非独立窗口）；
+    // 高度由内容自动撑开，宽度与属性行一致（202）
+    toolHost_ = rightTrack_->makeChild<Ling::Node>();
+    toolHost_->setPositionType(Ling::Position::Absolute);
+    toolHost_->setPosition(Ling::Edge::Left, 0.f);
+    // 顶部对齐分割线（328）：宿主内部再走「padding 5 + 标题上 margin 9」，
+    // 标题落在 342，与固定区「添加布局」标题同一 y —— 两边标题上方间距才会一致
+    toolHost_->setPosition(Ling::Edge::Top, 328.f);
+    toolHost_->setWidth(202.f);
+    toolHost_->setFlexDirection(Ling::FlexDirection::Row);
+    toolHost_->hide();
+
     // 模式胶囊：轨道 206×32
-    auto capsule = rightCol_->makeChild<Ling::Node>();
+    auto capsule = rightTrack_->makeChild<Ling::Node>();
     capsule->setPositionType(Ling::Position::Absolute);
     capsule->setPosition(Ling::Edge::Left, 0.f);
     capsule->setPosition(Ling::Edge::Top, 0.f);
@@ -893,20 +1244,37 @@ void WinImageEdit::buildRightColumn()
     btnModeDoc_ = makeModeBtn(Lang::get(L"imageEdit.modeDoc"));
     btnModeDoc_->onClick.add([this](Ling::Button*) { setMode(Mode::DocMerge); });
 
-    // 「尺寸」标题
-    auto* sizeTitle = rightCol_->makeChild<Ling::Label>();
+    // 「尺寸」标题 + 右端长宽比锁（设计稿：标题行右侧一枚 16×16 锁）
+    auto* sizeTitle = rightTrack_->makeChild<Ling::Label>();
     sizeTitle->setPositionType(Ling::Position::Absolute);
     sizeTitle->setPosition(Ling::Edge::Left, 1.f);
     sizeTitle->setPosition(Ling::Edge::Top, 46.f);
-    sizeTitle->setSize(202.f, 16.f);
+    sizeTitle->setSize(180.f, 16.f);
     sizeTitle->setText(Lang::get(L"imageEdit.size"));
     sizeTitle->setFontSize(12.f);
     sizeTitle->setColor(ImageEditTheme::sideLabel);
 
+    btnSizeLock_ = rightTrack_->makeChild<Ling::Button>();
+    btnSizeLock_->setPositionType(Ling::Position::Absolute);
+    btnSizeLock_->setPosition(Ling::Edge::Left, 186.f);
+    btnSizeLock_->setPosition(Ling::Edge::Top, 46.f);
+    btnSizeLock_->setSize(16.f, 16.f);
+    btnSizeLock_->setBg(0);
+    btnSizeLock_->setHoverBg(0);
+    btnSizeLock_->setBorderRadius(4.f);
+    btnSizeLock_->setFontFamily(Icon::Family);
+    btnSizeLock_->setFontSize(16.f);
+    btnSizeLock_->onClick.add([this](Ling::Button*) {
+        aspectLocked_ = !aspectLocked_;
+        if (collage_) collage_->setAspectLocked(aspectLocked_);
+        updateSizeLockButton();
+        });
+    updateSizeLockButton();
+
     // 尺寸行：高 / 互换 / 宽（组合输入框）；占位符「-」表示自动尺寸
-    buildFieldRow(rightCol_, Lang::get(L"imageEdit.height"), 1.f, 75.f, 86.f, editH_,
+    buildFieldRow(rightTrack_, Lang::get(L"imageEdit.height"), 1.f, 72.f, 86.f, editH_,
         nullptr, &unitH_, &unitHitH_);
-    buildFieldRow(rightCol_, Lang::get(L"imageEdit.width"), 117.f, 75.f, 86.f, editW_,
+    buildFieldRow(rightTrack_, Lang::get(L"imageEdit.width"), 117.f, 72.f, 86.f, editW_,
         nullptr, &unitW_, &unitHitW_);
     editH_->setPlaceholder(L"-");
     editW_->setPlaceholder(L"-");
@@ -922,10 +1290,10 @@ void WinImageEdit::buildRightColumn()
     if (unitHitH_) unitHitH_->onClick.add(toggleUnit);
     if (unitHitW_) unitHitW_->onClick.add(toggleUnit);
 
-    btnSwap_ = rightCol_->makeChild<Ling::Button>();
+    btnSwap_ = rightTrack_->makeChild<Ling::Button>();
     btnSwap_->setPositionType(Ling::Position::Absolute);
     btnSwap_->setPosition(Ling::Edge::Left, 87.f);
-    btnSwap_->setPosition(Ling::Edge::Top, 75.f);
+    btnSwap_->setPosition(Ling::Edge::Top, 72.f);
     btnSwap_->setSize(30.f, 28.f);
     btnSwap_->setBg(0);
     btnSwap_->setHoverBg(ImageEditTheme::hoverSubtle);
@@ -957,6 +1325,8 @@ void WinImageEdit::buildRightColumn()
     // 模式属性区
     buildCollageProps();
     buildDocProps();
+    // 标注工具的属性不在这里自绘：复用截图属性栏（ToolSub）嵌在右栏栏位里，
+    // 见 ImageEditAnnotHost::layoutTools / ToolSub::setEmbedWidth。
 
     // 底部按钮：始终贴右下角（取消 70×32 / 保存 70×32）
     auto* btnCancel = rightCol_->makeChild<Ling::Button>();
@@ -986,7 +1356,43 @@ void WinImageEdit::buildRightColumn()
     btnSave->setColor(ImageEditTheme::primaryText);
     btnSave->setHoverColor(ImageEditTheme::primaryText);
     btnSave->onClick.add([this](Ling::Button*) { onSaveClicked(); });
+
+    updateRightViewBounds();
 }
+
+void WinImageEdit::updateSizeLockButton()
+{
+    if (!btnSizeLock_) return;
+    btnSizeLock_->setText(aspectLocked_ ? Icon::Lock : Icon::Unlock);
+    btnSizeLock_->setColor(aspectLocked_ ? ImageEditTheme::accent : ImageEditTheme::unitDim);
+    btnSizeLock_->setHoverColor(aspectLocked_ ? ImageEditTheme::accent : ImageEditTheme::fgMuted);
+    if (collage_) collage_->setAspectLocked(aspectLocked_);
+}
+
+// 右栏视口高度由 rightCol 的上下锚定决定（Bottom 45 = 让出底部按钮区）；
+// 这里只负责把内容高度交给滚动轨道。
+void WinImageEdit::updateRightViewBounds()
+{
+    if (!rightView_ || !rightTrack_) return;
+    rightTrack_->setHeight(std::max(1.f, rightContentH_));
+    setRightScroll(rightScrollY_);
+}
+
+float WinImageEdit::rightMaxScroll() const
+{
+    if (!rightView_ || !rightCol_) return 0.f;
+    const float d = (dpi > 0.f) ? dpi : 1.f;
+    return std::max(0.f, rightContentH_ - rightView_->h / d);
+}
+
+void WinImageEdit::setRightScroll(float y)
+{
+    if (!rightTrack_) return;
+    rightScrollY_ = std::clamp(y, 0.f, rightMaxScroll());
+    rightTrack_->setPosition(Ling::Edge::Top, -rightScrollY_);
+    if (colorPicker_) colorPicker_->place();   // 锚定行跟着滚动
+}
+
 
 Ling::Node* WinImageEdit::buildFieldRow(Ling::Node* parent, const std::wstring& caption,
     float left, float top, float width, Ling::TextBox*& outBox, Ling::Label** outLabel,
@@ -1017,7 +1423,7 @@ Ling::Node* WinImageEdit::buildFieldRow(Ling::Node* parent, const std::wstring& 
     unit->setPosition(Ling::Edge::Right, 4.f);
     unit->setPosition(Ling::Edge::Top, 7.f);
     unit->setSize(14.f, 14.f);
-    unit->setText(L"PX");
+    unit->setText(L"Px");
     unit->setFontSize(10.f);
     unit->setColor(ImageEditTheme::unitDim);
     if (outUnit) *outUnit = unit;
@@ -1055,61 +1461,72 @@ Ling::Node* WinImageEdit::buildFieldRow(Ling::Node* parent, const std::wstring& 
 
 void WinImageEdit::buildCollageProps()
 {
-    collageProps_ = rightCol_->makeChild<Ling::Node>();
+    collageProps_ = rightTrack_->makeChild<Ling::Node>();
     collageProps_->setPositionType(Ling::Position::Absolute);
     collageProps_->setPosition(Ling::Edge::Left, 0.f);
     collageProps_->setPosition(Ling::Edge::Top, 0.f);
     collageProps_->setSize(206.f, 734.f);
 
-    // 外边框 / 间距 / 圆角：截图是「左标签 + 右数值 + 单位」一行 + 细滑条
-    addDivider(collageProps_, 116.f);
-    buildPropRow(collageProps_, Lang::get(L"imageEdit.border"), 131.f, 0.f, 100.f, collageBorder_,
+    // 外边框 / 间距 / 圆角：整行即滑轨（左标签药丸 + 右数值），拖动/滚轮/输入都能改。
+    // 项与项 10；分割线与上下元素之间 14
+    addDivider(collageProps_, 114.f);
+    buildTrackRow(collageProps_, Lang::get(L"imageEdit.border"), 128.f, 0.f, 100.f, collageBorder_,
         [this](float v) { if (collage_) collage_->setBorder(v); });
-    buildPropRow(collageProps_, Lang::get(L"imageEdit.gap"), 201.f, 0.f, 100.f, collageGap_,
+    buildTrackRow(collageProps_, Lang::get(L"imageEdit.gap"), 166.f, 0.f, 100.f, collageGap_,
         [this](float v) { if (collage_) collage_->setGap(v); });
-    buildPropRow(collageProps_, Lang::get(L"imageEdit.radius"), 271.f, 0.f, 100.f, collageRadius_,
+    buildTrackRow(collageProps_, Lang::get(L"imageEdit.radius"), 204.f, 0.f, 100.f, collageRadius_,
         [this](float v) { if (collage_) collage_->setRadius(v); });
-    addDivider(collageProps_, 346.f);
+    addDivider(collageProps_, 246.f);
 
-    // 「背景」标题 + 色板（无色 / 白 / 黑 / 绿 / 蓝 / 黄 / 自定义）
+    // 「背景色」标题 + 颜色行（色块 + #RRGGBB + 右侧透明度百分比）
     auto* bgTitle = collageProps_->makeChild<Ling::Label>();
     bgTitle->setPositionType(Ling::Position::Absolute);
     bgTitle->setPosition(Ling::Edge::Left, 1.f);
-    bgTitle->setPosition(Ling::Edge::Top, 360.f);
+    bgTitle->setPosition(Ling::Edge::Top, 260.f);
     bgTitle->setSize(202.f, 16.f);
     bgTitle->setText(Lang::get(L"imageEdit.background"));
     bgTitle->setFontSize(12.f);
     bgTitle->setColor(ImageEditTheme::sideLabel);
 
-    buildSwatchRow(collageProps_, 392.f, bgSwatchCollage_,
-        [this](uint32_t color) {
-            if (!collage_) return;
-            collage_->setBackgroundColor(color);
-            refresh();
-        });
-    addDivider(collageProps_, 426.f);
+    auto bgApply = [this](uint32_t rgba, int percent) {
+        if (!collage_) return;
+        collage_->setBackgroundColor(withAlpha(rgba, percent));
+        refresh();
+        };
+    buildColorRow(collageProps_, 286.f, bgRowCollage_, bgApply);
+    addDivider(collageProps_, 328.f);
+
+    // 「布局」块单独一组：用标注工具时要整块收起来，让位给工具属性面板；
+    // 上面的尺寸 / 外边框 / 间距 / 圆角 / 背景色属于固定区，始终留在右栏。
+    collageLayoutGroup_ = collageProps_->makeChild<Ling::Node>();
+    collageLayoutGroup_->setPositionType(Ling::Position::Absolute);
+    collageLayoutGroup_->setPosition(Ling::Edge::Left, 0.f);
+    collageLayoutGroup_->setPosition(Ling::Edge::Top, 0.f);
+    collageLayoutGroup_->setSize(206.f, 460.f);
 
     // 「添加布局」标题 + 3 张 60×60 卡片
-    auto* layoutTitle = collageProps_->makeChild<Ling::Label>();
+    auto* layoutTitle = collageLayoutGroup_->makeChild<Ling::Label>();
     layoutTitle->setPositionType(Ling::Position::Absolute);
     layoutTitle->setPosition(Ling::Edge::Left, 1.f);
-    layoutTitle->setPosition(Ling::Edge::Top, 440.f);
+    layoutTitle->setPosition(Ling::Edge::Top, 342.f);
     layoutTitle->setSize(202.f, 16.f);
     layoutTitle->setText(Lang::get(L"imageEdit.addLayout"));
     layoutTitle->setFontSize(12.f);
     layoutTitle->setColor(ImageEditTheme::sideLabel);
 
-    auto* layoutRow = collageProps_->makeChild<Ling::Node>();
+    auto* layoutRow = collageLayoutGroup_->makeChild<Ling::Node>();
     layoutRow->setPositionType(Ling::Position::Absolute);
-    layoutRow->setPosition(Ling::Edge::Left, 1.f);
-    layoutRow->setPosition(Ling::Edge::Top, 470.5f);
+    layoutRow->setPosition(Ling::Edge::Left, 0.f);
+    layoutRow->setPosition(Ling::Edge::Top, 368.f);
     layoutRow->setSize(202.f, 60.f);
     layoutRow->setFlexDirection(Ling::FlexDirection::Row);
+    // 三张 60 宽卡片 + 两条间距把 202 铺满：首卡贴左、末卡贴右，间距平均分
+    layoutRow->setJustifyContent(Ling::Justify::SpaceBetween);
     for (int i = 0; i < 3; ++i) layoutCards_.push_back(buildLayoutCard(layoutRow, i));
 
     // 行 / 列（随布局类型改成 上/下 或 左/右）
-    buildFieldRow(collageProps_, Lang::get(L"imageEdit.rows"), 1.f, 544.f, 96.f, rowsBox_, &rowsLabel_);
-    buildFieldRow(collageProps_, Lang::get(L"imageEdit.cols"), 107.f, 544.f, 96.f, colsBox_, &colsLabel_);
+    buildFieldRow(collageLayoutGroup_, Lang::get(L"imageEdit.rows"), 1.f, 438.f, 96.f, rowsBox_, &rowsLabel_);
+    buildFieldRow(collageLayoutGroup_, Lang::get(L"imageEdit.cols"), 107.f, 438.f, 96.f, colsBox_, &colsLabel_);
 
     auto onCountEdited = [this](Ling::TextBox*, const std::wstring&) {
         if (syncingProps_ || !collage_ || !rowsBox_ || !colsBox_) return;
@@ -1124,94 +1541,478 @@ void WinImageEdit::buildCollageProps()
     rowsBox_->onTextChanged.add(onCountEdited);
     colsBox_->onTextChanged.add(onCountEdited);
 
+    rightContentH_ = 490.f;   // 与 updateRightViewBounds 一起用：底部按钮区由它让出 45
     syncCollageProps();
 }
 
-Ling::Node* WinImageEdit::buildPropRow(Ling::Node* parent, const std::wstring& label, float top,
-    float minV, float maxV, NumProp& out, std::function<void(float)> apply, const wchar_t* unitText)
+WinImageEdit::TrackRow& WinImageEdit::buildTrackRow(Ling::Node* parent, const std::wstring& label,
+    float top, float minV, float maxV, TrackRow& out, std::function<void(float)> apply,
+    const wchar_t* unitText)
 {
-    auto* block = parent->makeChild<Ling::Node>();
-    block->setPositionType(Ling::Position::Absolute);
-    block->setPosition(Ling::Edge::Left, 1.f);
-    block->setPosition(Ling::Edge::Top, top);
-    block->setSize(202.f, 68.f);
+    // 整行 202：左滑轨 140 + 间距 10 + 右数值栏 52（设计稿 1235_555）
+    auto* track = parent->makeChild<Ling::Node>();
+    track->setPositionType(Ling::Position::Absolute);
+    track->setPosition(Ling::Edge::Left, 0.f);
+    track->setPosition(Ling::Edge::Top, top);
+    track->setSize(202.f, 28.f);
 
-    auto* row = block->makeChild<Ling::Node>();
-    row->setSize(202.f, 28.f);
-    row->setFlexDirection(Ling::FlexDirection::Row);
-    row->setAlignItems(Ling::Align::Center);
+    // 滑轨：深色底，只有这一块是可滑行程
+    auto* rail = track->makeChild<Ling::Node>();
+    rail->setPositionType(Ling::Position::Absolute);
+    rail->setPosition(Ling::Edge::Left, 0.f);
+    rail->setPosition(Ling::Edge::Top, 0.f);
+    rail->setSize(kTrackRailW, 28.f);
+    rail->setBg(ImageEditTheme::inputBg);
+    rail->setBorderRadius(6.f);
 
-    auto* lbl = row->makeChild<Ling::Label>();
-    lbl->setText(label);
-    lbl->setFlexGrow(1.f);
-    lbl->setFontSize(12.f);
-    lbl->setColor(ImageEditTheme::sideLabel);
+    // 滑条本体（亮一档）：不是标签，宽度按值走，视觉上就是"已滑过的那一段"
+    auto* pill = rail->makeChild<Ling::Node>();
+    pill->setPositionType(Ling::Position::Absolute);
+    pill->setPosition(Ling::Edge::Left, 0.f);
+    pill->setPosition(Ling::Edge::Top, 0.f);
+    pill->setSize(0.f, 28.f);
+    pill->setBg(ImageEditTheme::pillBg);
+    // 直角：左右两端由滑轨的圆角裁剪出来，视觉上就是"同一块底被分成亮/暗两段"
+    pill->setBorderRadius(0.f);
 
-    // 数值框：60×28、圆角 5，数值靠左、PX 贴右
-    auto* valueBox = row->makeChild<Ling::Node>();
-    valueBox->setSize(60.f, 28.f);
-    valueBox->setBg(ImageEditTheme::inputBg);
-    valueBox->setBorder(0.f, ImageEditTheme::inputBg);
-    valueBox->setBorderRadius(5.f);
+    // 标签叠在滑轨左端（不随本体移动），保证任何值下都读得到
+    auto* pillText = track->makeChild<Ling::Label>();
+    pillText->setPositionType(Ling::Position::Absolute);
+    pillText->setPosition(Ling::Edge::Left, 10.f);
+    pillText->setPosition(Ling::Edge::Top, 6.f);
+    pillText->setSize(kTrackRailW - 16.f, 16.f);
+    pillText->setText(label);
+    pillText->setFontSize(12.f);
+    pillText->setColor(ImageEditTheme::sideLabel);
 
-    out.box = valueBox->makeChild<Ling::TextBox>();
-    out.box->setPositionType(Ling::Position::Absolute);
-    out.box->setPosition(Ling::Edge::Left, 8.f);
-    out.box->setPosition(Ling::Edge::Top, 0.f);
-    out.box->setSize(34.f, 28.f);
-    out.box->setBg(0);
-    out.box->setPadding(0.f);
-    out.box->setSingleLine(true);   // 回车 = 确定；不换行/不出滚动条
-    out.box->setColor(ImageEditTheme::fg);
-    out.box->setFontSize(12.f);
-    out.box->setVerticalCenter(true);
-    out.box->setPlaceholder(L"0");
-    out.box->setPlaceholderColor(ImageEditTheme::placeholder);
+    // 数值栏：独立一块 52 宽的输入区（样式与以前一致，宽度收到 52）
+    auto* numBox = track->makeChild<Ling::Node>();
+    numBox->setPositionType(Ling::Position::Absolute);
+    numBox->setPosition(Ling::Edge::Left, kTrackRailW + kTrackNumGap);
+    numBox->setPosition(Ling::Edge::Top, 0.f);
+    numBox->setSize(kTrackNumW, 28.f);
+    numBox->setBg(ImageEditTheme::inputBg);
+    numBox->setBorderRadius(6.f);
 
-    // 单位：尺寸类为 PX，输出质量为 %
-    auto* unit = valueBox->makeChild<Ling::Label>();
+    // 标准数值输入框（与尺寸行同一套几何）：数值靠左、单位靠右，左右内边距都是 5
+    auto* box = numBox->makeChild<Ling::TextBox>();
+    box->setPositionType(Ling::Position::Absolute);
+    box->setPosition(Ling::Edge::Left, 5.f);
+    box->setPosition(Ling::Edge::Top, 0.f);
+    box->setSize(22.f, 28.f);
+    box->setBg(0);
+    box->setPadding(0.f);
+    box->setSingleLine(true);
+    box->setVerticalCenter(true);
+    box->setColor(ImageEditTheme::fg);
+    box->setFontSize(12.f);
+    box->setPlaceholder(L"0");
+    box->setPlaceholderColor(ImageEditTheme::placeholder);
+
+    auto* unit = numBox->makeChild<Ling::Label>();
     unit->setPositionType(Ling::Position::Absolute);
-    unit->setPosition(Ling::Edge::Right, 4.f);
+    // 「%」字形本身两侧留白多，右边距收到 2px 才和其它单位视觉对齐
+    unit->setPosition(Ling::Edge::Right, wcscmp(unitText, L"%") == 0 ? 2.f : 5.f);
     unit->setPosition(Ling::Edge::Top, 7.f);
-    unit->setSize(14.f, 14.f);
+    unit->setSize(12.f, 14.f);
     unit->setText(unitText);
     unit->setFontSize(10.f);
+    unit->setJustifyContent(Ling::Justify::End);
     unit->setColor(ImageEditTheme::unitDim);
 
-    out.slider = block->makeChild<Ling::Slider>();
-    out.slider->setPositionType(Ling::Position::Absolute);
-    out.slider->setPosition(Ling::Edge::Left, 0.f);
-    out.slider->setPosition(Ling::Edge::Top, 39.5f);
-    out.slider->setSize(202.f, 20.f);
-    out.slider->setRange(minV, maxV);
-    out.slider->setStep(1.f);
-    out.slider->setTrackColor(ImageEditTheme::cardLine);
-    out.slider->setFillColor(ImageEditTheme::cardLine);   // 截图左侧已选段不是白色，与底轨同色
-    out.slider->setThumbColor(ImageEditTheme::sliderThumb);
-    out.slider->setHoverThumbColor(ImageEditTheme::sliderThumbHover);
-    out.slider->setThumbRadius(9.f);       // 截图滑块直径 18
-    out.slider->setTrackFullWidth(true);   // 截图底轨铺满 202，滑块两端内缩
+    out.owner = parent;
+    out.track = track;
+    out.pill = pill;
+    out.pillText = pillText;
+    out.box = box;
+    out.unit = unit;
+    out.minV = minV;
+    out.maxV = maxV;
+    out.value = 0.f;
+    out.apply = std::move(apply);
+    trackRows_.push_back(&out);
 
-    out.box->onTextChanged.add([this, &out, minV, maxV, apply](Ling::TextBox*, const std::wstring& text) {
+    box->onTextChanged.add([this, &out](Ling::TextBox*, const std::wstring& text) {
         if (syncingProps_) return;
-        out.value = (float)std::clamp(_wtoi(text.c_str()), (int)minV, (int)maxV);
-        apply(out.value);
-        syncingProps_ = true;
-        if (out.slider) out.slider->setValue(out.value);
-        syncingProps_ = false;
+        applyTrackRow(out, (float)_wtoi(text.c_str()), false);
         });
 
-    out.slider->onValueChanged.add([this, &out, minV, maxV, apply](Ling::Slider*, float v) {
-        if (syncingProps_) return;
-        out.value = (float)std::clamp((int)std::lround(v), (int)minV, (int)maxV);
-        apply(out.value);
-        syncingProps_ = true;
-        if (out.box) out.box->setText(std::to_wstring((int)out.value));
-        syncingProps_ = false;
-        });
+    return out;
+}
 
-    propBoxes_.emplace_back(out.box, out.slider);
-    return block;
+void WinImageEdit::syncTrackRow(TrackRow& r)
+{
+    updateTrackFill(r);
+    if (!r.box) return;
+    if (r.box->isFocused()) return;   // 用户正在这个框里输入，别回填打断光标
+    // 保存并恢复外层标志：refreshToolProps 会连续回填多行，
+    // 这里若直接清成 false，后面的 setText 就会触发 onTextChanged → 下发样式 → 递归回填
+    const bool prev = syncingProps_;
+    syncingProps_ = true;
+    r.box->setText(std::to_wstring((int)std::lround(r.value)));
+    syncingProps_ = prev;
+}
+
+void WinImageEdit::updateTrackFill(TrackRow& r)
+{
+    if (!r.pill || !r.track) return;
+    const float span = std::max(0.01f, r.maxV - r.minV);
+    const float t = std::clamp((r.value - r.minV) / span, 0.f, 1.f);
+    // 本体只覆盖滑轨那一段（150），不侵入右侧数值栏
+    r.pill->setWidth(t * kTrackRailW);
+}
+
+void WinImageEdit::applyTrackRow(TrackRow& r, float v, bool writeBox)
+{
+    v = std::clamp((float)std::lround(v), r.minV, r.maxV);
+    const bool changed = (v != r.value);
+    r.value = v;
+    updateTrackFill(r);
+    if (writeBox) syncTrackRow(r);
+    if (!changed) return;
+    if (r.apply) r.apply(v);
+}
+
+WinImageEdit::TrackRow* WinImageEdit::trackRowAt(POINT pos, bool includeBox)
+{
+    for (auto* r : trackRows_) {
+        if (!r || !r->track) continue;
+        // 只认当前可见属性区（串图 / 合并 / 某个工具面板）里的行
+        if (!r->owner || !r->owner->visual.IsVisible()) continue;
+        if (!r->track->visual.IsVisible()) continue;
+        if (!includeBox && r->box && r->box->isPosIn(pos)) continue;
+        if (r->track->isPosIn(pos)) return r;
+    }
+    return nullptr;
+}
+
+// 整行拖动：相对位移换算成数值（行宽 202，扣掉药丸与数值后约 140 的行程）
+void WinImageEdit::onPropDragDown(POINT pos)
+{
+    // 字体下拉（窗口内浮层）展开时，它盖住的属性行不能再被"整行拖动"接管
+    if (annot_ && annot_->toolSub && annot_->toolSub->embedFontPopupOpen()) { dragRow_ = nullptr; return; }
+    dragRow_ = trackRowAt(pos, false);
+    propDragged_ = false;
+    if (!dragRow_) return;
+    dragStartX_ = (float)pos.x;
+    dragStartV_ = dragRow_->value;
+    SetCapture(hwnd);
+}
+
+void WinImageEdit::onPropDragMove(POINT pos)
+{
+    if (!dragRow_) return;
+    const float dx = (float)pos.x - dragStartX_;
+    const float travel = 140.f;
+    const float span = dragRow_->maxV - dragRow_->minV;
+    const float v = dragStartV_ + dx * span / travel;
+    const float nv = std::clamp((float)std::lround(v), dragRow_->minV, dragRow_->maxV);
+    if (nv == dragRow_->value) return;
+    propDragged_ = true;
+    applyTrackRow(*dragRow_, nv, true);
+}
+
+void WinImageEdit::onPropDragUp()
+{
+    if (!dragRow_) return;
+    dragRow_ = nullptr;
+    if (GetCapture() == hwnd) ReleaseCapture();
+}
+
+WinImageEdit::ColorRow& WinImageEdit::buildColorRow(Ling::Node* parent, float top, ColorRow& out,
+    std::function<void(uint32_t, int)> apply)
+{
+    // 颜色行与滑动条同一套：左块 150（色块 + #RRGGBB）+ 间距 10 + 右数值栏 42（透明度 + %）
+    auto* track = parent->makeChild<Ling::Node>();
+    track->setPositionType(Ling::Position::Absolute);
+    track->setPosition(Ling::Edge::Left, 0.f);
+    track->setPosition(Ling::Edge::Top, top);
+    track->setSize(202.f, 28.f);
+
+    auto* leftBox = track->makeChild<Ling::Node>();
+    leftBox->setPositionType(Ling::Position::Absolute);
+    leftBox->setPosition(Ling::Edge::Left, 0.f);
+    leftBox->setPosition(Ling::Edge::Top, 0.f);
+    leftBox->setSize(kTrackRailW, 28.f);
+    leftBox->setBg(ImageEditTheme::inputBg);
+    leftBox->setBorderRadius(6.f);
+
+    // 只有色块可点：打开取色窗；色号改成可直接编辑（与标注颜色行同一套逻辑）
+    auto* swatch = leftBox->makeChild<Ling::Label>();
+    swatch->setPositionType(Ling::Position::Absolute);
+    swatch->setPosition(Ling::Edge::Left, 5.f);
+    swatch->setPosition(Ling::Edge::Top, 5.f);
+    swatch->setSize(18.f, 18.f);
+    swatch->setBg(0xFFFFFFFF);
+    swatch->setBorderRadius(4.f);
+    swatch->setBorder(0.f, 0);   // 无描边（描边在圆角处会显得像噪点）
+
+    auto* swatchBtn = leftBox->makeChild<Ling::Button>();
+    swatchBtn->setPositionType(Ling::Position::Absolute);
+    swatchBtn->setPosition(Ling::Edge::Left, 5.f);
+    swatchBtn->setPosition(Ling::Edge::Top, 5.f);
+    swatchBtn->setSize(18.f, 18.f);
+    swatchBtn->setBg(0);
+    swatchBtn->setHoverBg(0);   // 不要悬停样式
+    swatchBtn->setBorderRadius(4.f);
+    swatchBtn->setBorder(0.f, 0);
+
+    auto* hex = leftBox->makeChild<Ling::TextBox>();
+    hex->setPositionType(Ling::Position::Absolute);
+    hex->setPosition(Ling::Edge::Left, 29.f);
+    hex->setPosition(Ling::Edge::Top, 0.f);
+    hex->setSize(kTrackRailW - 34.f, 28.f);
+    hex->setBg(0);
+    hex->setPadding(0.f);
+    hex->setSingleLine(true);
+    hex->setVerticalCenter(true);
+    hex->setText(L"#FFFFFF");
+    hex->setFontSize(12.f);
+    hex->setColor(ImageEditTheme::fg);
+
+    auto* numBox = track->makeChild<Ling::Node>();
+    numBox->setPositionType(Ling::Position::Absolute);
+    numBox->setPosition(Ling::Edge::Left, kTrackRailW + kTrackNumGap);
+    numBox->setPosition(Ling::Edge::Top, 0.f);
+    numBox->setSize(kTrackNumW, 28.f);
+    numBox->setBg(ImageEditTheme::inputBg);
+    numBox->setBorderRadius(6.f);
+
+    // 透明度：数值靠左、单位 % 靠右，左右内边距都是 5（与滑动条行一致）
+    auto* alpha = numBox->makeChild<Ling::TextBox>();
+    alpha->setPositionType(Ling::Position::Absolute);
+    alpha->setPosition(Ling::Edge::Left, 5.f);
+    alpha->setPosition(Ling::Edge::Top, 0.f);
+    alpha->setSize(22.f, 28.f);
+    alpha->setBg(0);
+    alpha->setPadding(0.f);
+    alpha->setSingleLine(true);
+    alpha->setVerticalCenter(true);
+    alpha->setColor(ImageEditTheme::fg);
+    alpha->setFontSize(12.f);
+    alpha->setPlaceholder(L"100");
+    alpha->setPlaceholderColor(ImageEditTheme::placeholder);
+
+    auto* unit = numBox->makeChild<Ling::Label>();
+    unit->setPositionType(Ling::Position::Absolute);
+    // 「%」两侧自带留白，右边距收到 2 才和其它单位视觉一致
+    unit->setPosition(Ling::Edge::Right, 2.f);
+    unit->setPosition(Ling::Edge::Top, 7.f);
+    unit->setSize(12.f, 14.f);
+    unit->setText(L"%");
+    unit->setFontSize(10.f);
+    unit->setJustifyContent(Ling::Justify::End);
+    unit->setColor(ImageEditTheme::unitDim);
+
+    out.track = track;
+    out.swatchBtn = swatchBtn;
+    out.swatch = swatch;
+    out.hex = hex;
+    out.alpha = alpha;
+    out.unit = unit;
+    out.apply = apply;
+    colorRows_.push_back(&out);
+
+    swatchBtn->onClick.add([this, &out, apply](Ling::Button*) { openColorPicker(out, apply); });
+    // 色号直接编辑：满 6 位十六进制生效，透明度沿用当前值
+    hex->onTextChanged.add([this, &out, apply](Ling::TextBox*, const std::wstring& text) {
+        if (syncingProps_) return;
+        uint32_t v = 0;
+        if (!parseHex6(text, v)) return;
+        const uint32_t rgba = (v << 8) | (out.color & 0xFFu);
+        if (rgba == out.color) return;
+        out.color = rgba;
+        updateColorRow(out);
+        if (apply) apply(out.color, out.percent);
+        refresh();
+        });
+    hex->onFocusChanged.add([this, &out](Ling::TextBox*, bool focused) {
+        if (!focused) updateColorRow(out);   // 输入不完整：失焦收回当前色号
+        });
+    alpha->onTextChanged.add([this, &out, apply](Ling::TextBox*, const std::wstring& text) {
+        if (syncingProps_) return;
+        const int p = std::clamp(_wtoi(text.c_str()), 0, 100);
+        out.percent = p;
+        if (apply) apply(out.color, p);
+        });
+    return out;
+}
+
+void WinImageEdit::updateColorRow(ColorRow& r)
+{
+    if (!r.swatch || !r.hex) return;
+    // 同 syncTrackRow：保留外层标志，避免 refreshToolProps 回填中途"解锁"引发递归
+    const bool prev = syncingProps_;
+    syncingProps_ = true;
+    r.swatch->setBg(r.color | 0xFFu);   // 色块本身不透：透明度看右侧百分比
+    r.swatch->setBorder(0.f, 0);        // 不要描边：1px 描边在圆角上会糊成一圈噪点
+    if (r.hex && !r.hex->isFocused()) {   // 正在输入的框不改写，避免打断输入
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"#%06X", (unsigned)((r.color >> 8) & 0xFFFFFF));
+        r.hex->setText(buf);
+    }
+    if (r.alpha) r.alpha->setText(std::to_wstring(r.percent));
+    syncingProps_ = prev;
+}
+
+// 取色板：窗口内嵌节点（不是独立弹窗）
+void WinImageEdit::openColorPicker(ColorRow& r, std::function<void(uint32_t, int)> apply)
+{
+    if (!hwnd || !colorLayer_) return;
+    // 再点同一行 = 收起；换一行 = 直接换成新的取色板
+    if (colorPicker_ && colorPickerAnchor_ == r.swatchBtn) {
+        closeColorPicker();
+        return;
+    }
+    closeColorPicker();
+
+    ColorRow* row = &r;
+    ImageEditColorPicker* raw = colorLayer_->makeChild<ImageEditColorPicker>();
+    colorPicker_ = raw;
+    colorPickerAnchor_ = r.swatchBtn;
+
+    auto startFn = [this, raw, row, apply]() {
+        if (s_instance != this || colorPicker_ != raw) return;   // 期间窗口关闭 / 面板已被替换
+        raw->start(row->swatchBtn, canvasHost_, row->color, row->percent, 0, 100,
+            [this, row, apply](uint32_t rgba, int percent) {
+                row->color = rgba;
+                row->percent = percent;
+                updateColorRow(*row);
+                if (apply) apply(rgba, percent);
+                refresh();
+            },
+            [this, raw]() {
+                // 只关自己：旧面板延迟销毁期间的"点外面"不能误关新打开的面板
+                if (colorPicker_ == raw) closeColorPicker();
+            });
+    };
+    if (auto* app = Ling::App::get()) app->dq.TryEnqueue(startFn);
+    else startFn();
+}
+
+// 内嵌属性栏的颜色行（填充色 / 文字描边色）→ 同一个内嵌取色板
+void WinImageEdit::openToolColorPicker(bool stroke, Ling::Button* anchor)
+{
+    if (!hwnd || !anchor || !colorLayer_ || !annot_ || !annot_->toolSub) return;
+    if (colorPicker_ && colorPickerAnchor_ == anchor) {
+        closeColorPicker();
+        return;
+    }
+    closeColorPicker();
+
+    ToolSub* ts = annot_->toolSub.get();
+    const uint32_t rgba = stroke ? ts->getTextStrokeColorValue() : ts->getSelectedColorValue();
+    const int percent = stroke ? std::clamp(ts->textStrokeOpacity, 0, 100) : ts->embedColorOpacity();
+    int minPct = 0, maxPct = 100;
+    if (!stroke) ts->embedColorOpacityRange(minPct, maxPct);
+
+    ImageEditColorPicker* raw = colorLayer_->makeChild<ImageEditColorPicker>();
+    colorPicker_ = raw;
+    colorPickerAnchor_ = anchor;
+
+    auto startFn = [this, raw, anchor, stroke, rgba, percent, minPct, maxPct]() {
+        if (s_instance != this || colorPicker_ != raw) return;
+        raw->start(anchor, canvasHost_, rgba, percent, minPct, maxPct,
+            [this, stroke](uint32_t color, int p) {
+                if (annot_ && annot_->toolSub) annot_->toolSub->applyEmbedColor(stroke, color, p);
+            },
+            [this, raw]() {
+                if (colorPicker_ == raw) closeColorPicker();
+            });
+    };
+    if (auto* app = Ling::App::get()) app->dq.TryEnqueue(startFn);
+    else startFn();
+}
+
+void WinImageEdit::closeColorPicker()
+{
+    if (!colorPicker_) return;
+    ImageEditColorPicker* picker = colorPicker_;
+    colorPicker_ = nullptr;
+    colorPickerAnchor_ = nullptr;
+    if (!colorLayer_) return;
+    // 取色板的鼠标回调可能正在派发链里：延后一帧再从节点树里摘掉
+    Ling::Node* layer = colorLayer_;
+    std::weak_ptr<bool> alive = layer->getWeakThis();
+    if (auto* app = Ling::App::get()) {
+        app->dq.TryEnqueue([layer, alive, picker]() {
+            if (alive.lock()) layer->removeChild(picker);
+        });
+    }
+    else {
+        layer->removeChild(picker);
+    }
+}
+
+bool WinImageEdit::colorPickerHit(POINT pos) const
+{
+    // 面板本身、以及吸色模式下的任意点击（单击取色）都归取色板处理
+    return colorPicker_ && (colorPicker_->hitTest(pos) || colorPicker_->isPicking());
+}
+
+
+
+// 拼图内容变了（增删图 / 布局 / 撤销重做）：右栏与画布相关的整套刷新
+void WinImageEdit::onCollageContentChanged()
+{
+    updateEmptyState();
+    updateSizeRow();
+    updateCapsule();
+    rebuildLayers();
+    syncCollageProps();
+    syncDocProps();
+    updateHistoryButtons();
+    updateToolAvailability();   // 布局组生成/删除后刷新分割工具可用性
+    syncAnnotContent();
+    refresh();
+}
+
+void WinImageEdit::syncToolProps()
+{
+    if (!rightTrack_) return;
+    // 工具属性不在这里自绘：直接用截图属性栏那一套（ToolSub）嵌在右栏栏位里，
+    // 本函数只负责「布局」块的显隐与右栏内容的预留高度。
+    // 只有拼图模式有工具栏位（合并模式的右栏被文档属性占满）。
+    const bool toolOpen = mode_ == Mode::Collage && annot_ && !annot_->getCurToolId().empty();
+    // 「尺寸 / 外边框 / 间距 / 圆角 / 背景色」是固定区，始终显示；
+    // 只有下方「布局」块与工具属性互斥。
+    if (collageProps_) {
+        if (mode_ == Mode::Collage) collageProps_->show();
+        else collageProps_->hide();
+    }
+    if (collageLayoutGroup_) {
+        if (mode_ == Mode::Collage && !toolOpen) collageLayoutGroup_->show();
+        else collageLayoutGroup_->hide();
+    }
+    float h{ 490.f };
+    if (toolOpen) {
+        // 属性栏宿主从分割线 y=328 起往下排，预留它的实际高度（内嵌容器由内容撑开）
+        float toolH{ 0.f };
+        if (toolHost_) toolH = toolHost_->h / (dpi > 0.f ? dpi : 1.f);
+        h = 328.f + std::max(180.f, toolH) + 24.f;
+    }
+    rightContentH_ = h;
+    // 有工具面板时，宿主高度要等这次布局跑完才准；这里先按旧高度滚一次、
+    // 布局后再按新高度回滚一次，画面就会「闪一下」。所以只更新固定高度的那种情况，
+    // 工具面板交给 layout() 里的第二遍计算统一处理。
+    if (!toolOpen) updateRightViewBounds();
+}
+
+void WinImageEdit::layout()
+{
+    Ling::WinBase::layout();
+    // 内嵌取色板：窗口尺寸变化后重新贴到内容区右缘
+    if (colorPicker_) colorPicker_->place();
+    // 内嵌工具属性栏的控件由 ToolSub 直接建在 toolHost_ 里，高度由内容自动撑开：
+    // 只有排完版才知道它多高。这里按实际高度补齐右栏滚动轨道，否则内容会被裁在视口里。
+    if (!toolHost_ || !toolHost_->visual.IsVisible()) return;
+    const float d = (dpi > 0.f) ? dpi : 1.f;
+    const float h = 328.f + std::max(180.f, toolHost_->h / d) + 24.f;
+    const float diff = h - rightContentH_;
+    if (diff < 0.5f && diff > -0.5f) return;
+    rightContentH_ = h;
+    updateRightViewBounds();
+    Ling::WinBase::layout();
 }
 
 Ling::Node* WinImageEdit::addDivider(Ling::Node* parent, float top)
@@ -1223,125 +2024,6 @@ Ling::Node* WinImageEdit::addDivider(Ling::Node* parent, float top)
     line->setSize(202.f, 1.f);
     line->setBg(ImageEditTheme::divider);
     return line;
-}
-
-void WinImageEdit::buildSwatchRow(Ling::Node* parent, float top, BgSwatchRefs& out,
-    std::function<void(uint32_t)> applyColor)
-{
-    // 背景色板：无色 / 白 / 黑 / 绿 / 蓝 / 黄 / 自定义，步进 30。
-    // 选中绿圈画在普通「外环」节点上（和截图颜色面板一致），不画在 Button 上 ——
-    // Button 悬停时会缓存描边颜色，创建描边时读到的是悬停前的透明色，绿圈就不显示。
-    // 「无色」= 透明背景，图标取字库里的 NoColor 字形，放在白色色块前面。
-    auto* noneHit = parent->makeChild<Ling::Button>();
-    noneHit->setPositionType(Ling::Position::Absolute);
-    noneHit->setPosition(Ling::Edge::Left, 1.f);
-    noneHit->setPosition(Ling::Edge::Top, top - 2.f);
-    noneHit->setSize(22.f, 22.f);
-    noneHit->setBg(0);
-    noneHit->setHoverBg(0);
-    // 不设圆角：Button 的圆角裁剪会削掉同尺寸外环的描边
-    noneHit->setBorderRadius(0.f);
-    noneHit->setBorder(0.f, 0);
-    noneHit->setAlignItems(Ling::Align::Center);
-    noneHit->setJustifyContent(Ling::Justify::Center);
-    auto* noneRing = noneHit->makeChild<Ling::Node>();
-    noneRing->setSize(22.f, 22.f);
-    noneRing->setBorderRadius(3.f);   // 与截图颜色面板外环一致，描边更柔和
-    noneRing->setAlignItems(Ling::Align::Center);
-    noneRing->setJustifyContent(Ling::Justify::Center);
-    out.none = noneRing;
-    // 字库里的「无色」图标：24×24 设计网格 + 24 号字，墨迹约 18 与色块同大，盒子留余量不裁切
-    auto* noneIcon = noneRing->makeChild<Ling::Label>();
-    noneIcon->setSize(24.f, 24.f);
-    noneIcon->setFlexShrink(0.f);   // 比外环大 2px：不参与收缩，避免被压回 22 裁掉笔迹
-    noneIcon->setText(Icon::NoColor);
-    noneIcon->setFontFamily(Icon::Family);
-    noneIcon->setFontSize(24.f);
-    noneIcon->setColor(ImageEditTheme::fgMuted);
-    out.noneIcon = noneIcon;
-    noneHit->onClick.add([this, applyColor](Ling::Button*) {
-        applyColor(kBgNone);
-        updateBgSwatches();
-        });
-
-    for (int i = 0; i < 5; ++i) {
-        auto* hit = parent->makeChild<Ling::Button>();
-        hit->setPositionType(Ling::Position::Absolute);
-        hit->setPosition(Ling::Edge::Left, 31.f + i * 30.f);
-        hit->setPosition(Ling::Edge::Top, top - 2.f);
-        hit->setSize(22.f, 22.f);
-        hit->setBg(0);
-        hit->setHoverBg(0);
-        hit->setHoverColor(0);
-        hit->setBorderRadius(0.f);   // 同无色：不做裁剪，外环描边不被削角
-        hit->setBorder(0.f, 0);
-        hit->setAlignItems(Ling::Align::Center);
-        hit->setJustifyContent(Ling::Justify::Center);
-
-        auto* ring = hit->makeChild<Ling::Node>();
-        ring->setSize(22.f, 22.f);   // 外环 22 / 色块 18：描边与色块之间正好留 1px（与截图色板一致）
-        ring->setBorderRadius(3.f);
-        ring->setAlignItems(Ling::Align::Center);
-        ring->setJustifyContent(Ling::Justify::Center);
-        auto* swatch = ring->makeChild<Ling::Label>();
-        swatch->setSize(18.f, 18.f);
-        swatch->setBg(kBgPresets[i]);
-        swatch->setBorderRadius(2.f);   // 与截图颜色面板 swatchRadius 一致
-        // 白色块加一圈很淡的描边，避免和面板底色混在一起（和截图一致）
-        if (kBgPresets[i] == 0xFFFFFFFF) swatch->setBorder(1.f, 0xA8A8A8FF);
-        hit->onClick.add([this, applyColor, color = kBgPresets[i]](Ling::Button*) {
-            applyColor(color);
-            updateBgSwatches();
-            });
-        out.rings.push_back(ring);
-    }
-
-    // 自定义颜色：截图颜色面板那颗「彩虹渐变」色块（Canvas 自绘）
-    auto* customHit = parent->makeChild<Ling::Button>();
-    customHit->setPositionType(Ling::Position::Absolute);
-    customHit->setPosition(Ling::Edge::Left, 181.f);
-    customHit->setPosition(Ling::Edge::Top, top - 2.f);
-    customHit->setSize(22.f, 22.f);
-    customHit->setBg(0);
-    customHit->setHoverBg(0);
-    customHit->setBorderRadius(0.f);   // 同无色：不做裁剪，外环描边不被削角
-    customHit->setBorder(0.f, 0);
-    customHit->setJustifyContent(Ling::Justify::Center);
-    customHit->setAlignItems(Ling::Align::Center);
-    auto* customRing = customHit->makeChild<Ling::Node>();
-    customRing->setSize(22.f, 22.f);
-    customRing->setBorderRadius(3.f);   // 与截图颜色面板外环一致
-    customRing->setJustifyContent(Ling::Justify::Center);
-    customRing->setAlignItems(Ling::Align::Center);
-    out.custom = customRing;
-    // 自定义色块与截图颜色面板一致：圆环彩虹图标
-    auto* rainbow = customRing->makeChild<ColorWheelCanvas>();
-    rainbow->setSize(18.f, 18.f);
-    rainbow->setBorderRadius(2.f);
-    customHit->onClick.add([this, applyColor](Ling::Button*) {
-        if (!hwnd) return;
-        // 初始颜色与截图属性栏的自定义颜色保持一致
-        uint32_t cur = 0xFF272CFF;
-        if (annot_ && annot_->toolSub) {
-            const auto& pal = annot_->toolSub->colorPalette();
-            const size_t idx = annot_->toolSub->customColorIdx();
-            if (idx < pal.size()) cur = pal[idx];
-        }
-        static COLORREF customColors[16]{};
-        CHOOSECOLORW cc{ sizeof(CHOOSECOLORW) };
-        cc.hwndOwner = hwnd;
-        cc.lpCustColors = customColors;
-        cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-        cc.rgbResult = RGB((cur >> 24) & 0xFF, (cur >> 16) & 0xFF, (cur >> 8) & 0xFF);
-        if (!ChooseColorW(&cc)) return;
-        const uint32_t rgba = ((uint32_t)GetRValue(cc.rgbResult) << 24)
-            | ((uint32_t)GetGValue(cc.rgbResult) << 16)
-            | ((uint32_t)GetBValue(cc.rgbResult) << 8) | 0xFFu;
-        applyColor(rgba);
-        // 同步回截图属性栏的自定义颜色
-        if (annot_ && annot_->toolSub) annot_->toolSub->selectColorByValue(rgba);
-        updateBgSwatches();
-        });
 }
 
 Ling::Button* WinImageEdit::buildLayoutCard(Ling::Node* parent, int preset)
@@ -1356,7 +2038,8 @@ Ling::Button* WinImageEdit::buildLayoutCard(Ling::Node* parent, int preset)
 
     auto* card = parent->makeChild<Ling::Button>();
     card->setSize(60.f, 60.f);
-    card->setMarginRight(preset == 2 ? 0.f : 11.f);
+    card->setFlexGrow(0.f);
+    card->setFlexShrink(0.f);
     card->setBg(0);
     card->setHoverBg(0);
     card->setText(kGlyphs[preset]);
@@ -1379,21 +2062,15 @@ Ling::Button* WinImageEdit::buildLayoutCard(Ling::Node* parent, int preset)
 
 void WinImageEdit::syncCollageProps()
 {
-    if (!collage_ || !collageBorder_.box || !collageBorder_.slider) return;
+    if (!collage_ || !collageBorder_.box) return;
 
     syncingProps_ = true;
     collageBorder_.value = collage_->border();
     collageGap_.value = collage_->gap();
     collageRadius_.value = collage_->radius();
-
-    auto syncOne = [](NumProp& p) {
-        if (!p.box || !p.slider) return;
-        p.box->setText(std::to_wstring((int)std::lround(p.value)));
-        p.slider->setValue(p.value);
-    };
-    syncOne(collageBorder_);
-    syncOne(collageGap_);
-    syncOne(collageRadius_);
+    syncTrackRow(collageBorder_);
+    syncTrackRow(collageGap_);
+    syncTrackRow(collageRadius_);
 
     // 选中布局组：属性区回填该组的类型与行列（改数量/类型直接作用于该组）
     int groupType = -1, groupRows = 0, groupCols = 0;
@@ -1437,35 +2114,26 @@ void WinImageEdit::syncCollageProps()
 
     for (int i = 0; i < (int)layoutCards_.size(); ++i)
         layoutCards_[i]->setColor(i == layoutIndex_ ? ImageEditTheme::fg : ImageEditTheme::cardLine);
-    updateBgSwatches();
+    syncBgRows();
 }
 
-// 背景色板选中态：当前背景色对应的色块加一圈绿色（无背景选「无色」）
-void WinImageEdit::updateBgSwatches()
+// 背景颜色行回填：底色 + 透明度都从当前文档取（无色 = 透明度 0）
+void WinImageEdit::syncBgRows()
 {
-    const bool collageMode = (mode_ == Mode::Collage);
-    BgSwatchRefs& refs = collageMode ? bgSwatchCollage_ : bgSwatchMerge_;
-    uint32_t cur = 0xFFFFFFFF;
-    if (collageMode) {
+    if (mode_ == Mode::Collage) {
         if (!collage_) return;
-        cur = collage_->backgroundColor();
+        const uint32_t cur = collage_->backgroundColor();
+        bgRowCollage_.color = (cur & 0xFFu) == 0 ? 0xFFFFFFFF : cur;
+        bgRowCollage_.percent = alphaPercent(cur);
+        updateColorRow(bgRowCollage_);
     }
     else {
         if (!merge_) return;
-        cur = merge_->backgroundColor();
+        const uint32_t cur = merge_->backgroundColor();
+        bgRowDoc_.color = (cur & 0xFFu) == 0 ? 0xFFFFFFFF : cur;
+        bgRowDoc_.percent = alphaPercent(cur);
+        updateColorRow(bgRowDoc_);
     }
-    const bool noBg = (cur == kBgNone);
-    bool isPreset = false;
-    for (size_t i = 0; i < refs.rings.size() && i < 5; ++i) {
-        const bool on = !noBg && kBgPresets[i] == cur;
-        if (on) isPreset = true;
-        if (refs.rings[i]) refs.rings[i]->setBorder(on ? 1.f : 0.f, Ling::Color(on ? ImageEditTheme::accent : (uint32_t)0));
-    }
-    // 「无色」的选中态不用描边：图标本身变绿（选中绿）即可
-    if (refs.none) refs.none->setBorder(0.f, 0);
-    if (refs.noneIcon) refs.noneIcon->setColor(Ling::Color(noBg ? ImageEditTheme::accent : (uint32_t)ImageEditTheme::fgMuted));
-    if (refs.custom)
-        refs.custom->setBorder((!noBg && !isPreset) ? 1.f : 0.f, Ling::Color((!noBg && !isPreset) ? ImageEditTheme::accent : (uint32_t)0));
 }
 
 void WinImageEdit::updateLayerPanelBounds()
@@ -1890,6 +2558,8 @@ void WinImageEdit::onLayerMouseDown(POINT pos, bool right)
     if (layerGhost_) layerGhost_->hide();
     if (layerCaret_) layerCaret_->hide();
     if (right || !layerPanelOpen_ || !collage_) return;
+    // 字体下拉展开时，被它盖住的图层栏不响应按下（否则会顺手选中一张图）
+    if (annot_ && annot_->toolSub && annot_->toolSub->embedFontPopupOpen()) return;
     const int idx = layerIndexAt(pos);
     if (idx < 0) return;
     layerPressed_ = true;
@@ -2041,139 +2711,116 @@ void WinImageEdit::updateCapsule()
 
 void WinImageEdit::updateHistoryButtons()
 {
+    // 撤销 / 重置的置灰统一在 applyToolColors 里算（见那里注释）：
+    // 这里只触发一次重刷，避免两处各写一套判断、切工具时又把置灰刷掉。
     if (mode_ != Mode::Collage || !collage_) return;
-    const bool canUndo = collage_->canUndo() || (annot_ && annot_->canUndoAnnot());
-    if (btnUndo_) btnUndo_->setColor(canUndo ? ImageEditTheme::fg : ImageEditTheme::fgDisabled);
-    // 重置：画布为空且没有标注时置灰
-    const bool hasAny = collage_->hasContent() || (annot_ && annot_->hasAnyShapes());
-    if (btnReset_) btnReset_->setColor(hasAny ? ImageEditTheme::fg : ImageEditTheme::fgDisabled);
+    applyToolColors();
 }
 
 void WinImageEdit::buildDocProps()
 {
-    docProps_ = rightCol_->makeChild<Ling::Node>();
+    docProps_ = rightTrack_->makeChild<Ling::Node>();
     docProps_->setPositionType(Ling::Position::Absolute);
     docProps_->setPosition(Ling::Edge::Left, 0.f);
     docProps_->setPosition(Ling::Edge::Top, 0.f);
     docProps_->setSize(206.f, 734.f);
     docProps_->hide();
 
-    // 外边框（行内数值 + 滑条）
-    addDivider(docProps_, 116.f);
-    buildPropRow(docProps_, Lang::get(L"imageEdit.border"), 131.f, 0.f, 400.f, docBorder_,
+    // 外边框（整行滑轨）；分割线与上下元素之间 14
+    addDivider(docProps_, 114.f);
+    buildTrackRow(docProps_, Lang::get(L"imageEdit.border"), 128.f, 0.f, 400.f, docBorder_,
         [this](float v) {
             if (merge_) merge_->setBorder(v);
             refresh();
             });
-    addDivider(docProps_, 206.f);
+    addDivider(docProps_, 170.f);
 
-    // 「背景」标题 + 色板
+    // 「背景色」标题 + 颜色行
     auto* bgTitle = docProps_->makeChild<Ling::Label>();
     bgTitle->setPositionType(Ling::Position::Absolute);
     bgTitle->setPosition(Ling::Edge::Left, 1.f);
-    bgTitle->setPosition(Ling::Edge::Top, 220.f);
+    bgTitle->setPosition(Ling::Edge::Top, 184.f);
     bgTitle->setSize(202.f, 16.f);
     bgTitle->setText(Lang::get(L"imageEdit.background"));
     bgTitle->setFontSize(12.f);
     bgTitle->setColor(ImageEditTheme::sideLabel);
 
-    buildSwatchRow(docProps_, 252.f, bgSwatchMerge_,
-        [this](uint32_t color) {
-            if (!merge_) return;
-            merge_->setBackgroundColor(color);
-            refresh();
-        });
-    addDivider(docProps_, 286.f);
+    auto bgApply = [this](uint32_t rgba, int percent) {
+        if (!merge_) return;
+        merge_->setBackgroundColor(withAlpha(rgba, percent));
+        refresh();
+        };
+    buildColorRow(docProps_, 210.f, bgRowDoc_, bgApply);
+    addDivider(docProps_, 252.f);
 
     // 输出质量（1..100，默认 100）：导出页面图片的编码质量，放在文件格式上方
-    buildPropRow(docProps_, Lang::get(L"imageEdit.outputQuality"), 296.f, 1.f, 100.f, docQuality_,
+    buildTrackRow(docProps_, Lang::get(L"imageEdit.outputQuality"), 266.f, 1.f, 100.f, docQuality_,
         [this](float v) { outputQuality_ = (int)std::lround(v); }, L"%");
-    addDivider(docProps_, 370.f);
+    addDivider(docProps_, 308.f);
 
-    // 「文件格式」标题 + 下拉（PDF / PPTX）
+    // 「文件格式」标题 + 卡片：上排 PDF / PPTX，下排 PNG / WEBP / JPG / ICON
     auto* formatLabel = docProps_->makeChild<Ling::Label>();
     formatLabel->setPositionType(Ling::Position::Absolute);
     formatLabel->setPosition(Ling::Edge::Left, 1.f);
-    formatLabel->setPosition(Ling::Edge::Top, 378.f);
+    formatLabel->setPosition(Ling::Edge::Top, 322.f);
     formatLabel->setSize(202.f, 16.f);
     formatLabel->setText(Lang::get(L"imageEdit.fileFormat"));
     formatLabel->setFontSize(12.f);
     formatLabel->setColor(ImageEditTheme::sideLabel);
 
-    formatDdl_ = buildFormatDdl(docProps_, 404.f, formatValue_);
-    formatDdl_->onClick.add([this](Ling::Button*) {
-        auto opts = docOutOptions();
-        std::vector<std::wstring> texts;
-        int cur = 0;
-        for (int i = 0; i < (int)opts.size(); ++i) {
-            texts.push_back(docOutText(static_cast<int>(opts[i])));
-            if (opts[i] == docOut_) cur = i;
-        }
-        openFormatPopup(formatDdl_, std::move(texts), cur, [this, opts](int idx) {
-            if (idx < 0 || idx >= (int)opts.size()) return;
-            docOut_ = opts[idx];
-            if (merge_ && (docOut_ == DocOut::Pdf || docOut_ == DocOut::Pptx))
-                merge_->setFormat(docOut_ == DocOut::Pptx ? 1 : 0);
-            updateDocFormatText();
-            });
-        });
+    auto* formatGrid = docProps_->makeChild<Ling::Node>();
+    formatGrid->setPositionType(Ling::Position::Absolute);
+    formatGrid->setPosition(Ling::Edge::Left, 1.f);
+    formatGrid->setPosition(Ling::Edge::Top, 348.f);
+    formatGrid->setSize(202.f, 95.f);
+
+    auto addFormatCard = [this, formatGrid](DocOut out, int col, int row) {
+        auto* card = formatGrid->makeChild<Ling::Button>();
+        card->setPositionType(Ling::Position::Absolute);
+        card->setPosition(Ling::Edge::Left, (float)col * 53.f);   // 卡宽 43 + 间距 10
+        card->setPosition(Ling::Edge::Top, (float)row * 52.f);   // 卡高 43 + 行距 9
+        card->setSize(43.f, 43.f);
+        card->setBorderRadius(9.f);
+        card->setText(docOutText(static_cast<int>(out)));
+        card->setFontSize(11.f);
+        card->setAlignItems(Ling::Align::Center);
+        card->setJustifyContent(Ling::Justify::Center);
+        card->onClick.add([this, out](Ling::Button*) { setDocOut(out); });
+        formatCards_.push_back({ out, card });
+    };
+    addFormatCard(DocOut::Pdf, 0, 0);
+    addFormatCard(DocOut::Pptx, 1, 0);
+    addFormatCard(DocOut::Png, 0, 1);
+    addFormatCard(DocOut::Webp, 1, 1);
+    addFormatCard(DocOut::Jpg, 2, 1);
+    addFormatCard(DocOut::Icon, 3, 1);
 
     if (merge_) merge_->setFormat(0);
+    updateDocFormatText();
     syncDocProps();
 }
 
-// 文件格式下拉（合并文档 / 拼图共用的外观）：返回下拉按钮，值文字回写到 outValue
-Ling::Button* WinImageEdit::buildFormatDdl(Ling::Node* parent, float top, Ling::Label*& outValue)
+void WinImageEdit::setDocOut(DocOut out)
 {
-    auto* ddl = parent->makeChild<Ling::Button>();
-    ddl->setPositionType(Ling::Position::Absolute);
-    ddl->setPosition(Ling::Edge::Left, 1.f);
-    ddl->setPosition(Ling::Edge::Top, top);
-    ddl->setSize(202.f, 28.f);
-    ddl->setBg(ImageEditTheme::inputBg);
-    ddl->setBorder(0.f, ImageEditTheme::inputBg);
-    ddl->setBorderRadius(5.f);
-    ddl->setHoverBg(ImageEditTheme::hoverSubtle);
-
-    // 值用「行容器 + 自适应高度文字」竖向居中（直接给 Label 设高会按行高偏上）
-    auto* valueRow = ddl->makeChild<Ling::Node>();
-    valueRow->setPositionType(Ling::Position::Absolute);
-    valueRow->setPosition(Ling::Edge::Left, 9.f);
-    valueRow->setPosition(Ling::Edge::Top, 0.f);
-    valueRow->setSize(170.f, 28.f);
-    valueRow->setFlexDirection(Ling::FlexDirection::Row);
-    valueRow->setAlignItems(Ling::Align::Center);
-
-    outValue = valueRow->makeChild<Ling::Label>();
-    outValue->setFontSize(12.f);
-    outValue->setColor(ImageEditTheme::fg);
-
-    auto* arrow = ddl->makeChild<Ling::Label>();
-    arrow->setText(Icon::Dropdown);
-    arrow->setFontFamily(Icon::Family);
-    arrow->setFontSize(14.f);
-    arrow->setColor(ImageEditTheme::fgMuted);
-    arrow->setPositionType(Ling::Position::Absolute);
-    arrow->setPosition(Ling::Edge::Right, 8.f);
-    arrow->setPosition(Ling::Edge::Top, 0.f);
-    arrow->setSize(20.f, 28.f);
-    arrow->setAlignItems(Ling::Align::Center);
-    arrow->setJustifyContent(Ling::Justify::Center);
-    return ddl;
-}
-
-// 当前可选的输出格式：不区分文件数量，默认都给（单文件也能导出成单页 PDF）；
-// JPG 不支持透明，背景为「无色」时不给
-std::vector<WinImageEdit::DocOut> WinImageEdit::docOutOptions() const
-{
-    std::vector<DocOut> opts{ DocOut::Pdf, DocOut::Pptx, DocOut::Png, DocOut::Webp };
-    if (merge_ && merge_->backgroundColor() != 0) opts.push_back(DocOut::Jpg);
-    return opts;
+    docOut_ = out;
+    // 只有 PDF / PPTX 需要把"文档导出形态"下发给合并内容；图片格式按页渲染即可
+    if (merge_ && (out == DocOut::Pdf || out == DocOut::Pptx))
+        merge_->setFormat(out == DocOut::Pptx ? 1 : 0);
+    updateDocFormatText();
+    refresh();
 }
 
 void WinImageEdit::updateDocFormatText()
 {
-    if (formatValue_) formatValue_->setText(docOutText(static_cast<int>(docOut_)));
+    // 选中卡：常驻亮底 + 品牌绿文字（与右栏其它开关同一套逻辑）；未选中为常规卡片底
+    for (auto& c : formatCards_) {
+        if (!c.btn) continue;
+        const bool on = (c.out == docOut_);
+        c.btn->setBg(on ? ImageEditTheme::pillBg : ImageEditTheme::trackBg);
+        c.btn->setHoverBg(on ? ImageEditTheme::pillBg : ImageEditTheme::hoverSubtle);
+        c.btn->setColor(on ? ImageEditTheme::accent : ImageEditTheme::fg);
+        c.btn->setHoverColor(on ? ImageEditTheme::accent : ImageEditTheme::fg);
+    }
 }
 
 void WinImageEdit::syncDocProps()
@@ -2181,79 +2828,12 @@ void WinImageEdit::syncDocProps()
     if (!merge_) return;
     syncingProps_ = true;
     docBorder_.value = (float)std::lround(merge_->border());
-    if (docBorder_.box) docBorder_.box->setText(std::to_wstring((int)docBorder_.value));
-    if (docBorder_.slider) docBorder_.slider->setValue(docBorder_.value);
+    syncTrackRow(docBorder_);
     docQuality_.value = (float)outputQuality_;
-    if (docQuality_.box) docQuality_.box->setText(std::to_wstring(outputQuality_));
-    if (docQuality_.slider) docQuality_.slider->setValue(docQuality_.value);
+    syncTrackRow(docQuality_);
     syncingProps_ = false;
-    // 输出格式跟着背景色收敛（JPG 需要不透明背景 → 无背景时回到 PNG）
-    const auto opts = docOutOptions();
-    if (std::find(opts.begin(), opts.end(), docOut_) == opts.end()) docOut_ = DocOut::Png;
     updateDocFormatText();
-    updateBgSwatches();
-}
-
-void WinImageEdit::openFormatPopup(Ling::Button* anchor, std::vector<std::wstring> items, int current,
-    std::function<void(int)> pick)
-{
-    if (formatPopup_) {
-        closeFormatPopup();
-        return;
-    }
-    if (!anchor || items.empty()) return;
-    // 高度 = 上下内边距 4×2 + 每个选项 24，避免底部多出一截空白
-    auto pop = std::make_unique<SettingUi::Popup>(this, 202.f, 8.f + 24.f * (float)items.size());
-    SettingUi::Popup* raw = pop.get();
-    formatPopup_ = std::move(pop);
-
-    auto* box = raw->box();
-    box->setBg(ImageEditTheme::inputBg);
-    box->setBorderRadius(10.f);
-    box->setPadding(4.f, 4.f, 4.f, 4.f);
-
-    auto* panel = box->makeChild<Ling::Node>();
-    panel->setWidthPercent(100.f);
-    panel->setFlexDirection(Ling::FlexDirection::Column);
-
-    auto addItem = [this, panel, pick](int idx, const std::wstring& text, bool active) {
-        auto* item = panel->makeChild<Ling::Button>();
-        item->setHeight(24.f);
-        item->setWidthPercent(100.f);
-        item->setText(text);
-        item->setFontSize(12.f);
-        item->setColor(active ? ImageEditTheme::accent : ImageEditTheme::fg);
-        item->setHoverColor(active ? ImageEditTheme::accent : ImageEditTheme::fg);
-        item->setBg(0);
-        item->setHoverBg(ImageEditTheme::hoverSubtle);
-        item->setBorderRadius(6.f);
-        item->setBorder(0.f, 0);
-        // Button 默认居中，这里改成与触发框一致的左对齐
-        item->setJustifyContent(Ling::Justify::Start);
-        item->setPaddingLeft(9.f);
-        item->onClick.add([this, idx, pick](Ling::Button*) {
-            closeFormatPopup();
-            if (pick) pick(idx);
-            });
-    };
-    for (int i = 0; i < (int)items.size(); ++i)
-        addItem(i, items[i], i == current);
-
-    raw->setAnchor(anchor);
-    raw->onDismiss = [this]() { deferPopupReset(formatPopup_); };
-
-    // 延迟 open：本回调运行在宿主 onClick 派发循环内，推迟到调度队列避免增删订阅崩溃
-    auto* app = Ling::App::get();
-    if (app) {
-        app->dq.TryEnqueue([raw]() { raw->open(); });
-    } else {
-        raw->open();
-    }
-}
-
-void WinImageEdit::closeFormatPopup()
-{
-    deferPopupReset(formatPopup_);
+    syncBgRows();
 }
 
 // ---------------------------------------------------------------- 模式
@@ -2273,6 +2853,7 @@ void WinImageEdit::setMode(Mode m)
 
 void WinImageEdit::switchModeDeferred(Mode m)
 {
+    closeColorPicker();
     if (auto* app = Ling::App::get()) {
         app->dq.TryEnqueue([this, m]() {
             // 排队期间窗口可能已关闭（对象被延迟 reset）
@@ -2351,6 +2932,7 @@ void WinImageEdit::importImageWithShapes(const std::wstring& path,
 void WinImageEdit::rebuildForMode()
 {
     if (!canvasHost_) return;
+    closeColorPicker();   // 换页面前收起取色板（属性栏内容会重建）
 
     // 换页面前先收起标注工具与属性栏（拼图节点即将被销毁）
     if (annot_) {
@@ -2390,16 +2972,12 @@ void WinImageEdit::rebuildForMode()
         refresh();
         };
     auto onContent = [this]() {
-        updateEmptyState();
-        updateSizeRow();
-        updateCapsule();
-        rebuildLayers();
-        syncCollageProps();
-        syncDocProps();
-        updateHistoryButtons();
-        updateToolAvailability();   // 布局组生成/删除后刷新分割工具可用性
-        syncAnnotContent();
-        refresh();
+        // 连续撤销/重做期间先记脏，等整批走完统一刷新一次（见 flushHistorySteps）
+        if (historyBatching_) {
+            collageContentDirty_ = true;
+            return;
+        }
+        onCollageContentChanged();
         };
 
     if (mode_ == Mode::Collage) {
@@ -2410,6 +2988,7 @@ void WinImageEdit::rebuildForMode()
         collage_->setWidthPercent(100.f);
         collage_->setHeightPercent(100.f);
         collage_->onSelectionChanged = onSelection;
+        collage_->setAspectLocked(aspectLocked_);   // 重建画布后沿用右栏「尺寸」锁
         collage_->onContentChanged = onContent;
         collage_->onZoomChanged = [this]() { refresh(); };
         collage_->onLiveSize = [this](int lw, int lh, bool live) {
@@ -2431,7 +3010,7 @@ void WinImageEdit::rebuildForMode()
             const bool onBar = canvasBar_ && canvasBar_->visual.IsVisible() && canvasBar_->isPosIn(p);
             const bool onLayers = layerPanelOpen_ && layerPanel_ && layerPanel_->visual.IsVisible()
                 && layerPanel_->isPosIn(p);
-            return onToolbar || onCapsule || onBar || onLayers;
+            return onToolbar || onCapsule || onBar || onLayers || colorPickerHit(p);
             };
     }
     else {
@@ -2442,6 +3021,8 @@ void WinImageEdit::rebuildForMode()
         merge_->setWidthPercent(100.f);
         merge_->setHeightPercent(100.f);
         merge_->onChanged = onContent;
+        // 内嵌取色板压在卡片区上时，卡片不再响应鼠标
+        merge_->inputBlocked = [this](POINT p) { return colorPickerHit(p); };
     }
 
     // 画布页面是后挂上去的（在视觉树最上层），把工具栏/胶囊/空态提示重新盖回它上面
@@ -2496,18 +3077,17 @@ void WinImageEdit::applyModeUi()
         else docProps_->show();
     }
 
-    // 合并属性回填；离开合并模式时收回未关闭的格式下拉
-    if (collageMode) {
-        if (formatPopup_) closeFormatPopup();
-    }
-    else {
-        syncDocProps();
-    }
+    // 合并属性回填
+    if (!collageMode) syncDocProps();
 
     updateModeCapsule();
     updateSizeRow();
     updateEmptyState();
-    updateBgSwatches();   // 两种模式的色板各记自己的选中态
+    syncBgRows();        // 两种模式的背景行各记自己的颜色/透明度
+    syncToolProps();     // 工具面板与「布局」区互斥，切模式后重新判一次
+    // 工具属性栏是嵌在右栏的独立窗口：切模式后要重新摆一次（合并模式没有栏位 → 收起）
+    if (annot_) annot_->layoutTools();
+    updateRightViewBounds();
 }
 
 void WinImageEdit::updateModeCapsule()
@@ -2541,7 +3121,7 @@ void WinImageEdit::updateSizeUnit(bool percent)
 {
     if (unitShownPercent_ == percent) return;
     unitShownPercent_ = percent;
-    const std::wstring text = percent ? L"%" : L"PX";
+    const std::wstring text = percent ? L"%" : L"Px";
     const uint32_t color = percent ? ImageEditTheme::accent : ImageEditTheme::unitDim;
     if (unitH_) { unitH_->setText(text); unitH_->setColor(color); }
     if (unitW_) { unitW_->setText(text); unitW_->setColor(color); }
@@ -2662,10 +3242,32 @@ void WinImageEdit::syncCanvasSizeFromEditors(Ling::TextBox* source)
     // 选中容器且单位为 % 时，输入值按画板宽高的百分比解释
     const bool percent = (mode_ == Mode::Collage) && sizePercent_
         && collage_ && collage_->hasSelection();
-    const double hRaw = percent
+    const double hRawIn = percent
         ? _wtof(editH_->getText().c_str()) : (double)_wtoi(editH_->getText().c_str());
-    const double wRaw = percent
+    const double wRawIn = percent
         ? _wtof(editW_->getText().c_str()) : (double)_wtoi(editW_->getText().c_str());
+    double hRaw = hRawIn, wRaw = wRawIn;
+
+    // 长宽比锁：只改被编辑的那一轴，另一轴按当前比例推算（互换按钮 source 为空，无需推）
+    if (aspectLocked_ && source) {
+        int curW = 0, curH = 0;
+        if (mode_ == Mode::Collage && collage_ && collage_->hasSelection()) {
+            collage_->selectedCellSize(curW, curH);
+        }
+        else if (mode_ == Mode::Collage && collage_) {
+            curW = collage_->canvasWidth();
+            curH = collage_->canvasHeight();
+        }
+        else if (merge_) {
+            curW = merge_->pageWidth();
+            curH = merge_->pageHeight();
+        }
+        if (curW > 0 && curH > 0) {
+            const double ratio = (double)curW / (double)curH;
+            if (source == editH_) wRaw = hRaw * ratio;
+            else hRaw = wRaw / ratio;
+        }
+    }
 
     if (mode_ == Mode::Collage) {
         if (!collage_) return;
@@ -2685,9 +3287,11 @@ void WinImageEdit::syncCanvasSizeFromEditors(Ling::TextBox* source)
         }
         // 画板尺寸：只应用用户刚编辑的那一轴。另一轴的输入框里显示的是「自适应实际尺寸」，
         // 若一起提交就会被当成手输固定（只锁了宽却把高也锁上、一起变绿）。
-        // source 为空 = 互换按钮：两轴一起应用。
-        if (source != editH_) collage_->setCanvasAxis(true, (int)std::lround(wRaw));
-        if (source != editW_) collage_->setCanvasAxis(false, (int)std::lround(hRaw));
+        // source 为空 = 互换按钮：两轴一起应用。锁了比例时另一轴按推算值一起应用。
+        const bool applyW = aspectLocked_ || (source != editH_);
+        const bool applyH = aspectLocked_ || (source != editW_);
+        if (applyW) collage_->setCanvasAxis(true, (int)std::lround(wRaw));
+        if (applyH) collage_->setCanvasAxis(false, (int)std::lround(hRaw));
         refresh();
     }
     else {
@@ -2751,10 +3355,24 @@ void WinImageEdit::onSaveClicked()
         return;
     }
     // 图片格式：单个文件直接存一张；多个文件选文件夹，按页批量导出
-    if (docOut_ == DocOut::Png || docOut_ == DocOut::Webp || docOut_ == DocOut::Jpg) {
-        DocOut fmt = docOut_;
-        if (fmt == DocOut::Jpg && merge_->backgroundColor() == 0) fmt = DocOut::Png;   // JPG 需要不透明背景
-        const wchar_t* ext = (fmt == DocOut::Png) ? L"png" : (fmt == DocOut::Webp ? L"webp" : L"jpg");
+    if (docOut_ == DocOut::Png || docOut_ == DocOut::Webp || docOut_ == DocOut::Jpg
+        || docOut_ == DocOut::Icon) {
+        const DocOut fmt = docOut_;
+        const wchar_t* ext = (fmt == DocOut::Png) ? L"png"
+            : (fmt == DocOut::Webp ? L"webp" : (fmt == DocOut::Jpg ? L"jpg" : L"ico"));
+        // JPG 不支持透明：先压到白底，用户选什么格式就存什么格式（不再偷偷换成 PNG）
+        auto writeImage = [fmt, this](const std::wstring& path, std::vector<BYTE>& px, int w, int h) {
+            if (fmt == DocOut::Jpg) {
+                for (size_t i = 0; i + 3 < px.size(); i += 4) {
+                    const int add = 255 - (int)px[i + 3];
+                    for (int ch = 0; ch < 3; ++ch)
+                        px[i + ch] = (BYTE)std::min(255, (int)px[i + ch] + add);
+                    px[i + 3] = 255;
+                }
+            }
+            if (fmt == DocOut::Icon) return Util::saveIcoFile(path, w, h, px.data());
+            return Util::saveToFile(path, w, h, px.data(), outputQuality_);
+        };
         if (count == 1) {
             // 单文件：默认文件名沿用原图名
             const std::wstring path = Util::getSaveFilePath(hwnd, ext,
@@ -2763,7 +3381,7 @@ void WinImageEdit::onSaveClicked()
             std::vector<BYTE> pixels;
             int w = 0, h = 0;
             if (!merge_->renderPage(0, pixels, w, h) || w <= 0 || h <= 0
-                || !Util::saveToFile(path, w, h, pixels.data(), outputQuality_)) {
+                || !writeImage(path, pixels, w, h)) {
                 SettingUi::ConfirmDialog::ask(this, Lang::get(L"imageEdit.saveFail"), nullptr, L"", L"", true);
             }
             return;
@@ -2782,7 +3400,7 @@ void WinImageEdit::onSaveClicked()
                 name = stem + L"-" + std::to_wstring(n);
             used.push_back(name);
             const std::wstring path = dir + L"\\" + name + L"." + ext;
-            if (Util::saveToFile(path, w, h, pixels.data(), outputQuality_)) ++saved;
+            if (writeImage(path, pixels, w, h)) ++saved;
         }
         if (saved != count)
             SettingUi::ConfirmDialog::ask(this, Lang::get(L"imageEdit.saveFail"), nullptr, L"", L"", true);
@@ -2834,6 +3452,11 @@ void WinImageEdit::onFilesDropped(const std::vector<std::wstring>& paths, POINT 
     updateEmptyState();
     updateSizeRow();
     refresh();
+}
+
+bool WinImageEdit::textInputFocused() const
+{
+    return body && anyTextBoxFocused(body.get());
 }
 
 bool WinImageEdit::pasteFromClipboard()
@@ -2890,12 +3513,7 @@ bool WinImageEdit::pasteFromClipboard()
 LRESULT CALLBACK WinImageEdit::dropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (s_instance && msg == WM_ACTIVATEAPP) {
-        // 只有整个进程失去前台（切到别的软件）才收起属性栏；
-        // 点击本进程内的属性栏/颜色面板/画布都保持常显，和截图工具栏一致
-        if (s_instance->annot_) {
-            if (wParam == FALSE) s_instance->annot_->suspendToolBar();
-            else s_instance->annot_->resumeToolBar();
-        }
+        // 右栏属性栏是窗口 UI 的一部分：整个应用失焦时也保持常显，不再像截图气泡那样收起
         // 贴图导入的会话：激活时压住置顶贴图，切到别的应用就退回普通层
         if (s_instance->keepAbovePins_)
             s_instance->applyPinAwareTopmost(wParam != FALSE);

@@ -28,18 +28,20 @@ ShapeLine::ShapeLine(AnnotHost* win, bool highlighter, int kind) : ShapeBase(win
 	auto toolSub = win->toolSub.get();
 	auto color = toolSub->getSelectedColor();
 	if (highlighter) {
-		// 荧光笔：与画笔共用滑条（显示 4 = 实际 28）+ 透明 + 平头 + 不虚线
+		// 荧光笔：与画笔共用滑条（显示 4 = 实际 28）+ 透明 + 不虚线；
+		// 收头形态跟画笔的「圆头」开关（默认平头）
 		this->highlighter = true;
 		color.a = std::max(0.1f, std::min(1.f, toolSub->penMarkerOpacity / 100.f));
 		strokeWidth = toolSub->getSliderVal() * HighlighterWidthScale;
 		isDash = false;
-		isRound = false;
+		isRound = toolSub->isPenRound;
 	}
 	else {
 		if (toolSub->isLineTransparent) color.a = 0.5f;
 		strokeWidth = toolSub->getSliderVal();
-		isDash = toolSub->isArrowDash;
-		isRound = toolSub->isArrowRound;
+		// 波浪线 / 角度属于「标注」组，读标注组自己的线型；线段属于箭头组
+		isDash = annotKind() ? toolSub->isLineDash : toolSub->isArrowDash;
+		isRound = annotKind() ? toolSub->isLineRound : toolSub->isArrowRound;
 	}
 	// 角度：三个点（腿-顶点-腿）都要能自由拖动
 	if (kind_ == Angle) {
@@ -109,14 +111,15 @@ void ShapeLine::applyStyle()
 		auto color = ts->getSelectedColor();
 		color.a = std::clamp(ts->penMarkerOpacity / 100.f, 0.05f, 1.f);
 		strokeWidth = std::max(1.f, ts->getSliderVal() * HighlighterWidthScale);
+		isRound = ts->isPenRound;   // 荧光笔也跟随画笔的「圆头」开关
 		brush->SetColor(color);
 		ensureStrokeStyle();
 		win->refresh();
 		return;
 	}
 	strokeWidth = std::max(1.f, ts->getSliderVal());
-	isDash = ts->isArrowDash;
-	isRound = ts->isArrowRound;
+	isDash = annotKind() ? ts->isLineDash : ts->isArrowDash;
+	isRound = annotKind() ? ts->isLineRound : ts->isArrowRound;
 	brush->SetColor(ts->getSelectedColor());
 	ensureStrokeStyle();
 	win->refresh();
@@ -135,13 +138,22 @@ void ShapeLine::syncToolFromShape() const
 		ts->isPenSoft = false;
 		ts->isPenDash = false;
 		ts->isPenFade = false;
+		ts->isPenRound = isRound;
 		D2D1_COLOR_F c{};
 		if (brush) c = brush->GetColor();
 		ts->penMarkerOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 		ts->setShapeSliderVal(L"pen", strokeWidth / HighlighterWidthScale);
 		return;
 	}
-	ts->isLine = true;
+	// 波浪线 / 角度属于「标注」组：只回写标注组的线型与线宽
+	if (annotKind()) {
+		ts->lineKind = (kind_ == Angle) ? ToolSub::LineAngle : ToolSub::LineWave;
+		ts->isLineDash = isDash;
+		ts->isLineRound = isRound;
+		ts->setShapeSliderVal(L"line", strokeWidth);
+		return;
+	}
+	ts->isLine = true;   // 线段是箭头栏的临时开关
 	ts->isArrowDash = isDash;
 	ts->isArrowRound = isRound;
 	ts->setShapeSliderVal(L"arrow", strokeWidth);
@@ -357,7 +369,7 @@ void ShapeLine::paint(ID2D1DeviceContext* ctx)
 	if (highlighter && poly.pts.size() >= 2) {
 		D2D1_COLOR_F color = brush ? brush->GetColor() : D2D1::ColorF(D2D1::ColorF::Yellow);
 		if (win->paintHighlighterBlend(ctx, poly.pts.front(), poly.pts.back(),
-				strokeWidth, color)) {
+				strokeWidth, color, isRound)) {
 			popMask();
 			return;
 		}

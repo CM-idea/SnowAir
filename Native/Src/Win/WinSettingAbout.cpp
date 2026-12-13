@@ -19,6 +19,7 @@
 #include "../Tool/IconCodes.h"
 #include "../Update.h"
 #include "../Util.h"
+#include "../RunLog.h"
 #include "WinSetting.h"
 #include "WinSettingAbout.h"
 #include "SettingTheme.h"
@@ -591,29 +592,48 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	dot->setMarginLeft(8.f);
 	dot->setMarginRight(8.f);
 
-	auto* changelog = crRow->makeChild<Ling::Button>();
-	changelog->setText(L"");
-	changelog->setBg(0);
-	changelog->setBorder(0.f, 0);
-	changelog->setHoverBg(0);
-	changelog->setPadding(0.f, 0.f, 0.f, 0.f);
-	changelog->setFlexDirection(Ling::FlexDirection::Row);
-	changelog->setAlignItems(Ling::Align::Center);
+	// 底部文字链接（运行日志 / 更新日志）：同一套字号、颜色与悬停反馈
+	auto footerLink = [crRow](const std::wstring& text, std::function<void()> onClick) {
+		auto* btn = crRow->makeChild<Ling::Button>();
+		btn->setText(L"");
+		btn->setBg(0);
+		btn->setBorder(0.f, 0);
+		btn->setHoverBg(0);
+		btn->setPadding(0.f, 0.f, 0.f, 0.f);
+		btn->setFlexDirection(Ling::FlexDirection::Row);
+		btn->setAlignItems(Ling::Align::Center);
 
-	auto* changelogText = changelog->makeChild<Ling::Label>();
-	changelogText->setText(Lang::get(L"about.changelog"));
-	changelogText->setFontSize(11.5f);
-	changelogText->setColor(SettingTheme::textTertiary);
+		auto* label = btn->makeChild<Ling::Label>();
+		label->setText(text);
+		label->setFontSize(11.5f);
+		label->setColor(SettingTheme::textTertiary);
 
-	// Label 不在 Button 的 hover 变色链上，手动跟随
-	changelog->onEnter.add([changelogText](Ling::Button*) {
-		changelogText->setColor(SettingTheme::textPrimary);
+		// Label 不在 Button 的 hover 变色链上，手动跟随
+		btn->onEnter.add([label](Ling::Button*) {
+			label->setColor(SettingTheme::textPrimary);
+		});
+		btn->onLeave.add([label](Ling::Button*) {
+			label->setColor(SettingTheme::textTertiary);
+		});
+		btn->onClick.add([onClick](Ling::Button*) { onClick(); });
+	};
+
+	footerLink(Lang::get(L"about.runLog"), [owner]() {
+		RunLog::init();
+		const auto dir = RunLog::dir();
+		if (!dir.empty())
+			ShellExecuteW(owner, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	});
-	changelog->onLeave.add([changelogText](Ling::Button*) {
-		changelogText->setColor(SettingTheme::textTertiary);
-	});
 
-	changelog->onClick.add([](Ling::Button*) {
+	// 运行日志与更新日志之间的分隔点
+	auto* runLogDot = crRow->makeChild<Ling::Label>();
+	runLogDot->setText(L"·");
+	runLogDot->setFontSize(11.5f);
+	runLogDot->setColor(SettingTheme::textTertiary);
+	runLogDot->setMarginLeft(8.f);
+	runLogDot->setMarginRight(8.f);
+
+	footerLink(Lang::get(L"about.changelog"), []() {
 		ShellExecuteW(nullptr, L"open", L"https://github.com/CM-idea/SnowAir/releases",
 			nullptr, nullptr, SW_SHOWNORMAL);
 	});

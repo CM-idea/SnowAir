@@ -192,6 +192,14 @@ void ToolPicker::showFor(Ling::WinBase* bar, Ling::Button* anchorBtn, const std:
 {
 	if (list.empty() || !anchorBtn) return;
 	onPick = std::move(pick);
+	// 属性栏 / 工具提示也都是置顶窗：每次弹出重新抢到置顶组最前面，
+	// 否则选中工具后属性栏一开，子工具气泡会被压在它下面（表现为"悬停没气泡"）。
+	auto raiseTopmost = [this]() {
+		if (hwnd) {
+			SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		}
+	};
 	// 同锚点已开着：只更新选中/回调，避免移回图标时重建导致「重复弹」
 	if (isVisible && toolbar == bar && anchor == anchorBtn) {
 		if (selectedId != selected) {
@@ -200,6 +208,7 @@ void ToolPicker::showFor(Ling::WinBase* bar, Ling::Button* anchorBtn, const std:
 			refresh();
 		}
 		placeNearAnchor();
+		raiseTopmost();
 		return;
 	}
 	toolbar = bar;
@@ -232,8 +241,13 @@ void ToolPicker::showFor(Ling::WinBase* bar, Ling::Button* anchorBtn, const std:
 	if (hwnd && bar->hwnd) {
 		SetWindowLongPtr(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(bar->hwnd));
 	}
-	show();
+	// 必须用「不激活」的显示方式：SW_SHOW 会把激活从主栏抢到气泡上，
+	// 主栏收到 WM_ACTIVATE(FALSE) 后 Tip 会按「宿主失活」收掉气泡 —— 表现为
+	// 悬停箭头 / 马赛克时，子工具气泡一弹，工具提示文字就再也出不来。
+	if (hwnd) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+	else show();
 	isVisible = true;
+	raiseTopmost();
 	refresh();
 }
 

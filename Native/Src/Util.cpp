@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <mutex>
 #include "Util.h"
+#include "RunLog.h"
 #include "ThirdParty/fpng/fpng.h"
 #include "Image/WebpCodec.h"
 #include "Lang.h"
@@ -319,7 +320,7 @@ bool Util::openClipboardWithRetry(HWND owner, int attempts, DWORD delayMs)
 	return false;
 }
 
-void Util::saveToClipboard(const int w, const int h, BYTE* data)
+void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 {
 	if (w <= 0 || h <= 0 || !data) return;
 	const DWORD rowBytes = (DWORD)w * 4;
@@ -455,7 +456,9 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data)
 		if (hDib) GlobalFree(hDib);
 		return;
 	}
-	EmptyClipboard();
+	// append=true：保留已有的 CF_HDROP（「保存并复制/剪切文件」档），只补图片格式。
+	// SetClipboardData 会替换同格式的旧数据，不会清掉其它格式。
+	if (!append) EmptyClipboard();
 	// SetClipboardData 成功后 HGLOBAL 归剪切板所有，不能再 GlobalFree；失败了才要自己释放
 	if (hDibV5 && !SetClipboardData(CF_DIBV5, hDibV5)) GlobalFree(hDibV5);
 	if (hDib && !SetClipboardData(CF_DIB, hDib)) GlobalFree(hDib);
@@ -464,7 +467,46 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data)
 		if (cfPng == 0 || !SetClipboardData(cfPng, hPng)) GlobalFree(hPng);
 	}
 	CloseClipboard();
-	if (auto* s = Setting::get()) s->markOwnClipboardWrite();
+	if (auto* s = Setting::get()) {
+		s->markOwnClipboardWrite();
+		// 再记一份像素指纹：输入法等程序随后重写剪贴板会让序列号变化，只靠上面那句挡不住，
+		// 监听端会按指纹认出「这是本软件刚放上去的图」，不再在剪贴板历史里重复记一条。
+		s->markOwnClipboardImage(w, h, data);
+	}
+}
+
+// 文字 + 图片同一次复制：先把图片按常规写进去，再在同一条剪贴板内容里补一份 CF_UNICODETEXT
+// （第二次打开时**不清空**，两种格式共存）。粘到文本框出字、粘到画布出图。
+// 最后统一标一次「自己写的」，监听端不会把它当成一次新的复制再记一条。
+bool Util::saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h, BYTE* data)
+{
+	if (text.empty()) {
+		if (w <= 0 || h <= 0 || !data) return false;
+		saveToClipboard(w, h, data);
+		return true;
+	}
+	if (w > 0 && h > 0 && data) saveToClipboard(w, h, data);
+	if (!Util::openClipboardWithRetry(nullptr)) return false;
+	const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+	HGLOBAL hText = GlobalAlloc(GMEM_MOVEABLE, bytes);
+	if (!hText) { CloseClipboard(); return false; }
+	if (void* p = GlobalLock(hText)) {
+		memcpy(p, text.c_str(), bytes);
+		GlobalUnlock(hText);
+	}
+	else {
+		GlobalFree(hText);
+		CloseClipboard();
+		return false;
+	}
+	const bool ok = SetClipboardData(CF_UNICODETEXT, hText) != nullptr;
+	if (!ok) GlobalFree(hText);
+	CloseClipboard();
+	if (auto* s = Setting::get()) {
+		s->markOwnClipboardWrite();
+		if (w > 0 && h > 0 && data) s->markOwnClipboardImage(w, h, data);
+	}
+	return ok;
 }
 
 namespace {
@@ -729,6 +771,72 @@ bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* 
 	return encodeImage(stream.Get(), w, h, data, container, quality);
 }
 
+// 图标（.ico）：WIC 没有 ico 编码器，这里自己拼容器 —— Vista 起允许条目里直接放 PNG，
+// 体积小、透明通道也完整。边长上限 256，超过时按比例缩到 256 以内再编码。
+bool Util::saveIcoFile(const std::wstring& path, const int w, const int h, BYTE* data)
+{
+	if (path.empty() || w <= 0 || h <= 0 || !data) return false;
+	int ow = w, oh = h;
+	if (w > 256 || h > 256) {
+		const float s = 256.f / (float)(std::max)(w, h);
+		ow = (std::max)(1, (int)std::lround((float)w * s));
+		oh = (std::max)(1, (int)std::lround((float)h * s));
+	}
+	std::vector<BYTE> scaled;
+	const BYTE* src = data;
+	if (ow != w || oh != h) {
+		ComPtr<IWICImagingFactory> factory;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+			IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+		ComPtr<IWICBitmap> bmp;
+		if (FAILED(factory->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppBGRA,
+			(UINT)w * 4, (UINT)((size_t)w * 4 * (size_t)h), data, bmp.GetAddressOf()))) return false;
+		ComPtr<IWICBitmapScaler> scaler;
+		if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf()))
+			|| FAILED(scaler->Initialize(bmp.Get(), (UINT)ow, (UINT)oh, WICBitmapInterpolationModeFant)))
+			return false;
+		ComPtr<IWICFormatConverter> conv;
+		if (FAILED(factory->CreateFormatConverter(conv.GetAddressOf()))
+			|| FAILED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA,
+				WICBitmapDitherTypeNone, nullptr, 0.f, WICBitmapPaletteTypeCustom)))
+			return false;
+		scaled.resize((size_t)ow * (size_t)oh * 4);
+		if (FAILED(conv->CopyPixels(nullptr, (UINT)ow * 4, (UINT)scaled.size(), scaled.data())))
+			return false;
+		src = scaled.data();
+	}
+	std::vector<uint8_t> png;
+	if (!encodePngFpngToMemory(ow, oh, src, png)) {
+		// fpng 兜底：小图走 WIC 的 PNG 编码器（内存流）
+		ComPtr<IStream> mem;
+		if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, mem.GetAddressOf())) || !mem) return false;
+		if (!encodePng(mem.Get(), ow, oh, const_cast<BYTE*>(src))) return false;
+		STATSTG st{};
+		if (FAILED(mem->Stat(&st, STATFLAG_NONAME))) return false;
+		png.resize((size_t)st.cbSize.QuadPart);
+		LARGE_INTEGER zero{};
+		if (FAILED(mem->Seek(zero, STREAM_SEEK_SET, nullptr))) return false;
+		ULONG read = 0;
+		if (FAILED(mem->Read(png.data(), (ULONG)png.size(), &read))) return false;
+		png.resize(read);
+	}
+	if (png.empty()) return false;
+
+	std::ofstream f(path, std::ios::binary | std::ios::trunc);
+	if (!f) return false;
+	auto put16 = [&f](unsigned short v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+	auto put32 = [&f](unsigned int v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+	put16(0); put16(1); put16(1);                    // 保留 / 类型 = 图标 / 数量 = 1
+	f.put((char)(ow >= 256 ? 0 : ow));               // 宽（0 表示 256）
+	f.put((char)(oh >= 256 ? 0 : oh));               // 高
+	f.put(0); f.put(0);                              // 调色板数量 / 保留
+	put16(1); put16(32);                             // 颜色平面 / 位深
+	put32((unsigned int)png.size());                 // 图像数据长度
+	put32(6 + 16);                                   // 图像数据偏移
+	f.write(reinterpret_cast<const char*>(png.data()), (std::streamsize)png.size());
+	return f.good();
+}
+
 namespace {
 	// 系统「另存为」对话框的通用外壳：exts / names 逐项对应「保存类型」下拉里的条目，
 	// typeIndex 是初始选中项（0 起）。followChosenType=true 时以最终选中的类型为准校正扩展名。
@@ -897,7 +1005,10 @@ std::vector<BYTE> Util::captureScreen(const int x, const int y, const int w, con
 		ReleaseDC(nullptr, hScreen);
 		return data;
 	}
-	BitBlt(hDC, 0, 0, w, h, hScreen, x, y, SRCCOPY);
+	// BitBlt / GetDIBits 都会失败（桌面被锁、显示驱动重置、会话切换、受保护内容…）。
+	// 以前不看返回值：失败时 data 已经是 w*h*4 的全零缓冲，会被当成「一张全黑截图」
+	// 一路交给截图界面（按 F1 整屏黑）。现在失败就返回空，调用方会重试 / 走别的采集路径。
+	const BOOL blitted = BitBlt(hDC, 0, 0, w, h, hScreen, x, y, SRCCOPY);
 	ReleaseDC(nullptr, hScreen);
 	data.resize((size_t)w * 4 * h);
 	BITMAPINFO bmi{};
@@ -908,10 +1019,16 @@ std::vector<BYTE> Util::captureScreen(const int x, const int y, const int w, con
 	bmi.bmiHeader.biPlanes = 1;
 	bmi.bmiHeader.biBitCount = 32;
 	bmi.bmiHeader.biCompression = BI_RGB;
-	GetDIBits(hDC, hBitmap, 0, h, data.data(), &bmi, DIB_RGB_COLORS);
+	const int lines = blitted
+		? GetDIBits(hDC, hBitmap, 0, h, data.data(), &bmi, DIB_RGB_COLORS) : 0;
 	SelectObject(hDC, oldObj);
 	DeleteDC(hDC);
 	DeleteObject(hBitmap);
+	if (!blitted || lines != h) {
+		RunLog::warn(wfmt(L"capture: GDI screen grab failed (blt=%d lines=%d/%d), returning empty",
+			(int)blitted, lines, h));
+		data.clear();
+	}
 	return data;
 }
 

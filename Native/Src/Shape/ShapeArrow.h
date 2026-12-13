@@ -42,6 +42,9 @@ public:
 	void penPreviewPoint(float x, float y, bool straight) override;
 	void penClearPreview() override;
 	int penPointCount() const override { return (int)poly.pts.size(); }
+	// 锚点模式：除趣味箭头外的箭头锚点可拖、可框选多个一起移动
+	bool anchorEditable() const override { return !isFun(); }
+	bool anchorMarqueeBegin(float x, float y) override;
 	bool hitErase(const float x, const float y) override;
 	bool toggleFreeEndpoint(float x, float y);
 	void resetFree();
@@ -72,6 +75,11 @@ public:
 	bool dashed() const { return isDash; }
 	bool roundCap() const { return isRound; }
 private:
+	// 实际画出来的折线：曲线箭头按两点打弯采样，其余等同 renderPoints / polyline
+	std::vector<D2D1_POINT_2F> drawnPoints() const;
+	// 线端装饰：平头（端部一道垂直线）/ 圆点
+	void paintEnds(ID2D1DeviceContext* ctx, const std::vector<D2D1_POINT_2F>& pts);
+private:
 	void rebuild();
 	void makeBigPath();
 	void ensureMinLength();
@@ -83,6 +91,16 @@ private:
 	bool isBig() const;
 	bool isFun() const;
 	bool hitBody(float x, float y);
+	// —— 锚点模式（框选多个锚点一起移动）——
+	D2D1_RECT_F marqueeRect() const;
+	int anchorIndexAt(float x, float y, float pad) const;
+	std::vector<int> selAnchors_;
+	bool anchorMarquee_{ false };
+	bool draggingAnchors_{ false };
+	D2D1_POINT_2F marqueePress_{ 0.f, 0.f };
+	D2D1_POINT_2F marqueeCur_{ 0.f, 0.f };
+	D2D1_POINT_2F anchorDragPress_{ 0.f, 0.f };
+	std::vector<D2D1_POINT_2F> anchorDragOrigin_;
 	int hoverFromHit(const ArrowHitInfo& h) const;
 private:
 	ArrowPolyState poly;
@@ -100,4 +118,6 @@ private:
 	bool isRound{ false };
 	bool creating{ false };
 	bool isDimension_{ false };   // 尺寸：两点控件（不加折点）
+	bool curved_{ false };        // 曲线箭头：杆身打弯
+	int endKind_{ 0 };            // 线端：0 无 / 1 平头 / 2 圆点
 };

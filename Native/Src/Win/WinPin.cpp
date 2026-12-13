@@ -15,6 +15,7 @@
 #include "PinMenu.h"
 #include "TopMostGuard.h"
 #include "WinImageEdit.h"
+#include "ImeKeys.h"
 #include "../Tool/ToolOcr.h"
 #include "../Ocr/OcrService.h"
 #include "../Ocr/LwPpOcrEngine.h"
@@ -23,6 +24,7 @@
 #include "../Lang.h"
 #include "../App.h"
 #include "../Setting.h"
+#include "../RunLog.h"
 #include "../Util.h"
 #include "../Update.h"
 #include "CaptureEsc.h"
@@ -111,7 +113,9 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 		if (!initialTool.empty()) pendingTool = initialTool;
 	}
 	editing = false;
-	opacityPercent = Setting::get()->getPinOpacity();
+	// 每张贴图的不透明度只属于它自己：新贴图一律 100%（不透明），
+	// 不沿用上一张贴图调过的值，也不做全局持久化。
+	opacityPercent = 100;
 	onMoved.add([this]() { if (editing) layoutTools(); refreshOcrPanel(); });
 	onDpiChanged.add([this]() {
 		dpiChanged = true;
@@ -223,6 +227,7 @@ void WinPin::onClosed()
 	BergamotEngine::release();
 	shapeHover = nullptr;
 	editingText = nullptr;
+	s_textEditing.store(false, std::memory_order_relaxed);   // 连同跨线程镜像一起清掉
 	Ling::App::get()->dq.TryEnqueue([this]() {
 		std::erase_if(winPins, [this](const std::unique_ptr<WinPin>& p) { return p.get() == this; });
 		if (winPins.empty()) {
@@ -513,8 +518,10 @@ void WinPin::setEditing(bool on)
 		if (toolSub) toolSub->hideTools();
 		clearAnnotSelection();
 	}
-	refresh();
 	if (!on) resumePinAnimation();
+	// 编辑进出会改变"能不能穿透"（锁定态下编辑关掉才恢复穿透），同步长按检测。
+	// syncClickThrough 末尾会刷新，这里不再重复 refresh。
+	syncClickThrough();
 }
 
 void WinPin::finishEditing(bool apply)
@@ -603,6 +610,7 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 	// 同一张图重复贴：不新建，抬到顶部抖一下提示（返回已有贴图给插件等调用方）
 	const uint64_t hash = hashPixels(w, h, data.data(), data.size());
 	if (WinPin* dup = findDuplicate(w, h, hash)) {
+		RunLog::info(L"pin: duplicate, raised existing window");
 		dup->pulseDuplicate();
 		return dup;
 	}
@@ -610,7 +618,10 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 	std::unique_ptr<WinPin> winPin{ ptr };
 	// 底图没建出来（D3D 设备初始化失败 / 设备丢失）：这个贴图窗口没有可画的东西，
 	// 建出来只会在后面绘制时踩空。直接放弃这一次贴图。
-	if (!ptr->screenImg) return nullptr;
+	if (!ptr->screenImg) {
+		RunLog::error(L"pin: create failed (no screen image / D2D device)");
+		return nullptr;
+	}
 	if (!sourcePath.empty() && Util::isAnimatedImage(sourcePath))
 		ptr->loadPinAnimation(sourcePath);
 	ptr->contentHash = hash;
@@ -623,6 +634,7 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 	if (Setting::get())
 		ptr->pinHistoryId = Setting::get()->addPinHistory(sourcePath, w, h, data);
 	winPins.push_back(std::move(winPin));
+	RunLog::info(wfmt(L"pin: created %dx%d at %d,%d", w, h, x, y));
 	return ptr;
 }
 
@@ -682,8 +694,8 @@ void WinPin::adjustOpacityByWheel(float space)
 	// 用"在现值上叠加"而不是"按方向 ±5"：高精度滚轮 / 触摸板的 delta 不一定是 120 的整数倍，
 	// 按比例叠加后取整，连续小步也能顺滑变化。
 	const int next = std::clamp(
-		opacityPercent + (int)std::lround(space / (60.f * dpi) * 5.f), 10, 100);
-	// 改的就是贴图自己的不透明度（与编辑工具栏里的「透明度」同一个值、同一份落盘设置）。
+		opacityPercent + (int)std::lround(space / (60.f * dpi) * 5.f), 5, 100);
+	// 改的就是贴图自己的不透明度（与编辑工具栏里的「透明度」同一个值；每张贴图独立，不落盘）。
 	// 悬停时画面本会抬到 100%（见 effectiveOpacity）：这次悬停期间要按设定值绘制，
 	// 否则滚轮在转、画面却一直是实的，看不出调了多少；鼠标移出后恢复常规悬停显示。
 	opacityWheelShown = true;
@@ -788,9 +800,131 @@ bool WinPin::hidesEditClose() const
 	return w < kEditCloseMinWidth * dpi || h < kEditCloseMinHeight * dpi;
 }
 
+// 锁定 + 半透明 = 当参考图用：整窗鼠标穿透，能直接操作贴图下面的内容。
+// 小到画不出悬停控件的贴图不进穿透 —— 那时连锁定按钮都没有，会彻底解不开。
+bool WinPin::pinClickThrough() const
+{
+	if (!locked || editing || thumbnail) return false;
+	if (hidesHoverChrome()) return false;
+	return opacityPercent < 100;
+}
+
+// 穿透模式下整窗返回 HTTRANSPARENT：鼠标消息（含点击）全部落到下面的窗口，
+// 用户能正常操作贴图下面的内容。锁定按钮不再接点击 —— 解锁改成"长按 2 秒"，
+// 由定时器轮询系统按键与光标位置来判定（见 pollLockHold），
+// 这样既不会误触解锁，也不需要点得穿不过去。
+// 注意 onHitTest 收到的是屏幕坐标（WM_NCHITTEST 的 lParam）。
+LRESULT WinPin::onHitTest(const POINT pos)
+{
+	(void)pos;
+	if (pinClickThrough()) return HTTRANSPARENT;
+	return Ling::WinBase::onHitTest(pos);
+}
+
+// 按 pinClickThrough() 统一切换"整窗鼠标穿透"，并同步长按解锁的检测定时器。
+//
+// 穿透必须同时加 WS_EX_LAYERED | WS_EX_TRANSPARENT，并调 SetLayeredWindowAttributes：
+//   · 只加 WS_EX_TRANSPARENT（非分层窗口）系统命中的仍是它自己，点击被吞掉；
+//   · WM_NCHITTEST 返回 HTTRANSPARENT 只在**同线程**窗口之间往下传，跨进程一样被丢。
+// 这与本项目录屏「鼠标穿透」用的是同一套（见 WinCap::setMouseTransparent）。
+void WinPin::syncClickThrough()
+{
+	const bool on = pinClickThrough();
+	ensureLockHoldTimer(on);
+	if (!hwnd) return;
+	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	const bool now = (ex & WS_EX_TRANSPARENT) != 0;
+	if (on != now) {
+		if (on) {
+			ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+			SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+		}
+		else {
+			ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+		}
+		// 改完扩展样式要让系统重新合成一次，否则个别环境下仍按旧样式命中
+		SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	}
+	refresh();
+}
+
+// 穿透态下没有鼠标消息可用，靠定时器轮询"左键按住 + 光标停在锁定按钮上"：
+// 连续按住满 2 秒才解锁，中途抬手/移开就清零；画面上画一圈绿色进度环作反馈。
+void WinPin::ensureLockHoldTimer(bool on)
+{
+	if (on == lockHoldTimerOn_) return;
+	lockHoldTimerOn_ = on;
+	if (on) {
+		setTimer(kLockHoldPollMs, kLockHoldTimerId);
+		return;
+	}
+	killTimer(kLockHoldTimerId);
+	if (lockHoldActive_ || lockHoldProgress_ > 0.f) {
+		lockHoldActive_ = false;
+		lockHoldStart_ = 0;
+		lockHoldProgress_ = 0.f;
+		refresh();
+	}
+}
+
+void WinPin::pollLockHold()
+{
+	if (!pinClickThrough()) { syncClickThrough(); return; }
+	POINT pt{};
+	GetCursorPos(&pt);
+	ScreenToClient(hwnd, &pt);
+	const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	const bool onBtn = ptInRect(lockBtnRect(), pt);
+	// 穿透态收不到鼠标消息：顺手用轮询维护"悬停才出现"的锁定按钮
+	const HoverBtn want = onBtn ? HoverBtn::Lock : HoverBtn::None;
+	if (onBtn != hoverChromeVisible || want != hoverBtn) {
+		hoverChromeVisible = onBtn;
+		hoverBtn = want;
+		if (toolOcr && toolOcr->hwnd) toolOcr->repaintChrome();
+		refresh();
+	}
+	if (!down || !onBtn) {
+		if (lockHoldActive_ || lockHoldProgress_ > 0.f) {
+			lockHoldActive_ = false;
+			lockHoldStart_ = 0;
+			lockHoldProgress_ = 0.f;
+			refresh();
+		}
+		return;
+	}
+	if (!lockHoldActive_) {
+		lockHoldActive_ = true;
+		lockHoldStart_ = GetTickCount64();
+		lockHoldProgress_ = 0.f;
+		refresh();
+		return;
+	}
+	const float progress = std::clamp(
+		(float)(GetTickCount64() - lockHoldStart_) / (float)kLockHoldMs, 0.f, 1.f);
+	if (progress >= 1.f) {
+		// 长按满 2 秒：解锁并退出穿透，窗口恢复正常交互
+		locked = false;
+		lockHoldActive_ = false;
+		lockHoldStart_ = 0;
+		lockHoldProgress_ = 0.f;
+		syncClickThrough();   // 解锁 → 撤掉 WS_EX_TRANSPARENT，窗口恢复正常交互
+		return;
+	}
+	if (progress - lockHoldProgress_ >= 0.02f) {
+		lockHoldProgress_ = progress;
+		refresh();
+	}
+}
+
 WinPin::HoverBtn WinPin::hitHoverBtn(POINT pos) const
 {
-	if (editing || thumbnail || !isMouseIn) return HoverBtn::None;
+	// 穿透模式下收不到悬停（isMouseIn 基本是 false），但锁定按钮必须还能点中 ——
+	// 它是解除穿透的唯一入口。
+	if (editing || thumbnail) return HoverBtn::None;
+	if (!isMouseIn && !pinClickThrough()) return HoverBtn::None;
 	return hitHoverBtnAt(pos);
 }
 
@@ -847,7 +981,7 @@ bool WinPin::pinChromeDown(POINT pos)
 	if (hit == HoverBtn::None) return false;
 	if (hit == HoverBtn::Lock) {
 		locked = !locked;
-		refresh();
+		syncClickThrough();   // 内部会刷新并同步穿透/长按检测
 		toolOcr->repaintChrome();
 	}
 	else if (hit == HoverBtn::Edit) {
@@ -873,10 +1007,13 @@ void WinPin::raiseOcrPanel()
 	}
 }
 
-void WinPin::paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWriteTextLayout* icon, uint32_t iconColor, bool hovered)
+void WinPin::paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWriteTextLayout* icon,
+	uint32_t iconColor, bool hovered, bool solid)
 {
 	if (!hoverBtnBg || !hoverIconBrush) return;
-	hoverBtnBg->SetColor(D2D1::ColorF(0, 0, 0, hovered ? 0.6f : 0.45f));
+	// solid：穿透态用不透明底 —— 贴图本身是半透明的，按钮不能再跟着一起变淡
+	hoverBtnBg->SetColor(solid ? D2D1::ColorF(0, 0, 0, 0.88f)
+		: D2D1::ColorF(0, 0, 0, hovered ? 0.6f : 0.45f));
 	const float cx = (r.left + r.right) * 0.5f;
 	const float cy = (r.top + r.bottom) * 0.5f;
 	const float rad = (r.right - r.left) * 0.5f;
@@ -889,14 +1026,58 @@ void WinPin::paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWrit
 
 void WinPin::paintHoverChrome(ID2D1DeviceContext* ctx)
 {
-	if (editing || !hoverChromeVisible) return;
+	if (editing) return;
 	// 小尺寸贴图不画悬停控件（锁/编辑/关闭）：三个圆圈会把小图整块盖住
 	if (hidesHoverChrome()) return;
+	// 穿透态也是"悬停才出现"：光标不在锁定按钮上就不画。
+	// 穿透时收不到鼠标消息，这个 hoverChromeVisible 由 pollLockHold 轮询维护。
+	const bool through = pinClickThrough();
+	if (!hoverChromeVisible) return;
 	paintHoverBtn(ctx, lockBtnRect(), locked ? iconLock.Get() : iconUnlock.Get(),
-		locked ? Icon::ColorActive : 0xFFFFFFFFu, hoverBtn == HoverBtn::Lock);
+		locked ? Icon::ColorActive : 0xFFFFFFFFu, hoverBtn == HoverBtn::Lock, through);
 	if (!locked && !hidesEditClose()) {
 		paintHoverBtn(ctx, editBtnRect(), iconEdit.Get(), 0xFFFFFFFFu, hoverBtn == HoverBtn::Edit);
 		paintHoverBtn(ctx, closeBtnRect(), iconClose.Get(), Icon::ColorCancel, hoverBtn == HoverBtn::Close);
+	}
+	// 穿透态下"长按解锁"的绿色进度环：画在按钮**内圈**，不往外扩
+	if (through && lockHoldProgress_ > 0.f && hoverIconBrush) {
+		const auto r = lockBtnRect();
+		const float cx = (r.left + r.right) * 0.5f;
+		const float cy = (r.top + r.bottom) * 0.5f;
+		const float rad = (r.right - r.left) * 0.5f - 3.f * dpi;
+		const float width = 2.5f * dpi;
+		// 抗锯齿按图元算（和工具栏的圆角气泡一致），否则小半径圆环边缘会发毛
+		const auto oldAA = ctx->GetAntialiasMode();
+		ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+		// 底圈：一整条 DrawEllipse，单图元、边缘干净
+		hoverIconBrush->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
+		ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), hoverIconBrush.Get(), width);
+		// 进度弧：画成一条真正的圆弧几何。分段 DrawLine 在小半径上会有接缝/锯齿
+		auto* factory = Ling::D2D::get()->d2dFactory.Get();
+		if (factory) {
+			Microsoft::WRL::ComPtr<ID2D1PathGeometry> arc;
+			Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+			if (SUCCEEDED(factory->CreatePathGeometry(arc.GetAddressOf()))
+				&& SUCCEEDED(arc->Open(sink.GetAddressOf()))) {
+				const float from = -3.14159265f * 0.5f;
+				const float sweep = 2.f * 3.14159265f * (std::min)(0.999f, lockHoldProgress_);
+				const D2D1_POINT_2F p0{ cx + std::cos(from) * rad, cy + std::sin(from) * rad };
+				const D2D1_POINT_2F p1{ cx + std::cos(from + sweep) * rad, cy + std::sin(from + sweep) * rad };
+				sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+				D2D1_ARC_SEGMENT seg{};
+				seg.point = p1;
+				seg.size = D2D1::SizeF(rad, rad);
+				seg.rotationAngle = 0.f;
+				seg.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+				seg.arcSize = sweep > 3.14159265f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+				sink->AddArc(seg);
+				sink->EndFigure(D2D1_FIGURE_END_OPEN);
+				sink->Close();
+				hoverIconBrush->SetColor(Ling::Color(Icon::ColorActive).getD2DColor());
+				ctx->DrawGeometry(arc.Get(), hoverIconBrush.Get(), width);
+			}
+		}
+		ctx->SetAntialiasMode(oldAA);
 	}
 }
 
@@ -1009,14 +1190,14 @@ D2D1_RECT_F WinPin::cropSourceRect(float& f) const
 float WinPin::effectiveOpacity() const
 {
 	// 悬停显示原图（未编辑时按 100%），移开恢复设定值。
-	// 拖动过程中不恢复原图（否则一拖就变实，手感和观感都很跳）。
-	// 编辑态同样按设定值绘制 —— 否则编辑工具栏里的「透明度」滑条拖了没反应。
+	// 拖动（挪贴图）时同样按 100% 画：拖着的时候就是要看清它落在哪，不用保持半透明。
+	// 编辑态按设定值绘制 —— 否则编辑工具栏里的「透明度」滑条拖了没反应。
 	// 锁定态没有可交互的悬停控件（只剩解锁按钮），不需要"悬停看原图"这层临时提亮，
 	// 否则锁成半透明当描摹底图时，鼠标一放上去就变实，反而没法用。
 	// 滚轮调过透明度后（opacityWheelShown，鼠标移出即失效）同样按设定值绘制，
 	// 否则刚调好的透明度会被"悬停显示原图"立刻盖掉，看不见调了多少。
-	if (!locked && !editing && isMouseIn && !annotMouseDown && !opacityWheelShown) return 1.f;
-	return std::clamp(opacityPercent, 10, 100) / 100.f;
+	if (!locked && !editing && (isMouseIn || annotMouseDown) && !opacityWheelShown) return 1.f;
+	return std::clamp(opacityPercent, 5, 100) / 100.f;
 }
 
 void WinPin::onMinMaxInfo(MINMAXINFO* mmi)
@@ -1044,7 +1225,8 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 	if (hit != HoverBtn::None) {
 		if (hit == HoverBtn::Lock) {
 			locked = !locked;
-			refresh();
+			// 锁定 + 半透明 → 进入穿透；这时解锁改成长按（见 pollLockHold）
+			syncClickThrough();   // 内部会刷新
 		}
 		else if (hit == HoverBtn::Edit) {
 			setEditing(true);
@@ -1259,6 +1441,10 @@ void WinPin::onTimerCB(UINT id)
 		setTimer(pinAnimation->frames[next].delayMs, kPinAnimTimerId);
 		return;
 	}
+	if (id == kLockHoldTimerId) {
+		pollLockHold();
+		return;
+	}
 	annotTimer(id);
 }
 
@@ -1274,7 +1460,8 @@ bool WinPin::sizePreviewOrigin(float& cx, float& cy, float& halfSpan) const
 
 void WinPin::forwardKey(UINT key)
 {
-	onKey(key);
+	// 工具栏 / 属性栏转发过来的键可能已被输入法换成 VK_PROCESSKEY，就地还原（见 ImeKeys.h）
+	onKey(realKeyFromIme(GetFocus(), key));
 }
 
 void WinPin::onKey(UINT key)
@@ -1520,6 +1707,7 @@ void WinPin::enterThumbnail(POINT cursorClientPos)
 	ocrHiddenByZoom = false;
 	if (toolOcr && toolOcr->hwnd) toolOcr->hide();
 	pausePinAnimation();
+	syncClickThrough();   // 进缩略图会解锁：退出穿透态
 }
 
 void WinPin::exitThumbnail()
@@ -1593,11 +1781,13 @@ void WinPin::setZoomMode(ZoomMode m)
 
 void WinPin::setOpacityPercent(int percent)
 {
-	percent = std::clamp(percent, 10, 100);
+	percent = std::clamp(percent, 5, 100);
 	if (opacityPercent == percent) return;
 	opacityPercent = percent;
-	Setting::get()->setPinOpacity(percent);
-	refresh();
+	// 不写进全局设置：不同贴图的不透明度互不影响，新贴图始终从 100% 开始
+	// 跨过 100% 会进出"穿透态"：穿透时开长按检测，回到不透明就停掉。
+	// syncClickThrough 末尾会刷新。
+	syncClickThrough();
 }
 
 void WinPin::rotateImage90(bool clockwise) { applyImageTransform(clockwise ? 1 : -1, false); }

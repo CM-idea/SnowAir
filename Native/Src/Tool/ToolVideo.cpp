@@ -543,6 +543,16 @@ void ToolVideo::syncPierce(bool on)
 	applyToggleStyle(btnPierce, pierceOn);
 }
 
+bool ToolVideo::slotPresent(const std::wstring& slot) const
+{
+	if (slot == L"pierce") return btnPierce != nullptr;
+	if (slot == L"play") return btnPlay != nullptr;
+	if (slot == L"audio") return btnAudio != nullptr;
+	if (slot == L"mic") return btnMic != nullptr;
+	if (slot == L"gif") return btnGif != nullptr;
+	return false;
+}
+
 void ToolVideo::startRecord()
 {
 	isRecording = true;
@@ -594,25 +604,31 @@ void ToolVideo::onAnnotClick(const std::wstring& id)
 {
 	if (!curAnnotId_.empty() && curAnnotId_ == id) {
 		if (win->hasSelectedAnnot()) {
-			win->startVideoAnnotate(id);
+			if (!win->startVideoAnnotate(id)) return;
 			win->presentSelectedAnnotStyle();
 			return;
 		}
 		cancelAnnotSelect();
 		return;
 	}
+	// 先让宿主真的切过去，成功了再点亮按钮。反过来的话，切换被拒时按钮已经亮了，
+	// 画的却还是上一个工具、属性栏也停在上一套 —— 就是"点亮了箭头、属性栏是标注"。
+	if (!win->startVideoAnnotate(id)) return;
 	applyAnnotSelect(id);
-	win->startVideoAnnotate(id);
 	win->presentSelectedAnnotStyle();
 }
 
-// 「系统按键」用：绘图工具命令键（与点击按钮同一实现，但不做"再点一次取消"的切换）
+// 「系统按键」用：绘图工具命令键 —— 与点这颗按钮**同一实现**（含"再按一次取消"的切换）。
+// 先确认这颗按钮真的在本栏上：**按钮都没有，就没有可点的东西，按键不生效**。
+// 这条规则对三个工具栏一致（截图栏由 ToolCap::activateSlot 的按钮查找负责），
+// 也是"录屏 / 长图里按 3 不该切到标注"的原因 —— 那两条栏本来就没有标注按钮。
+// 以后要把标注放进录屏栏，只需在 kAnnots 里加一项，这里不用动。
 void ToolVideo::cmdAnnotTool(const std::wstring& id)
 {
 	if (id.empty()) return;
-	applyAnnotSelect(id);
-	win->startVideoAnnotate(id);
-	win->presentSelectedAnnotStyle();
+	for (auto* b : annotBtns) {
+		if (b && b->id == id) { onAnnotClick(id); return; }
+	}
 }
 
 // 「系统按键」用：工具循环（Tab）—— 在可见的绘图工具按钮之间循环切换一个

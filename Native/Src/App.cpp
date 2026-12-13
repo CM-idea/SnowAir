@@ -5,6 +5,7 @@
 #include <chrono>
 #include <thread>
 #include "App.h"
+#include "RunLog.h"
 #include "Setting.h"
 #include "Tray.h"
 #include "TrayIcon.h"
@@ -248,7 +249,8 @@ namespace {
         std::wstring params;
         if (auto* la = Ling::App::get()) {
             for (const auto& [key, val] : la->args) {
-                if (key == L"--elevated" || key == L"--wait-pid") continue;
+                if (key == L"--elevated" || key == L"--wait-pid"
+                    || key == L"--reset" || key == L"--reset-config") continue;
                 params += L" " + key;
                 if (val != L"true") params += L"=" + val;
             }
@@ -474,15 +476,33 @@ void App::captureLastRegionSilent()
 	else if (!saved.empty() && action == 2) Util::addFileToClipboardCut(saved);
 	else Util::saveToClipboard(rw, rh, pixels.data());
 	if (!saved.empty()) Setting::get()->addHistoryFile(saved, rw, rh, L"capture", &pixels);
+	// 刷新「最近截图」时间戳：紧接着按「快速贴屏」时仍能贴回这块选区
+	Setting::get()->setLastCaptureRect(rx, ry, rw, rh);
 	// 静默截图没有窗口可反馈：托盘图标临时换成绿色的「成功」勾，1.2s 后自动恢复
 	TrayIcon::flashSuccess();
 }
 
 App::App()
 {
+    const ULONGLONG startupTick = GetTickCount64();
+    auto stage = [startupTick](const wchar_t* name) {
+        RunLog::info(wfmt(L"startup: %s (+%llu ms)", name,
+            (unsigned long long)(GetTickCount64() - startupTick)));
+    };
+    stage(L"begin");
+
     Ling::init();
     auto app = Ling::App::get();
     app->initArgs();
+    {
+        std::wstring keys;
+        for (const auto& [key, value] : app->args) {
+            (void)value;
+            if (!keys.empty()) keys += L' ';
+            keys += key;
+        }
+        RunLog::info(L"startup: args=" + keys);
+    }
     Ling::D2D::addFonts({ L"icon.ttf" });
     // 录制中直接退出会让编码线程和 D3D 设备一起卡住，退出前先把录制停掉
     app->onBeforeQuit.add([]() { WinCap::stopIfRecording(); });
@@ -495,10 +515,13 @@ App::App()
             CloseHandle(h);
         }
     }
+    stage(L"wait-pid");
 
     // 单实例判定在读取配置之前进行：第二个实例仅通知已有实例打开设置中心，
     // 不读写 config / local.json，避免多余的同步盘写入，以及仅应由主实例执行的迁移。
     bool hotkeysYielded = false;
+    const bool resetConfig = app->args.find(L"--reset") != app->args.end()
+        || app->args.find(L"--reset-config") != app->args.end();
     const auto autoQuitIt = app->args.find(L"--auto-quit");
     const bool autoQuit = autoQuitIt != app->args.end() && autoQuitIt->second == L"true";
     if (!autoQuit) {
@@ -507,19 +530,52 @@ App::App()
         if (!decision.continueLaunch) {
             // 已经由同类实例接管：本进程必须真的退出（仅从 init 返回的话
             // wWinMain 会继续跑消息循环，进程会挂着不走）
+            if (resetConfig) {
+                RunLog::warn(L"reset: skipped, another instance is running");
+                MessageBoxW(nullptr,
+                    L"SnowAir 已经在运行，请先从托盘退出，再执行「启动并重置」。\n\n"
+                    L"SnowAir is already running. Exit it from the tray first, then run --reset again.",
+                    L"SnowAir", MB_OK | MB_ICONINFORMATION);
+            }
             if (auto* lingApp = Ling::App::get()) lingApp->exit(0);
             return;
         }
         hotkeysYielded = !decision.ownHotkeys;
     }
+    stage(L"single-instance");
+
+    // 命令行「启动并重置」：只把 config.json 备份后移走，local.json / 截图 / 剪贴板历史都不动。
+    if (resetConfig) {
+        std::wstring backup;
+        if (Setting::resetConfigFile(&backup)) {
+            RunLog::info(backup.empty() ? L"reset: no config file"
+                                        : L"reset: config backed up to " + backup);
+        }
+        else {
+            RunLog::error(L"reset: failed to move config file");
+            MessageBoxW(nullptr,
+                L"重置配置失败：config.json 可能被占用或没有权限。\n\n"
+                L"Reset failed: config.json may be in use or not writable.",
+                L"SnowAir", MB_OK | MB_ICONWARNING);
+        }
+    }
 
     Setting::init();
+    stage(L"settings");
     // 配置就绪后立刻挂崩溃落盘（路径要用数据目录，见 crashDumpFilter 的注释）
     installCrashDumpHandler();
     // 上面判定出的热键归属要等配置就绪再应用（applyHotkeys 会据此决定注册与否）
     if (hotkeysYielded && Setting::get()) Setting::get()->setHotkeysYielded(true);
+    if (auto* s = Setting::get()) {
+        const auto ver = Util::getAppVersion();
+        RunLog::info(wfmt(L"startup: version %d.%d.%d data=%s",
+            ver[0], ver[1], ver[2], s->getDataPath().wstring().c_str()));
+        // 一次性运行环境快照：系统/显示器/显卡/会话，方便定位「某些机器上才出现」的问题
+        RunLog::environment(ver[0], ver[1], ver[2]);
+    }
     Lang::init();
     PluginHost::instance().init();
+    stage(L"language/plugins");
 
     // 使用 find 读取，不要使用 operator[]：后者会把未传入的键以空值插入 args，
     // 后面重建命令行时会混进 --elevated= / --auto-quit= 这类空值噪声。
@@ -541,12 +597,14 @@ App::App()
     // 开了自启就确保登记项指向当前这个 exe：换目录 / 重装 / 升级换版本后，旧的自启项
     // 还指着老 exe，这里按当前 exe 重登记一次把它接管过来（路径没变则什么都不做）。
     Setting::get()->takeOverAutoStart();
+    stage(L"auto-start");
 
     if (autoQuit) {
         WinCap::init();
     }
     else {
         Tray::init();
+        stage(L"tray");
         // 打开软件不再"随即进入截图模式"：一律先只挂托盘图标待命。
         // 截图的触发交给：托盘图标单击（按设置 → 截图 / 打开设置 / 无操作，见 Tray.cpp）、
         // 全局热键，或再次运行 exe（等同"打开设置"）。
@@ -570,4 +628,5 @@ App::App()
         }
         Update::checkLater();
     }
+    stage(L"ready");
 }

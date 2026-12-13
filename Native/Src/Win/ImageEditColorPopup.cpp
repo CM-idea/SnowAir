@@ -1,0 +1,1390 @@
+#include "pch.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <cwctype>
+#include <functional>
+#include <string>
+#include <vector>
+#include <wrl/client.h>
+#include "../Tool/IconCodes.h"
+#include "../Tool/ToolbarChrome.h"
+#include "ImageEditTheme.h"
+#include "ImageEditColorPopup.h"
+
+using namespace Microsoft::WRL;
+
+namespace {
+    // 临时诊断日志（定位吸管问题用）：%TEMP%\snowair_colorpick.log
+    void pickLog(const wchar_t* fmt, ...)
+    {
+        wchar_t path[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, path);
+        wcscat_s(path, L"snowair_colorpick.log");
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path, L"a, ccs=UTF-8") != 0 || !f) return;
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        fwprintf(f, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        va_list ap;
+        va_start(ap, fmt);
+        vfwprintf(f, fmt, ap);
+        va_end(ap);
+        fwprintf(f, L"\n");
+        fclose(f);
+    }
+
+    // 色板/滑条的内容都先在 2× 位图上画，再高质量缩小贴回（与工具栏气泡同一套逻辑）：
+    // 圆角/端点的 AA 和渐变的轻微色阶都被平均掉，看起来更干净。
+    constexpr float kSuperSample{ 2.f };
+    // —— 设计稿 1239_3297：面板内边距 上14 / 左14 / 右12 / 下11（宽收紧到 200）——
+    constexpr float kPadL{ 14.f }, kPadT{ 14.f }, kPadB{ 11.f };
+    constexpr float kPanelW{ 200.f }, kPanelH{ 292.f };
+    constexpr float kBoardW{ 174.f }, kBoardH{ 140.f }, kBoardRadius{ 10.f };
+    constexpr float kRowGap{ 12.f };                        // 色板 → 滑条行
+    constexpr float kStripW{ 132.f }, kStripH{ 12.f }, kStripRadius{ 6.f };
+    constexpr float kStripGapY{ 14.f };                     // 色相条 → 透明度条
+    constexpr float kHueY{ kBoardH + kRowGap };             // 152
+    constexpr float kAlphaY{ kHueY + kStripH + kStripGapY };// 178
+    constexpr float kStripX{ kBoardW - kStripW };           // 42（滑条靠右）
+    constexpr float kCanvasH{ kAlphaY + kStripH };          // 190
+    // 自绘画布铺满面板宽（含指针出界余量）：滑条两端/色板边角的圆环指针
+    // 半径接近 10，若画布只有色板大小，指针会被画布自身边界裁成半个。
+    constexpr float kCanvasW{ kPanelW };
+    constexpr float kCanvasSurfaceH{ kPadT + kCanvasH + 10.f };
+    constexpr float kPickSize{ 28.f };                      // 吸管按钮（4 内边距 + 20 图标）
+    // 吸管垂直居中在两条滑条之间（设计稿 38 高的滑条栈里居中）
+    constexpr float kPickY{ kHueY + (kStripH * 2.f + kStripGapY - kPickSize) * 0.5f };
+    constexpr float kRowH{ 28.f };
+    constexpr float kHexRowW{ 122.f };                      // 色块 + #RRGGBB
+    constexpr float kAlphaRowW{ 42.f };                      // 百分比输入
+    constexpr float kHexY{ kCanvasH + 14.f };               // 204（相对内容区）
+    constexpr float kPresetTop{ kHexY + kRowH + 11.f };     // 243
+    constexpr float kPresetBox{ 24.f };                     // 18 色块 + 3 内边距
+    constexpr float kPresetGap{ (kBoardW - 6.f * kPresetBox) / 5.f };
+    // 滑条命中区左右各外扩这么多（逻辑像素）：指针贴在端点时也能一把按住
+    constexpr float kStripHitPad{ 8.f };
+
+    // 预设色：与截图属性栏的 6 个常用色一致
+    const uint32_t kPresets[6]{
+        0xFF272CFF, 0x00FF40FF, 0x1677FFFF, 0xFFCC00FF, 0x0F0F0FFF, 0xFFFFFFFF
+    };
+
+    // 本文件内部统一用 packed RGB（0x00RRGGBB）表示颜色，透明度单独用 percent；
+    // Ling 的 uint32 颜色是 RRGGBBAA，只在 apply 回调与色块赋值时转换。
+    void hsvToRgb(float h, float s, float v, uint32_t& outRgb)
+    {
+        h = std::fmod(h + 1.f, 1.f) * 6.f;
+        const int i = (int)h;
+        const float f = h - (float)i;
+        const float p = v * (1.f - s);
+        const float q = v * (1.f - s * f);
+        const float t = v * (1.f - s * (1.f - f));
+        float r = 0.f, g = 0.f, b = 0.f;
+        switch (i % 6) {
+        case 0: r = v; g = t; b = p; break;
+        case 1: r = q; g = v; b = p; break;
+        case 2: r = p; g = v; b = t; break;
+        case 3: r = p; g = q; b = v; break;
+        case 4: r = t; g = p; b = v; break;
+        default: r = v; g = p; b = q; break;
+        }
+        outRgb = ((uint32_t)std::lround(r * 255.f) << 16)
+            | ((uint32_t)std::lround(g * 255.f) << 8)
+            | (uint32_t)std::lround(b * 255.f);
+    }
+
+    // 灰阶/纯黑没有色相：这种输入保留当前色相，避免色相条指针跳回红色起点
+    void rgbToHsv(uint32_t rgb, float& h, float& s, float& v)
+    {
+        const float r = ((rgb >> 16) & 0xFF) / 255.f;
+        const float g = ((rgb >> 8) & 0xFF) / 255.f;
+        const float b = (rgb & 0xFF) / 255.f;
+        const float mx = (std::max)({ r, g, b });
+        const float mn = (std::min)({ r, g, b });
+        const float d = mx - mn;
+        v = mx;
+        s = mx <= 0.f ? 0.f : d / mx;
+        if (d <= 0.f) return;
+        if (mx == r) h = (g - b) / d / 6.f;
+        else if (mx == g) h = (2.f + (b - r) / d) / 6.f;
+        else h = (4.f + (r - g) / d) / 6.f;
+        if (h < 0.f) h += 1.f;
+    }
+
+    // "#RRGGBB" / "RRGGBB"（大小写均可）：只有凑满 6 位才算有效输入，
+    // 避免用户一边输入一边被中间态改色（例如 "#FF" 被当成 #0000FF）。
+    bool parseHexColor(const std::wstring& text, uint32_t& out)
+    {
+        wchar_t digits[7]{};
+        int n = 0;
+        for (wchar_t c : text) {
+            if (c == L'#' || c == L' ' || c == L'\t') continue;
+            const bool hex = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+            if (!hex || n >= 6) return false;
+            digits[n++] = c;
+        }
+        if (n != 6) return false;
+        unsigned v = 0;
+        if (swscanf_s(digits, L"%6X", &v) != 1) return false;
+        out = v & 0xFFFFFFu;
+        return true;
+    }
+
+    // 面板底板：只在布局/尺寸变化时画一次，拖动取色时不再重复绘制。
+    // 用与工具栏气泡同一套 2× 超采样圆角绘制，避免 Composition 圆角裁剪的锯齿。
+    class ChromeCanvas : public Ling::Canvas
+    {
+    public:
+        explicit ChromeCanvas(Ling::WinBase* w) : Ling::Canvas(w) {}
+        uint32_t bg{ 0x262626FF };
+
+        void layout() override
+        {
+            Ling::Canvas::layout();
+            paint();
+        }
+
+        void paint()
+        {
+            auto ctx = startPaint();
+            if (!ctx) return;
+            ctx->Clear(0);
+            const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+            ComPtr<ID2D1SolidColorBrush> brush;
+            ctx->CreateSolidColorBrush(Ling::Color(bg).getD2DColor(), brush.GetAddressOf());
+            if (brush && w > 0.f && h > 0.f) {
+                ToolbarChrome::paintRoundBar(ctx, D2D1::RectF(0.f, 0.f, w, h),
+                    20.f * d, brush.Get(), 0.f);
+            }
+            finishPaint();
+        }
+    };
+
+    // 饱和度/明度板 + 色相条 + 透明度条（一块 Canvas 全部自绘，尺寸固定）
+    class PickerCanvas : public Ling::Canvas
+    {
+    public:
+        explicit PickerCanvas(Ling::WinBase* w) : Ling::Canvas(w) {}
+        float hue{ 0.f }, sat{ 1.f }, val{ 1.f }, alpha{ 1.f };
+        uint32_t rgb{ 0xFFFFFF };
+
+        // 色板/两条滑条都先烘成方形位图，再用圆角几何一次性贴回：
+        // 多次圆角填充各自 AA 会在角/端点叠出噪点，烘图后只剩贴回时这一次 AA。
+        // 各自缓存，内容不变（色板色相、透明度条颜色）时不重复绘制。
+        ComPtr<ID2D1Bitmap1> boardBmp, hueBmp, alphaBmp;
+        uint32_t boardHue{ 0xFFFFFFFF }, alphaRgb{ 0xFFFFFFFF };
+        float boardW{ 0.f }, boardH{ 0.f };
+        float hueW{ 0.f }, hueH{ 0.f };
+        float alphaW{ 0.f }, alphaH{ 0.f };
+
+        void layout() override
+        {
+            Ling::Canvas::layout();
+            paint();
+        }
+
+        void paint()
+        {
+            auto ctx = startPaint();
+            if (!ctx) return;
+            ctx->Clear(0);
+            const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+
+            uint32_t hueRgb = 0;
+            hsvToRgb(hue, 1.f, 1.f, hueRgb);
+
+            // 圆角几何：色板 10、滑条 6（设计稿里的胶囊条）
+            auto fillRound = [ctx, d](float x, float y, float rw, float rh, float rad, ID2D1Brush* br) {
+                ComPtr<ID2D1Factory> fac;
+                ctx->GetFactory(fac.GetAddressOf());
+                ComPtr<ID2D1RoundedRectangleGeometry> geo;
+                if (fac) {
+                    fac->CreateRoundedRectangleGeometry(
+                        D2D1::RoundedRect(D2D1::RectF(x, y, x + rw, y + rh), rad * d, rad * d),
+                        geo.GetAddressOf());
+                }
+                if (geo) ctx->FillGeometry(geo.Get(), br);
+                else ctx->FillRectangle(D2D1::RectF(x, y, x + rw, y + rh), br);
+            };
+
+            // —— 饱和度/明度板：底 = 纯色相，左叠白（低饱和），下叠黑（低明度）
+            // 画布从面板左上角起算，所有绘制都加 (kPadL, kPadT) 偏移 —— 画布比色板大，
+            // 指针圆环越出色板/滑条端点时仍在画布内，不会被裁。
+            const float ox = kPadL * d, oy = kPadT * d;
+            const float bw = kBoardW * d, bh = kBoardH * d;
+            if (auto* bmp = ensureBoard(ctx, bw, bh, hueRgb))
+                paintBaked(ctx, ox, oy, bw, bh, kBoardRadius, bmp);
+            else {
+                // 位图不可用时的兜底：只铺纯色相（不做三层叠加，避免四角噪点）
+                ComPtr<ID2D1SolidColorBrush> base;
+                ctx->CreateSolidColorBrush(HueColor(hueRgb), base.GetAddressOf());
+                fillRound(ox, oy, bw, bh, kBoardRadius, base.Get());
+            }
+            // 色板选中点：白圈 + 当前色填充（与设计稿一致）
+            {
+                // 圆心离边 6（设计稿口径）：指针只会轻微出界，不会在角上糊出一块
+                const float inset = 6.f * d;
+                const float mx = ox + std::clamp(bw * std::clamp(sat, 0.f, 1.f), inset, bw - inset);
+                const float my = oy + std::clamp(bh * (1.f - std::clamp(val, 0.f, 1.f)), inset, bh - inset);
+                drawThumb(ctx, mx, my, rgb, d);
+            }
+
+            const float sx = ox + kStripX * d;
+            const float sw = kStripW * d, sh = kStripH * d;
+            const float hueY = oy + kHueY * d;
+            const float alphaY = oy + kAlphaY * d;
+            // 指针圆心离轨道端点 6（设计稿口径）：100% / 0% 时整颗指针都在轨道内，
+            // 左右间距一致，也不会出现"点在指针边缘上拖不动"的情况。
+            const float thumbInset = 6.f * d;
+            auto thumbX = [&](float t) {
+                return sx + thumbInset + (sw - thumbInset * 2.f) * std::clamp(t, 0.f, 1.f);
+            };
+
+            // —— 色相条：六段线性渐变（设计稿取色）
+            {
+                if (auto* bmp = ensureHue(ctx, sw, sh))
+                    paintBaked(ctx, sx, hueY, sw, sh, kStripRadius, bmp);
+                else {
+                    D2D1_GRADIENT_STOP hueStops[6]{
+                        { 0.f, D2D1::ColorF(1.f, 0.f, 0.f) },
+                        { 0.2f, D2D1::ColorF(1.f, 0.851f, 0.f) },
+                        { 0.4f, D2D1::ColorF(0.118f, 1.f, 0.f) },
+                        { 0.6f, D2D1::ColorF(0.f, 1.f, 0.918f) },
+                        { 0.8f, D2D1::ColorF(0.035f, 0.f, 1.f) },
+                        { 1.f, D2D1::ColorF(1.f, 0.f, 0.867f) },
+                    };
+                    ComPtr<ID2D1GradientStopCollection> col;
+                    ctx->CreateGradientStopCollection(hueStops, 6, col.GetAddressOf());
+                    ComPtr<ID2D1LinearGradientBrush> br;
+                    ctx->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(sx, hueY), D2D1::Point2F(sx + sw, hueY)),
+                        col.Get(), br.GetAddressOf());
+                    fillRound(sx, hueY, sw, sh, kStripRadius, br.Get());
+                }
+                drawThumb(ctx, thumbX(hue), hueY + sh * 0.5f, hueRgb, d);
+            }
+
+            // —— 透明度条：白 → 当前色
+            {
+                if (auto* bmp = ensureAlpha(ctx, sw, sh, rgb))
+                    paintBaked(ctx, sx, alphaY, sw, sh, kStripRadius, bmp);
+                else {
+                    D2D1_GRADIENT_STOP stops[2]{
+                        { 0.f, D2D1::ColorF(1.f, 1.f, 1.f, 1.f) },
+                        { 1.f, HueColor(rgb) },
+                    };
+                    ComPtr<ID2D1GradientStopCollection> col;
+                    ctx->CreateGradientStopCollection(stops, 2, col.GetAddressOf());
+                    ComPtr<ID2D1LinearGradientBrush> br;
+                    ctx->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(sx, alphaY), D2D1::Point2F(sx + sw, alphaY)),
+                        col.Get(), br.GetAddressOf());
+                    fillRound(sx, alphaY, sw, sh, kStripRadius, br.Get());
+                }
+                drawThumb(ctx, thumbX(alpha), alphaY + sh * 0.5f, rgb, d);
+            }
+            finishPaint();
+        }
+
+        // 把内容烘到一张位图（方形、无圆角）：之后只用圆角几何贴一次，
+        // 避免多块圆角填充各自 AA 在角/端点叠出噪点。
+        ComPtr<ID2D1Bitmap1> bake(ID2D1DeviceContext* ctx, float bw, float bh,
+            const std::function<void(ID2D1DeviceContext*, float, float)>& draw)
+        {
+            const UINT tw = (UINT)std::ceil(bw * kSuperSample);
+            const UINT th = (UINT)std::ceil(bh * kSuperSample);
+            if (!tw || !th) return nullptr;
+            D2D1_BITMAP_PROPERTIES1 props{};
+            props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            props.dpiX = 96.f;
+            props.dpiY = 96.f;
+            props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+            ComPtr<ID2D1Bitmap1> bmp;
+            if (FAILED(ctx->CreateBitmap(D2D1::SizeU(tw, th), nullptr, 0, &props, bmp.GetAddressOf())))
+                return nullptr;
+
+            ComPtr<ID2D1Image> prevTarget;
+            ctx->GetTarget(prevTarget.GetAddressOf());
+            D2D1_MATRIX_3X2_F prevXf{};
+            ctx->GetTransform(&prevXf);
+            ctx->SetTarget(bmp.Get());
+            ctx->SetTransform(D2D1::Matrix3x2F::Scale(kSuperSample, kSuperSample));
+            ctx->Clear(D2D1::ColorF(0, 0.f));
+            if (draw) draw(ctx, bw, bh);
+            ctx->SetTarget(prevTarget.Get());
+            ctx->SetTransform(prevXf);
+            return bmp;
+        }
+
+        // 圆角几何 + 2× 位图高质量缩小贴回：圆角/端点只做一次 AA
+        bool paintBaked(ID2D1DeviceContext* ctx, float x, float y, float bw, float bh,
+            float radiusLogical, ID2D1Bitmap1* bmp)
+        {
+            if (!bmp) return false;
+            const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+            ComPtr<ID2D1Factory> fac;
+            ctx->GetFactory(fac.GetAddressOf());
+            ComPtr<ID2D1RoundedRectangleGeometry> geo;
+            if (fac) {
+                fac->CreateRoundedRectangleGeometry(
+                    D2D1::RoundedRect(D2D1::RectF(x, y, x + bw, y + bh),
+                        radiusLogical * d, radiusLogical * d),
+                    geo.GetAddressOf());
+            }
+            if (!geo) return false;
+            D2D1_BITMAP_BRUSH_PROPERTIES1 bp{
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            ComPtr<ID2D1BitmapBrush1> bb;
+            ctx->CreateBitmapBrush(bmp, bp, bb.GetAddressOf());
+            if (!bb) return false;
+            bb->SetTransform(D2D1::Matrix3x2F::Scale(1.f / kSuperSample, 1.f / kSuperSample)
+                * D2D1::Matrix3x2F::Translation(x, y));
+            ctx->FillGeometry(geo.Get(), bb.Get());
+            return true;
+        }
+
+        // 色板底：纯色相 + 左白 + 下黑（只在色相/尺寸变化时重建）
+        ID2D1Bitmap1* ensureBoard(ID2D1DeviceContext* ctx, float bw, float bh, uint32_t hueRgb)
+        {
+            if (boardBmp && boardHue == hueRgb
+                && std::fabs(bw - boardW) < 0.5f && std::fabs(bh - boardH) < 0.5f)
+                return boardBmp.Get();
+            boardBmp = bake(ctx, bw, bh, [hueRgb](ID2D1DeviceContext* c, float w, float h) {
+                ComPtr<ID2D1SolidColorBrush> base;
+                c->CreateSolidColorBrush(HueColor(hueRgb), base.GetAddressOf());
+                if (base) c->FillRectangle(D2D1::RectF(0.f, 0.f, w, h), base.Get());
+                D2D1_GRADIENT_STOP wStops[2]{
+                    { 0.f, D2D1::ColorF(1.f, 1.f, 1.f, 1.f) },
+                    { 1.f, D2D1::ColorF(1.f, 1.f, 1.f, 0.f) },
+                };
+                ComPtr<ID2D1GradientStopCollection> wc;
+                c->CreateGradientStopCollection(wStops, 2, wc.GetAddressOf());
+                ComPtr<ID2D1LinearGradientBrush> wb;
+                c->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(w, 0.f)),
+                    wc.Get(), wb.GetAddressOf());
+                if (wb) c->FillRectangle(D2D1::RectF(0.f, 0.f, w, h), wb.Get());
+                D2D1_GRADIENT_STOP bStops[2]{
+                    { 0.f, D2D1::ColorF(0.f, 0.f, 0.f, 0.f) },
+                    { 1.f, D2D1::ColorF(0.f, 0.f, 0.f, 1.f) },
+                };
+                ComPtr<ID2D1GradientStopCollection> bc;
+                c->CreateGradientStopCollection(bStops, 2, bc.GetAddressOf());
+                ComPtr<ID2D1LinearGradientBrush> bb;
+                c->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(0.f, h)),
+                    bc.Get(), bb.GetAddressOf());
+                if (bb) c->FillRectangle(D2D1::RectF(0.f, 0.f, w, h), bb.Get());
+                });
+            if (!boardBmp) return nullptr;
+            boardHue = hueRgb;
+            boardW = bw;
+            boardH = bh;
+            return boardBmp.Get();
+        }
+
+        // 色相条（固定彩虹，只建一次）
+        ID2D1Bitmap1* ensureHue(ID2D1DeviceContext* ctx, float w, float h)
+        {
+            if (hueBmp && std::fabs(w - hueW) < 0.5f && std::fabs(h - hueH) < 0.5f)
+                return hueBmp.Get();
+            hueBmp = bake(ctx, w, h, [](ID2D1DeviceContext* c, float bw2, float bh2) {
+                D2D1_GRADIENT_STOP stops[6]{
+                    { 0.f, D2D1::ColorF(1.f, 0.f, 0.f) },
+                    { 0.2f, D2D1::ColorF(1.f, 0.851f, 0.f) },
+                    { 0.4f, D2D1::ColorF(0.118f, 1.f, 0.f) },
+                    { 0.6f, D2D1::ColorF(0.f, 1.f, 0.918f) },
+                    { 0.8f, D2D1::ColorF(0.035f, 0.f, 1.f) },
+                    { 1.f, D2D1::ColorF(1.f, 0.f, 0.867f) },
+                };
+                ComPtr<ID2D1GradientStopCollection> col;
+                c->CreateGradientStopCollection(stops, 6, col.GetAddressOf());
+                ComPtr<ID2D1LinearGradientBrush> br;
+                c->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(bw2, 0.f)),
+                    col.Get(), br.GetAddressOf());
+                if (br) c->FillRectangle(D2D1::RectF(0.f, 0.f, bw2, bh2), br.Get());
+                });
+            if (!hueBmp) return nullptr;
+            hueW = w;
+            hueH = h;
+            return hueBmp.Get();
+        }
+
+        // 透明度条：棋盘底 + 当前色 0→100% 的 alpha 渐变（颜色变了才重建）
+        // 用棋盘底而不是纯白/纯色底：选白色或深色时也能一眼看出"透明度"，
+        // 否则整条会糊成一条纯色。
+        ID2D1Bitmap1* ensureAlpha(ID2D1DeviceContext* ctx, float w, float h, uint32_t fillRgb)
+        {
+            if (alphaBmp && alphaRgb == fillRgb
+                && std::fabs(w - alphaW) < 0.5f && std::fabs(h - alphaH) < 0.5f)
+                return alphaBmp.Get();
+            alphaBmp = bake(ctx, w, h, [fillRgb](ID2D1DeviceContext* c, float bw2, float bh2) {
+                const float cell = 6.f;
+                ComPtr<ID2D1SolidColorBrush> light, dark;
+                c->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.92f, 0.92f), light.GetAddressOf());
+                c->CreateSolidColorBrush(D2D1::ColorF(0.70f, 0.70f, 0.70f), dark.GetAddressOf());
+                if (light && dark) {
+                    int row = 0;
+                    for (float y = 0.f; y < bh2; y += cell, ++row) {
+                        int col = 0;
+                        for (float x = 0.f; x < bw2; x += cell, ++col) {
+                            auto* br = ((row + col) & 1) ? dark.Get() : light.Get();
+                            c->FillRectangle(D2D1::RectF(x, y,
+                                (std::min)(x + cell, bw2), (std::min)(y + cell, bh2)), br);
+                        }
+                    }
+                }
+                D2D1_COLOR_F c0 = HueColor(fillRgb);
+                c0.a = 0.f;
+                D2D1_COLOR_F c1 = HueColor(fillRgb);
+                c1.a = 1.f;
+                D2D1_GRADIENT_STOP stops[2]{ { 0.f, c0 }, { 1.f, c1 } };
+                ComPtr<ID2D1GradientStopCollection> col;
+                c->CreateGradientStopCollection(stops, 2, col.GetAddressOf());
+                ComPtr<ID2D1LinearGradientBrush> br;
+                c->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(bw2, 0.f)),
+                    col.Get(), br.GetAddressOf());
+                if (br) c->FillRectangle(D2D1::RectF(0.f, 0.f, bw2, bh2), br.Get());
+                });
+            if (!alphaBmp) return nullptr;
+            alphaRgb = fillRgb;
+            alphaW = w;
+            alphaH = h;
+            return alphaBmp.Get();
+        }
+
+        static D2D1_COLOR_F HueColor(uint32_t rgb)
+        {
+            return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.f, ((rgb >> 8) & 0xFF) / 255.f, (rgb & 0xFF) / 255.f, 1.f);
+        }
+
+        // 指针：16×16 白圈（3px 内描边）+ 当前色填充 + 一圈淡影
+        static void drawThumb(ID2D1DeviceContext* ctx, float cx, float cy, uint32_t fillRgb, float d)
+        {
+            ComPtr<ID2D1SolidColorBrush> shadow;
+            ctx->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.28f), shadow.GetAddressOf());
+            ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 9.5f * d, 9.5f * d), shadow.Get(), 1.f * d);
+
+            ComPtr<ID2D1SolidColorBrush> fill;
+            ctx->CreateSolidColorBrush(HueColor(fillRgb), fill.GetAddressOf());
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.5f * d, 6.5f * d), fill.Get());
+
+            ComPtr<ID2D1SolidColorBrush> ring;
+            ctx->CreateSolidColorBrush(D2D1::ColorF(1.f, 1.f, 1.f, 1.f), ring.GetAddressOf());
+            ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.f * d, 8.f * d), ring.Get(), 3.f * d);
+        }
+    };
+
+    class PickLoupe;
+
+    class LoupeCanvas : public Ling::Canvas
+    {
+    public:
+        // 放大镜每帧都要重画（跟随光标），必须走 swap chain：
+        // CompositionDrawingSurface 每帧 BeginDraw/EndDraw 都要映射一次共享表面，
+        // 60 帧下开销足以让放大镜明显落后于光标。
+        explicit LoupeCanvas(Ling::WinBase* w) : Ling::Canvas(w) { enableSwapChain(); }
+        void layout() override;
+        void paint();
+        PickLoupe* owner{ nullptr };
+    };
+
+    // 吸色放大镜浮窗（设计稿 180_732）：200×64 白底圆角框，
+    // 左侧 7×7 放大格 + 中心格描边，右侧色块/#RRGGBB + 「单击确认颜色」。
+    // 置顶 + 点击穿透：跟随光标、全屏可见，但不抢鼠标（点击仍落到持有捕获的编辑窗口）。
+    class PickLoupe : public Ling::WinBase
+    {
+    public:
+        explicit PickLoupe(Ling::WinBase* owner)
+        {
+            dpi = (owner && owner->dpi > 0.f) ? owner->dpi : 1.f;
+            w = kW * dpi;
+            h = kH * dpi;
+            createNativeWindow(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT, WS_POPUP);
+            if (owner && owner->hwnd && hwnd)
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, (LONG_PTR)owner->hwnd);
+            body->setBg(0);
+            canvas_ = body->makeChild<LoupeCanvas>();
+            canvas_->setPositionType(Ling::Position::Absolute);
+            canvas_->setPosition(Ling::Edge::Left, 0.f);
+            canvas_->setPosition(Ling::Edge::Top, 0.f);
+            canvas_->setSize(kW, kH);
+            canvas_->owner = this;
+        }
+
+        ~PickLoupe()
+        {
+            if (dib_) { DeleteObject(dib_); dib_ = nullptr; }
+            if (memDc_) { DeleteDC(memDc_); memDc_ = nullptr; }
+            if (hwnd) { close(); hwnd = nullptr; }
+        }
+
+        // 跟随光标（屏幕坐标），刷新放大格与色号。
+        // 位置没变就整帧跳过：吸色时定时器和 mouseMove 会同时喂进来，
+        // 同一位置重复 BitBlt + 全窗重绘纯属白做，正是"不跟手"的来源。
+        void updateAt(POINT sp)
+        {
+            if (!hwnd) return;
+            if (shown_ && sp.x == lastSp_.x && sp.y == lastSp_.y) return;
+            if (!capture(sp)) return;
+            lastSp_ = sp;
+            color_ = cells_[(kGrid / 2) * kGrid + kGrid / 2];
+            MONITORINFO mi{ sizeof(MONITORINFO) };
+            HMONITOR mon = MonitorFromPoint(sp, MONITOR_DEFAULTTONEAREST);
+            if (mon) GetMonitorInfo(mon, &mi);
+            const LONG gap = (LONG)std::lround(18.f * dpi);
+            LONG x = sp.x + gap;
+            LONG y = sp.y + gap;
+            if (x + (LONG)w > mi.rcWork.right) x = sp.x - gap - (LONG)w;
+            if (y + (LONG)h > mi.rcWork.bottom) y = sp.y - gap - (LONG)h;
+            if (x < mi.rcWork.left) x = mi.rcWork.left;
+            if (y < mi.rcWork.top) y = mi.rcWork.top;
+            setPosition(x, y);
+            if (!shown_) {
+                shown_ = true;
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, (int)w, (int)h,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            }
+            if (canvas_) canvas_->paint();
+        }
+
+        void paintLoupe(ID2D1DeviceContext* ctx, float pw, float ph)
+        {
+            const float d = (dpi > 0.f) ? dpi : 1.f;
+            auto brush = [ctx](uint32_t rgba) {
+                ComPtr<ID2D1SolidColorBrush> b;
+                ctx->CreateSolidColorBrush(Ling::Color(rgba).getD2DColor(), b.GetAddressOf());
+                return b;
+            };
+            const auto white = brush(ImageEditTheme::windowBg);   // 跟随软件主题
+            const auto line = brush(ImageEditTheme::cardLine);
+            const uint32_t gridRgba = ImageEditTheme::dark ? 0xFFFFFF26u : 0x0000001Au;
+            const uint32_t hubRgba = ImageEditTheme::dark ? 0xFFFFFFAAu : 0x00000088u;
+            const D2D1_ROUNDED_RECT panel = D2D1::RoundedRect(
+                D2D1::RectF(0.5f, 0.5f, pw - 0.5f, ph - 0.5f), 10.f * d, 10.f * d);
+            if (white) ctx->FillRoundedRectangle(panel, white.Get());
+
+            // —— 放大格 50×50 @ (6,6)
+            const float gx = 6.f * d, gy = 6.f * d, gs = 50.f * d;
+            const float cell = gs / kGrid;
+            ComPtr<ID2D1Factory> fac;
+            ctx->GetFactory(fac.GetAddressOf());
+            ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+            if (fac) {
+                fac->CreateRoundedRectangleGeometry(
+                    D2D1::RoundedRect(D2D1::RectF(gx, gy, gx + gs, gy + gs), 5.f * d, 5.f * d),
+                    clipGeo.GetAddressOf());
+            }
+            if (clipGeo) {
+                const D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+                    D2D1::InfiniteRect(), clipGeo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx->PushLayer(&lp, nullptr);
+            }
+            // 7×7 抓图 → 一张位图一次缩放贴进去（最近邻，格子边界不糊）：
+            // 逐格建画刷 + 49 次 FillRectangle 在跟随光标时是纯浪费。
+            {
+                BYTE bgra[kGrid * kGrid * 4]{};
+                for (int i = 0; i < kGrid * kGrid; ++i) {
+                    bgra[i * 4 + 0] = (BYTE)(cells_[i] & 0xFF);
+                    bgra[i * 4 + 1] = (BYTE)((cells_[i] >> 8) & 0xFF);
+                    bgra[i * 4 + 2] = (BYTE)((cells_[i] >> 16) & 0xFF);
+                    bgra[i * 4 + 3] = 0xFF;
+                }
+                const D2D1_BITMAP_PROPERTIES bp{
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f };
+                ComPtr<ID2D1Bitmap> shot;
+                if (SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(kGrid, kGrid), bgra, kGrid * 4,
+                    bp, shot.GetAddressOf())) && shot) {
+                    ctx->DrawBitmap(shot.Get(), D2D1::RectF(gx, gy, gx + gs, gy + gs), 1.f,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                }
+            }
+            if (const auto grid = brush(gridRgba)) {
+                for (int i = 1; i < kGrid; ++i) {
+                    const float x = gx + i * cell;
+                    ctx->DrawLine(D2D1::Point2F(x, gy), D2D1::Point2F(x, gy + gs), grid.Get(), 1.f * d);
+                    const float y = gy + i * cell;
+                    ctx->DrawLine(D2D1::Point2F(gx, y), D2D1::Point2F(gx + gs, y), grid.Get(), 1.f * d);
+                }
+            }
+            if (const auto hub = brush(hubRgba)) {
+                const int mid = kGrid / 2;
+                ctx->DrawRectangle(D2D1::RectF(gx + mid * cell, gy + mid * cell,
+                    gx + (mid + 1) * cell, gy + (mid + 1) * cell), hub.Get(), 1.f * d);
+            }
+            if (clipGeo) ctx->PopLayer();
+            if (line) {
+                ctx->DrawRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(gx, gy, gx + gs, gy + gs), 5.f * d, 5.f * d),
+                    line.Get(), 1.f * d);
+            }
+
+            // —— 色块 + 色号
+            const float sx = 66.f * d, sy = 14.f * d, ss = 16.f * d;
+            if (const auto sw = brush((color_ << 8) | 0xFFu)) {
+                ctx->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(sx, sy, sx + ss, sy + ss), 4.f * d, 4.f * d), sw.Get());
+            }
+            if (line) {
+                ctx->DrawRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(sx, sy, sx + ss, sy + ss), 4.f * d, 4.f * d),
+                    line.Get(), 1.f * d);
+            }
+            // 文本布局缓存：提示行/图标只建一次，色号只在颜色变化时重建。
+            // CreateTextLayout 每帧建三次在跟随光标时也是明显开销。
+            if (!hexLay_ || hexStamp_ != color_) {
+                wchar_t hex[16]{};
+                swprintf_s(hex, L"#%06X", (unsigned)(color_ & 0xFFFFFF));
+                makeLayout(hexLay_, hex, L"Microsoft YaHei UI", 12.f);
+                hexStamp_ = color_;
+            }
+            if (!hintLay_) makeLayout(hintLay_, L"单击确认颜色", L"Microsoft YaHei UI", 10.f);
+            if (!iconLay_) makeLayout(iconLay_, Icon::Cursor, Icon::Family, 16.f);
+            drawText(ctx, hexLay_.Get(), ImageEditTheme::fg, sx + 21.f * d, sy - 1.f * d);
+            // 提示行：光标1 图标（\ue634）+「单击确认颜色」
+            drawText(ctx, iconLay_.Get(), ImageEditTheme::fgMuted, sx, 38.f * d);
+            drawText(ctx, hintLay_.Get(), ImageEditTheme::fgMuted, sx + 21.f * d, 40.f * d);
+
+            if (line) ctx->DrawRoundedRectangle(panel, line.Get(), 1.f * d);
+        }
+
+    private:
+        bool makeLayout(ComPtr<IDWriteTextLayout>& slot, const std::wstring& text,
+            const wchar_t* family, float sizeLogical)
+        {
+            slot.Reset();
+            auto* d2d = Ling::D2D::get();
+            if (!d2d || !d2d->dwriteFactory) return false;
+            // 图标字体是应用内自定义字体集合（不在系统集合里）：必须用 customFormats，
+            // 直接 CreateTextFormat 会找不到字形而显示成方框。
+            IDWriteTextFormat* fmt = nullptr;
+            ComPtr<IDWriteTextFormat> owned;
+            std::wstring key{ family };
+            std::transform(key.begin(), key.end(), key.begin(), ::towlower);
+            auto it = d2d->customFormats.find(key);
+            if (it != d2d->customFormats.end()) {
+                fmt = it->second.Get();
+            }
+            else {
+                d2d->dwriteFactory->CreateTextFormat(family, nullptr,
+                    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    sizeLogical * dpi, L"", owned.GetAddressOf());
+                if (!owned) return false;
+                fmt = owned.Get();
+            }
+            d2d->dwriteFactory->CreateTextLayout(text.c_str(), (UINT32)text.size(), fmt,
+                180.f * dpi, 24.f * dpi, slot.GetAddressOf());
+            if (!slot) return false;
+            slot->SetFontSize(sizeLogical * dpi, { 0, INT_MAX });
+            return true;
+        }
+
+        static void drawText(ID2D1DeviceContext* ctx, IDWriteTextLayout* lay,
+            uint32_t rgba, float x, float y)
+        {
+            if (!lay) return;
+            ComPtr<ID2D1SolidColorBrush> b;
+            ctx->CreateSolidColorBrush(Ling::Color(rgba).getD2DColor(), b.GetAddressOf());
+            if (b) ctx->DrawTextLayout(D2D1::Point2F(x, y), lay, b.Get());
+        }
+
+        // 以光标为中心抓 7×7 个屏幕像素（BGRA→RGB）。
+        // DIB/内存 DC 复用：跟随时每帧 CreateDIBSection + DeleteObject 是不必要的开销。
+        bool capture(POINT sp)
+        {
+            HDC screen = GetDC(nullptr);
+            if (!screen) return false;
+            if (!memDc_) memDc_ = CreateCompatibleDC(screen);
+            if (!dib_) {
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = kGrid;
+                bi.bmiHeader.biHeight = -kGrid;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                dib_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &dibBits_, nullptr, 0);
+            }
+            bool ok = false;
+            if (memDc_ && dib_ && dibBits_) {
+                HGDIOBJ old = SelectObject(memDc_, dib_);
+                const int half = kGrid / 2;
+                ok = BitBlt(memDc_, 0, 0, kGrid, kGrid, screen, sp.x - half, sp.y - half,
+                    SRCCOPY | CAPTUREBLT) != FALSE;
+                SelectObject(memDc_, old);
+                if (ok) {
+                    const BYTE* p = static_cast<const BYTE*>(dibBits_);
+                    for (int i = 0; i < kGrid * kGrid; ++i) {
+                        cells_[i] = ((uint32_t)p[i * 4 + 2] << 16)
+                            | ((uint32_t)p[i * 4 + 1] << 8) | p[i * 4];
+                    }
+                }
+            }
+            ReleaseDC(nullptr, screen);
+            return ok;
+        }
+
+        static constexpr float kW{ 200.f }, kH{ 64.f };
+        static constexpr int kGrid{ 7 };
+        LoupeCanvas* canvas_{ nullptr };
+        bool shown_{ false };
+        POINT lastSp_{ -1000000, -1000000 };
+        uint32_t color_{ 0 };
+        uint32_t cells_[kGrid * kGrid]{};
+        HDC memDc_{ nullptr };
+        HBITMAP dib_{ nullptr };
+        void* dibBits_{ nullptr };
+        // 文本布局缓存（提示行/图标常驻，色号随颜色重建）
+        ComPtr<IDWriteTextLayout> hexLay_, hintLay_, iconLay_;
+        uint32_t hexStamp_{ 0xFFFFFFFFu };
+    };
+
+    void LoupeCanvas::layout()
+    {
+        Ling::Canvas::layout();
+        paint();
+    }
+
+    void LoupeCanvas::paint()
+    {
+        auto ctx = startPaint();
+        if (!ctx) return;
+        ctx->Clear(0);
+        if (owner) owner->paintLoupe(ctx, w, h);
+        finishPaint();
+    }
+}
+
+// 内嵌取色板的状态与子控件（真正建在宿主窗口的节点树里，不再是独立窗口）
+struct ImageEditColorPicker::Impl
+{
+    ImageEditColorPicker* self{ nullptr };
+    Ling::WinBase* win{ nullptr };
+    Ling::Button* anchor{ nullptr };
+    Ling::Node* contentArea{ nullptr };
+    std::function<void(uint32_t, int)> apply;
+    std::function<void()> dismiss;
+
+    ChromeCanvas* chrome{ nullptr };
+    PickerCanvas* canvas{ nullptr };
+    Ling::Button* pickBtn{ nullptr };
+    Ling::Label* swatch{ nullptr };
+    Ling::TextBox* hexBox{ nullptr };
+    Ling::TextBox* alphaBox{ nullptr };
+
+    uint32_t rgb{ 0xFFFFFF };
+    int percent{ 100 };
+    int minPct{ 0 }, maxPct{ 100 };
+    float hue{ 0.f }, sat{ 1.f }, val{ 1.f };
+    int dragZone{ -1 };
+    bool picking{ false };
+    bool ignoreUp{ false };   // 开启吸色那一次按下对应的松开，不算提交
+    bool finishing{ false };  // 已单击取色：等这次松开也被吞掉后再退出吸色
+    bool syncing{ false };
+    int sampleLogCount{ 0 };  // 诊断日志节流（吸色流程确认可用后连同 pickLog 一起删）
+    bool loggedPlace{ false };
+    std::unique_ptr<PickLoupe> loupe;   // 吸色放大镜浮窗（吸色期间存在）
+    bool attached{ false };
+    float lastLeft{ 1e9f }, lastTop{ 1e9f };
+    // 面板左上角（窗口客户区物理坐标）与物理尺寸：命中测试用它，不依赖布局结果
+    float baseX{ 1e9f }, baseY{ 1e9f }, panelW{ 0.f }, panelH{ 0.f };
+
+    winrt::event_token downTok{}, moveTok{}, upTok{}, wheelTok{}, capTok{}, timerTok{};
+    // 吸色期间用定时器轮询光标位置：即使某些环境下窗口收不到鼠标移动，也能持续吸色
+    static constexpr UINT kPickTimer{ 0x7A11 };
+
+    void start(Ling::Button* a, Ling::Node* content, uint32_t rgba, int pct,
+        int minPercent, int maxPercent,
+        std::function<void(uint32_t, int)> applyFn, std::function<void()> dismissFn)
+    {
+        anchor = a;
+        contentArea = content;
+        apply = std::move(applyFn);
+        dismiss = std::move(dismissFn);
+        minPct = std::clamp(minPercent, 0, 100);
+        maxPct = std::clamp(maxPercent, minPct + 1, 100);
+        percent = std::clamp(pct, minPct, maxPct);
+        rgb = (rgba >> 8) & 0xFFFFFFu;
+        rgbToHsv(rgb, hue, sat, val);
+        const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+        panelW = kPanelW * d;
+        panelH = kPanelH * d;
+
+        buildUi();
+        attach();
+        place();
+        win->refresh();
+    }
+
+    // 宿主窗口事件：点面板外面 = 收起；面板内部交给子控件/拖动区。
+    // 这些监听在触发它的点击派发结束后才挂（宿主用调度队列延后 start），
+    // 所以不会把"打开面板的那一次按下"当成点外面。
+    void attach()
+    {
+        if (attached || !win) return;
+        attached = true;
+        downTok = win->onMouseDown.add([this](POINT pos, bool right) {
+            pickLog(L"down pos=(%d,%d) right=%d picking=%d hit=%d inPick=%d",
+                (int)pos.x, (int)pos.y, (int)right, (int)picking, (int)hitTest(pos),
+                (int)inRect(pos, kPadL, kPadT + kPickY, kPickSize, kPickSize));
+            if (right) {
+                if (picking) stopPicking();
+                return;
+            }
+            if (picking) {
+                // 吸色模式：再点吸管 = 取消；点面板其它地方 = 取消后正常操作；
+                // 点面板外任意位置 = 取该处颜色并结束
+                if (inRect(pos, kPadL, kPadT + kPickY, kPickSize, kPickSize)) {
+                    stopPicking();
+                    return;
+                }
+                if (hitTest(pos)) {
+                    stopPicking();
+                    onDown(pos);
+                    return;
+                }
+                // 面板外单击 = 取色。先吞掉这次按下，等本次松开也吞掉后再退出吸色，
+                // 否则松开会落到光标下面的其它窗口，像点了别人一下。
+                pickAtClient(pos);
+                finishing = true;
+                if (win) win->killTimer(kPickTimer);
+                loupe.reset();   // 单击确认的同时关掉放大镜
+                return;
+            }
+            if (!hitTest(pos)) {
+                if (dismiss) dismiss();
+                return;
+            }
+            onDown(pos);
+            });
+        moveTok = win->onMouseMove.add([this](POINT pos) { onMove(pos); });
+        upTok = win->onMouseUp.add([this](POINT, bool) {
+            if (picking) {
+                if (finishing) {
+                    // 取色的那次单击：按下已被吞，松开也在这里吞掉再退出吸色
+                    finishing = false;
+                    stopPicking();
+                    return;
+                }
+                // 开启吸色的那一次松开不算提交；之后保持吸色模式等单击取色
+                if (ignoreUp) ignoreUp = false;
+                return;
+            }
+            onUp();
+            });
+        wheelTok = win->onMouseWheel.add([this](POINT pos, float space) {
+            if (space != 0.f && hitTest(pos) && wheelAdjust(pos, space > 0.f ? 1 : -1))
+                return;   // 滑条/百分比上的滚轮用于调值，不再重定位
+            place();
+            });
+        capTok = win->onCaptureLost.add([this]() {
+            dragZone = -1;
+            if (picking) stopPicking();
+            });
+        timerTok = win->onTimer.add([this](UINT id) {
+            if (picking && !finishing && id == kPickTimer) pickAtCursor();
+            });
+    }
+
+    void detach()
+    {
+        if (!attached || !win) return;
+        attached = false;
+        if (picking) {
+            picking = false;
+            loupe.reset();
+            if (win->hwnd && GetCapture() == win->hwnd) ReleaseCapture();
+        }
+        win->onMouseDown.remove(downTok);
+        win->onMouseMove.remove(moveTok);
+        win->onMouseUp.remove(upTok);
+        win->onMouseWheel.remove(wheelTok);
+        win->onCaptureLost.remove(capTok);
+        win->onTimer.remove(timerTok);
+        win->killTimer(kPickTimer);
+    }
+
+    // 面板矩形（客户区物理坐标）：用 place() 记下的原点计算，面板刚建好/正在换位也不受影响
+    bool hitTest(POINT pos) const
+    {
+        return pos.x >= baseX && pos.y >= baseY
+            && pos.x < baseX + panelW && pos.y < baseY + panelH;
+    }
+
+    // 设计坐标（逻辑）→ 客户区物理矩形，用来判色板/滑条命中
+    bool inRect(POINT pos, float x, float y, float w, float h) const
+    {
+        const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+        const float l = baseX + x * d, t = baseY + y * d;
+        return pos.x >= l && pos.x < l + w * d && pos.y >= t && pos.y < t + h * d;
+    }
+
+    void buildUi()
+    {
+        self->setPositionType(Ling::Position::Absolute);
+        self->setSize(kPanelW, kPanelH);
+        self->setBg(0);
+
+        // 底板（只画一次；圆角用工具栏气泡同一套超采样绘制，无锯齿）
+        chrome = self->makeChild<ChromeCanvas>();
+        chrome->setPositionType(Ling::Position::Absolute);
+        chrome->setPosition(Ling::Edge::Left, 0.f);
+        chrome->setPosition(Ling::Edge::Top, 0.f);
+        chrome->setSize(kPanelW, kPanelH);
+        chrome->bg = ImageEditTheme::windowBg;
+
+        // 色板 + 两条滑条画在同一块 Canvas 上（铺满面板宽、下方留出指针余量）
+        canvas = self->makeChild<PickerCanvas>();
+        canvas->setPositionType(Ling::Position::Absolute);
+        canvas->setPosition(Ling::Edge::Left, 0.f);
+        canvas->setPosition(Ling::Edge::Top, 0.f);
+        canvas->setSize(kCanvasW, kCanvasSurfaceH);
+
+        // 命中区（色板 / 两条滑条）不再建节点：直接用面板原点 + 设计坐标计算，
+        // 不依赖布局是否已经跑完，避免刚弹出时坐标还是 0 导致点不中。
+        // 吸管：垂直居中在两条滑条之间（设计稿里 38 高的滑条栈居中）
+        pickBtn = self->makeChild<Ling::Button>();
+        pickBtn->setPositionType(Ling::Position::Absolute);
+        pickBtn->setPosition(Ling::Edge::Left, kPadL);
+        pickBtn->setPosition(Ling::Edge::Top, kPadT + kPickY);
+        pickBtn->setSize(kPickSize, kPickSize);
+        pickBtn->setBg(ImageEditTheme::trackBg);
+        pickBtn->setHoverBg(ImageEditTheme::hoverBg);
+        pickBtn->setBorderRadius(5.f);
+        pickBtn->setText(Icon::Eyedropper);
+        pickBtn->setFontFamily(Icon::Family);
+        pickBtn->setFontSize(20.f);
+        pickBtn->setColor(ImageEditTheme::fgMuted);
+        pickBtn->setHoverColor(ImageEditTheme::fg);
+
+        // #RRGGBB 输入（左） + 透明度百分比输入（右），两个输入框与色板/滑条双向联动
+        auto* hexRow = self->makeChild<Ling::Node>();
+        hexRow->setPositionType(Ling::Position::Absolute);
+        hexRow->setPosition(Ling::Edge::Left, kPadL);
+        hexRow->setPosition(Ling::Edge::Top, kPadT + kHexY);
+        hexRow->setSize(kHexRowW, kRowH);
+        hexRow->setBg(ImageEditTheme::inputBg);
+        hexRow->setBorderRadius(5.f);
+
+        swatch = hexRow->makeChild<Ling::Label>();
+        swatch->setPositionType(Ling::Position::Absolute);
+        swatch->setPosition(Ling::Edge::Left, 5.f);
+        swatch->setPosition(Ling::Edge::Top, 5.f);
+        swatch->setSize(18.f, 18.f);
+        swatch->setBorderRadius(4.f);
+
+        hexBox = hexRow->makeChild<Ling::TextBox>();
+        hexBox->setPositionType(Ling::Position::Absolute);
+        hexBox->setPosition(Ling::Edge::Left, 29.f);
+        hexBox->setPosition(Ling::Edge::Top, 0.f);
+        hexBox->setSize(kHexRowW - 34.f, kRowH);
+        hexBox->setBg(0);
+        hexBox->setPadding(0.f);
+        hexBox->setSingleLine(true);
+        hexBox->setVerticalCenter(true);
+        hexBox->setColor(ImageEditTheme::fg);
+        hexBox->setFontSize(12.f);
+        hexBox->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text) {
+            if (syncing) return;
+            uint32_t v = 0;
+            if (!parseHexColor(text, v)) return;
+            if (v == rgb) return;
+            rgb = v;
+            rgbToHsv(rgb, hue, sat, val);
+            sync();
+            emit();
+            });
+        // 输入中途没凑满 6 位就失焦：把框里内容收回当前颜色
+        hexBox->onFocusChanged.add([this](Ling::TextBox*, bool focused) {
+            if (!focused) sync();
+            });
+
+        auto* alphaRow = self->makeChild<Ling::Node>();
+        alphaRow->setPositionType(Ling::Position::Absolute);
+        alphaRow->setPosition(Ling::Edge::Right, 12.f);
+        alphaRow->setPosition(Ling::Edge::Top, kPadT + kHexY);
+        alphaRow->setSize(kAlphaRowW, kRowH);
+        alphaRow->setBg(ImageEditTheme::inputBg);
+        alphaRow->setBorderRadius(5.f);
+
+        alphaBox = alphaRow->makeChild<Ling::TextBox>();
+        alphaBox->setPositionType(Ling::Position::Absolute);
+        alphaBox->setPosition(Ling::Edge::Left, 5.f);
+        alphaBox->setPosition(Ling::Edge::Top, 0.f);
+        alphaBox->setSize(22.f, kRowH);
+        alphaBox->setBg(0);
+        alphaBox->setPadding(0.f);
+        alphaBox->setSingleLine(true);
+        alphaBox->setVerticalCenter(true);
+        alphaBox->setColor(ImageEditTheme::fg);
+        alphaBox->setFontSize(12.f);
+        alphaBox->setPlaceholder(L"100");
+        alphaBox->setPlaceholderColor(ImageEditTheme::placeholder);
+        alphaBox->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text) {
+            if (syncing) return;
+            const int p = std::clamp(_wtoi(text.c_str()), minPct, maxPct);
+            if (p == percent) return;
+            percent = p;
+            sync();
+            emit();
+            });
+        alphaBox->onFocusChanged.add([this](Ling::TextBox*, bool focused) {
+            if (!focused) sync();
+            });
+
+        auto* unit = alphaRow->makeChild<Ling::Label>();
+        unit->setPositionType(Ling::Position::Absolute);
+        unit->setPosition(Ling::Edge::Right, 3.f);
+        unit->setPosition(Ling::Edge::Top, 7.f);
+        unit->setSize(12.f, 14.f);
+        unit->setText(L"%");
+        unit->setFontSize(10.f);
+        unit->setJustifyContent(Ling::Justify::End);
+        unit->setColor(ImageEditTheme::unitDim);
+
+        // 6 个预设色
+        for (int i = 0; i < 6; ++i) {
+            auto* btn = self->makeChild<Ling::Button>();
+            btn->setPositionType(Ling::Position::Absolute);
+            btn->setPosition(Ling::Edge::Left, kPadL + i * (kPresetBox + kPresetGap));
+            btn->setPosition(Ling::Edge::Top, kPadT + kPresetTop);
+            btn->setSize(kPresetBox, kPresetBox);
+            btn->setBg(0);
+            btn->setHoverBg(0);
+            btn->setBorderRadius(0.f);
+            btn->setBorder(0.f, 0);
+            auto* chip = btn->makeChild<Ling::Label>();
+            chip->setPositionType(Ling::Position::Absolute);
+            chip->setPosition(Ling::Edge::Left, 3.f);
+            chip->setPosition(Ling::Edge::Top, 3.f);
+            chip->setSize(18.f, 18.f);
+            chip->setBg(kPresets[i]);
+            chip->setBorderRadius(4.f);
+            if ((kPresets[i] >> 8) == 0xFFFFFF) chip->setBorder(1.f, 0xA8A8A8FF);
+            const uint32_t c = kPresets[i];
+            btn->onClick.add([this, c](Ling::Button*) {
+                rgb = (c >> 8) & 0xFFFFFFu;
+                rgbToHsv(rgb, hue, sat, val);
+                sync();
+                emit();
+                });
+        }
+        sync();
+    }
+
+    // 右侧：面板右缘距内容区右缘 12，纵向以锚定行居中，再夹在浮层容器内
+    void place()
+    {
+        if (!win || !anchor || !contentArea || !self->parent) return;
+        const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+        float scrollY = 0.f;
+        for (Ling::Node* p = anchor->parent; p; p = p->parent)
+            if (auto* sb = castAs<Ling::ScrollerBox>(p)) scrollY += sb->getScrollY();
+
+        const float anchorCenterY = anchor->y - scrollY + anchor->h * 0.5f;
+        const float contentRight = contentArea->x + contentArea->w;
+        Ling::Node* par = self->parent;
+        const float pw = kPanelW * d, ph = kPanelH * d;
+        const float m = 14.f * d;
+
+        float left = contentRight - 12.f * d - pw;
+        float top = anchorCenterY - ph * 0.5f;
+        left = std::clamp(left, par->x + m, par->x + par->w - m - pw);
+        top = std::clamp(top, par->y + m, par->y + par->h - m - ph);
+
+        const float leftLocal = (left - par->x) / d;
+        const float topLocal = (top - par->y) / d;
+        // 命中测试用的绝对原点：定位是否变化都要跟着更新
+        baseX = left;
+        baseY = top;
+        if (!loggedPlace) {
+            loggedPlace = true;
+            pickLog(L"place base=(%.0f,%.0f) panel=(%.0fx%.0f) dpi=%.2f anchorY=%.0f contentRight=%.0f",
+                baseX, baseY, panelW, panelH, d, anchorCenterY, contentRight);
+        }
+        if (std::fabs(leftLocal - lastLeft) < 0.01f && std::fabs(topLocal - lastTop) < 0.01f)
+            return;
+        lastLeft = leftLocal;
+        lastTop = topLocal;
+        self->setPosition(Ling::Edge::Left, leftLocal);
+        self->setPosition(Ling::Edge::Top, topLocal);
+        win->refresh();
+    }
+
+    // 颜色/透明度 → 色板、滑条、色块、两个输入框（正在输入的框不改写，避免打断输入）
+    void sync()
+    {
+        if (!canvas) return;
+        canvas->hue = hue;
+        canvas->sat = sat;
+        canvas->val = val;
+        canvas->alpha = (percent - minPct) / (float)(maxPct - minPct);
+        canvas->rgb = rgb;
+        canvas->paint();
+
+        syncing = true;
+        if (swatch) {
+            swatch->setBg((rgb << 8) | 0xFFu);
+            swatch->setBorder(0.f, 0);   // 无描边（圆角描边看起来像噪点）
+        }
+        if (hexBox && !hexBox->isFocused()) {
+            wchar_t buf[16]{};
+            swprintf_s(buf, L"#%06X", (unsigned)(rgb & 0xFFFFFF));
+            hexBox->setText(buf);
+        }
+        if (alphaBox && !alphaBox->isFocused())
+            alphaBox->setText(std::to_wstring(percent));
+        syncing = false;
+    }
+
+    void emit()
+    {
+        // 回给属性栏的是 Ling 的 RRGGBBAA
+        const uint32_t alpha = (uint32_t)std::lround(percent * 2.55);
+        if (apply) apply((rgb << 8) | alpha, percent);
+    }
+
+    int zoneAt(POINT pos) const
+    {
+        if (inRect(pos, kPadL, kPadT, kBoardW, kBoardH)) return 0;
+        if (inRect(pos, kPadL + kStripX - kStripHitPad, kPadT + kHueY - 6.f,
+            kStripW + kStripHitPad * 2.f, kStripH + 12.f)) return 1;
+        if (inRect(pos, kPadL + kStripX - kStripHitPad, kPadT + kAlphaY - 6.f,
+            kStripW + kStripHitPad * 2.f, kStripH + 12.f)) return 2;
+        return -1;
+    }
+
+    // 滚轮：透明度（滑条 / 百分比输入框）±1；色相条 ±1%；返回是否消费
+    bool wheelAdjust(POINT pos, int dir)
+    {
+        const float pctBoxX = kPanelW - 12.f - kAlphaRowW;
+        const bool onAlphaBar = inRect(pos, kPadL + kStripX - kStripHitPad, kPadT + kAlphaY - 6.f,
+            kStripW + kStripHitPad * 2.f, kStripH + 12.f);
+        const bool onPctBox = inRect(pos, pctBoxX, kPadT + kHexY, kAlphaRowW, kRowH);
+        if (onAlphaBar || onPctBox) {
+            const int nv = std::clamp(percent + dir, minPct, maxPct);
+            if (nv != percent) {
+                percent = nv;
+                sync();
+                emit();
+            }
+            return true;
+        }
+        const bool onHueBar = inRect(pos, kPadL + kStripX - kStripHitPad, kPadT + kHueY - 6.f,
+            kStripW + kStripHitPad * 2.f, kStripH + 12.f);
+        if (onHueBar) {
+            hue = std::fmod(hue + dir * 0.01f + 1.f, 1.f);
+            uint32_t out = 0;
+            hsvToRgb(hue, sat, val, out);
+            rgb = out;
+            sync();
+            emit();
+            return true;
+        }
+        return false;
+    }
+
+    void applyZone(int zone, POINT pos)
+    {
+        const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+        if (d <= 0.f || panelW <= 0.f) return;
+        // 鼠标相对面板左上角的设计坐标
+        const float lx = (pos.x - baseX) / d;
+        const float ly = (pos.y - baseY) / d;
+        if (zone == 0) {
+            sat = std::clamp((lx - kPadL) / kBoardW, 0.f, 1.f);
+            val = 1.f - std::clamp((ly - kPadT) / kBoardH, 0.f, 1.f);
+            uint32_t out = 0;
+            hsvToRgb(hue, sat, val, out);
+            rgb = out;
+        }
+        else if (zone == 1) {
+            hue = std::clamp((lx - kPadL - kStripX) / kStripW, 0.f, 1.f);
+            uint32_t out = 0;
+            hsvToRgb(hue, sat, val, out);
+            rgb = out;
+        }
+        else {
+            const float fx = std::clamp((lx - kPadL - kStripX) / kStripW, 0.f, 1.f);
+            percent = minPct + (int)std::lround(fx * (maxPct - minPct));
+        }
+        sync();
+        emit();
+    }
+
+    // 屏幕取色：1×1 DIB + BitBlt（失败再退回 GetPixel）
+    uint32_t sampleScreen(POINT screen, bool* bltOk = nullptr, bool* pixelOk = nullptr) const
+    {
+        bool okBlt = false, okPix = false;
+        HDC screenDc = GetDC(nullptr);
+        if (!screenDc) return rgb;
+        uint32_t out = rgb;
+        HDC mem = CreateCompatibleDC(screenDc);
+        if (mem) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 1;
+            bi.bmiHeader.biHeight = -1;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HBITMAP bmp = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bmp && bits) {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                if (BitBlt(mem, 0, 0, 1, 1, screenDc, screen.x, screen.y, SRCCOPY | CAPTUREBLT)) {
+                    const BYTE* p = static_cast<const BYTE*>(bits);
+                    out = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+                    okBlt = true;
+                }
+                SelectObject(mem, old);
+            }
+            if (bmp) DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        // BitBlt 失败时退回 GetPixel（两种取法互为兜底）
+        if (!okBlt) {
+            const COLORREF c = GetPixel(screenDc, screen.x, screen.y);
+            if (c != CLR_INVALID) {
+                out = (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
+                okPix = true;
+            }
+        }
+        ReleaseDC(nullptr, screenDc);
+        if (bltOk) *bltOk = okBlt;
+        if (pixelOk) *pixelOk = okPix;
+        return out;
+    }
+
+    void pickAtCursor()
+    {
+        POINT sp{};
+        if (!GetCursorPos(&sp)) return;
+        // 放大镜始终跟随光标（含停在面板上的时候）。
+        // 预览阶段只更新放大镜，不改面板颜色、不通知宿主：
+        // 每次移动都重绘面板/下发样式会让跟随明显发飘。
+        // 放大镜的中心格就是光标下的像素，颜色直接从抓图里取，不再额外 BitBlt 一次。
+        if (loupe) loupe->updateAt(sp);
+        POINT cp = sp;
+        if (win->hwnd) ScreenToClient(win->hwnd, &cp);
+        if (hitTest(cp)) return;
+        SetCursor(LoadCursor(nullptr, IDC_CROSS));
+    }
+
+    // 在指定客户区坐标处取色（吸色模式下单击提交用）
+    void pickAtClient(POINT clientPos)
+    {
+        POINT sp = clientPos;
+        if (win->hwnd) ClientToScreen(win->hwnd, &sp);
+        bool blt = false, pix = false;
+        const uint32_t c = sampleScreen(sp, &blt, &pix);
+        pickLog(L"commit: client=(%d,%d) screen=(%d,%d) blt=%d pixel=%d out=%06X",
+            (int)clientPos.x, (int)clientPos.y, (int)sp.x, (int)sp.y, (int)blt, (int)pix, (unsigned)c);
+        if (c == rgb) return;
+        rgb = c;
+        rgbToHsv(rgb, hue, sat, val);
+        sync();
+        emit();
+    }
+
+    void startPicking()
+    {
+        if (picking) return;
+        picking = true;
+        ignoreUp = true;
+        if (!loupe && win) loupe = std::make_unique<PickLoupe>(win);
+        if (win->hwnd) SetCapture(win->hwnd);
+        win->setTimer(16, kPickTimer);
+        SetCursor(LoadCursor(nullptr, IDC_CROSS));
+        pickLog(L"startPicking capture=%d", (int)(GetCapture() == win->hwnd));
+        pickAtCursor();   // 立刻把放大镜摆到光标旁
+    }
+
+    void stopPicking()
+    {
+        if (!picking) return;
+        picking = false;
+        ignoreUp = false;
+        finishing = false;
+        if (win) win->killTimer(kPickTimer);
+        if (win && win->hwnd && GetCapture() == win->hwnd) ReleaseCapture();
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        loupe.reset();
+        pickLog(L"stopPicking");
+    }
+
+    void onDown(POINT pos)
+    {
+        if (inRect(pos, kPadL, kPadT + kPickY, kPickSize, kPickSize)) {
+            startPicking();   // 进入吸色模式：移动预览、单击取色
+            return;
+        }
+        const int zone = zoneAt(pos);
+        if (zone < 0) return;
+        dragZone = zone;
+        if (win->hwnd) SetCapture(win->hwnd);
+        applyZone(zone, pos);
+    }
+
+    void onMove(POINT pos)
+    {
+        if (finishing) return;
+        if (picking) {
+            pickAtCursor();
+            return;
+        }
+        if (dragZone < 0) return;
+        applyZone(dragZone, pos);
+    }
+
+    void onUp()
+    {
+        if (dragZone >= 0) {
+            dragZone = -1;
+            if (win->hwnd && GetCapture() == win->hwnd) ReleaseCapture();
+        }
+    }
+};
+
+ImageEditColorPicker::ImageEditColorPicker(Ling::WinBase* w)
+    : Ling::Node(w), impl_(std::make_unique<Impl>())
+{
+    impl_->self = this;
+    impl_->win = w;
+}
+
+ImageEditColorPicker::~ImageEditColorPicker()
+{
+    impl_->detach();
+}
+
+void ImageEditColorPicker::start(Ling::Button* anchor, Ling::Node* contentArea,
+    uint32_t rgba, int percent, int minPercent, int maxPercent,
+    std::function<void(uint32_t, int)> apply, std::function<void()> dismiss)
+{
+    impl_->start(anchor, contentArea, rgba, percent, minPercent, maxPercent,
+        std::move(apply), std::move(dismiss));
+}
+
+void ImageEditColorPicker::place()
+{
+    impl_->place();
+}
+
+bool ImageEditColorPicker::hitTest(POINT clientPos) const
+{
+    return impl_->hitTest(clientPos);
+}
+
+bool ImageEditColorPicker::isPicking() const
+{
+    return impl_->picking;
+}

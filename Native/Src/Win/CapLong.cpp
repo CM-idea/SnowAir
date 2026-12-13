@@ -15,6 +15,7 @@
 #include <functional>
 #include <unordered_map>
 #include "CapLong.h"
+#include "../RunLog.h"
 #include "WinCap.h"
 #include "CutMask.h"
 #include "WinPin.h"
@@ -2765,7 +2766,14 @@ namespace {
 		std::thread([path = std::move(path), w, h, pixels = std::move(pixels), done = std::move(done)]() mutable {
 			// WIC 编码要 COM：工作线程单独初始化 MTA，别影响 UI 线程的 STA
 			const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-			const bool ok = Util::saveToFile(path, w, h, pixels->data());
+			bool ok = false;
+			// detach 线程里没有捕获点：编码/分配抛异常会直接 std::terminate 整个进程
+			try {
+				ok = Util::saveToFile(path, w, h, pixels->data());
+			}
+			catch (...) {
+				ok = false;
+			}
 			if (SUCCEEDED(hr)) CoUninitialize();
 			auto finish = [done = std::move(done), path, ok]() mutable {
 				if (done) done(ok ? path : std::wstring{});
@@ -2776,45 +2784,48 @@ namespace {
 	}
 }
 
-void CapLong::copyToClipboard()
+bool CapLong::copyToClipboard()
 {
 	std::vector<BYTE> pixels;
 	int outH = resultH;   // 可能被编辑态裁剪改小：落盘 / 剪贴板 / 历史都必须用导出后的真实高度
-	if (!exportPixels(pixels, &outH)) return;
+	if (!exportPixels(pixels, &outH)) return false;
 	// 与区域截图收工一致：按「截图完成执行」四档决定存不存文件、剪贴板放位图还是文件
 	auto* st = Setting::get();
-	if (!st) return;
+	if (!st) return false;
 	const int action = st->getCaptureFinishAction();
+	RunLog::info(wfmt(L"long: copy action=%d size=%dx%d", action, imgW, outH));
+	// 四档统一：先把位图放进剪贴板。这样不管用户选的是哪一档，点「完成」后立刻 Ctrl+V
+	// 都至少有图；「保存并复制/剪切文件」档随后再把文件补进同一份剪贴板（见下面的回调）。
+	// 0.1.31 曾把复制放进后台落盘回调，默认档 0 根本没有写剪贴板的分支，长图就哪里都粘不出。
+	Util::saveToClipboard(imgW, outH, pixels.data());
 	// 只复制图片：像素直接进剪贴板，不落盘也就没有历史记录，这条路径本来就是快的
-	if (action == 3) {
-		Util::saveToClipboard(imgW, outH, pixels.data());
-		return;
-	}
-	// 0 = 保存并复制图片：剪贴板必须在窗口关闭前就有图，不能等后台 PNG 落盘。
-	// 大图 PNG 编码 + 写文件要 1~3 秒，窗口又是点完 Done 立刻关；如果只在落盘回调里
-	// 复制，用户马上 Ctrl+V 会粘不出来（Win10 上这个时序尤其明显）。
-	if (action == 0)
-		Util::saveToClipboard(imgW, outH, pixels.data());
+	if (action == 3) return true;
 	// 其余三档都要落盘：路径先在 UI 线程算好（要读设置），编码 + 写文件丢后台。
 	// 窗口马上就能关掉，用户不会再对着"完成"按钮卡几秒。
 	const std::wstring focus = win ? win->focusAppName() : L"";
 	const std::wstring path = Util::buildSavePath(st->getManualSaveFormat(),
 		Setting::defaultManualSaveFormat(), Util::extensionFromSaveFormat(st->getSaveFormat()), focus);
-	if (path.empty()) return;
+	if (path.empty()) return true;   // 位图已经在剪贴板上
 	auto buf = std::make_shared<std::vector<BYTE>>(std::move(pixels));
 	const int w = imgW;
 	savePixelsInBackground(path, w, outH, buf, [buf, w, outH, action](const std::wstring& saved) {
+		// 落盘失败：位图在点完成时已经先放进剪贴板了，这里不用再覆盖
 		if (saved.empty()) {
-			// 落盘失败：退回原来的兜底，至少把图放进剪贴板（和以前"存失败就复制图片"一致）。
-			// action 0 上面已经复制过图，不重复覆盖剪贴板。
-			if (action != 0) Util::saveToClipboard(w, outH, buf->data());
+			RunLog::warn(L"long: background save failed");
 			return;
 		}
+		RunLog::info(wfmt(L"long: saved %s", std::filesystem::path(saved).filename().wstring().c_str()));
 		// 已回到 UI 线程
-		if (action == 1) Util::addFileToClipboard(saved);
-		else if (action == 2) Util::addFileToClipboardCut(saved);
 		if (auto* s = Setting::get()) s->addHistoryFile(saved, w, outH, L"long", buf.get());
+		if (action == 1 || action == 2) {
+			// 「保存并复制/剪切文件」：先把文件放进剪贴板（内部会 EmptyClipboard），
+			// 再把同一张图追加进去 —— 文件语义（含 MOVE）保留，聊天窗口也能直接粘图。
+			if (action == 1) Util::addFileToClipboard(saved);
+			else Util::addFileToClipboardCut(saved);
+			Util::saveToClipboard(w, outH, buf->data(), true);
+		}
 	});
+	return true;
 }
 
 bool CapLong::saveToFile()

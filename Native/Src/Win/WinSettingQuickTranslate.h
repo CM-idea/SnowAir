@@ -21,8 +21,8 @@ public:
 	void focusInput();                              // 激活窗口后把焦点交给输入框
 	void submitText(const std::wstring& text);      // 外部文字（热键取到的选区）直接翻译
 	bool busy() const { return anyBusy(); }
-	// 语言/服务下拉是独立的 WS_POPUP 窗口：浮层判断"点外关闭"时要把它当成面板的一部分
-	HWND optionsPopupHwnd() const;
+	// 语言/服务下拉与页面同属一个 HWND；宿主 Esc 只收下拉，不关闭整个快捷翻译面板。
+	bool hasOptionsPopup() const { return optionsPopup != nullptr; }
 	// 浮层模式：历史卡展开/收起时通知宿主（expanded, extraLogical = 卡宽 + 与正文的缝）。
 	// 宿主只在开始/结束时**一次性**调整窗口宽度；动画期间窗口不动，正文卡因此不会抖动/闪烁。
 	std::function<void(bool expanded, float extraLogical)> onHistoryLayout;
@@ -39,9 +39,17 @@ public:
 	Ling::Node* chromeSlot() const { return chromeSlot_; }
 private:
 	// —— 语言选项弹层 ——
+	// maxRows > 0：弹层只露这么多行，其余滚轮查看（语言栏用：语种多、还要能搜）。
+	// searchable：顶部加搜索框，输入即按语言名 / 拼音首字母 / 语种代码过滤。
 	void showOptionsBox(Ling::Button* anchor, const std::vector<std::wstring>& options,
-		int current, float boxW, std::function<void(int)> onPick);
+		int current, float boxW, std::function<void(int)> onPick,
+		int maxRows = 0, bool searchable = false,
+		const std::wstring& placeholder = L"",
+		const std::vector<std::wstring>& searchKeys = {});
 	void hideOptionsBox();
+	// 弹层（带搜索框）会把键盘焦点接到自己身上：关闭后把焦点还给宿主；
+	// 浮层模式再把输入框重新聚焦，用户可以接着打字。
+	void restoreFocusAfterPopup();
 	// —— 翻译主面板 ——
 	void buildTranslateTab(Ling::Node* p);
 	void refreshTopBar();                 // 同步源/目标语言按钮文本
@@ -97,8 +105,8 @@ private:
 	float chatW_{ 360.f };                // 浮层正文卡宽度
 	Ling::Node* host_{ nullptr };         // buildTranslateTab 的根（浮层里用于切 Row / RowReverse）
 	bool histOnRight_{ false };           // 历史卡在正文右侧（RowReverse）
-	// 用独立 WS_POPUP 弹层窗口承载：不挂宿主 body，故不会被窗口客户区裁剪。
-	std::unique_ptr<SettingUi::Popup> optionsPopup;
+	// 下拉是宿主窗口内的绝对定位层，搜索框直接使用真实键盘焦点和 IME。
+	std::unique_ptr<SettingUi::InlinePopup> optionsPopup;
 	// —— 翻译面板 ——
 	Ling::ScrollerBox* msgScroll{ nullptr };
 	Ling::Node* msgList{ nullptr };
@@ -128,6 +136,13 @@ private:
 	winrt::event_token mouseMoveTok;      // 鼠标移动：停悬结果时显示复制按钮
 	winrt::event_token cursorTok;         // 光标：发送按钮的箭头/手型由这里统一决定
 	winrt::event_token sendClickTok;      // 点击：发送按钮的鼠标点击
+	// 记录「本次按下之前输入框是否聚焦」：TextBox 点到框外会先 blur，
+	// 语言下拉的 onClick 再读就已经是 false 了。订阅必须早于 input 的 TextBox 注册。
+	winrt::event_token inputFocusWatchTok;
+	bool inputFocusedBeforePress_{ false };
+	// 打开下拉前输入框是聚焦态：下拉关闭（选择 / Esc / 点外部）后要把焦点还回去；
+	// 打开前本来没聚焦则不要凭空把输入框激活。
+	bool restoreInputFocusAfterPopup_{ false };
 	bool histAnimRunning{ false };
 	float histAnimW{ 0.f };
 	bool histOpen{ false };

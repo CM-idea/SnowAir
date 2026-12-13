@@ -96,6 +96,9 @@ public:
     void moveLayerBefore(int cell, int beforeCell);
     bool layoutLocked() const { return layoutLocked_; }
     void toggleLayoutLock();                     // 画板按钮：切换布局锁
+    // 右栏「尺寸」标题右侧的锁：拖拽缩放选中容器/布局组时保持长宽比
+    void setAspectLocked(bool on) { aspectLocked_ = on; }
+    bool aspectLocked() const { return aspectLocked_; }
 
     // 导出（只输出画板区域）
     bool exportPixels(std::vector<BYTE>& pixels, int& width, int& height);
@@ -205,6 +208,10 @@ private:
     // 命中与几何
     int cellAt(const Pt& p) const;
     Handle handleAt(POINT clientPos) const;
+    // 按在选中容器的缩放控点上 = 开始缩放（标注工具激活时也走这条，改了尺寸再继续画）
+    bool beginCellResizeAt(POINT clientPos);
+    // 按在空格子中间那颗「选择图片」按钮上（单击即选图）
+    bool hitEmptyPickButton(POINT clientPos, int cellIndex) const;
     bool pointInPoly(const std::vector<Pt>& poly, const Pt& p) const;
     D2D1_RECT_F boundsOf(const std::vector<Pt>& poly) const;
     static std::vector<Pt> rectPoly(float l, float t, float r, float b);
@@ -301,6 +308,7 @@ private:
     int quickHoverAction_{ -1 };
     int hoverDividerGroup_{ -1 }, hoverDividerIndex_{ -1 };
     int hoverCell_{ -1 };              // 悬停的可选容器（空工具时显示浅色取景框）
+    int emptyPickHover_{ -1 };         // 悬停的空格子「选择图片」按钮（底色提亮）
     bool annotDragging_{ false };      // 空工具下正在拖动/点选标注（事件转发给标注宿主）
     bool draggingDivider_{ false };
     bool drawingNewLayout_{ false };   // 布局工具：只有从空白处起拖才是「画新布局」
@@ -426,6 +434,7 @@ private:
 
     // 布局锁状态
     bool layoutLocked_{ false };
+    bool aspectLocked_{ false };
     std::vector<LockUnit> lockUnits_;   // 拖动开始时的全部单位（含被拖单位）
     int lockMoving_{ -1 };              // 被拖单位在 lockUnits_ 中的下标
     bool lockDragging_{ false };

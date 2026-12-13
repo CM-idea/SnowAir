@@ -95,41 +95,75 @@ namespace {
         if (ring) rt->DrawEllipse(inner, ring.Get(), 1.5f * dpi);
     }
 
-    // 空容器提示：中间一个「+」，下面一句「拖拽或选择图片」（屏幕空间绘制，字号不随缩放变化）
-    void paintEmptyCellHint(ID2D1RenderTarget* rt, const D2D1_RECT_F& scr, float dpi)
+    // 空容器的「预留文字 + 选择图片按钮」：与合并文档空态同一套组件，一行显示；
+    // 几何在这里算，绘制与命中共用。文本布局按 DPI 缓存 —— 拖动时空格子会每帧重画。
+    struct EmptyCellHint {
+        D2D1_RECT_F textBox{};
+        D2D1_RECT_F btnBox{};
+        IDWriteTextLayout* text{ nullptr };
+        IDWriteTextLayout* btn{ nullptr };
+        DWRITE_TEXT_METRICS textBm{};
+        DWRITE_TEXT_METRICS btnBm{};
+    };
+
+    EmptyCellHint emptyCellHintGeometry(const D2D1_RECT_F& scr, float dpi)
+    {
+        static Microsoft::WRL::ComPtr<IDWriteTextLayout> layouts[2];
+        static D2D* layoutOwner = nullptr;
+        static float layoutDpi = 0.f;
+        EmptyCellHint out;
+        auto* d2d = D2D::get();
+        if (!d2d) return out;
+        if (layoutOwner != d2d || layoutDpi != dpi) {
+            layouts[0] = d2d->makeTextLayout(Lang::get(L"imageEdit.emptyCellHint"),
+                12.f * dpi, FLT_MAX, FLT_MAX);
+            layouts[1] = d2d->makeTextLayout(Lang::get(L"imageEdit.emptyCellPick"),
+                12.f * dpi, FLT_MAX, FLT_MAX);
+            layoutOwner = d2d;
+            layoutDpi = dpi;
+        }
+        out.text = layouts[0].Get();
+        out.btn = layouts[1].Get();
+        if (out.text) out.text->GetMetrics(&out.textBm);
+        if (out.btn) out.btn->GetMetrics(&out.btnBm);
+        // 一行显示「拖拽或 [选择图片]」：文字 + 同高的圆角按钮，整行水平垂直居中
+        const float bh = 28.f * dpi;
+        const float bw = out.btnBm.width + 24.f * dpi;
+        const float th = (out.textBm.height > 0.f) ? out.textBm.height : 14.f * dpi;
+        const float gap = 4.f * dpi;
+        const float rowW = out.textBm.width + gap + bw;
+        const float left = (scr.left + scr.right) * 0.5f - rowW * 0.5f;
+        const float cy = (scr.top + scr.bottom) * 0.5f;
+        out.textBox = D2D1::RectF(left, cy - th * 0.5f, left + out.textBm.width, cy + th * 0.5f);
+        out.btnBox = D2D1::RectF(left + out.textBm.width + gap, cy - bh * 0.5f,
+            left + rowW, cy + bh * 0.5f);
+        return out;
+    }
+
+    // 空容器提示：「拖拽或 [选择图片]」一行显示（按钮悬停提亮），不再画加号；
+    // 点按钮或往里拖图都能填上
+    void paintEmptyCellHint(ID2D1RenderTarget* rt, const D2D1_RECT_F& scr, float dpi, bool hover)
     {
         if (!rt) return;
         const float d = dpi;
-        if (scr.right - scr.left < 90.f * d || scr.bottom - scr.top < 70.f * d) return;
-        const float cx = (scr.left + scr.right) * 0.5f;
-        const float cy = (scr.top + scr.bottom) * 0.5f;
-        if (auto plus = solidBrush(rt, ImageEditTheme::hintText)) {
-            const float half = 6.f * d;          // 加号缩小（原 9）
-            const float th = 1.2f * d;
-            const float py = cy - 15.f * d;      // 加号整体上移，给文字留出更大的间距
-            rt->DrawLine(D2D1::Point2F(cx - half, py), D2D1::Point2F(cx + half, py), plus.Get(), th);
-            rt->DrawLine(D2D1::Point2F(cx, py - half), D2D1::Point2F(cx, py + half), plus.Get(), th);
+        if (scr.right - scr.left < 90.f * d || scr.bottom - scr.top < 60.f * d) return;
+        const auto g = emptyCellHintGeometry(scr, d);
+        if (g.text) {
+            if (auto brush = solidBrush(rt, ImageEditTheme::fgMuted))
+                rt->DrawTextLayout(
+                    D2D1::Point2F(g.textBox.left, g.textBox.top), g.text, brush.Get(),
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
-        if (auto textBrush = solidBrush(rt, ImageEditTheme::hintTextSoft)) {
-            auto* d2d = D2D::get();
-            if (d2d) {
-                // 文本布局按 DPI 缓存：拖动时空格子会每帧重画，不能每帧重建布局
-                static Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-                static D2D* layoutOwner = nullptr;
-                static float layoutDpi = 0.f;
-                if (!layout || layoutOwner != d2d || layoutDpi != d) {
-                    layout = d2d->makeTextLayout(Lang::get(L"imageEdit.emptyCellHint"),
-                        12.f * d, FLT_MAX, FLT_MAX);
-                    layoutOwner = d2d;
-                    layoutDpi = d;
-                }
-                if (layout) {
-                    DWRITE_TEXT_METRICS tm{};
-                    layout->GetMetrics(&tm);
-                    rt->DrawTextLayout(
-                        D2D1::Point2F(cx - tm.width * 0.5f, cy + 8.f * d - tm.height * 0.5f),
-                        layout.Get(), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
+        if (g.btn) {
+            const auto bgColor = hover ? ImageEditTheme::cellBtnHover : ImageEditTheme::cellBtnBg;
+            if (auto bg = solidBrush(rt, bgColor))
+                rt->FillRoundedRectangle(D2D1::RoundedRect(g.btnBox, 8.f * d, 8.f * d), bg.Get());
+            if (auto brush = solidBrush(rt, ImageEditTheme::fg)) {
+                const float cx = (g.btnBox.left + g.btnBox.right) * 0.5f;
+                const float cy = (g.btnBox.top + g.btnBox.bottom) * 0.5f;
+                rt->DrawTextLayout(
+                    D2D1::Point2F(cx - g.btnBm.width * 0.5f, cy - g.btnBm.height * 0.5f),
+                    g.btn, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
         }
     }
@@ -3375,6 +3409,53 @@ void ImageEditCollage::selectCell(int index)
 
 // ---------------- 鼠标 ----------------
 
+// 选中容器的缩放控点：命中即开始缩放。标注工具激活时也调用它 ——
+// 画完布局想直接拖角/拖边改尺寸，不该先彻底退出工具再操作。
+bool ImageEditCollage::beginCellResizeAt(POINT clientPos)
+{
+    if (!hasSelection()) return false;
+    // 图片调整模式下控件只在图片上，容器控点不响应
+    if (imageAdjust_ && !cells_[selected_].image.empty()) return false;
+    const auto handle = handleAt(clientPos);
+    if (handle == Handle::None) return false;
+    resizeHandle_ = handle;
+    resizing_ = true;
+    const auto b = boundsOf(cells_[selected_].poly);
+    switch (handle) {
+    case Handle::TL: resizePivot_ = { b.right, b.bottom }; break;
+    case Handle::T:  resizePivot_ = { b.left, b.bottom }; break;
+    case Handle::TR: resizePivot_ = { b.left, b.bottom }; break;
+    case Handle::R:  resizePivot_ = { b.left, b.top }; break;
+    case Handle::BR: resizePivot_ = { b.left, b.top }; break;
+    case Handle::B:  resizePivot_ = { b.left, b.top }; break;
+    case Handle::BL: resizePivot_ = { b.right, b.top }; break;
+    case Handle::L:  resizePivot_ = { b.right, b.top }; break;
+    default: break;
+    }
+    pushUndo();
+    dragStart_ = toWorld(clientPos);
+    dragShift_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    return true;
+}
+
+// 空格子中间的「选择图片」按钮命中：几何与绘制共用 emptyCellPickBox（画布内坐标）
+bool ImageEditCollage::hitEmptyPickButton(POINT clientPos, int cellIndex) const
+{
+    if (cellIndex < 0 || cellIndex >= (int)cells_.size()) return false;
+    const auto& poly = cells_[cellIndex].poly;
+    if (poly.size() < 3) return false;
+    const auto rc = boundsOf(poly);
+    const auto p0 = screenPointOf({ rc.left, rc.top });
+    const auto p1 = screenPointOf({ rc.right, rc.bottom });
+    const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+    const D2D1_RECT_F scr = D2D1::RectF(p0.x, p0.y, p1.x, p1.y);
+    if (scr.right - scr.left < 90.f * d || scr.bottom - scr.top < 60.f * d) return false;
+    const auto box = emptyCellHintGeometry(scr, d).btnBox;
+    const float lx = (float)clientPos.x - x;
+    const float ly = (float)clientPos.y - y;
+    return lx >= box.left && lx <= box.right && ly >= box.top && ly <= box.bottom;
+}
+
 void ImageEditCollage::onMouseDown(POINT pos, bool right)
 {
     if (panning_) return;
@@ -3402,6 +3483,11 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
         SetCapture(win->hwnd);
         return;
     }
+
+    // 选中容器的缩放控点：任何工具状态下都优先 —— 统一逻辑是"选中了就能拖边拖角"，
+    // 不必先退出标注/布局工具。分割工具例外：那里按下就是要画分割线（常从容器边缘起笔，
+    // 抢成缩放的话分割就完全用不了）。
+    if (!right && tool_ != Tool::Split && beginCellResizeAt(pos)) return;
 
     // 标注工具：鼠标交给标注宿主（含右键：退出文字编辑/清选中）
     if (annotating()) {
@@ -3517,29 +3603,6 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
         }
 
         // 先判选中容器的缩放控点（图片调整模式下控件只在图片上，容器控点不响应）
-        const bool adjustingImg = imageAdjust_ && hasSelection() && !cells_[selected_].image.empty();
-        auto handle = adjustingImg ? Handle::None : handleAt(pos);
-        if (handle != Handle::None) {
-            resizeHandle_ = handle;
-            resizing_ = true;
-            auto b = boundsOf(cells_[selected_].poly);
-            switch (handle) {
-            case Handle::TL: resizePivot_ = { b.right, b.bottom }; break;
-            case Handle::T:  resizePivot_ = { b.left, b.bottom }; break;
-            case Handle::TR: resizePivot_ = { b.left, b.bottom }; break;
-            case Handle::R:  resizePivot_ = { b.left, b.top }; break;
-            case Handle::BR: resizePivot_ = { b.left, b.top }; break;
-            case Handle::B:  resizePivot_ = { b.left, b.top }; break;
-            case Handle::BL: resizePivot_ = { b.right, b.top }; break;
-            case Handle::L:  resizePivot_ = { b.right, b.top }; break;
-            default: break;
-            }
-            pushUndo();
-            dragStart_ = p;
-            dragShift_ = shift;
-            return;
-        }
-
         // 标注在视觉上位于容器上层：命中标注必须先于容器，否则画在图片上的标注永远点不到
         if (annot_ && annot_->hitAnnotAtClient(pos)) {
             clearCellSelection();
@@ -3619,6 +3682,14 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
                 imgOffStartY_ = cells_[selected_].imgOffY;
                 pushUndo();
             } else {
+                // 空格子中间的「选择图片」按钮：单击就选图，不必双击
+                if (cells_[hit].image.empty() && hitEmptyPickButton(pos, hit)) {
+                    if (selected_ != hit) selectCellGroup(hit);
+                    pickImageForSelected();
+                    notifyChanged(false);
+                    if (win) win->refresh();
+                    return;
+                }
                 lastClickCell_ = hit;
                 lastClickTick_ = now;
                 lastClickPos_ = pos;
@@ -3710,7 +3781,8 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
             }
         }
         // 和线段工具一致：在画布上按住画一条线，松手后由这条线与容器边缘的两个交点决定分割。
-        // 不从「按下点 + 角度」发射无限长直线，也就不再需要按下时先选中容器
+        // 不从「按下点 + 角度」发射无限长直线，也就不再需要按下时先选中容器。
+        // 注意：这里不能清选中 —— 分割优先作用在选中的容器上（线不必完整穿过它）
         dragging_ = true;
         dragCur_ = dragStart_ = p;
         dragShift_ = shift;
@@ -3743,6 +3815,13 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
                     if (selected_ != hit) selectCellGroup(hit);
                     imageAdjust_ = true;
                 }
+                notifyChanged(false);
+                if (win) win->refresh();
+                return;
+            }
+            // 空格子中间的「选择图片」按钮：单击就选图，不必双击
+            if (cells_[hit].image.empty() && hitEmptyPickButton(pos, hit)) {
+                pickImageForSelected();
                 notifyChanged(false);
                 if (win) win->refresh();
                 return;
@@ -3785,6 +3864,12 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
             return;
         }
         drawingNewLayout_ = true;
+        // 空白处按下：先取消当前选中（此后拖拽才是新建布局；只是单击就只剩"取消选中"）
+        if (hasSelection()) {
+            clearCellSelection();
+            imageAdjust_ = false;
+            notifyChanged(false);
+        }
         dragging_ = true;
         adjustingSplit_ = false;
         dragStart_ = dragCur_ = p;
@@ -3808,7 +3893,10 @@ void ImageEditCollage::onMouseMove(POINT pos)
         }
         return;
     }
-    if (!isPosIn(pos)) return;
+    if (!isPosIn(pos)) {
+        if (emptyPickHover_ != -1) { emptyPickHover_ = -1; if (win) win->refresh(); }
+        return;
+    }
     // 容器悬停提示：不限制当前工具（标注工具激活时也显示，和标注的悬停反馈保持一致）
     {
         const bool idle = !dragging_ && !resizing_ && !draggingDivider_ && !panning_
@@ -3821,6 +3909,15 @@ void ImageEditCollage::onMouseMove(POINT pos)
         const int qa = idle ? quickActionHit(pos) : -1;
         if (qa != quickHoverAction_) {
             quickHoverAction_ = qa;
+            if (win) win->refresh();
+        }
+        // 空格子「选择图片」按钮的悬停：与合并文档空态按钮同一手感
+        int pickHover = -1;
+        if (idle && !annotating() && hit >= 0 && hit < (int)cells_.size()
+            && cells_[hit].image.empty() && hitEmptyPickButton(pos, hit))
+            pickHover = hit;
+        if (pickHover != emptyPickHover_) {
+            emptyPickHover_ = pickHover;
             if (win) win->refresh();
         }
     }
@@ -4334,9 +4431,21 @@ void ImageEditCollage::onMouseUp(POINT pos, bool right)
     if (!dragging_) return;
     dragging_ = false;
     if (tool_ == Tool::Split) {
-        // 松手才判定：只有这条线完整穿过某个容器（两个边交点）才分割
-        const int target = splitTargetForSegment(dragStart_, dragCur_);
-        if (target >= 0) commitSplit(target, dragStart_, dragCur_);
+        // 松手才判定：拖出了线就按线分割；只是单击（没移动）才算「点空白取消选中」
+        const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+        const float jitter = 3.f * d / std::max(0.01f, viewScale());
+        const bool tiny = std::abs(dragCur_.x - dragStart_.x) <= jitter
+            && std::abs(dragCur_.y - dragStart_.y) <= jitter;
+        if (tiny) {
+            if (hasSelection() || !extraCells_.empty()) {
+                clearCellSelection();
+                notifyChanged(false);
+            }
+        }
+        else {
+            const int target = splitTargetForSegment(dragStart_, dragCur_);
+            if (target >= 0) commitSplit(target, dragStart_, dragCur_);
+        }
         adjustingSplit_ = false;
         dragGroup_ = -1;
         dragLineIndex_ = -1;
@@ -4360,8 +4469,14 @@ void ImageEditCollage::onMouseWheel(POINT pos, float space)
     }
     if (space == 0.f || !isPosIn(pos)) return;
 
-    // 标注工具：滚轮按截图口径调笔迹粗细
-    if (annotating()) {
+    // Ctrl + 滚轮：任何状态下都缩放画面（绘制标注的过程中也能直接放大缩小）
+    const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+    // 滚轮"占用"规则：谁在用滚轮就服务谁 ——
+    //  · 标注工具：调笔迹粗细（按住 Ctrl 让位给画面缩放）；
+    //  · 图片调整：缩放容器内的图片；
+    //  · 其余情况（含选中布局/分割块、布局/分割工具）：滚轮没被占用，直接缩放画面。
+    if (annotating() && !ctrlDown) {
         if (annot_) annot_->forwardWheel(space > 0.f ? 1 : -1);
         return;
     }
@@ -4374,7 +4489,6 @@ void ImageEditCollage::onMouseWheel(POINT pos, float space)
         if (win) win->refresh();
         return;
     }
-    if (tool_ != Tool::None) return;
 
     float s1 = viewScale();
     float ox = 0.f, oy = 0.f;
@@ -4446,15 +4560,15 @@ void ImageEditCollage::onKeyDown(UINT key)
         if (auto* w = WinImageEdit::get(); w && w->pasteFromClipboard()) return;
     }
 
-    // 标注工具：其余键盘（撤销/重做/退出文字编辑）交给标注宿主
+    // 标注工具：其余键盘（退出文字编辑、退格等）交给标注宿主
     if (annotating()) {
+        // 焦点在右栏输入框里时按键归输入框：再转给标注宿主会把退格/回车生效两次
+        auto* editor = WinImageEdit::get();
+        if (editor && editor->textInputFocused()) return;
+        // Ctrl+Z / Ctrl+Shift+Z 已由编辑器按「系统按键」统一派发（标注优先、其次拼图），
+        // 这里不再转发，否则同一个键会撤销两次
+        if (key == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) return;
         if (annot_) annot_->forwardKey(key);
-        return;
-    }
-    // 空工具但选中了标注：Ctrl+Z 撤销的也是标注，不能被拼图撤销栈吃掉
-    if (annot_ && annot_->hasAnyAnnotSelection()
-        && key == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        annot_->forwardKey(key);
         return;
     }
     if (key == VK_ESCAPE) {
@@ -4480,10 +4594,6 @@ void ImageEditCollage::onKeyDown(UINT key)
                 if (win) win->refresh();
             }
         }
-    } else if (key == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        // 与「系统按键」约定一致：Ctrl+Z 撤销、Ctrl+Shift+Z 重做
-        if (GetKeyState(VK_SHIFT) & 0x8000) redo();
-        else undo();
     } else if (key == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
         // 复制选中的容器（图片路径 + 容器内图片的位置/缩放一起带走）
         cellClipboard_.clear();
@@ -4537,19 +4647,37 @@ void ImageEditCollage::onCursor(bool* handled)
         return;
     }
 
-    // 任意工具状态下，鼠标悬停到容器/布局上都显示手型（和标注的悬停选中逻辑一致）
-    if (tool_ != Tool::None && !dragging_ && !resizing_) {
+    if (panning_ || spaceHeld_) {
+        SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+        if (handled) *handled = true;
+        return;
+    }
+    // 选中容器的缩放控点：给对应的缩放光标。任何工具状态下都成立（与按下判定同一优先级），
+    // 标注工具激活时也不能被十字光标盖掉；分割工具下不提示（那里按下是画分割线）。
+    if (hasSelection() && !dragging_ && !resizing_ && tool_ != Tool::Split) {
+        switch (handleAt(pos)) {
+        case Handle::TL: case Handle::BR:
+            SetCursor(LoadCursor(nullptr, IDC_SIZENWSE)); if (handled) *handled = true; return;
+        case Handle::TR: case Handle::BL:
+            SetCursor(LoadCursor(nullptr, IDC_SIZENESW)); if (handled) *handled = true; return;
+        case Handle::T: case Handle::B:
+            SetCursor(LoadCursor(nullptr, IDC_SIZENS)); if (handled) *handled = true; return;
+        case Handle::L: case Handle::R:
+            SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); if (handled) *handled = true; return;
+        default: break;
+        }
+    }
+
+    // 任意工具状态下，鼠标悬停到容器/布局上都显示手型（和标注的悬停选中逻辑一致）。
+    // 标注工具例外：画布上的指针要一直保持工具光标（十字），
+    // 否则指针在图片/格子之间进出时会手型↔十字来回跳，看着像疯了。
+    if (tool_ != Tool::None && !annotating() && !dragging_ && !resizing_) {
         const Pt wp = toWorld(pos);
         if (cellAt(wp) >= 0) {
             SetCursor(LoadCursor(nullptr, IDC_HAND));
             if (handled) *handled = true;
             return;
         }
-    }
-    if (panning_ || spaceHeld_) {
-        SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
-        if (handled) *handled = true;
-        return;
     }
     // 标注工具：光标与截图一致（控件、十字、工字型…）
     if (annotating() && annot_) {
@@ -4647,20 +4775,6 @@ void ImageEditCollage::onCursor(bool* handled)
         }
     }
 
-    // 选中容器的缩放控点：给对应的缩放光标
-    if (hasSelection()) {
-        switch (handleAt(pos)) {
-        case Handle::TL: case Handle::BR:
-            SetCursor(LoadCursor(nullptr, IDC_SIZENWSE)); if (handled) *handled = true; return;
-        case Handle::TR: case Handle::BL:
-            SetCursor(LoadCursor(nullptr, IDC_SIZENESW)); if (handled) *handled = true; return;
-        case Handle::T: case Handle::B:
-            SetCursor(LoadCursor(nullptr, IDC_SIZENS)); if (handled) *handled = true; return;
-        case Handle::L: case Handle::R:
-            SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); if (handled) *handled = true; return;
-        default: break;
-        }
-    }
     const Pt wp = toWorld(pos);
     if (cellAt(wp) >= 0) {
         SetCursor(LoadCursor(nullptr, imageAdjust_ ? IDC_SIZEALL : IDC_HAND));
@@ -4688,7 +4802,7 @@ void ImageEditCollage::resizeSelected(Handle h, const Pt& world, bool shift)
         }
     }
     const bool imageSel = !layoutResize && unitHasImage;
-    const bool lockRatio = layoutResize ? shift : (imageSel ? !shift : shift);
+    const bool lockRatio = aspectLocked_ || (layoutResize ? shift : (imageSel ? !shift : shift));
     auto b = layoutResize
         ? layoutGroups_[selGroup].rect
         : (splitResize ? boundsOf(splitIt->second.original)
@@ -4979,7 +5093,7 @@ void ImageEditCollage::paintWorld(ID2D1RenderTarget* rt, float ox, float oy, flo
                 const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
                 auto p0 = screenPointOf({ rc.left, rc.top });
                 auto p1 = screenPointOf({ rc.right, rc.bottom });
-                paintEmptyCellHint(rt, D2D1::RectF(p0.x, p0.y, p1.x, p1.y), d);
+                paintEmptyCellHint(rt, D2D1::RectF(p0.x, p0.y, p1.x, p1.y), d, emptyPickHover_ == i);
                 rt->SetTransform(old);
             }
         } else {
@@ -5294,7 +5408,7 @@ void ImageEditCollage::paintScreen(ID2D1DeviceContext* rt)
                             rc.top + (rc.bottom - rc.top) * (float)r2 / (float)nr,
                             rc.left + (rc.right - rc.left) * (float)(c2 + 1) / (float)nc,
                             rc.top + (rc.bottom - rc.top) * (float)(r2 + 1) / (float)nr };
-                        paintEmptyCellHint(rt, cell, d);
+                        paintEmptyCellHint(rt, cell, d, false);
                     }
                 }
             }

@@ -83,20 +83,22 @@ namespace
 		{ L"cmd_delete_sel",  kGrpCommon, L"cmdkey.deleteSel",   Scope::Session, Scene::Capture, kSession, true, true,  L"Backspace" },
 
 		// ——— 截图：工具栏工具与动作（窗口内）———
-		// 行序同工具栏从左到右：显示光标 → 绘图工具(1..9、0) → 其余。
+		// 行序同工具栏从左到右：显示光标 → 绘图工具(1..9、0、-) → 其余。
 		// 只有绘图工具配了默认键位，其余一概留空、由用户自己绑。
 		{ L"cmd_show_cursor",     kGrpCapture, L"cmdkey.showCursor",     Scope::Session, Scene::Capture, kCapture, true, false, L"`" },
 		// 通用绘图工具：Scene 写 None（哪个场景都能命中），掩码 kDraw（参与所有界面的冲突判定）
 		{ L"cmd_tool_rect",       kGrpCapture, L"cmdkey.toolRect",       Scope::Session, Scene::None, kDraw, true, false, L"1" },
 		{ L"cmd_tool_arrow",      kGrpCapture, L"cmdkey.toolArrow",      Scope::Session, Scene::None, kDraw, true, false, L"2" },
-		{ L"cmd_tool_pen",        kGrpCapture, L"cmdkey.toolPen",        Scope::Session, Scene::None, kDraw, true, false, L"3" },
-		{ L"cmd_tool_text",       kGrpCapture, L"cmdkey.toolText",       Scope::Session, Scene::None, kDraw, true, false, L"4" },
-		{ L"cmd_tool_serial",     kGrpCapture, L"cmdkey.toolSerial",     Scope::Session, Scene::None, kDraw, true, false, L"5" },
-		{ L"cmd_tool_mosaic",     kGrpCapture, L"cmdkey.toolMosaic",     Scope::Session, Scene::None, kDraw, true, false, L"6" },
-		{ L"cmd_tool_patina",     kGrpCapture, L"cmdkey.toolPatina",     Scope::Session, Scene::None, kDraw, true, false, L"7" },
-		{ L"cmd_tool_watermark",  kGrpCapture, L"cmdkey.toolWatermark",  Scope::Session, Scene::None, kDraw, true, false, L"8" },
-		{ L"cmd_tool_highlight",  kGrpCapture, L"cmdkey.toolHighlight",  Scope::Session, Scene::None, kDraw, true, false, L"9" },
-		{ L"cmd_tool_eraser",     kGrpCapture, L"cmdkey.toolEraser",     Scope::Session, Scene::None, kDraw, true, false, L"0" },
+		// 标注（line）是后来从箭头属性栏里独立出来的工具，行序紧跟箭头
+		{ L"cmd_tool_line",       kGrpCapture, L"cmdkey.toolLine",       Scope::Session, Scene::None, kDraw, true, false, L"3" },
+		{ L"cmd_tool_pen",        kGrpCapture, L"cmdkey.toolPen",        Scope::Session, Scene::None, kDraw, true, false, L"4" },
+		{ L"cmd_tool_text",       kGrpCapture, L"cmdkey.toolText",       Scope::Session, Scene::None, kDraw, true, false, L"5" },
+		{ L"cmd_tool_serial",     kGrpCapture, L"cmdkey.toolSerial",     Scope::Session, Scene::None, kDraw, true, false, L"6" },
+		{ L"cmd_tool_mosaic",     kGrpCapture, L"cmdkey.toolMosaic",     Scope::Session, Scene::None, kDraw, true, false, L"7" },
+		{ L"cmd_tool_patina",     kGrpCapture, L"cmdkey.toolPatina",     Scope::Session, Scene::None, kDraw, true, false, L"8" },
+		{ L"cmd_tool_watermark",  kGrpCapture, L"cmdkey.toolWatermark",  Scope::Session, Scene::None, kDraw, true, false, L"9" },
+		{ L"cmd_tool_highlight",  kGrpCapture, L"cmdkey.toolHighlight",  Scope::Session, Scene::None, kDraw, true, false, L"0" },
+		{ L"cmd_tool_eraser",     kGrpCapture, L"cmdkey.toolEraser",     Scope::Session, Scene::None, kDraw, true, false, L"-" },
 		{ L"cmd_video_record",    kGrpCapture, L"cmdkey.videoRecord",    Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_pin",             kGrpCapture, L"cmdkey.pin",            Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_ocr",             kGrpCapture, L"cmdkey.ocr",            Scope::Session, Scene::Capture, kCapture, true, false, L"W" },
@@ -105,6 +107,9 @@ namespace
 		{ L"cmd_translate",       kGrpCapture, L"cmdkey.translate",      Scope::Session, Scene::Capture, kCapture, true, false, L"F" },
 		{ L"cmd_scroll_capture",  kGrpCapture, L"cmdkey.scrollCapture",  Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_scroll_pause",    kGrpCapture, L"cmdkey.scrollPause",    Scope::Session, Scene::Capture, kCapture, true, false, L"Space" },
+		// 长截图的「编辑」：与长图工具条上那颗笔形按钮、右键逐层退出走同一个入口 toggleLongEdit，
+		// 进 / 出编辑态都是它（编辑态下工具条换成绘图工具，那颗按钮本身不在了，这里仍要能退出）
+		{ L"cmd_scroll_edit",     kGrpCapture, L"cmdkey.scrollEdit",     Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_capture_back",    kGrpCapture, L"cmdkey.captureBack",    Scope::Session, Scene::Capture, kCapture, true, false, L"," },
 		{ L"cmd_capture_forward", kGrpCapture, L"cmdkey.captureForward", Scope::Session, Scene::Capture, kCapture, true, false, L"." },
 
@@ -143,11 +148,15 @@ namespace
 	struct ActionMap { const wchar_t* id; const wchar_t* action; const wchar_t* subTool; };
 	const ActionMap kActionMap[] = {
 		{ L"cmd_tool_rect",       L"rect", L"" },
-		{ L"cmd_tool_arrow",      L"arrow", L"" },
+		// 箭头 / 标注 共用一个槽位：两个命令各自点名自己的子工具，
+		// 这样「箭头=2、标注=3」就不会因为气泡里上次选的是哪一个而跑偏
+		{ L"cmd_tool_arrow",      L"arrow", L"arrow" },
+		{ L"cmd_tool_line",       L"arrow", L"line" },
 		{ L"cmd_tool_pen",        L"pen", L"" },
 		{ L"cmd_tool_text",       L"text", L"" },
 		{ L"cmd_tool_serial",     L"number", L"" },
-		{ L"cmd_tool_mosaic",     L"mosaic", L"" },
+		// 马赛克槽位同理：直接点名 mosaic，包浆/水印/高亮各自点名自己的子工具
+		{ L"cmd_tool_mosaic",     L"mosaic", L"mosaic" },
 		{ L"cmd_tool_patina",     L"mosaic", L"patina" },
 		{ L"cmd_tool_watermark",  L"mosaic", L"watermark" },
 		{ L"cmd_tool_highlight",  L"mosaic", L"highlight" },
@@ -286,13 +295,18 @@ bool readOnly(const std::wstring& id) { const auto* e = findEntry(id); return e 
 unsigned surfaceMaskForId(const std::wstring& id) { const auto* e = findEntry(id); return e ? e->surfaces : SurfaceAll; }
 std::wstring defaultBinding(const std::wstring& id) { const auto* e = findEntry(id); return e ? e->dflt : L""; }
 
-std::wstring binding(const std::wstring& id)
+	std::wstring binding(const std::wstring& id)
 {
 	auto* s = Setting::get();
 	if (!s) return defaultBinding(id);
 	const std::wstring stored = s->getToolStr(kStore, id, kAbsent);
 	if (stored == kAbsent) return defaultBinding(id);   // 从没设过 → 用默认
 	return stored;                                      // 可能是空串（用户清空过 → 保持不绑）
+}
+
+bool splitChord(const std::wstring& chord, unsigned& mods, unsigned& key)
+{
+	return parseChord(chord, mods, key);
 }
 
 void setBinding(const std::wstring& id, const std::wstring& chord)

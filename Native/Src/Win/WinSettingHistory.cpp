@@ -12,6 +12,7 @@
 #include "../Setting.h"
 #include "../History.h"
 #include "../Util.h"
+#include "../TextInitials.h"
 #include "../Tip.h"
 #include "../Tool/IconCodes.h"
 #include "../Tool/ToolbarChrome.h"
@@ -1387,21 +1388,44 @@ WinSettingHistory::~WinSettingHistory()
 // 分类归属（不看标签筛选）。
 // 「全部」默认只列本软件登记过的截图/录屏；用户文件（其他）与剪切板只在用自定义标签筛选时
 // 才被带进「全部」（见 matchSourceTab）。
-bool WinSettingHistory::baseTabMatch(const Setting::HistoryItem& it) const
+bool WinSettingHistory::baseTabMatchFor(const Setting::HistoryItem& it, int tab) const
 {
 	const bool userFile = isUserHistoryFile(it);
 	const bool clip = (it.source == L"clipboard");
 	const bool pin = (it.source == L"pin");
-	if (sourceTab == 5) return clip;
-	if (sourceTab == 4) return pin;
+	if (tab == 5) return clip;
+	if (tab == 4) return pin;
 	// 贴图记录只在「贴图」页显示：源文件若同时是截图/录屏，在那边仍按原分类显示，避免「全部」重复
 	if (pin) return false;
-	if (clip) return sourceTab == 0;
-	if (sourceTab == 3) return userFile;
-	if (sourceTab == 0) return true;
+	if (clip) return tab == 0;
+	if (tab == 3) return userFile;
+	if (tab == 0) return true;
 	if (userFile) return false;
 	const bool isRecord = (it.source == L"record");
-	return sourceTab == 2 ? isRecord : !isRecord;
+	return tab == 2 ? isRecord : !isRecord;
+}
+
+bool WinSettingHistory::baseTabMatch(const Setting::HistoryItem& it) const
+{
+	return baseTabMatchFor(it, sourceTab);
+}
+
+// 关键词命中的导航分类（qb → 全部、jt → 截图）：关键词变了才算一次。
+// matchFilters 是逐条调用的，缓存一下，别对每个条目都做一遍首字母比较。
+const std::vector<int>& WinSettingHistory::tabsHitByKeyword(const std::wstring& kw) const
+{
+	if (kw == navHitKeyword_) return navHitTabs_;
+	navHitKeyword_ = kw;
+	navHitTabs_.clear();
+	if (!kw.empty()) {
+		static const wchar_t* keys[] = {
+			L"setting.historyTabAll", L"setting.historyTabShots", L"setting.historyTabRecord",
+			L"setting.historyTabOther", L"setting.historyTabPin", L"setting.historyTabClipboard" };
+		for (int i = 0; i < 6; ++i) {
+			if (TextInitials::nameHits(Lang::get(keys[i]), kw)) navHitTabs_.push_back(i);
+		}
+	}
+	return navHitTabs_;
 }
 
 // 叠加标签筛选后的实际归属
@@ -1464,16 +1488,26 @@ bool WinSettingHistory::matchFilters(const Setting::HistoryItem& it) const
 			// 卡片上显示的标签：剪切板类型标签（链接 / SVG / 色值…）、历史来源标签、自定义标签
 			const auto tags = clip ? clipTagsOf(it.id)
 				: Setting::get()->getHistoryTags(it.filePath);
-			if (!hit && clip) hit = searchHit(searchNormalize(clipTypeTag(it)), kw);
+			// 标签 / 类型标签同样支持拼音首字母（gz → 工作、tp → 图片）
+			if (!hit && clip) {
+				const std::wstring typeTag = clipTypeTag(it);
+				hit = searchHit(searchNormalize(typeTag), kw) || TextInitials::nameHits(typeTag, kw);
+			}
 			if (!hit && !clip && tags.empty()) {
 				const std::wstring chip = isUserHistoryFile(it)
 					? Lang::get(it.source == L"record" ? L"setting.tagVideo" : L"setting.tagImage")
 					: sourceLabel(it);
-				hit = searchHit(searchNormalize(chip), kw);
+				hit = searchHit(searchNormalize(chip), kw) || TextInitials::nameHits(chip, kw);
 			}
 			for (auto& t : tags) {
 				if (hit) break;
-				if (searchHit(searchNormalize(t), kw)) hit = true;
+				if (searchHit(searchNormalize(t), kw) || TextInitials::nameHits(t, kw)) hit = true;
+			}
+			// 导航分类名：输入 qb / jt / lb 也能把该分类的条目搜出来（分类本身仍然生效）
+			if (!hit) {
+				for (const int tab : tabsHitByKeyword(kw)) {
+					if (baseTabMatchFor(it, tab)) { hit = true; break; }
+				}
 			}
 			// 隐藏搜索词（身份证 / 银行卡等）：要整词命中，输入「身份」「银行」不算
 			if (!hit && clip) {
@@ -2393,15 +2427,18 @@ void WinSettingHistory::ensureInstalledApps()
 			std::wstring lower = name;
 			for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
 			if (!seen.insert(lower).second) continue;
-			installedApps.push_back(std::move(name));
+			// 搜索键在这里一次算好：小写名字 + 换行 + 缩写键。
+			// 缩写键汉字取拼音首字母、英文数字原样：「微信」→ wx，「QQ影音」→ qqyy。
+			std::wstring key = lower + L"\n" + TextInitials::abbreviation(name);
+			installedApps.push_back({ std::move(name), std::move(key) });
 		}
 		CoTaskMemFree(raw);
 	};
 	addFolder(FOLDERID_Programs);
 	addFolder(FOLDERID_CommonPrograms);
 	std::sort(installedApps.begin(), installedApps.end(),
-		[](const std::wstring& a, const std::wstring& b) {
-			return _wcsicmp(a.c_str(), b.c_str()) < 0;
+		[](const InstalledApp& a, const InstalledApp& b) {
+			return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
 		});
 }
 
@@ -2419,13 +2456,12 @@ void WinSettingHistory::refreshBlacklistSuggestions(const std::wstring& text)
 	ensureInstalledApps();
 	int shown = 0;
 	for (const auto& app : installedApps) {
-		std::wstring lower = app;
-		for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
-		if (lower.find(query) == std::wstring::npos) continue;
-		auto* item = SettingUi::btnGhost(blacklistSuggest, app, [this, app]() {
+		// 名字小写 + 拼音首字母都在预先算好的键里：中文名、英文名、首字母（wx / wyyy）都能命中
+		if (app.key.find(query) == std::wstring::npos) continue;
+		auto* item = SettingUi::btnGhost(blacklistSuggest, app.name, [this, name = app.name]() {
 			if (!blacklistInput) return;
 			blacklistSyncing = true;
-			blacklistInput->setText(app);
+			blacklistInput->setText(name);
 			blacklistSyncing = false;
 			blacklistSuggest->hide();
 			blacklistInput->focus();

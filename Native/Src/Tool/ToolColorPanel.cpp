@@ -191,6 +191,8 @@ void ToolColorPanel::rebuildBtns()
 	const auto& colors = owner->colorPalette();
 	const size_t customIdx = owner->customColorIdx();
 	const size_t selected = owner->selectedColorIdx();
+	// 图片编辑器右栏：色块圆角比截图工具栏大一点（4），截图侧保持原来的 2
+	const float sr = (owner && owner->embedded()) ? 4.f : swatchRadius;
 	for (size_t i = 0; i < colors.size(); i++) {
 		auto btn = contentNode->makeChild<Ling::Button>();
 		const float slot = ToolbarTheme::iconSize + ToolbarTheme::propGap;
@@ -211,7 +213,7 @@ void ToolColorPanel::rebuildBtns()
 
 		auto ring = btn->makeChild<Ling::Node>();
 		ring->setSize(swatchRing, swatchRing);
-		ring->setBorderRadius(swatchRadius + 1.f);
+		ring->setBorderRadius(sr + 1.f);
 		ring->setAlignItems(Ling::Align::Center);
 		ring->setJustifyContent(Ling::Justify::Center);
 		rings.push_back(ring);
@@ -219,14 +221,14 @@ void ToolColorPanel::rebuildBtns()
 		if (i == customIdx) {
 			auto swatch = ring->makeChild<Ling::Canvas>();
 			swatch->setSize(swatchSize, swatchSize);
-			swatch->setBorderRadius(swatchRadius);
+			swatch->setBorderRadius(sr);
 			customCanvas = swatch;
 		}
 		else {
 			auto label = ring->makeChild<Ling::Label>();
 			label->setSize(swatchSize, swatchSize);
 			label->setBg(colors[i]);
-			label->setBorderRadius(swatchRadius);
+			label->setBorderRadius(sr);
 			if (i == 5) label->setBorder(1.f, 0xA8A8A8FF);
 		}
 		applyActiveStyle(i, i == selected);

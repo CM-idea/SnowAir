@@ -6,12 +6,14 @@
 #include <memory>
 #include <windows.h>
 
-namespace SettingUi { class Popup; class HoverTip; }
+namespace SettingUi { class HoverTip; }
 
 class ImageEditCollage;
 class ImageEditMerge;
 class ImageEditAnnotHost;
+class ImageEditColorPicker;
 class ShapeBase;
+class ToolSub;
 
 // 图片编辑窗口：左列画布 + 底部素材条（拼图模式）+ 右列模式胶囊/尺寸行/属性区/保存。
 // 画布与文档内容分别由 ImageEditCollage（拼图）与 ImageEditMerge（合并文档）承载，
@@ -40,6 +42,20 @@ public:
     bool hasContent() const;
     // 当前是否处于「贴图导入 + 编辑器激活」的置顶状态（标注属性栏据此跟随）
     bool pinAwareTopmostActive() const;
+    // 标注状态变化后刷新工具栏图标：水印图标的亮灭看"属性栏开着，或输入过自定义文字"
+    // （由 ImageEditAnnotHost 在水印层出现/消失时调用）
+    void refreshToolbarIconState();
+    // 标注工具状态变了（载入选中标注的样式、面板改值后下发）：右栏属性面板跟着回填
+    void onAnnotToolStateChanged() { syncToolProps(); }
+    // 锚点模式：开启后自定义形状的锚点可直接拖拽/框选多个一起移动；
+    // 关闭时选中形状只做整体拖移与选框缩放/旋转（与其它标注一致）
+    bool anchorMode() const { return anchorMode_; }
+
+    // —— 工具属性栏位（复用截图属性栏 ToolSub，把它嵌进右栏）——
+    // 栏位逻辑宽度（= 右栏宽 206）
+    float toolPropSlotWidth() const { return 206.f; }
+    // 属性栏宿主容器：属性栏的控件直接建在这个节点里（真内嵌，不是独立窗口）
+    Ling::Node* toolPropHost() const { return toolHost_; }
 
     // —— 标注（工具属性栏 / 画布标注）——
     // 客户区坐标 → 画板像素 / 画板像素 → 客户区（标注坐标 = 画板内像素）
@@ -52,16 +68,29 @@ public:
     // 收起当前标注工具（右键逐层退出的最后一层）：工具栏选中态与属性栏一起复位
     void exitAnnotTool();
 
+    // 图片编辑器内嵌属性栏的颜色行（工具颜色 / 文字描边色）：用内嵌取色板，
+    // anchor 是右栏那一整行色块按钮。截图工具栏不经过这里。
+    void openToolColorPicker(bool stroke, Ling::Button* anchor);
+    // 收起内嵌取色板（点外面 / 再点同一行 / 切工具 / 切模式）
+    void closeColorPicker();
+    // 该窗口坐标是否落在取色板上（画布/合并页据此让开鼠标，避免面板下面的内容被误操作）
+    bool colorPickerHit(POINT pos) const;
+
     // 文件拖放（WM_DROPFILES 子类化后转发到这里，clientPos 为窗口客户区坐标）
     void onFilesDropped(const std::vector<std::wstring>& paths, POINT clientPos);
     // Ctrl+V：把系统剪贴板里的图片贴进画布（位图或资源管理器里复制的图片文件）。
     // 内部会转成文件路径再走 onFilesDropped，和拖放/点击导入是同一条路。
     // 返回 false = 剪贴板里没有图片（或当前正在输入文字，这次 Ctrl+V 归输入框）。
     bool pasteFromClipboard();
+    // 焦点在某个输入框里（右栏的文字输入框等）：字符与按键由输入框自己处理，
+    // 不能再转给画布上的文字编辑，否则同一个字符会被插两次。
+    bool textInputFocused() const;
 
 private:
     WinImageEdit();
     void onCreated() override;
+    // 排版结束后再校正右栏滚动高度：内嵌工具属性栏的高度由内容撑开，只有排完版才知道
+    void layout() override;
 
     void buildUi();
     void buildLeftColumn();
@@ -71,52 +100,96 @@ private:
     void buildCollageProps();
     void buildDocProps();
 
-    // 右侧拼图属性区
-    struct NumProp {
+    // 右侧属性行（按设计稿 1235_555）：整行就是滑轨，左侧标签药丸 + 右侧数值；
+    // 拖动整行 / 悬停滚轮 / 点数值直接输入，三种方式都能改值。
+    struct TrackRow {
+        Ling::Node* owner{ nullptr };   // 所属属性区（串图 / 合并），用来过滤当前模式
+        Ling::Node* track{ nullptr };
+        Ling::Node* pill{ nullptr };
+        Ling::Label* pillText{ nullptr };
         Ling::TextBox* box{ nullptr };
-        Ling::Slider* slider{ nullptr };
-        float value{ 0.f };
+        Ling::Label* unit{ nullptr };
+        float minV{ 0.f }, maxV{ 100.f }, value{ 0.f };
+        std::function<void(float)> apply;
     };
-    Ling::Node* buildPropRow(Ling::Node* parent, const std::wstring& label, float top,
-        float minV, float maxV, NumProp& out, std::function<void(float)> apply,
-        const wchar_t* unitText = L"PX");
+    TrackRow& buildTrackRow(Ling::Node* parent, const std::wstring& label, float top,
+        float minV, float maxV, TrackRow& out, std::function<void(float)> apply,
+        const wchar_t* unitText = L"Px");
+    void syncTrackRow(TrackRow& r);                 // 值 → 输入框（不动回调）
+    // 值 → 滑条本体（亮色那一段）的宽度：设计稿里它就是"已滑过的部分"，不是固定标签
+    void updateTrackFill(TrackRow& r);
+    void applyTrackRow(TrackRow& r, float v, bool writeBox);
+    TrackRow* trackRowAt(POINT pos, bool includeBox);
+    void onPropDragDown(POINT pos);
+    void onPropDragMove(POINT pos);
+    void onPropDragUp();
+    std::vector<TrackRow*> trackRows_;
+    TrackRow* dragRow_{ nullptr };
+    float dragStartX_{ 0.f }, dragStartV_{ 0.f };
+    bool propDragged_{ false };
+
+    // 颜色行：色块 + #RRGGBB + 右侧百分比（透明度）；整行点开自绘取色窗
+    struct ColorRow {
+        Ling::Node* track{ nullptr };
+        Ling::Button* swatchBtn{ nullptr };
+        Ling::Label* swatch{ nullptr };
+        Ling::TextBox* hex{ nullptr };   // 色号：可直接编辑
+        Ling::TextBox* alpha{ nullptr };
+        Ling::Label* unit{ nullptr };
+        uint32_t color{ 0xFFFFFFFF };
+        int percent{ 100 };
+        std::function<void(uint32_t, int)> apply;
+    };
+    ColorRow& buildColorRow(Ling::Node* parent, float top, ColorRow& out,
+        std::function<void(uint32_t, int)> apply);
+    void updateColorRow(ColorRow& r);
+    void openColorPicker(ColorRow& r, std::function<void(uint32_t, int)> apply);
+    ColorRow bgRowCollage_;
+    ColorRow bgRowDoc_;
+    // 内嵌取色板（窗口内节点，不是独立弹窗）与它的浮层容器
+    ImageEditColorPicker* colorPicker_{ nullptr };
+    Ling::Button* colorPickerAnchor_{ nullptr };
+    Ling::Node* colorLayer_{ nullptr };
+
+    void syncToolProps();        // 「布局」块与工具属性栏位互斥 + 右栏内容高度
+    std::vector<ColorRow*> colorRows_;
+
+    // 右栏纵向滚动（窗口矮时内容超高）
+    void updateRightViewBounds();
+    void setRightScroll(float y);
+    float rightMaxScroll() const;
+    Ling::Node* rightView_{ nullptr };
+    Ling::Node* rightTrack_{ nullptr };
+    // 工具属性栏宿主（rightTrack_ 下，y=356；高度由属性栏内容自动撑开）
+    Ling::Node* toolHost_{ nullptr };
+    float rightScrollY_{ 0.f };
+    float rightContentH_{ 0.f };
+    Ling::Button* btnSizeLock_{ nullptr };   // 「尺寸」标题右侧的长宽比锁
+    bool aspectLocked_{ false };
+    void updateSizeLockButton();
+
     Ling::Node* buildFieldRow(Ling::Node* parent, const std::wstring& caption,
         float left, float top, float width, Ling::TextBox*& outBox, Ling::Label** outLabel = nullptr,
         Ling::Label** outUnit = nullptr, Ling::Button** outUnitHit = nullptr);
     Ling::Node* addDivider(Ling::Node* parent, float top);
-    // 一组背景色块的外环引用（无背景 / 5 个预设色 / 自定义），选中态画在外环上
-    struct BgSwatchRefs {
-        std::vector<Ling::Node*> rings;
-        Ling::Node* none{ nullptr };
-        Ling::Node* custom{ nullptr };
-        Ling::Label* noneIcon{ nullptr };   // 选中「无色」时图标本身变绿、不描边
-    };
-    // 背景色板：无色 + 5 个预设色 + 自定义（彩虹），几何按截图
-    void buildSwatchRow(Ling::Node* parent, float top, BgSwatchRefs& out,
-        std::function<void(uint32_t)> applyColor);
     Ling::Button* buildLayoutCard(Ling::Node* parent, int preset);
     void setActiveTool(int index);
+    // 无条件取消当前标注工具（收起属性栏 + 图标复位）。右键逐层退出用它：
+    // 水印还在画面上时"再点同一工具"只收栏，不能靠它退出工具。
+    void deactivateActiveToolNow();
     void applyToolColors();        // 按当前选中工具/可用性刷新工具栏图标颜色（分割不可用时置灰）
     void updateToolAvailability(); // 选中变化时刷新分割工具可用性
     // 滚轮在输入框上微调：尺寸 / 行列 / 边框·间距·圆角（滚轮一次 ±1）
     void onWheelAdjust(POINT pos, float space);
     void bumpSizeBox(Ling::TextBox* box, int dir);
     void bumpCountBox(Ling::TextBox* box, int dir);
-    std::vector<std::pair<Ling::TextBox*, Ling::Slider*>> propBoxes_;
     int splitToolIndex_{ -1 };
     bool splitAvailable_{ true };
     void syncCollageProps();
-    // 背景色板：预设色/自定义色选中时外环加绿圈；「无色」选中时图标本身变绿
-    void updateBgSwatches();
+    void syncBgRows();      // 背景颜色行回填（串图/合并各一行）
 
     // 右侧合并文档属性区
     void syncDocProps();
-    // 文件格式下拉（合并文档 PDF/PPTX、拼图 PNG/WEBP 共用外观）
-    Ling::Button* buildFormatDdl(Ling::Node* parent, float top, Ling::Label*& outValue);
-    // 打开格式下拉：items 是显示文案，pick 收到选中下标（关弹窗后回调）
-    void openFormatPopup(Ling::Button* anchor, std::vector<std::wstring> items, int current,
-        std::function<void(int)> pick);
-    void closeFormatPopup();
 
     // 图层面板
     void buildCanvasBar();          // 画布左上角小工具栏：图层 / 画板
@@ -127,6 +200,8 @@ private:
     void updateLayerSelection();    // 刷新选中态，并把选中项滚动到可见
     void setLayerPanelOpen(bool open);
     void updateBoardButton();       // 画板按钮的锁定态配色
+    void updateAnchorButton();      // 锚点模式按钮的开启态配色
+    void toggleAnchorMode();        // 锚点模式开关（按钮点击 / 轻按 Ctrl 共用）
     float layerMaxScroll() const;
     void setLayerScroll(float y);
     int layerIndexAt(POINT pos) const;   // 命中图层行，-1 = 未命中
@@ -156,6 +231,27 @@ private:
     void onSaveClicked();        // M1 先留空实现
     void onCancelClicked();      // 关闭窗口
 
+    // —— 系统按键（与截图共用 CommandKeys 那张表）——
+    // 只派发图片编辑器确实支持的命令；其余返回 false，仍走窗口原有的硬编码分支。
+    bool commandKey(UINT key);
+    bool runCommand(const std::wstring& id);
+    void undoStep();             // 撤销：标注优先，其次拼图（工具栏撤销键也走这里）
+    void redoStep();             // 重做：标注栈优先，其次拼图
+    // 连点合并：累计次数 → 一次调度里走完 N 步，再统一刷新（避免重活叠在一帧里卡死）
+    void queueHistoryStep(bool undo);
+    void flushHistorySteps();
+    void undoOnce();
+    void redoOnce();
+    int pendingUndoSteps_{ 0 };
+    int pendingRedoSteps_{ 0 };
+    bool historyStepQueued_{ false };
+    bool historyBatching_{ false };      // 正在批量走撤销/重做：期间不跑整套内容刷新
+    bool collageContentDirty_{ false };  // 批量期间内容变过：结束后补一次
+    void onCollageContentChanged();      // 拼图内容变化后的整套刷新
+    void resetCanvas();          // 重置画布：清标注 + 拼图内容（工具栏重置键与 Ctrl+X 共用）
+    void cycleAnnotTool();       // Tab：在标注工具之间循环
+    bool pickAnnotTool(const std::wstring& id);   // 1…0 直选工具
+
     // 贴图导入的编辑器要能盖住置顶贴图：激活时临时置顶，切走后恢复普通层
     void applyPinAwareTopmost(bool active);
 
@@ -181,6 +277,9 @@ private:
     Ling::Node* canvasBar_{ nullptr };
     Ling::Button* btnLayer_{ nullptr };
     Ling::Button* btnBoard_{ nullptr };
+    Ling::Button* btnAnchor_{ nullptr };
+    bool anchorMode_{ false };
+    bool ctrlTapPending_{ false };   // 轻按 Ctrl（期间没按别的键）= 切换锚点模式
     Ling::Node* layerPanel_{ nullptr };
     Ling::Node* layerView_{ nullptr };     // 视口：直角裁剪
     Ling::Node* layerTrack_{ nullptr };    // 纵向内容轨道
@@ -246,15 +345,15 @@ private:
     Ling::Button* unitHitH_{ nullptr };
     Ling::Button* btnSwap_{ nullptr };
     Ling::Node* collageProps_{ nullptr };
+    // 「布局」块（标题 + 3 张卡片 + 行/列）：与工具属性面板互斥显示；
+    // 上方的尺寸 / 外边框 / 间距 / 圆角 / 背景色是固定区，永远显示。
+    Ling::Node* collageLayoutGroup_{ nullptr };
     Ling::Node* docProps_{ nullptr };
 
     // 拼图属性
-    NumProp collageBorder_;
-    NumProp collageGap_;
-    NumProp collageRadius_;
-    // 背景色板（拼图 / 合并文档各一组）：当前背景色对应的色块加一圈绿色
-    BgSwatchRefs bgSwatchCollage_;
-    BgSwatchRefs bgSwatchMerge_;
+    TrackRow collageBorder_;
+    TrackRow collageGap_;
+    TrackRow collageRadius_;
     int lastLayerClickCell_{ -1 };
     DWORD lastLayerClickTick_{ 0 };
     // 拖拽布局时的实时尺寸（预览期间尺寸行显示它）
@@ -268,18 +367,21 @@ private:
     Ling::Label* colsLabel_{ nullptr };
 
     // 合并属性
-    NumProp docBorder_;
-    NumProp docQuality_;
+    TrackRow docBorder_;
+    TrackRow docQuality_;
     // 输出质量（1..100，默认 100）：合并文档导出图片 / PDF / PPTX 的编码质量
     int outputQuality_{ 100 };
-    Ling::Button* formatDdl_{ nullptr };
-    Ling::Label* formatValue_{ nullptr };
     // 合并文档输出去向：PDF / PPTX，或图片（单文件存一张，多文件选文件夹按页导出）
-    enum class DocOut { Pdf, Pptx, Png, Webp, Jpg };
+    enum class DocOut { Pdf, Pptx, Png, Webp, Jpg, Icon };
     DocOut docOut_{ DocOut::Pdf };
-    std::vector<DocOut> docOutOptions() const;   // 当前可选的输出格式（JPG 无背景时不可用）
-    void updateDocFormatText();
-    std::unique_ptr<SettingUi::Popup> formatPopup_;
+    // 文件格式卡片（上排 PDF / PPTX，下排 PNG / WEBP / JPG / ICON）
+    struct FormatCard {
+        DocOut out{ DocOut::Pdf };
+        Ling::Button* btn{ nullptr };
+    };
+    std::vector<FormatCard> formatCards_;
+    void setDocOut(DocOut out);
+    void updateDocFormatText();   // 只刷新卡片选中态
 
     bool syncingSize_{ false };
     // 由贴图「导入图片编辑」打开：激活期间临时置顶，才能盖住 WS_EX_TOPMOST 的贴图

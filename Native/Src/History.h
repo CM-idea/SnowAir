@@ -14,10 +14,10 @@ public:
 	void syncViewportFilters(const std::wstring& toolId);
 	void undo();
 	void redo();
-	// 「清除」：清空当前画布上的**全部**标注。工具栏没有这颗按钮 —— 只有系统按键能触发，
-	// 所以不走 ToolCap 的点击路由，直接在这里实现。
-	void clearAll();
+	// 「清空画板」：把当前可见标注整体标成不可见，一次撤销即可全部恢复
+	bool clearAllCanvas();
 	bool canUndo() const;
+	bool canRedo() const;
 	void removeHoverShape();
 	void removeShape(ShapeBase* target);
 	// 「整体删除」：箭头/线段与挂在它上面的线上文字算一个整体 —— 删其中任何一个，
@@ -41,5 +41,11 @@ public:
 	std::vector<std::unique_ptr<ShapeBase>> shapes;
 private:
 	void removeUndoShape();
+	// 「清空画板」的撤销分组：一次清空算一步，一次撤销整体恢复
+	void dropClearBatch();
+	void pruneClearBatch();   // 剔除已从列表消失的指针
+	std::vector<ShapeBase*> clearBatch_;
+	bool clearBatchTop_{ false };        // 最近一次历史动作就是这次清空
+	bool clearBatchRestorable_{ false }; // 清空已被撤销、可用重做恢复
 	AnnotHost* win;
 };

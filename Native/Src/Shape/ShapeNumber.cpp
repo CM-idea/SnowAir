@@ -35,7 +35,8 @@ ShapeNumber::ShapeNumber(AnnotHost* win) :ShapeBase(win),
 		val = win->toolSub->takeNumberValue(styleKind, val, label);
 		if (!label.empty()) labelText = label;
 	}
-	isFill = true;
+	// 填充形态跟着属性栏的「停用填充」走（新建的序号也必须遵守，不能无条件填色）
+	isFill = win->toolSub->isNumberFill;
 }
 
 bool ShapeNumber::isEmoji() const
@@ -211,20 +212,32 @@ D2D1_POINT_2F ShapeNumber::rotateHandlePos() const
 void ShapeNumber::paint(ID2D1DeviceContext* ctx)
 {
 	if (!layoutText) return;
+	// 圆身：填充形态直接填色；「停用填充」= 描边形态，只描一圈边（数字本身仍保持填色，
+	// 自绘文字没有可靠的描边路径）。尾巴是同一块几何的一部分，两种形态都跟着走。
+	auto paintBadge = [&] {
+		if (isFill) {
+			ctx->FillGeometry(path.Get(), brush.Get());
+			return;
+		}
+		const float strokeW = std::max(1.f, 2.f * (win ? win->dpi : 1.f));
+		ctx->DrawGeometry(path.Get(), brush.Get(), strokeW);
+	};
+	// 描边形态没有填色打底，白色数字会糊在画面里：数字改用与描边同一个颜色
+	ID2D1Brush* textBrush = isFill ? brushText.Get() : brush.Get();
 	if (!isEmoji()) {
 		if (!path) return;
 		if (noTail_) {
 			// 停用尾巴：与矩形一致的可旋转徽章，圆本身转不转一样，文字跟着转
 			withRotation(ctx, [&] {
-				ctx->FillGeometry(path.Get(), brush.Get());
-				ctx->DrawTextLayout({ cx - r, cy - r }, layoutText.Get(), brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+				paintBadge();
+				ctx->DrawTextLayout({ cx - r, cy - r }, layoutText.Get(), textBrush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 			});
 			return;
 		}
-		ctx->FillGeometry(path.Get(), brush.Get());
+		paintBadge();
 		// 数字随旋转柄一起倾斜；圆本身对称，转的是文字
 		withBadgeRotation(ctx, [&] {
-			ctx->DrawTextLayout({ cx - r, cy - r }, layoutText.Get(), brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+			ctx->DrawTextLayout({ cx - r, cy - r }, layoutText.Get(), textBrush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 		});
 		return;
 	}

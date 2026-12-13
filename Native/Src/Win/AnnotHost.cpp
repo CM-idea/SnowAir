@@ -7,10 +7,15 @@
 #include "../Shape/ShapeText.h"
 #include "../Shape/ShapeLink.h"
 #include "../Lang.h"
+#include "ImeKeys.h"
+#include "../Setting.h"
 #include "../Shape/ShapeArrow.h"
 #include "../Shape/ShapeLine.h"
 #include "../Shape/ShapeRect.h"
 #include "../Shape/ShapeEllipse.h"
+
+// 「正在编辑文字」的跨线程镜像（见头文件注释）：默认 false，由 setEditingText 维护
+std::atomic<bool> AnnotHost::s_textEditing{ false };
 #include "../Shape/ShapeNumber.h"
 #include "../Shape/ArrowPoly.h"
 #include "../Shape/FreehandStroke.h"
@@ -19,6 +24,7 @@
 #include "../Shape/ShapePatina.h"
 #include "../Shape/ShapeWatermark.h"
 #include "../Shape/ShapeHighlight.h"
+#include "../Shape/ShapeCustom.h"
 #include "../Shape/AnnotCursor.h"
 #include "../Tool/SerialEmoji.h"
 #include "../Util.h"
@@ -110,6 +116,38 @@ void AnnotHost::setAnnotTextImeEnabled(HWND target, bool enabled)
 	}
 }
 
+// 常驻输入法的宿主（图片编辑器）：右栏输入框拿到焦点时只保证窗口有一个可用上下文，
+// 不去动它的开/关状态。之前这里直接走 setAnnotTextImeEnabled(target, true)，每次聚焦都会
+// 按"上次文字编辑的记忆"重置中/英 —— 用户在框里刚切到中文，换一次焦点又变回英文。
+void AnnotHost::ensureTextInputIme()
+{
+	if (!keepTextInputIme()) return;
+	HWND target = annotInputHwnd();
+	if (!target) return;
+	if (imeTarget_ && imeTarget_ != target) restoreAnnotTextIme();
+	imeTarget_ = target;
+	// 之前被摘下来的上下文：接回去即可（里面保留着用户的中/英状态）
+	if (imeDetached_) {
+		ImmAssociateContext(target, imeContext_);
+		imeDetached_ = false;
+		imeEditing_ = true;
+		return;
+	}
+	// 窗口已经有上下文：什么都不用做，尤其不能 ImmSetOpenStatus
+	if (HIMC ctx = ImmGetContext(target)) {
+		ImmReleaseContext(target, ctx);
+		imeEditing_ = true;
+		return;
+	}
+	// 极少数窗口一开始就没有上下文：新建一个，并沿用用户偏好打开输入法
+	if (HIMC ctx = ImmCreateContext()) {
+		ImmSetOpenStatus(ctx, g_imePreferOpen ? TRUE : FALSE);
+		ImmAssociateContext(target, ctx);
+		imeContext_ = ctx;
+	}
+	imeEditing_ = true;
+}
+
 namespace {
 	// 文本工具下，马赛克这类"整块铺满的背景"不参与命中判定：否则点它会先被当成选中/拖动，
 	// 文字落不下去。马赛克与普通标注是同一套按创建顺序叠加的模型，后画的盖住先画的，
@@ -157,6 +195,29 @@ void AnnotHost::onHistoryChanged()
 
 // z 序里排在 changed 后面的形状才是"盖在它上面的"，逐个让滤镜重新采样。
 // 注意：绝不能放进 paint 里做 —— createEffectBitmap 会 SetTarget，正在 BeginDraw 的帧会被打断。
+void AnnotHost::invalidatePatinaAbove(ShapeBase* changed)
+{
+	if (!history || !changed) return;
+	bool past = false;
+	for (auto& s : history->shapes) {
+		if (!past) {
+			if (s.get() == changed) past = true;
+			continue;
+		}
+		if (auto* p = castAs<ShapePatina>(s.get())) p->invalidate();
+	}
+}
+
+void AnnotHost::clearPatinaSkip()
+{
+	if (!patinaSkipShape_) return;
+	patinaSkipShape_ = nullptr;
+	if (!history) return;
+	for (auto& s : history->shapes) {
+		if (auto* p = castAs<ShapePatina>(s.get())) p->invalidate();
+	}
+}
+
 void AnnotHost::refreshFiltersAbove(ShapeBase* changed)
 {
 	if (!history) return;
@@ -177,6 +238,8 @@ void AnnotHost::refreshFiltersAbove(ShapeBase* changed)
 		}
 		if (cur == changed || cur->isUndo) continue;
 		if (auto* m = castAs<ShapeMosaic>(cur)) m->rebuildEffect();
+		// 包浆把前面的标注烘进位图：下面的标注变了就要重烘（只标脏，下一帧 paint 做）
+		else if (auto* p = castAs<ShapePatina>(cur)) p->invalidate();
 	}
 }
 
@@ -197,27 +260,44 @@ bool AnnotHost::queryMainBarAnchor(MainBarAnchor& out) const
 	return true;
 }
 
-void AnnotHost::requestFadeTick()
-{
+void AnnotHost::requestFadeTick(){
 	// 15ms 与系统时钟节拍对齐，实际约 64Hz
 	setTimer(15, 211);
 }
 
 std::wstring AnnotHost::getCurToolId() const
 {
-	if (!forcedToolId.empty()) return forcedToolId;
+	// 「标注」在两个宿主里 id 不同：截图/标注栏是 line，图片编辑器是 dimension。
+	// 两者是同一个工具组，这里统一归一成 line —— 落笔、三点式角度、气泡文字、
+	// 连线等全部共用一套逻辑，不再出现"图片编辑器里行为不一样"。
+	if (!forcedToolId.empty()) return forcedToolId == L"dimension" ? L"line" : forcedToolId;
 	if (!toolCap || toolCap->curId.empty()) return L"";
-	const auto eff = toolCap->resolveToolId(toolCap->curId);
-	// 「标注」是箭头槽位里的线段子工具：底层仍按 arrow 路由，画箭头还是线段由 toolSub->isLine 决定
-	return eff == L"line" ? L"arrow" : eff;
+	return toolCap->resolveToolId(toolCap->curId);
+}
+
+bool AnnotHost::watermarkHasText() const
+{
+	return toolSub && !toolSub->watermarkText.empty();
+}
+
+bool AnnotHost::watermarkActive() const
+{
+	if (!toolSub) return false;
+	return (getCurToolId() == L"watermark" && toolSub->chromeVisible()) || watermarkHasText();
+}
+
+void AnnotHost::collapseWatermarkBar()
+{
+	if (toolSub) toolSub->hideTools();
+	layoutTools();
+	refresh();
 }
 
 std::wstring AnnotHost::styleToolId() const
 {
-	const auto id = getCurToolId();
-	// 图片编辑器的「尺寸」是独立工具 id（保证落笔一定是尺寸），
-	// 但属性栏/选中样式仍归 arrow 家族，这样线型、颜色、粗细的交互保持一致。
-	return id == L"dimension" ? L"arrow" : id;
+	// getCurToolId 已把「标注」的两个 id（line / dimension）归一成 arrow，
+	// 属性栏/选中样式天然落在同一个 arrow 家族里，这里不再需要二次映射
+	return getCurToolId();
 }
 
 // 线上文字开洞：把宿主线在洞内的部分剪掉（洞内一条线都不画），洞外照常。
@@ -238,10 +318,19 @@ bool AnnotHost::pushPunchMask(ID2D1DeviceContext* ctx, const ShapeBase* host)
 	auto* d2d = Ling::D2D::get();
 	if (!d2d || !d2d->d2dFactory) return false;
 	Microsoft::WRL::ComPtr<ID2D1RectangleGeometry> outer, inner;
-	// 遮罩范围取窗口的两倍：窗口外的线本来就被裁掉，这里只是保证"除洞以外都画"
-	const float l = -(float)w, t = -(float)h;
-	if (FAILED(d2d->d2dFactory->CreateRectangleGeometry(
-		D2D1::RectF(l, t, (float)w * 2.f, (float)h * 2.f), outer.GetAddressOf())) || !outer)
+	// 遮罩范围 = 宿主形状自己的包围盒 ∪ 洞（再外扩一点余量）。
+	// 不能用窗口尺寸当范围：图层的遮罩只作用于"当前这条线"的绘制，
+	// 而标注坐标未必等于窗口尺寸 —— 图片编辑器的标注坐标是画板像素，宿主窗口只是一个
+	// 1×1 的隐藏窗口，用 w/h 会让遮罩缩成几个像素，整条线连同箭头被剪掉，
+	// 只剩洞外的自带文字（表现为"只有数字在变，看不到线"）。
+	D2D1_RECT_F area = host->bounds();
+	const float pad = 24.f * dpi;
+	if (area.right < area.left || area.bottom < area.top) area = hole;
+	area.left = (std::min)(area.left, hole.left) - pad;
+	area.top = (std::min)(area.top, hole.top) - pad;
+	area.right = (std::max)(area.right, hole.right) + pad;
+	area.bottom = (std::max)(area.bottom, hole.bottom) + pad;
+	if (FAILED(d2d->d2dFactory->CreateRectangleGeometry(area, outer.GetAddressOf())) || !outer)
 		return false;
 	if (FAILED(d2d->d2dFactory->CreateRectangleGeometry(hole, inner.GetAddressOf())) || !inner)
 		return false;
@@ -270,7 +359,8 @@ bool AnnotHost::altForceDraw() const
 
 void AnnotHost::forwardKey(UINT key)
 {
-	annotKey(key);
+	// 浮栏转发过来的键可能已被输入法换成 VK_PROCESSKEY，就地还原（见 ImeKeys.h）
+	annotKey(realKeyFromIme(GetFocus(), key));
 }
 
 
@@ -377,7 +467,8 @@ ShapeBase* AnnotHost::hitShapeAt(float x, float y)
 	const bool bgEdit = boardBackgroundEditing();
 	for (int i = (int)history->shapes.size() - 1; i >= 0; i--) {
 		auto* cur = history->shapes[i].get();
-		if (cur->isUndo || cur == shapeHover || cur->isViewportFilter() || cur->isEphemeral()) continue;
+		if (cur->isUndo || cur == shapeHover || cur == pendingPen
+			|| cur->isViewportFilter() || cur->isEphemeral()) continue;
 		// 背景层标注只有在「编辑背景」打开时才可点选；平时它属于背景，不单独选中
 		if (cur->backgroundLayer && !bgEdit) continue;
 		cur->mouseMove(x, y);
@@ -501,27 +592,37 @@ std::vector<ShapeBase*> AnnotHost::selectedShapesForTool(const std::wstring& too
 	if (toolId.empty() || !toolSub) return out;
 	for (auto* s : selectedShapes()) {
 		if (!s || toolIdOfShape(s) != toolId) continue;
-		if (toolId == L"arrow") {
-			// 「标注」栏：按当前形态只取同一类（大箭头/普通箭头/线段/气泡/爆裂/尺寸/角度）
+		if (toolId == L"line") {
+			// 「标注」组：按当前形态只取同一类（气泡/爆裂/尺寸/角度/波浪线/叉/勾）
+			const int want = toolSub->lineKind;
+			if (auto* t = castAs<ShapeText>(s)) {
+				if (!t->isFrame()) continue;
+				if (want == ToolSub::LineBubble && !t->isBubble()) continue;
+				if (want == ToolSub::LineBurst && !t->isBurst()) continue;
+				if (want != ToolSub::LineBubble && want != ToolSub::LineBurst) continue;
+			}
+			else if (auto* l = castAs<ShapeLine>(s)) {
+				if (want == ToolSub::LineWave && l->lineKind() != ShapeLine::Wave) continue;
+				if (want == ToolSub::LineAngle && l->lineKind() != ShapeLine::Angle) continue;
+				if (want != ToolSub::LineWave && want != ToolSub::LineAngle) continue;
+			}
+			else if (auto* r = castAs<ShapeRect>(s)) {
+				// 错误 / 正确：叉号 / 对勾标记
+				const int mk = r->kind();
+				if (want == ToolSub::LineCross && mk != ShapeRect::Cross) continue;
+				if (want == ToolSub::LineCheck && mk != ShapeRect::Check) continue;
+				if (want != ToolSub::LineCross && want != ToolSub::LineCheck) continue;
+			}
+			else if (auto* a = castAs<ShapeArrow>(s)) {
+				if (!a->isDimension() || want != ToolSub::LineDimension) continue;
+			}
+			else continue;
+		}
+		else if (toolId == L"arrow") {
 			if (toolSub->isLine) {
-				const int want = toolSub->lineKind;
-				if (auto* t = castAs<ShapeText>(s)) {
-					if (!t->isFrame()) continue;
-					if (want == ToolSub::LineBubble && !t->isBubble()) continue;
-					if (want == ToolSub::LineBurst && !t->isBurst()) continue;
-					if (want != ToolSub::LineBubble && want != ToolSub::LineBurst) continue;
-				}
-				else if (auto* l = castAs<ShapeLine>(s)) {
-					if (want == ToolSub::LineStraight && l->lineKind() != ShapeLine::Straight) continue;
-					if (want == ToolSub::LineWave && l->lineKind() != ShapeLine::Wave) continue;
-					if (want == ToolSub::LineAngle && l->lineKind() != ShapeLine::Angle) continue;
-					if (want == ToolSub::LineBubble || want == ToolSub::LineBurst
-						|| want == ToolSub::LineDimension) continue;
-				}
-				else if (auto* a = castAs<ShapeArrow>(s)) {
-					if (!a->isDimension() || want != ToolSub::LineDimension) continue;
-				}
-				else continue;
+				// 箭头栏的「线段」临时开关：只作用于直线段
+				auto* l = castAs<ShapeLine>(s);
+				if (!l || l->lineKind() != ShapeLine::Straight) continue;
 			}
 			else {
 				auto* a = castAs<ShapeArrow>(s);
@@ -906,7 +1007,8 @@ void AnnotHost::finishGroupTransform()
 
 // 清空标注列表的唯一入口：裸指针先归零再释放 shape，避免留下悬垂的 shapeHover。
 // （工具条按钮的 onClick 里会读 shapeHover，一旦悬垂就是「点一下工具栏就闪退」）
-void AnnotHost::clearAllShapes(bool keepBackground)
+// 清空 / 重置前的公共动作：把这些裸指针与交互状态统统断开（不清数据本身）
+void AnnotHost::resetInteractionForClear()
 {
 	if (editingText) editingText->finishEdit(); // 内部会置空 editingText / shapeHover
 	annotMouseDown = false;
@@ -932,6 +1034,11 @@ void AnnotHost::clearAllShapes(bool keepBackground)
 	linkBtn = nullptr;        // 连线叉指向的 shape 也要先归零，别留悬垂指针
 	linkHoverTarget = nullptr;
 	linkPressTarget = nullptr;
+}
+
+void AnnotHost::clearAllShapes(bool keepBackground)
+{
+	resetInteractionForClear();
 	if (history) {
 		if (keepBackground) {
 			auto& v = history->shapes;
@@ -946,6 +1053,16 @@ void AnnotHost::clearAllShapes(bool keepBackground)
 		onHistoryChanged();
 	}
 	refresh();
+}
+
+// 「清空画板」：只清标注，不动底图/拼图内容；整体作为一步历史，Ctrl+Z 能全部恢复
+void AnnotHost::clearCanvasUndoable()
+{
+	resetInteractionForClear();
+	if (history && history->clearAllCanvas()) {
+		onHistoryChanged();
+		refresh();
+	}
 }
 
 bool AnnotHost::hasSelectedAnnot() const
@@ -977,19 +1094,60 @@ ShapeBase* AnnotHost::liveStyleShape()
 std::wstring AnnotHost::toolIdOfShape(ShapeBase* s)
 {
 	if (!s || s->isUndo || s->isViewportFilter()) return {};
-	if (castAs<ShapeRect>(s) || castAs<ShapeEllipse>(s)) return L"rect";
-	if (auto* line = castAs<ShapeLine>(s))
-		return line->isHighlighter() ? L"pen" : L"arrow";   // 荧光笔是画笔形态：二次选中后走画笔属性栏改透明度
-	if (castAs<ShapeArrow>(s)) return L"arrow";
+	if (auto* r = castAs<ShapeRect>(s)) {
+		const int rk = r->kind();
+		// 叉号 / 对勾属于「标注」组（不是箭头），其余矩形形态归形状工具
+		if (rk == ShapeRect::Cross || rk == ShapeRect::Check) return L"line";
+		return L"rect";
+	}
+	if (castAs<ShapeEllipse>(s)) return L"rect";
+	// 自定义形状是「形状」工具的一种形态：属性栏、二次选中下发样式都归 rect 组
+	if (castAs<ShapeCustom>(s)) return L"rect";
+	if (auto* line = castAs<ShapeLine>(s)) {
+		if (line->isHighlighter()) return L"pen";   // 荧光笔是画笔形态：走画笔属性栏改透明度
+		// 波浪线 / 角度属于「标注」；线段是箭头栏的形态
+		return line->annotKind() ? L"line" : L"arrow";
+	}
+	if (auto* a = castAs<ShapeArrow>(s)) return a->isDimension() ? L"line" : L"arrow";
 	if (castAs<ShapePen>(s)) return L"pen";
 	if (auto* t = castAs<ShapeText>(s))
-		return t->isFrame() ? L"arrow" : L"text";   // 气泡/爆裂属于「标注」栏
+		return t->isFrame() ? L"line" : L"text";   // 气泡/爆裂属于「标注」组
 	if (castAs<ShapeNumber>(s)) return L"number";
 	if (castAs<ShapeMosaic>(s)) return L"mosaic";
 	if (castAs<ShapeHighlight>(s)) return L"highlight";
 	if (castAs<ShapePatina>(s)) return L"patina";
 	if (castAs<ShapeWatermark>(s)) return L"watermark";
 	return {};
+}
+
+// 工具 id → 属性栏。这是唯一一份映射：截图的「点工具栏」、录屏/长图的「系统按键」、
+// 白板/快照之外的每一次工具切换都走它。以前截图栏（ToolCap）和录屏/长图（WinCap）各有一份，
+// 录屏那份漏了包浆/水印/高亮，也漏了箭头的「记忆工具样式」——两份一分叉，
+// 界面上就会出现"按钮点亮的是箭头、属性栏却是标注"。
+void AnnotHost::showToolPanel(const std::wstring& toolId)
+{
+	if (!toolSub || toolId.empty()) return;
+	// 切到别的工具：先收掉画布上正在编辑的文字（只落了插入符、没打字的空文字一并删掉）
+	if (toolId != L"text") finishTextEditOnToolSwitch();
+	if (toolId == L"rect") toolSub->showRectTools();
+	else if (toolId == L"arrow") {
+		// 记忆工具样式：还原上次用的箭头样式（大箭头 / 双箭头 …）
+		auto* s = Setting::get();
+		if (s && s->getRememberToolStyle()) toolSub->arrowHead = s->getLastArrowHead();
+		toolSub->isLine = false;   // 默认画箭头；线段是属性栏里的临时开关
+		toolSub->showArrowTools();
+	}
+	else if (toolId == L"line") toolSub->showLineTools();
+	else if (toolId == L"pen") toolSub->showPenTools();
+	else if (toolId == L"number") toolSub->showNumberTools();
+	else if (toolId == L"text") toolSub->showTextTools();
+	else if (toolId == L"mosaic") toolSub->showMosaicTools();
+	else if (toolId == L"patina") toolSub->showPatinaTools();
+	else if (toolId == L"watermark") toolSub->showWatermarkTools();
+	else if (toolId == L"highlight") toolSub->showHighlightTools();
+	else if (toolId == L"eraser") toolSub->showEraserTools();
+	else if (toolId == L"opacity") toolSub->showOpacityTools();
+	else toolSub->hideTools();
 }
 
 void AnnotHost::presentSelectedAnnotStyle()
@@ -1084,11 +1242,23 @@ void AnnotHost::dropStaleEditingText()
 {
 	if (!editingText || editingText->isEditingNow()) return;
 	editingText = nullptr;
+	s_textEditing.store(false, std::memory_order_relaxed);
 	endTextEdit();
+	syncEditingTextPanel(false, L"");
+}
+
+// 切工具：把正在编辑的文字按"一次编辑会话"正常收尾。
+// 只落了插入符还没打字时，finishEdit 会把这条空的普通文字删掉并断开 editingText，
+// 插入符/输入框/输入法都跟着收起来 —— 之前切工具什么都不做，光标就一直留在画布上。
+void AnnotHost::finishTextEditOnToolSwitch()
+{
+	if (!editingText) return;
+	editingText->finishEdit(false);
 }
 
 void AnnotHost::discardDraft()
 {
+	clearPatinaSkip();
 	if (newShape && history) history->removeShape(newShape);
 	newShape = nullptr;
 	shapeHover = nullptr;
@@ -1145,9 +1315,18 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 	dropStaleEditingText();
 	pruneAnnotSelection();
 	std::vector<ShapeHighlight*> highlights;
+	// 正在拖动已有标注：把它从正常 z 序里拿出来，最后单独画在所有滤镜之上。
+	// 压着它的包浆会在 rebuild 时跳过它，避免旧位图盖住跟手位置；松手后再重烘回去。
+	// 新建草稿不受影响（新标注本来就在包浆之后）。
+	const bool dragExisting = annotMouseDown && shapeHover && !newShape;
+	bool deferredDragShape = false;
 	for (auto& shape : history->shapes) {
 		if (shape->isUndo) continue;
 		if (skipEphemeral && shape->isEphemeral()) continue;
+		if (dragExisting && shape.get() == shapeHover) {
+			deferredDragShape = true;
+			continue;
+		}
 		if (auto* h = castAs<ShapeHighlight>(shape.get())) {
 			highlights.push_back(h);
 			continue;
@@ -1176,6 +1355,7 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 		}
 		shape->paint(ctx);
 	}
+	if (deferredDragShape && shapeHover) shapeHover->paint(ctx);
 	ShapeHighlight::paintMerged(ctx, this, highlights);
 	if (!withChrome) return;
 	// 临时范围提示属于控件层：画在标注之上，导出（withChrome=false）时不带
@@ -1351,11 +1531,11 @@ void AnnotHost::paintTextMidHint(ID2D1DeviceContext* ctx)
 // 不能让它们抢同一处，所以这些提示都不在文本工具下出现
 void AnnotHost::updateLinkHints(const POINT& imgPos, const std::wstring& tool)
 {
-	// 叉的显示范围：箭头工具 + 空工具（选择态也能点掉一条连线）
-	const bool toolOk = (tool == L"arrow" || tool.empty());
-	// 起点"＋"提示只属于箭头工具：空工具（选择态）里按住矩形是把它拖走，拖不出连线，
+	// 叉的显示范围：箭头/标注工具 + 空工具（选择态也能点掉一条连线）
+	const bool toolOk = (annotLineTool() || tool.empty());
+	// 起点"＋"提示只属于箭头/标注工具：空工具（选择态）里按住矩形是把它拖走，拖不出连线，
 	// 再显示"拖动可连线"就是误导
-	const bool dotOk = (tool == L"arrow");
+	const bool dotOk = annotLineTool();
 	const D2D1_POINT_2F cursor{ (float)imgPos.x, (float)imgPos.y };
 
 	// ① 点：悬停时=该形状朝鼠标方向的边缘点（起点提示）；拖动中=这条线的起点
@@ -1424,7 +1604,7 @@ void AnnotHost::paintLinkHints(ID2D1DeviceContext* ctx)
 	// 目标形状上不会画 —— 拖进目标时 linkShowDot 跟的是起点那头
 	// 再按"当前工具"校验一次：右键层级退出、切到别的工具都只 refresh、不重算提示，
 	// 状态会一直挂着（表现为工具都取消了，"＋"和"拖动可连线"还留在画面上）
-	if (linkShowDot && getCurToolId() != L"arrow") {
+	if (linkShowDot && !annotLineTool()) {
 		linkShowDot = false;
 		linkHoverTarget = nullptr;
 	}
@@ -1568,6 +1748,21 @@ Ling::TextBox* AnnotHost::getTextBox()
 void AnnotHost::setEditingText(ShapeText* shape)
 {
 	editingText = shape;
+	s_textEditing.store(shape != nullptr, std::memory_order_relaxed);
+	// 空白化：退出编辑（含撤销把形状退掉）时输入框回到只读空框
+	if (!shape) syncEditingTextPanel(false, L"");
+}
+
+// 右栏「文字」输入框 = 画布上这条文字的输入框：编辑开始/每次内容变化都把文字推过去
+void AnnotHost::syncEditingTextPanel(bool editing, const std::wstring& text)
+{
+	if (toolSub) toolSub->bindEditingText(editing, text);
+}
+
+// 在输入框里打字：整段替换正在编辑的那条文字（插入符由形状自己落到末尾）
+void AnnotHost::applyEditingTextFromPanel(const std::wstring& text)
+{
+	if (editingText && editingText->isEditingNow()) editingText->setTextFromPanel(text);
 }
 
 void AnnotHost::requestEditText(ShapeText* shape)
@@ -1589,7 +1784,8 @@ void AnnotHost::beginTextEdit()
 
 void AnnotHost::endTextEdit()
 {
-	setAnnotTextImeEnabled(annotInputHwnd(), false);
+	// 图片编辑器这种常驻输入框的窗口不摘输入法：摘了右栏输入框就打不了中文
+	if (!keepTextInputIme()) setAnnotTextImeEnabled(annotInputHwnd(), false);
 	killTimer(212);
 }
 
@@ -1631,11 +1827,22 @@ void AnnotHost::positionImeWindow()
 	float lineH = 0.f;
 	const auto p = editingText->imeCaretPos(lineH);
 	const auto c = annotToClientPt(p.x, p.y);
-	const float sc = scale > 0.001f ? scale : 1.f;
-	const float caretH = (std::max)(1.f, lineH * sc);
+	// 行高要按「标注坐标 → 客户区」实测换算：图片编辑器的画板有自己的缩放，
+	// 宿主的 scale 与它无关，直接用 scale 会让插入符矩形高度不对
+	const auto c2 = annotToClientPt(p.x, p.y + lineH);
+	const float caretH = (std::max)(1.f, std::fabs(c2.y - c.y));
 	const float caretW = (std::max)(1.f, 2.f * dpi);
-	const float maxX = (std::max)(0.f, w - 1.f);
-	const float maxY = (std::max)(0.f, h - 1.f);
+	// 边界必须取「真正持有输入法上下文的窗口」的客户区：图片编辑器的宿主是一个 1×1
+	// 隐藏窗，用它的 w/h 会把组字窗和候选框夹到窗口左上角
+	float maxX = (std::max)(0.f, w - 1.f);
+	float maxY = (std::max)(0.f, h - 1.f);
+	if (HWND target = annotInputHwnd()) {
+		RECT rc{};
+		if (GetClientRect(target, &rc)) {
+			maxX = (float)(std::max)(0L, rc.right - rc.left - 1);
+			maxY = (float)(std::max)(0L, rc.bottom - rc.top - 1);
+		}
+	}
 	// 微软拼音的组字窗内部自带约 8~10px 左内边距：向左让出这段，组字文字才和插入符对齐。
 	// 自绘文字没有"行内组字"能力，组字窗只能作为一个悬浮框：放在**整行下面**，
 	// 不能盖住正在编辑的标注文字（用户要的是"候选栏在文字下面"）。
@@ -1727,7 +1934,8 @@ ShapeBase* AnnotHost::probeShapeUnder(float x, float y, ShapeBase* preferFirst)
 	}
 	for (int i = (int)history->shapes.size() - 1; i >= 0; i--) {
 		auto* cur = history->shapes[i].get();
-		if (cur->isUndo || cur->isViewportFilter() || cur->isEphemeral() || cur == preferFirst) continue;
+		if (cur->isUndo || cur->isViewportFilter() || cur->isEphemeral() || cur == preferFirst
+			|| cur == pendingPen) continue;
 		// 背景层标注在关闭「编辑背景」时不可编辑：不参与悬停命中，也就不会变成手型
 		if (cur->backgroundLayer && !bgEdit) continue;
 		cur->mouseMove(x, y);
@@ -1776,7 +1984,7 @@ void AnnotHost::applyAnnotCursor()
 		// 按住那里＝起笔画连线，连线也是"画标注"，跟别的工具一样是十字（用户定的）。
 		// 只对箭头工具生效：空工具（选择态）停在标注上仍给手型，那是"能点它"的提示。
 		// 排在下面"未选中标注手型"之前，形状边缘那圈才不会被手型抢走
-		if (linkHoverTarget && getCurToolId() == L"arrow") {
+		if (linkHoverTarget && annotLineTool()) {
 			applyToolDrawCursor();
 			return;
 		}
@@ -1788,6 +1996,24 @@ void AnnotHost::applyAnnotCursor()
 	}
 	// 正在落笔：保持工具光标
 	if (annotMouseDown && newShape) {
+		applyToolDrawCursor();
+		return;
+	}
+	// 钢笔式点按（含自定义形状）进行中：整段绘制都保持工具光标（十字）。
+	// 否则指针扫过已经落下的笔迹时会被探成"可点选的标注"而给出手型，
+	// 一离开又退回十字，看上去就是光标疯狂来回跳。
+	if (pendingPen) {
+		// 绘制中：指针停在已落下的锚点上给手型（提示可以拖它），其余位置保持工具光标（十字）
+		if (!annotMouseDown) {
+			POINT p{};
+			GetCursorPos(&p);
+			ScreenToClient(annotInputHwnd(), &p);
+			const auto img = toImgPos(p);
+			if (pendingPen->penHoverAnchor((float)img.x, (float)img.y, dpi)) {
+				SetCursor(LoadCursor(nullptr, IDC_HAND));
+				return;
+			}
+		}
 		applyToolDrawCursor();
 		return;
 	}
@@ -1814,7 +2040,11 @@ void AnnotHost::applyAnnotCursor()
 			else SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
 			return;
 		}
-		if (groupBoxContains(ix, iy)) { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return; }
+		// 框内整组拖动是空工具专属（选了工具时框内还要能画），光标也别给"可拖动"
+		if (groupBoxContains(ix, iy) && getCurToolId().empty()) {
+			SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+			return;
+		}
 	}
 
 	// 已选中：边缘缩放 / 区内移动（按住 Alt 时让位给落笔，见 altForceDraw）
@@ -1938,7 +2168,7 @@ namespace {
 }
 
 bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& a,
-	const D2D1_POINT_2F& b, float width, const D2D1_COLOR_F& color)
+	const D2D1_POINT_2F& b, float width, const D2D1_COLOR_F& color, bool roundCap)
 {
 	if (!ctx) return false;
 	if (!annotBlendBackdropAvailable()) return false;
@@ -1970,6 +2200,10 @@ bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_
 		t = std::min(t, quad[i].y);
 		r = std::max(r, quad[i].x);
 		btm = std::max(btm, quad[i].y);
+	}
+	// 圆头：两端的半圆会伸出四边形，取样区相应放大（后面再按位图边界夹紧）
+	if (roundCap) {
+		l -= half; t -= half; r += half; btm += half;
 	}
 	const D2D1_SIZE_U bgSize = bg->GetPixelSize();
 	const float cl = std::floor(std::max(0.f, l));
@@ -2011,15 +2245,34 @@ bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_
 		std::clamp(color.b, 0.f, 1.f), 1.f);
 	if (FAILED(hiBlendFlood_->SetValue(D2D1_FLOOD_PROP_COLOR, fill))) return false;
 
-	// 笔迹矩形做遮罩：荧光笔永远是两点直线、平头，四边形就是它的实际覆盖范围
+	// 笔迹形状做遮罩：荧光笔永远是两点直线 —— 平头就是四边形（原来的矩形覆盖范围），
+	// 圆头时两端各补一个半圆（半径 = 半个笔宽），跟画笔的「圆头」开关一致
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry> mask;
 	if (FAILED(d2d->d2dFactory->CreatePathGeometry(mask.GetAddressOf())) || !mask) return false;
 	Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
 	if (FAILED(mask->Open(sink.GetAddressOf())) || !sink) return false;
 	sink->BeginFigure(quad[0], D2D1_FIGURE_BEGIN_FILLED);
 	sink->AddLine(quad[1]);
+	if (roundCap) {
+		// b 端半圆：从 +n 绕过 b 的正前方转到 -n
+		for (int i = 1; i < 16; ++i) {
+			const float th = 3.14159265f * (float)i / 16.f;
+			sink->AddLine(D2D1::Point2F(
+				b.x + nx * std::cos(th) + ux * half * std::sin(th),
+				b.y + ny * std::cos(th) + uy * half * std::sin(th)));
+		}
+	}
 	sink->AddLine(quad[2]);
 	sink->AddLine(quad[3]);
+	if (roundCap) {
+		// a 端半圆：从 -n 绕过 a 的背面转到 +n
+		for (int i = 1; i < 16; ++i) {
+			const float th = 3.14159265f * (float)i / 16.f;
+			sink->AddLine(D2D1::Point2F(
+				a.x - nx * std::cos(th) - ux * half * std::sin(th),
+				a.y - ny * std::cos(th) - uy * half * std::sin(th)));
+		}
+	}
 	sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 	if (FAILED(sink->Close())) return false;
 
@@ -2079,6 +2332,8 @@ void AnnotHost::paintSizePreview(ID2D1DeviceContext* ctx)
 		auto layout = Ling::D2D::get()->makeTextLayout(sample, px);
 		if (!layout) { pop(); return; }
 		layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+		if (!toolSub->textFontFamily.empty())
+			layout->SetFontFamilyName(toolSub->textFontFamily.c_str(), { 0, (UINT32)sample.size() });
 		if (toolSub->isTextBold) layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, { 0, (UINT32)sample.size() });
 		if (toolSub->isTextItalic) layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, { 0, (UINT32)sample.size() });
 		DWRITE_TEXT_METRICS tm{};
@@ -2146,12 +2401,16 @@ void AnnotHost::paintSizePreview(ID2D1DeviceContext* ctx)
 	else if (id == L"arrow") {
 		dash = toolSub->isArrowDash;
 	}
+	else if (id == L"line") {
+		dash = toolSub->isLineDash;
+	}
 	else if (id == L"rect") {
 		dash = toolSub->isRectDash;
 	}
-	// 端头跟随实际工具：画笔本身是圆头（荧光笔是平头），箭头/线段看「圆头」开关，闭合形状按平头
+	// 端头跟随实际工具：画笔本身是圆头（荧光笔是平头），箭头/标注看各自的「圆头」开关，闭合形状按平头
 	const bool roundCap = (id == L"pen" && !toolSub->isPenMarker)
-		|| (id == L"arrow" && toolSub->isArrowRound);
+		|| (id == L"arrow" && toolSub->isArrowRound)
+		|| (id == L"line" && toolSub->isLineRound);
 
 	// 幅度控制得小一些：跨度够长、起伏平缓，接近手写的一笔
 	const float amp = std::clamp(std::max(half * 0.18f, stroke * 0.6f), 6.f, half * 0.55f);
@@ -2207,10 +2466,8 @@ void AnnotHost::paintSizePreview(ID2D1DeviceContext* ctx)
 bool AnnotHost::dimensionToolActive() const
 {
 	if (!toolSub) return false;
-	// 图片编辑器：独立「尺寸」工具 id；截图/标注栏：arrow + 当前线型是尺寸
-	if (getCurToolId() == L"dimension") return true;
-	if (getCurToolId() != L"arrow") return false;
-	return toolSub->isLine && toolSub->lineKind == ToolSub::LineDimension;
+	// 「标注」的尺寸形态：两个宿主同一个判据（line 工具组 + 线型 = 尺寸）
+	return getCurToolId() == L"line" && toolSub->lineKind == ToolSub::LineDimension;
 }
 
 bool AnnotHost::penPendingAlive() const
@@ -2222,15 +2479,49 @@ bool AnnotHost::penPendingAlive() const
 	return false;
 }
 
+bool AnnotHost::penToolActive() const
+{
+	const auto t = getCurToolId();
+	if (t == L"arrow") return true;
+	// 形状工具的「自定义形状」复用同一套钢笔点按
+	return t == L"rect" && toolSub && toolSub->rectKind == ToolSub::CustomShape;
+}
+
 void AnnotHost::finalizePendingPen()
 {
 	if (!pendingPen) return;
 	ShapeBase* shape = pendingPen;
 	pendingPen = nullptr;
 	shape->penClearPreview();
-	// 只落了一个锚点时不保留退化形状
-	if (shape->penPointCount() < 2 && history) history->removeShapeGroup(shape);
+	// 点数不够（箭头 2 点 / 闭合形状 3 点）时不保留退化形状
+	if (shape->penPointCount() < shape->penMinPoints() && history) history->removeShapeGroup(shape);
+	else shape->penFinish();
 	refresh();
+}
+
+// 绘制中按删除键：只删一个锚点。指针停在某个锚点上就删它，否则删最后落的一个。
+bool AnnotHost::penPendingDeleteAnchor()
+{
+	if (!penPendingActive()) return false;
+	POINT p{};
+	GetCursorPos(&p);
+	ScreenToClient(annotInputHwnd(), &p);
+	const auto img = toImgPos(p);
+	if (!pendingPen->penRemoveAnchorAt((float)img.x, (float)img.y, dpi)) return false;
+	refresh();
+	applyAnnotCursor();
+	return true;
+}
+
+// 绘制中按撤销：按操作步骤逐级退回（先恢复刚删的锚点，再退上一个落点、上一次拖动…）。
+// 整条形状的撤销会把还没画完的形状一起撤掉，不是这里的语义。
+bool AnnotHost::penPendingUndoAnchor()
+{
+	if (!penPendingActive()) return false;
+	if (!pendingPen->penUndoStep()) return false;
+	refresh();
+	applyAnnotCursor();
+	return true;
 }
 
 // 右键收笔：不追加锚点，直接以最后一次单击落下的锚点结束。
@@ -2246,7 +2537,8 @@ bool AnnotHost::finishPenStroke(const POINT& pos)
 	ShapeBase* shape = pendingPen;
 	pendingPen = nullptr;
 	shape->penClearPreview();
-	if (shape->penPointCount() < 2 && history) history->removeShapeGroup(shape);
+	if (shape->penPointCount() < shape->penMinPoints() && history) history->removeShapeGroup(shape);
+	else shape->penFinish();   // 闭合类形状在这里首尾相连
 	refresh();
 	applyAnnotCursor();
 	return true;
@@ -2306,10 +2598,41 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 
 	// 钢笔式点按：后续左键继续落锚点（Shift = 最近一段直线），不进入拖拽/点选
 	if (pendingPen) {
-		if (penPendingAlive() && getCurToolId() == L"arrow") {
+		if (penPendingAlive() && penToolActive()) {
 			const auto penImg = toImgPos(pos);
+			// 绘制中双击锚点：在该锚点重新起笔 —— 前后两段各自求解、互不牵制（仍都是曲线）
+			if (isDblClick) {
+				if (auto* custom = castAs<ShapeCustom>(pendingPen)) {
+					if (custom->toggleBreakAt((float)penImg.x, (float)penImg.y, dpi)) {
+						annotLastDownTime = 0;   // 这一下不进双击序列，避免三连点又切回去
+						annotMouseDown = false;
+						refresh();
+						applyAnnotCursor();
+						return true;
+					}
+				}
+			}
+			// 绘制中按住已有锚点：拖这个锚点，不追加新点。
+			// 这里在 annotDown 的通用 "annotMouseDown = true / SetCapture" 之前就返回了，
+			// 必须自己把按下状态和捕获补上 —— 否则后续 move 走的是"预览"分支（拖动锚点无效），
+			// 抬手也进不了锚点拖动的收尾分支。
+			if (pendingPen->penAnchorBegin((float)penImg.x, (float)penImg.y, dpi)) {
+				annotPressPos = pos;
+				hasDragged = false;
+				annotMouseDown = true;
+				annotDragIndex = -1;
+				SetCapture(annotInputHwnd());
+				refresh();
+				applyAnnotCursor();
+				return true;
+			}
 			pendingPen->penAddPoint((float)penImg.x, (float)penImg.y,
 				(GetKeyState(VK_SHIFT) & 0x8000) != 0);
+			// 点回起点：锚点已接成闭环（起点只算一个锚点），直接自动收笔
+			if (pendingPen && pendingPen->penWantsFinish()) {
+				finishPenStroke(pos);
+				return true;
+			}
 			annotMouseDown = false;
 			refresh();
 			applyAnnotCursor();
@@ -2372,13 +2695,17 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			annotMouseDown = false;
 			return true;
 		}
-		// 双击箭头/线段端点切换 free（绕对端旋转 ↔ 自由拖点）
+		// 双击箭头/线段端点切换 free（绕对端旋转 ↔ 自由拖点）；
+		// 自定义形状：双击锚点在「直角 / 弧形」之间切换
 		if (shapeHover) {
 			if (auto* a = castAs<ShapeArrow>(shapeHover)) {
 				if (a->toggleFreeEndpoint(dx, dy)) return true;
 			}
 			else if (auto* l = castAs<ShapeLine>(shapeHover)) {
 				if (l->toggleFreeEndpoint(dx, dy)) return true;
+			}
+			else if (auto* c = castAs<ShapeCustom>(shapeHover)) {
+				if (c->toggleStraightAt(dx, dy, dpi)) return true;
 			}
 		}
 		if (auto* hit = hitShapeAt(dx, dy)) {
@@ -2397,6 +2724,10 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 				shapeHover = l;
 				if (l->toggleFreeEndpoint(dx, dy)) return true;
 			}
+			else if (auto* c = castAs<ShapeCustom>(hit)) {
+				shapeHover = c;
+				if (c->toggleStraightAt(dx, dy, dpi)) return true;
+			}
 		}
 		if (annotDoubleClick()) return true;
 	}
@@ -2412,8 +2743,10 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 	const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-	// 多选：组旋转柄优先；按在任一已选标注上 = 整组移动。空工具才有多选手势。
-	if (tool.empty() && hasMultiSelection()) {
+	// 多选：组柄 / 角外旋转圈优先，且与光标判定用同一条规则（不要求空工具）——
+	// 否则会出现"悬停给了旋转光标，按下去却当成点空白把整组选中取消了"。
+	// 框内整组拖动仍是空工具专属：选了工具时框内要能继续画。
+	if (hasMultiSelection()) {
 		if (ShapeBase::rectEmpty(groupBox_)) syncGroupBoxFromSelection();
 		const float ix = (float)imgPos.x, iy = (float)imgPos.y;
 		// 和普通矩形控件同一套：先命中 8 个缩放柄，再判角外旋转圈，最后框内移动
@@ -2426,27 +2759,29 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			beginGroupTransform(true, imgPos);
 			return true;
 		}
-		if (auto* hit = hitShapeAt(ix, iy); hit && isShapeSelected(hit)) {
-			// 多选下 Ctrl/Shift+点已选标注：从选择里去掉，不进入整组拖动
-			if (ctrlDown || shiftDown) {
+		if (tool.empty()) {
+			if (auto* hit = hitShapeAt(ix, iy); hit && isShapeSelected(hit)) {
+				// 多选下 Ctrl/Shift+点已选标注：从选择里去掉，不进入整组拖动
+				if (ctrlDown || shiftDown) {
+					toggleShapeInSelection(hit);
+					annotMouseDown = false;
+					ReleaseCapture();
+					return true;
+				}
+				beginGroupTransform(false, imgPos);
+				return true;
+			}
+			else if (hit && (ctrlDown || shiftDown)) {
+				// 组框内部压着的未选标注：Ctrl/Shift+点仍可加选
 				toggleShapeInSelection(hit);
 				annotMouseDown = false;
 				ReleaseCapture();
 				return true;
 			}
-			beginGroupTransform(false, imgPos);
-			return true;
-		}
-		else if (hit && (ctrlDown || shiftDown)) {
-			// 组框内部压着的未选标注：Ctrl/Shift+点仍可加选
-			toggleShapeInSelection(hit);
-			annotMouseDown = false;
-			ReleaseCapture();
-			return true;
-		}
-		if (groupBoxContains(ix, iy)) {
-			beginGroupTransform(false, imgPos);
-			return true;
+			if (groupBoxContains(ix, iy)) {
+				beginGroupTransform(false, imgPos);
+				return true;
+			}
 		}
 	}
 
@@ -2458,8 +2793,7 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 				if (s.get() == pendingAngle && !s->isUndo) { alive = true; break; }
 		}
 		if (!alive) pendingAngle = nullptr;
-		else if (tool != L"arrow" || !toolSub || !toolSub->isLine
-			|| toolSub->lineKind != ToolSub::LineAngle) {
+		else if (tool != L"line" || !toolSub || toolSub->lineKind != ToolSub::LineAngle) {
 			// 换工具了：放弃衔接；只落了一个点的退化形状直接删掉
 			if (pendingAngle->anglePointCount() < 2) history->removeShape(pendingAngle);
 			pendingAngle = nullptr;
@@ -2498,10 +2832,16 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 		newShape = nullptr;
 		annotMouseDown = false;
 		ReleaseCapture();
-		// 水印：输入文字后点空白处只收起属性栏、水印保留；没输入文字则单击直接关掉水印
+		// 水印：输入文字后点空白处只收起属性栏、水印保留；
+		// **工具保持选中**（图标不灭）——水印还在画面上生效，显示成"没在用"是错的。
+		// 没输入文字则单击直接关掉水印（连图标一起复位）。
 		if (tool == L"watermark" && toolCap && !toolCap->curId.empty()) {
-			const bool hasText = toolSub && !toolSub->watermarkText.empty();
-			toolCap->cancelSelect(!hasText);
+			if (!watermarkHasText()) {
+				toolCap->cancelSelect(true);
+			}
+			else {
+				collapseWatermarkBar();
+			}
 		}
 		return true;
 	}
@@ -2558,7 +2898,7 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	// 没拖就抬手（就是单击）见 annotUp：空线删掉、改成选中那个形状。
 	bool linkFromShape = false;
 	linkPressTarget = nullptr;
-	if (tool == L"arrow" && !annotSkipHitSelect() && !textOnShaft) {
+	if (annotLineTool() && !annotSkipHitSelect() && !textOnShaft) {
 		if (ShapeBase* t = ShapeLink::pickTarget(this, (float)imgPos.x, (float)imgPos.y);
 			t && !(dimensionToolActive() && castAs<ShapeRect>(t))) {
 			D2D1_POINT_2F dot{};
@@ -2609,6 +2949,29 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 					hit->mouseDown((float)imgPos.x, (float)imgPos.y);
 					lockAnnotDragFromHover();
 				}
+				return true;
+			}
+		}
+	}
+
+	// 锚点模式：在画布空白处拖也框选「当前选中形状」的锚点（自定义形状 / 箭头）。
+	// 不先按到形状上也能框；也不要求先收起工具 —— 锚点模式下画布拖拽就是框选锚点，
+	// 否则工具还开着时这一下会被当成"继续落笔/画新形状"。
+	if (anchorModeActive() && !hasMultiSelection()) {
+		if (shapeHover && shapeHover->anchorEditable()) {
+			const auto ip = toImgPos(pos);
+			// 只在形状周围一圈接管：离得远的按下照常走画布/落笔，别把整张画布都变成框选
+			const auto b = shapeHover->bounds();
+			const float pad = 24.f * dpi;
+			const bool inReach = b.right > b.left && b.bottom > b.top
+				&& (float)ip.x >= b.left - pad && (float)ip.x <= b.right + pad
+				&& (float)ip.y >= b.top - pad && (float)ip.y <= b.bottom + pad;
+			if (inReach && shapeHover->anchorMarqueeBegin((float)ip.x, (float)ip.y)) {
+				annotPressPos = pos;
+				hasDragged = false;
+				annotMouseDown = true;
+				annotDragIndex = -1;
+				SetCapture(annotInputHwnd());
 				return true;
 			}
 		}
@@ -2674,10 +3037,14 @@ void AnnotHost::annotMove(POINT pos)
 
 	// 钢笔式笔画：未收笔前，鼠标位置只作为预览落点（Shift = 预览为直线）
 	if (pendingPen) {
-		if (!penPendingAlive() || tool != L"arrow") {
+		if (!penPendingAlive() || !penToolActive()) {
 			finalizePendingPen();
 		}
-		else if (!annotMouseDown) {
+		else if (annotMouseDown) {
+			// 绘制中拖动已落下的锚点
+			pendingPen->penAnchorDrag((float)imgPos.x, (float)imgPos.y);
+		}
+		else {
 			pendingPen->penPreviewPoint((float)imgPos.x, (float)imgPos.y,
 				(GetKeyState(VK_SHIFT) & 0x8000) != 0);
 			refresh();
@@ -2713,6 +3080,13 @@ void AnnotHost::annotMove(POINT pos)
 		if (shapeHover) {
 			if (pos.x != annotPressPos.x || pos.y != annotPressPos.y) hasDragged = true;
 			applyLockedAnnotDrag();
+			// 第一次拖动：把压着它的包浆标脏，并让 rebuild 暂时跳过这个标注，
+			// 之后每帧由 paintShapes 把它画到包浆之上（位置实时跟手）。
+			// 只在第一次标脏：位图里已经排除了这个标注，后续移动不需要重烘。
+			if (patinaSkipShape_ != shapeHover) {
+				patinaSkipShape_ = shapeHover;
+				invalidatePatinaAbove(shapeHover);
+			}
 			shapeHover->mouseDrag((float)imgPos.x, (float)imgPos.y);
 			// 尺寸：自带文字跟着线长实时刷新 —— 创建中和之后的二次编辑拖动都要刷新。
 			// 以形状自身是否为尺寸为准（不依赖当前工具），用户改过的文字由 setAutoText 拦住。
@@ -2747,7 +3121,26 @@ void AnnotHost::annotMove(POINT pos)
 
 void AnnotHost::annotUp(POINT pos, BOOL isRight)
 {
+	clearPatinaSkip();
 	if (isRight) return;
+	// 绘制中按在锚点上：抬手时可能是一次单击（在起点上 = 收笔闭合），也可能是刚拖完
+	if (pendingPen && annotMouseDown) {
+		const auto img = toImgPos(pos);
+		pendingPen->penAnchorEnd((float)img.x, (float)img.y);
+		annotMouseDown = false;
+		annotDragIndex = -1;
+		ReleaseCapture();
+		if (pendingPen && pendingPen->penWantsFinish()) {
+			finishPenStroke(pos);   // 单击起点：已经接成闭环，直接收笔
+			return;
+		}
+		// 按下/拖动期间隐藏的预览段立刻按当前指针位置接回来（不用等下一次移动）
+		pendingPen->penPreviewPoint((float)img.x, (float)img.y,
+			(GetKeyState(VK_SHIFT) & 0x8000) != 0);
+		refresh();
+		applyAnnotCursor();
+		return;
+	}
 	if (marqueeActive_) {
 		finishMarquee();
 		annotMouseDown = false;
@@ -2820,6 +3213,24 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 	prevPressCreatedShape = (shapeHover == justCreated);
 	auto imgPos = toImgPos(pos);
 	shapeHover->mouseUp((float)imgPos.x, (float)imgPos.y);
+	// 自定义形状：按住拖动再松手 = 首个锚点落在松手处，直接接入点按流程。
+	// 之前拖拽松手会把空形状删掉，等于只能"单击"起笔。
+	if (justCreated && castAs<ShapeCustom>(shapeHover) && shapeHover->penPointCount() == 0) {
+		const auto penPos = toImgPos(pos);
+		if (shapeHover->penBegin((float)penPos.x, (float)penPos.y)) {
+			pendingPen = shapeHover;
+			lastCreatedShape_ = shapeHover;
+			prevPressCreatedShape = false;   // 形状已经进入点按流程，不再算"刚建好待撤销"
+			shapeHover = nullptr;
+			refresh();
+			applyAnnotCursor();
+			return;
+		}
+		history->removeShapeGroup(shapeHover);
+		shapeHover = nullptr;
+		refresh();
+		return;
+	}
 	// 拖动/缩放/旋转已有标注 = 一步编辑：几何真的变了才进撤销栈
 	if (!justCreated && editTarget && editTarget == shapeHover) {
 		const auto after = editTarget->editSnapshot();
@@ -2894,11 +3305,18 @@ void AnnotHost::annotKey(UINT key)
 	bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 	const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 	if (ctrl && key == 'Z') {
-		// 与「系统按键」约定一致：Ctrl+Z 撤销、Ctrl+Shift+Z 重做
+		// 与「系统按键」约定一致：Ctrl+Z 撤销、Ctrl+Shift+Z 重做。
+		// 绘制中（钢笔未收笔）只退/进"落点"这一级：不能把还没画完的形状整条撤掉。
+		if (penPendingActive()) {
+			if (!shift) penPendingUndoAnchor();
+			return;
+		}
 		if (shift) history->redo();
 		else history->undo();
 	}
 	else if (key == VK_DELETE || key == VK_BACK) {
+		// 绘制中：只删一个锚点（指针下的，没有就删最后落的），不删整条形状
+		if (penPendingDeleteAnchor()) return;
 		// 序号尾巴被动过：先把尾巴复位到初始位置与长度，这一次按键不当"删除"
 		if (!hasMultiSelection() && shapeHover && shapeHover->retractTail()) return;
 		if (!hasMultiSelection()) {

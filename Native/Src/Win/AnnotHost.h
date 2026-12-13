@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <include/Ling.h>
 #include <imm.h>
 
@@ -15,6 +16,20 @@ class AnnotHost : public Ling::WinBase
 public:
 	~AnnotHost();
 	std::wstring getCurToolId() const;
+	// 水印是否输入过自定义文字（工具退出后水印仍留在画面上）。
+	bool watermarkHasText() const;
+	// 水印槽位是否算「在用」：当前工具是水印且属性栏真显示着，或已经输入过自定义文字。
+	// 截图工具栏与图片编辑器工具栏共用这一条规则，避免两处判定漂移。
+	bool watermarkActive() const;
+	// 收起属性栏但保留水印内容（输入过文字时点同一按钮 / 点空白处走这里）。
+	void collapseWatermarkBar();
+	// 「清空画板」：只把标注整体清掉（不动宿主图片/拼图内容），且一次撤销即可全部恢复
+	void clearCanvasUndoable();
+	// 绘制中（钢笔点按未收笔）：按键只作用于"落点"，不作用在整条形状上。
+	// 返回 true 表示这次按键已被绘制过程消化，不要再走整条形状的删除/撤销。
+	bool penPendingActive() const { return penPendingAlive(); }
+	bool penPendingDeleteAnchor();   // 删一个锚点（指针下的，没有则最后落的一个）
+	bool penPendingUndoAnchor();     // 撤销最近一个落点
 	// 属性栏/选中样式使用的工具 id：尺寸是独立工具 id，但界面与属性仍归在 arrow 家族
 	std::wstring styleToolId() const;
 	virtual void forwardKey(UINT key);
@@ -23,6 +38,13 @@ public:
 	virtual HWND annotInputHwnd() const { return hwnd; }
 	// 非文字编辑时关闭截图窗口的输入法，避免 , / . 被输入法截走；进入文字编辑时再恢复。
 	void setAnnotTextImeEnabled(HWND target, bool enabled);
+	// 宿主窗口是否常驻输入法：图片编辑器这类带大量输入框的普通窗口要返回 true，
+	// 否则退出文字编辑就把窗口输入法摘掉，右栏那些输入框只能打英文。
+	virtual bool keepTextInputIme() const { return false; }
+	// 属性栏输入框拿到焦点时调一次：确保宿主窗口有可用的输入法上下文（只对常驻窗口生效）。
+	// 只保证"有上下文"，不改开/关状态 —— 否则会把用户刚在框里切好的中/英重置成
+	// 上次文字编辑的记忆，表现就是"有时能打中文、有时打不了"。
+	void ensureTextInputIme();
 	// 会话收工：把输入法还回窗口并清掉本宿主的状态（窗口销毁前调用，不进入编辑态）
 	void restoreAnnotTextIme();
 	// 供嵌入画布把标注画到自己的 D2D 上下文里（坐标系由调用方先设好）
@@ -32,6 +54,11 @@ public:
 	// 多个洞也叠不起来。返回 true 时调用方负责 PopLayer。
 	bool pushPunchMask(ID2D1DeviceContext* ctx, const ShapeBase* host);
 	Ling::TextBox* getTextBox();
+	// 是否正在编辑画布上的文字（宿主派发命令键时要先让路）
+	bool textEditingActive() const { return editingText != nullptr; }
+	// 跨线程可读的同一状态：低级键盘钩子（另一条线程）要靠它决定「这颗键让给输入法还是当命令键」。
+	// 只读一个 atomic，不碰形状对象。
+	static bool textEditingAnywhere() { return s_textEditing.load(std::memory_order_relaxed); }
 	void setEditingText(ShapeText* shape);
 	// 属性滑条实时作用的形状：优先二次选中的；否则是刚画完、且仍属于当前工具的标注
 	ShapeBase* liveStyleShape();
@@ -46,10 +73,18 @@ public:
 	// 文字编辑中：把系统剪贴板里的文本粘进正在编辑的文字
 	void pasteTextFromClipboard();
 	void positionImeWindow();
+	// 右栏「文字」输入框与画布上的编辑文字同源：
+	// 编辑开始/内容变化时把文字推给输入框，结束后清空。
+	void syncEditingTextPanel(bool editing, const std::wstring& text);
+	// 反向：在输入框里打字 → 整段替换正在编辑的那条文字
+	void applyEditingTextFromPanel(const std::wstring& text);
 	void onToolStyleChanged();
 	virtual void onToolChanged() {}
 	// 清理已退出编辑状态的 editingText 残留（见 .cpp 注释）
 	void dropStaleEditingText();
+	// 切走工具时收掉正在进行的文字编辑：只落了插入符、还没打字的空文字要按
+	// "一次空编辑会话"正常收尾（普通文字随之删掉、插入符消失），不能把光标留在画布上
+	void finishTextEditOnToolSwitch();
 	// 贴图「画面不透明度」（百分比）。仅 WinPin 有意义；ToolSub 的「透明度」属性栏通过它读写。
 	// 基类默认无操作，非贴图宿主（截图等）调用不会有效果。
 	virtual int  pinOpacityPercent() const { return 100; }
@@ -57,6 +92,14 @@ public:
 	// 下层标注变了（拖动/改属性/撤销删除）→ 重新采样它上面盖着的模糊/马赛克。
 	// changed 传 nullptr 表示"全部滤镜都重算"。z 序后面的才是盖在上面的。
 	void refreshFiltersAbove(ShapeBase* changed);
+	// 拖动标注时：把压在这个标注上面的包浆标脏，并让 paintShapes 暂时跳过它们，
+	// 否则旧包浆位图会把跟手的新位置盖回旧位置；松手后按新位置重烘。
+	void invalidatePatinaAbove(ShapeBase* changed);
+	// 拖动已有标注时，压着它的包浆要暂时把这个标注从位图里排除，
+	// 标注由 paintShapes 画到包浆之上；松手后再按新位置重烘回去。
+	ShapeBase* patinaSkipShape() const { return patinaSkipShape_; }
+	// 拖拽结束/取消：解除排除并让包浆按最终位置重烘。
+	void clearPatinaSkip();
 	void syncViewportFilters();
 	// shapePreview：预览形状本身（多边形边数、星形角数、圆角），否则预览笔迹粗细
 	void setSizePreviewHold(bool hold, bool shapePreview = false);
@@ -70,6 +113,10 @@ public:
 	static std::wstring toolIdOfShape(ShapeBase* s);
 	// 属性栏展示当前选中标注的主尺寸（线宽/字号等）
 	void presentSelectedAnnotStyle();
+	// 属性栏内容的**唯一映射**：工具 id → 属性栏。
+	// 截图栏、录屏栏、长图栏都调这一个，不再各写一份 —— 两份映射一旦分叉，
+	// 就会出现"按钮点亮的是箭头、属性栏却是标注"这种前后不一的界面。
+	void showToolPanel(const std::wstring& toolId);
 	// 二次选中后将标注属性载入工具与属性栏（延后一拍调用，避免在鼠标按下中重建属性栏）
 	void applySelectedAnnotStyleToTool();
 	// —— 多选（shapeHover 是主选中，extraSelection_ 是其余选中）——
@@ -120,9 +167,10 @@ public:
 	// 演示画布选中快照时覆盖为快照的冻结画面（见 WinCap）。
 	virtual ID2D1Bitmap* annotSampleBitmap() const { return screenImg.Get(); }
 	// 荧光笔固定用「强光」混合：以截图位图做背景、荧光色做前景，用 D2D1Blend 的
-	// HARD_LIGHT 模式合成，再用笔迹矩形做遮罩；返回 false 时回退普通半透明笔迹。
+	// HARD_LIGHT 模式合成，再用笔迹形状做遮罩；roundCap = 两端圆头（跟着画笔的「圆头」）。
+	// 返回 false 时回退普通半透明笔迹。
 	bool paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& a, const D2D1_POINT_2F& b,
-		float width, const D2D1_COLOR_F& color);
+		float width, const D2D1_COLOR_F& color, bool roundCap = false);
 	// 当前宿主能否把截图位图当混合 backdrop（长图等底图与标注坐标不是 1:1 时为 false）
 	virtual bool annotBlendBackdropAvailable() const { return annotSampleBitmap() != nullptr; }
 	// 按当前工具/选中态设置光标（WinCap/WinPin::setCursor 调用）
@@ -153,10 +201,17 @@ protected:
 	ShapeBase* probeShapeUnder(float x, float y, ShapeBase* preferFirst);
 public:
 	float scale{ 1.f };
+	// 锚点模式（图片编辑器左上角按钮）：开启后自定义形状的锚点可直接拖拽/框选；
+	// 关闭时二次选中只做整体拖移与选框缩放/旋转
+	virtual bool anchorModeActive() const { return false; }
+	// 正在拖动控件（旋转/缩放/移动）：光标字形不要每帧跟着角度重造
+	bool annotDraggingNow() const { return annotMouseDown; }
 	std::unique_ptr<ToolCap> toolCap;
 	std::unique_ptr<ToolSub> toolSub;
 	ShapeBase* shapeHover{ nullptr };
 	ShapeBase* newShape{ nullptr };
+	// 拖动期间从包浆位图里排除的标注（见 patinaSkipShape）
+	ShapeBase* patinaSkipShape_{ nullptr };
 	// 刚画完的标注：滑条（角数/边数/圆角）仍可继续作用在它上面
 	ShapeBase* lastCreatedShape_{ nullptr };
 	// 角度三点式：基线画完后等第三点的形状（下一次点击/拖拽继续给它）
@@ -185,6 +240,8 @@ protected:
 	void annotUp(POINT pos, BOOL isRight);
 	// —— 钢笔式点按（箭头/线段）——
 	bool penPendingAlive() const;
+	// 当前工具是否走钢笔式点按：箭头组，或形状工具里的「自定义形状」
+	bool penToolActive() const;
 	void finalizePendingPen();
 	// 右键收笔：不追加锚点，收在最后一次单击的落点；返回 true 表示这次右键已被收笔消费
 	bool finishPenStroke(const POINT& pos);
@@ -225,6 +282,8 @@ protected:
 	// （否则它们悬垂，下一次 hasSelectedAnnot()/paint 就会在已释放对象上做虚调用 → 闪退）
 	// keepBackground：保留「背景层」标注（白板未开启编辑背景时的重置画布）
 	void clearAllShapes(bool keepBackground = false);
+	// 清空/重置前的公共动作：断开 shapeHover / newShape / editingText 这些裸指针与交互状态
+	void resetInteractionForClear();
 	bool shouldPaintAnnotHandles() const;
 	void lockAnnotDragFromHover();
 	void applyLockedAnnotDrag();
@@ -240,9 +299,17 @@ protected:
 	bool altForceDraw() const;
 	// 尺寸工具（标注栏的「尺寸」形态）：只绘制尺寸线，不点选 / 拖动 / 连线已有标注
 	bool dimensionToolActive() const;
+	// 折线类的两个工具组（箭头 / 标注）：连线锚点、线上文字这些交互两边共用
+	bool annotLineTool() const
+	{
+		const auto id = getCurToolId();
+		return id == L"arrow" || id == L"line";
+	}
 protected:
 	Ling::TextBox* textBox{ nullptr };
 	ShapeText* editingText{ nullptr };
+	// editingText 的镜像：只在 setEditingText / dropStaleEditingText 两处跟着改
+	static std::atomic<bool> s_textEditing;
 	ShapeText* pendingEditText{ nullptr };   // 等 213 定时器到点再进编辑
 	bool annotMouseDown{ false };
 	bool prevPressCreatedShape{ false };

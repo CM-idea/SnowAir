@@ -22,13 +22,21 @@ public:
 	// 有限次重试。默认 15 次 × 10ms（约 150ms），失败返回 false。
 	static bool openClipboardWithRetry(HWND owner = nullptr, int attempts = 15, DWORD delayMs = 10);
 	// 小图写 CF_DIBV5 + 24bpp CF_DIB + "PNG" 注册格式（兼容老软件 / 浏览器）；
-	// 大图（>=8MP，含 4K）只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制
-	static void saveToClipboard(const int w, const int h, BYTE* data);
+	// 大图（>=8MP，含 4K）只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制。
+	// append=true 时不清空现有剪贴板，只把图片格式追加进去 —— 用于「保存并复制文件」档：
+	// 文件（CF_HDROP）已经在剪贴板里，再把位图补上，聊天窗口就能直接粘图而不是只认文件。
+	static void saveToClipboard(const int w, const int h, BYTE* data, bool append = false);
+	// 文字 + 图片同一次复制：同一条剪贴板内容里同时放 CF_UNICODETEXT 与图片格式。
+	// 粘到文本框出字、粘到画布出图（历史里的「整体复制」用它）。
+	static bool saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h, BYTE* data);
 	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效；PNG 的 1~99 色深量化
 	// 只有图片编辑的合并导出会传）；0 = 默认质量，截图保存与剪贴板都固定走 0。
 	// 1080×1080 以上的 PNG 自动走 fpng，小图仍用 WIC。
 	static bool saveToFile(const std::wstring& path, const int w, const int h, BYTE* data,
 		int qualityPercent = 0);
+	// 写单张 32 位图标（.ico，内部放一张 PNG 压缩图像）。系统 WIC 不能编码 .ico，
+	// 容器自己拼；边长超过 256 时先按比例缩到 256 以内（图标格式上限）。
+	static bool saveIcoFile(const std::wstring& path, const int w, const int h, BYTE* data);
 	// 大图判定统一按像素总量（不是文件大小）：>= 8MP（4K）走大图剪贴板快路径，
 	// 只放一份 32bpp CF_DIB。文件大小要看内容，无法在编码前知道，所以不能用它当分界。
 	static bool isLargeImage(const int w, const int h);

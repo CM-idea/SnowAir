@@ -1690,19 +1690,19 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		[](bool on) { Setting::get()->setRememberToolStyle(on); }, {});
 	SettingUi::grid2Cells(grid);
 
-	// 第三行双栏：左「静默截图」开关，右「全屏时暂停热键」开关
+	// 第三行双栏：左「静默截图」开关，右「记住浮窗尺寸」开关
 	auto* row = halfRow(p);
 	row->setMarginTop(SettingTheme::optionGap);
 	mkStateToggle(halfCol(row, false), L"setting.silentCapture",
 		[] { return Setting::get()->getSilentCapture(); },
 		[](bool on) { Setting::get()->setSilentCapture(on); }, {},
 		L"setting.silentCaptureTip");
-	mkStateToggle(halfCol(row, true), L"setting.pauseHotkeysFullscreen",
-		[] { return Setting::get()->getPauseHotkeysFullscreen(); },
-		[](bool on) { Setting::get()->setPauseHotkeysFullscreen(on); }, {},
-		L"setting.pauseHotkeysFullscreenTip");
+	mkStateToggle(halfCol(row, true), L"setting.rememberFloatSize",
+		[] { return Setting::get()->getRememberFloatSize(); },
+		[](bool on) { Setting::get()->setRememberFloatSize(on); }, {},
+		L"setting.rememberFloatSizeTip");
 
-	// 第四行：左「剪切板」独立存储开关，右「保存窗口名」开关
+	// 第四行：左「剪切板」独立存储开关，右「全屏时暂停热键」开关
 	auto* row2 = halfRow(p);
 	row2->setMarginTop(SettingTheme::optionGap);
 	{
@@ -1731,13 +1731,12 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			});
 		});
 	}
-	// 右列：图片自动识别（复制新图片时后台快速 OCR，只提炼隐藏搜索标签；
-	// 不保存 OCR 全文、卡号或身份证号）
-	mkStateToggle(halfCol(row2, true), L"setting.clipboardAutoOcr",
-		[] { return Setting::get()->getClipboardAutoOcr(); },
-		[](bool on) { Setting::get()->setClipboardAutoOcr(on); }, {},
-		L"setting.clipboardAutoOcrTip");
-	// 第五行：左「剪切板记录」保留天数，右「保存窗口名」
+	// 右列：全屏时暂停热键
+	mkStateToggle(halfCol(row2, true), L"setting.pauseHotkeysFullscreen",
+		[] { return Setting::get()->getPauseHotkeysFullscreen(); },
+		[](bool on) { Setting::get()->setPauseHotkeysFullscreen(on); }, {},
+		L"setting.pauseHotkeysFullscreenTip");
+	// 第五行：左「剪切板记录」保留天数，右「图片自动识别」
 	{
 		auto* row5 = halfRow(p);
 		row5->setMarginTop(SettingTheme::optionGap);
@@ -1778,13 +1777,15 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		*ddlHolder = ddl;
 		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
-		mkStateToggle(halfCol(row5, true), L"setting.saveWindowName",
-			[] { return Setting::get()->getSaveWindowName(); },
-			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
-			L"setting.saveWindowNameTip");
+		// 右列：图片自动识别（复制新图片时后台快速 OCR，只提炼隐藏搜索标签；
+		// 不保存 OCR 全文、卡号或身份证号）
+		mkStateToggle(halfCol(row5, true), L"setting.clipboardAutoOcr",
+			[] { return Setting::get()->getClipboardAutoOcr(); },
+			[](bool on) { Setting::get()->setClipboardAutoOcr(on); }, {},
+			L"setting.clipboardAutoOcrTip");
 	}
 
-	// 最后一行：「截图回溯」+「全屏参考线」并排
+	// 下一行：左「截图回溯」，右「保存窗口名」
 	{
 		auto* rowLast = halfRow(p);
 		rowLast->setMarginTop(SettingTheme::optionGap);
@@ -1879,5 +1880,15 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 				if (auto* cap = WinCap::get()) cap->refresh();
 			},
 			L"setting.captureGuideLinesTip");
+	}
+
+	// 最末一行：「保存窗口名」，只占左半栏
+	{
+		auto* rowSave = halfRow(p);
+		rowSave->setMarginTop(SettingTheme::optionGap);
+		mkStateToggle(halfCol(rowSave, false), L"setting.saveWindowName",
+			[] { return Setting::get()->getSaveWindowName(); },
+			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
+			L"setting.saveWindowNameTip");
 	}
 }

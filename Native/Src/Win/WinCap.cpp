@@ -33,6 +33,7 @@
 #include "../Shape/ShapeText.h"
 #include "../Shape/ShapeRect.h"
 #include "../Shape/ShapeHighlight.h"
+#include "../Shape/ShapeWatermark.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Tool/ToolbarChrome.h"
 #include "SettingWidgets.h"
@@ -43,6 +44,8 @@
 #include "../Setting.h"
 #include "../App.h"
 #include "../Lang.h"
+#include "../RunLog.h"
+#include "ImeKeys.h"
 #include "../Translate/TranslateTypes.h"
 #include <sstream>
 #include <algorithm>
@@ -285,15 +288,27 @@ namespace
 		return false;
 	}
 
+	// 同一个动作在这段时间内再次出现才算「连击」，数量累加；超过就重新从 1 开始计数
+	constexpr ULONGLONG kKeyOverlayBurstMs{ 700 };
+
+	// 按住不放时系统会连发 WM_KEYDOWN（自动重复）：那不是用户又按了一次，
+	// 不能累加到覆盖层的数量里。用「这个键是否还按着」过滤。
+	bool g_keyIsDown[256]{};
+
 	LRESULT CALLBACK keyHookProc(int code, WPARAM wp, LPARAM lp)
 	{
-		if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+		if (code == HC_ACTION
+			&& (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN || wp == WM_KEYUP || wp == WM_SYSKEYUP)) {
 			auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
 			if (kb && !(kb->flags & LLKHF_INJECTED)) {
+				const bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+				const bool repeat = down && kb->vkCode < 256 && g_keyIsDown[kb->vkCode];
+				if (kb->vkCode < 256) g_keyIsDown[kb->vkCode] = down;
 				auto* cap = WinCap::get();
 				// 只有鼠标穿透时才代表用户在操作被录制的程序；没穿透时按键属于本软件，
 				// 不应出现在按键覆盖层里。临时全局键同理，哪怕正处于穿透状态也跳过。
-				if (cap && cap->mouseTransparent() && !isRecordingGlobalHotkey(kb->vkCode)) {
+				if (down && !repeat && cap && cap->mouseTransparent()
+					&& !isRecordingGlobalHotkey(kb->vkCode)) {
 					std::wstring t = keyComboText(kb->vkCode);
 					if (!t.empty()) cap->onGlobalKeyCombo(t);
 				}
@@ -474,10 +489,12 @@ void WinCap::init(StartMode mode)
 {
     // 双击托盘图标会连着来两下，已经开着就不再建第二个
     if (winCap) {
+        RunLog::info(L"capture: ignored (session already open)");
         g_pendingRectValid = false;
         g_pendingFocusWindow = false;
         return;
     }
+    RunLog::info(wfmt(L"capture: init mode=%d", (int)mode));
 
     // 命令行入口 --enter=... 是**一次性**的：在这里取走并从 args 删掉，只带进本次会话。
     // 不删的话参数会随进程一直留着，之后每次 F1 / 托盘截图框完都再走一遍录屏/长截图/识别，
@@ -508,11 +525,14 @@ void WinCap::init(StartMode mode)
         return;
     }
     const auto [sx, sy, sw, sh] = App::get()->getScreenArea();
+    RunLog::info(wfmt(L"capture: area=%d,%d %dx%d", sx, sy, sw, sh));
     auto grab = std::make_shared<std::vector<BYTE>>();
     std::thread([grab, sx, sy, sw, sh, app, mode, enterArg]() {
         // 演示画布不用底图（实时桌面），省掉这次抓屏
         // 截图统一走 ScreenCapture：HDR 屏用 DXGI 桌面复制（系统做 HDR→SDR），失败再回退 GDI
         if (mode != StartMode::Demo) *grab = ScreenCapture::captureOrGdi(sx, sy, sw, sh);
+        RunLog::info(wfmt(L"capture: grabbed %llu bytes",
+            (unsigned long long)grab->size()));
         app->dq.TryEnqueue([grab, mode, enterArg]() {
             CaptureShield::arm();   // 抓屏完成后再铺盾牌：不遮挡目标窗口的悬停态
             WinCap::initNow(mode, grab, enterArg);
@@ -526,6 +546,7 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
     if (winCap) return;   // 抓屏这段空窗里已经开过了
     auto ptr = new WinCap();
     winCap.reset(ptr);
+    RunLog::info(wfmt(L"capture: creating window %dx%d", (int)ptr->w, (int)ptr->h));
     ptr->enterArg_ = enterArg;   // 一次性命令行入口，随本会话生命周期
     // 初始属性：默认显示光标（每次会话开始时按设置重置）
     if (auto* s = Setting::get())
@@ -750,17 +771,21 @@ void WinCap::refreshDemoSnapshotButton()
 	if (toolCap) toolCap->setDemoSnapshotState(demoSnapBarOpen_ || demoSnapshotActive());
 }
 
-// 点工具栏 / 属性栏后把键盘焦点拉回画布：这两条栏都是 WS_EX_NOACTIVATE 悬浮窗，
-// 点完它们前台/焦点不一定是画布，Delete、Backspace、Ctrl+S 这些窗口内按键会「按了没反应」。
-// 鼠标穿透时键盘本来就归下层应用，这种情况下不抢。
-void WinCap::focusDemoCanvas()
+// 点工具栏 / 属性栏后把键盘焦点拉回会话窗口。
+// 这两条栏都是 WS_EX_NOACTIVATE 悬浮窗：点它们不会激活会话窗，键盘焦点却会留在栏上，
+// 于是窗口内按键（Delete / Ctrl+S / 「系统按键」）要经栏转发一圈才回来；栏带着线程默认的
+// 输入法上下文，字符键还会先被输入法换成 VK_PROCESSKEY —— 表现就是"按了没反应，切一下
+// 输入法又好了"。所以点完就当场把焦点还回去，让按键走"直接在画布上按"那条路。
+// reclaimForeground=true 只给演示画布用：它本来就该占着前台，前台丢了也要拿回来。
+// 截图 / 录屏会话不抢别人的前台，只在"本来就是我们的前台"时把焦点要回来。
+void WinCap::refocusSessionWindow(bool reclaimForeground)
 {
-	if (!demoMode || !hwnd || isMouseTransparent) return;
+	if (!hwnd || isMouseTransparent) return;   // 鼠标穿透时键盘归下层应用，不抢
 	if (GetForegroundWindow() == hwnd) {
-		SetFocus(hwnd);
+		if (GetFocus() != hwnd) SetFocus(hwnd);
 		return;
 	}
-	takeForegroundFocus();
+	if (reclaimForeground) takeForegroundFocus();
 }
 
 // 进入快照编辑 = 全屏看冻结画面，这时键盘（Delete / Backspace / Ctrl+S）必须是我们的。
@@ -829,7 +854,7 @@ void WinCap::toggleDemoSnapshotBar()
 	}
 	// 绿色表示"快照栏开着或选中了某个快照"
 	refreshDemoSnapshotButton();
-	focusDemoCanvas();
+	refocusSessionWindow(true);
 	layoutTools();
 	refresh();
 }
@@ -931,7 +956,7 @@ void WinCap::selectDemoSnapshot(int index)
 	if (index < 0 || index >= n) return;
 	if (index == demoSelSnap_) {
 		demoSnapshotReturnToLive();
-		focusDemoCanvas();
+		refocusSessionWindow(true);
 		if (toolSub) toolSub->refreshDemoSnapshot();
 		return;
 	}
@@ -946,7 +971,7 @@ void WinCap::selectDemoSnapshot(int index)
 	suspendDemoThroughForSnapshot();
 	// 绿色 = 快照栏开着或已选中某个快照
 	refreshDemoSnapshotButton();
-	focusDemoCanvas();
+	refocusSessionWindow(true);
 	if (toolSub) toolSub->refreshDemoSnapshot();
 	refresh();
 }
@@ -2178,6 +2203,10 @@ void WinCap::onCreated()
     takeForegroundFocus();
     CaptureEsc::claim(hwnd);
     setAnnotTextImeEnabled(hwnd, false);
+    // 会话一建立就把「窗口内按键」挂到键盘钩子上（无修饰键的系统按键在中文输入法下会被
+    // 输入法直接吃掉，窗口收不到 WM_KEYDOWN，只能回到钩子上按物理键位判定）。
+    // 这里只挂 capture 这一组；长截图 / 录屏 / 演示画布进入各自阶段时会再同步一次。
+    syncGlobalCommandKeys(CommandKeys::SurfaceCapture);
     // 窗口已经能收鼠标了：把空窗期被盾牌吃掉的那一下按下补进来（还按着就接着拖）
     CaptureShield::drain(hwnd);
 }
@@ -2326,17 +2355,63 @@ bool WinCap::hasAnnotShapes() const
 	return false;
 }
 
+// 视口滤镜（水印 / 包浆 / 高亮）不算"标注"：它们打开的是某个功能，
+// 画面上并没有用户画出来的东西。选框的拖移/拖边就看这个判据。
+bool WinCap::hasRealAnnotShapes() const
+{
+	if (!history) return false;
+	for (auto& s : history->shapes) {
+		if (s && !s->isUndo && !s->isViewportFilter()) return true;
+	}
+	return false;
+}
+
+// 当前工具下选区能不能拖 / 调边：没选工具可以；选了水印/包浆/高亮、
+// 且画面上还没有真正的标注时也可以 —— 这样"开了水印但没画标注"还能继续调截图选区。
+bool WinCap::selectionAdjustAllowedWithTool() const
+{
+	const auto tool = getCurToolId();
+	if (tool.empty()) return true;
+	const bool filterTool = (tool == L"watermark" || tool == L"patina" || tool == L"highlight");
+	return filterTool && !hasRealAnnotShapes();
+}
+
+bool WinCap::selectionResizeAllowedWithTool() const
+{
+	const auto tool = getCurToolId();
+	return tool.empty() || tool == L"watermark" || tool == L"patina" || tool == L"highlight";
+}
+
+// 拖选区 / 拖边过程中让便宜的视口滤镜实时跟手：
+//   · 水印：只改覆盖矩形（铺排是画的时候算的），每帧更新没有成本；
+//   · 高亮：范围由 viewportOf(win) 现算，本来就跟手，不用管；
+//   · 包浆：按新矩形整块重新取样重建位图（rebuild），拖动中每帧重建会卡，
+//     这里先不动，松手后 onUp 里的 syncViewportFilters() 会统一重建。
+void WinCap::syncViewportFiltersGeometry()
+{
+	if (!history) return;
+	const auto vp = annotImageRect(this);
+	if (vp.right - vp.left < 2.f || vp.bottom - vp.top < 2.f) return;
+	for (auto& s : history->shapes) {
+		if (!s || s->isUndo) continue;
+		if (auto* wm = castAs<ShapeWatermark>(s.get())) wm->setViewport(vp);
+	}
+}
+
 bool WinCap::beginMaskResize(POINT pos)
 {
 	if (!cutMask || !cutMask->hasRect()) return false;
 	// 演示画布没有"选区"这个概念（铺满整屏、不描边不压暗）：不许拖/调边，
 	// 否则一拖就把看不见的选区挪走、还会 setToolChromeHidden 把工具条藏掉
 	if (demoMode) return false;
-	if (!getCurToolId().empty()) return false;
 	// 缩放只能由一次新的按下发起：拖动（拖选区/拖标注）过程中经过边缘不触发
 	if (isPress || maskDragging || annotMouseDown) return false;
 	const auto hit = cutMask->hitTest(pos);
 	if (hit == MaskHit::None) return false;
+	// 拖边/拖角：包浆/水印/高亮开启、甚至已有标注时也允许缩放；
+	// 区内整体平移仍走 selectionAdjustAllowedWithTool（有真正的标注就交给标注层）。
+	const bool inside = (hit == MaskHit::Inside);
+	if (inside ? !selectionAdjustAllowedWithTool() : !selectionResizeAllowedWithTool()) return false;
 
 	// 画幅已锁定（录屏开录 / 长图滚动）时：一律不许拖边、拖角；
 	// 录屏开录后连整体挪动也禁止（见 maskMoveLocked），鼠标事件留给标注层。
@@ -2348,7 +2423,8 @@ bool WinCap::beginMaskResize(POINT pos)
 		if (isMouseTransparent) return false;
 		if (hit != MaskHit::Inside) {
 			// 按在已有标注上：这一下是点选/拖动标注，不能被"拖选区"抢走
-			if (hasAnnotShapes()) {
+			// （水印/包浆/高亮是功能不是标注，不参与这个判断）
+			if (hasRealAnnotShapes()) {
 				const auto img = toImgPos(pos);
 				if (probeShapeUnder((float)img.x, (float)img.y, shapeHover)) return false;
 			}
@@ -2360,19 +2436,19 @@ bool WinCap::beginMaskResize(POINT pos)
 		// 识别结果面板开着：整体拖移会把结果一起带走，禁用（边/角缩放仍保留）。
 		// 码卡片不拦 —— 它贴在码旁边，不跟着选区走，选区照常能拖。
 		if (toolOcr) return false;
-		// 区内平移：要求未选中标注工具；截图与长图还要求未绘制标注，录屏开录后不作要求
-		if (!getCurToolId().empty()) return false;
+		// 区内平移：工具闸门已在函数开头统一判过（水印这类"功能型"工具放行）；
+		// 截图与长图还要求未绘制真正的标注，录屏开录后不作要求
 		if (sizeLocked) {
 			// 开录后：按下的位置是已有标注 → 交给标注层（点选 / 拖动 / 缩放），
 			// 否则录制中永远点不中标注（"标注不能二次编辑"的根因就在这里）。
-			if (hasAnnotShapes()) {
+			if (hasRealAnnotShapes()) {
 				const auto img = toImgPos(pos);
 				if (probeShapeUnder((float)img.x, (float)img.y, shapeHover)) return false;
 			}
 		}
-		else if (hasAnnotShapes()) return false;
+		else if (hasRealAnnotShapes()) return false;
 	}
-	else if (hasAnnotShapes() && !moveFromBorder) {
+	else if (hasRealAnnotShapes() && !moveFromBorder) {
 		// 按下点落在已有标注上：这一下是选中/拖动标注，不能被拖边抢走
 		const auto img = toImgPos(pos);
 		if (probeShapeUnder((float)img.x, (float)img.y, shapeHover)) return false;
@@ -2523,10 +2599,13 @@ BOOL WinCap::setCursor()
 		// 长图编辑态选区已定死，不提供调边光标；演示画布没有可调选区
 		const bool longEdit = stage == CapStage::Long && capLong && capLong->isEditMode();
 		// 画幅锁定后不再给缩放光标（避免可拖动的误导）；区内可整体挪动时给四向光标。
-		// 这两项须与 beginMaskResize 的两道闸门一一对应，否则光标与实际可操作性不符。
-		const bool selResizable = !maskSizeLocked() && getCurToolId().empty();
-		const bool selMovable = !maskMoveLocked() && !panelLocked && getCurToolId().empty() && !isMouseTransparent
-			&& (maskSizeLocked() || !hasAnnotShapes());
+		// 这两项须与 beginMaskResize 的闸门一一对应，否则光标与实际可操作性不符。
+		// 水印 / 包浆 / 高亮是"功能"不是标注：拖边框缩放不受"有没有标注"影响；
+		// 只有区内整体平移才要求没有真正的标注（有标注时按下先归标注层）。
+		const bool selResizable = !maskSizeLocked() && selectionResizeAllowedWithTool();
+		const bool selMovable = !maskMoveLocked() && !panelLocked
+			&& selectionAdjustAllowedWithTool() && !isMouseTransparent
+			&& (maskSizeLocked() || !hasRealAnnotShapes());
 		if (!demoMode && cutMask && cutMask->hasRect() && !longEdit) {
 			if (cutMask->hitInfoControl(pos) != InfoHit::None) {
 				SetCursor(LoadCursor(nullptr, IDC_HAND));
@@ -2535,15 +2614,16 @@ BOOL WinCap::setCursor()
 			const auto hit = cutMask->hitTest(pos);
 			if (hit != MaskHit::None && hit != MaskHit::Inside && selResizable) {
 				// 与 beginMaskResize 一致：按下去会落到已有标注上时，光标给标注而不是拖边
-				if (hasAnnotShapes() && probeShapeUnder(ix, iy, shapeHover)) {
+				if (hasRealAnnotShapes() && probeShapeUnder(ix, iy, shapeHover)) {
 					applyAnnotCursor();
 					return TRUE;
 				}
 				applyMaskHitCursor(hit);
 				return TRUE;
 			}
-			if (hit == MaskHit::Inside && !selResizable && selMovable) {
-				// 开录后只剩"整体挪动"这一种选区操作，光标给足提示
+			if (hit == MaskHit::Inside && selMovable) {
+				// 区内可以整体拖动选区（没标注 / 只开了水印包浆这类功能）→ 四向"拖拽"光标，
+				// 和"没选工具、没有标注"时给的一模一样；不能因为有工具在身就退回普通箭头。
 				SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
 				return TRUE;
 			}
@@ -2969,8 +3049,7 @@ bool WinCap::runCommand(const std::wstring& id)
 	if (id == L"cmd_copy") {
 		if (annotLive) { copyToClipboard(demoMode); return true; }
 		if (stage == CapStage::Long && capLong && capLong->hasImage()) {
-			longCopyToClipboard();
-			close();
+			if (longCopyToClipboard()) close();
 			return true;
 		}
 		if (stage == CapStage::Video && capVideo) { capVideo->onSaveKey(true); return true; }
@@ -3000,6 +3079,15 @@ bool WinCap::runCommand(const std::wstring& id)
 	//（动作 id 口径即工具栏槽位 id，映射见 CommandKeys 的 kActionMap）
 	const std::wstring act = CommandKeys::toolbarActionForId(id);
 	if (!act.empty()) {
+		// 「系统按键 = 点那颗按钮」：这颗按钮不在本栏上（被「工具栏外观」隐藏、或这条栏没有它）
+		// 就等于点不到，按键不生效。按当前阶段问**那条栏**：
+		// 录屏栏的穿透是 pierce 槽位，演示画布是 mouse-through 槽位，其余问截图/画布栏。
+		bool available = true;
+		if (act == L"mouse-through" && stage == CapStage::Video && capVideo && capVideo->toolBar())
+			available = capVideo->toolBar()->slotPresent(L"pierce");
+		else if (toolCap)
+			available = toolCap->slotAvailable(act);
+		if (!available) return true;
 		// 「鼠标穿透」两个工具栏上都有：录屏会话走录屏条那颗（它同时管按钮状态），
 		// 全屏画布走演示画布自己的穿透
 		if (act == L"mouse-through") {
@@ -3023,6 +3111,11 @@ bool WinCap::runCommand(const std::wstring& id)
 		}
 		else if (stage == CapStage::Long && capLong && capLong->toolBar()) {
 			capLong->toolBar()->cmdAnnotTool(tool);
+		}
+		else if (toolCap) {
+			// 命令键 = 点这颗按钮：选中 / 再按一次关闭，全部走工具栏的同一个入口。
+			// （以前这里直接 startAnnotate，绕开了点击里的"再点一次取消"，所以只能开不能关）
+			toolCap->activateSlot(act, sub);
 		}
 		else {
 			startAnnotate(tool);
@@ -3066,10 +3159,12 @@ bool WinCap::runCommand(const std::wstring& id)
 	}
 	if (stage == CapStage::Video && capVideo) {
 		if (auto* tv = capVideo->toolBar()) {
-			if (id == L"cmd_record_toggle") { tv->cmdToggleRecord(); return true; }
-			if (id == L"cmd_toggle_gif") { tv->cmdToggleGif(); return true; }
-			if (id == L"cmd_toggle_system_audio") { tv->cmdToggleSystemAudio(); return true; }
-			if (id == L"cmd_toggle_mic") { tv->cmdToggleMic(); return true; }
+			// 与图形工具同一条规则：这颗按钮被「工具栏外观」删掉，命令键就不响应。
+			// （录制那颗在设置页是锁定项、删不掉，这里也照样问一句，规则不打折）
+			if (id == L"cmd_record_toggle") { if (tv->slotPresent(L"play")) tv->cmdToggleRecord(); return true; }
+			if (id == L"cmd_toggle_gif") { if (tv->slotPresent(L"gif")) tv->cmdToggleGif(); return true; }
+			if (id == L"cmd_toggle_system_audio") { if (tv->slotPresent(L"audio")) tv->cmdToggleSystemAudio(); return true; }
+			if (id == L"cmd_toggle_mic") { if (tv->slotPresent(L"mic")) tv->cmdToggleMic(); return true; }
 		}
 	}
 
@@ -3081,8 +3176,17 @@ bool WinCap::runCommand(const std::wstring& id)
 		else if (toolCap) toolCap->cycleTool();
 		return true;
 	}
-	if (id == L"cmd_undo") { if (annotLive && history) history->undo(); return true; }
-	if (id == L"cmd_redo") { if (annotLive && history) history->redo(); return true; }
+	if (id == L"cmd_undo") {
+		// 绘制中（钢笔未收笔）：只撤销最近一个落点，不撤整条还没画完的形状
+		if (penPendingActive()) { penPendingUndoAnchor(); return true; }
+		if (annotLive && history) history->undo();
+		return true;
+	}
+	if (id == L"cmd_redo") {
+		if (penPendingActive()) return true;   // 绘制中没有可重做的
+		if (annotLive && history) history->redo();
+		return true;
+	}
 	// 下面两条工具栏上**没有对应按钮**，只有命令键能触发
 	if (id == L"cmd_clear") { clearAllShapes(); return true; }
 	if (id == L"cmd_toggle_toolbar") {
@@ -3095,15 +3199,24 @@ bool WinCap::runCommand(const std::wstring& id)
 		}
 		return true;
 	}
-	if (id == L"cmd_show_cursor") { toggleShowCursor(); return true; }
+	if (id == L"cmd_show_cursor") {
+		// 与点那颗按钮同一条路：它被隐藏 / 不在本栏时按键不生效（见 ToolCap::slotAvailable）
+		if (toolCap) toolCap->activateSlot(L"show-cursor");
+		else toggleShowCursor();
+		return true;
+	}
 	if (id == L"cmd_scan_qrcode") { startQrcode(); return true; }
 	if (id == L"cmd_scroll_pause") { if (capLong) capLong->toggleCapture(); return true; }
+	// 长截图「编辑」：与长图工具条上那颗笔形按钮同一个入口，进 / 出编辑态都走它
+	if (id == L"cmd_scroll_edit") { toggleLongEdit(); return true; }
 	return false;
 }
 
 void WinCap::forwardKey(UINT key)
 {
-	onKey(key);
+	// 工具栏 / 属性栏转发过来的键：它们的窗口带着输入法上下文，字符键可能已经是
+	// VK_PROCESSKEY，就地还原成用户真正按下的键（见 ImeKeys.h）。
+	onKey(realKeyFromIme(GetFocus(), key));
 }
 
 // 会话期间把「系统按键」里 Scope::Global 的那几条**临时**挂到全局钩子上；surface=0 即撤。
@@ -3131,6 +3244,58 @@ void WinCap::syncGlobalCommandKeys(unsigned surface, bool includeLongScroll)
 		}
 	}
 	HotkeyHook::setSessionBindings(std::move(list));
+
+	// 「窗口内按键」：不带修饰键的系统按键（`、1~9、W/Q/F…）在中文输入法下会被输入法直接吃掉，
+	// 窗口连 WM_KEYDOWN 都收不到（切英文就正常）。这类键只能在低级钩子上按**物理键位**判定：
+	// 命中后照样走 runCommand，与窗口内派发同一套实现；allow 为假时钩子不吞键，交给输入法。
+	std::vector<HotkeyHook::Binding> windowKeys;
+	if (surface != 0) {
+		for (const auto& gkey : CommandKeys::groupOrder()) {
+			for (const auto& id : CommandKeys::idsInGroup(gkey)) {
+				if (CommandKeys::scopeOf(id) == CommandKeys::Scope::Global) continue;   // 上面已挂
+				if (!CommandKeys::implemented(id)) continue;
+				if ((CommandKeys::surfaceMaskForId(id) & surface) == 0) continue;
+				const std::wstring chord = CommandKeys::binding(id);
+				if (chord.empty()) continue;
+				unsigned mods = 0, key = 0;
+				if (!CommandKeys::splitChord(chord, mods, key) || key == 0 || mods != 0) continue;
+				windowKeys.push_back({ chord, [id]() {
+					// 现取当前会话实例：钩子回调可能在会话销毁后才到
+					RunLog::info(L"syskeys: fire " + id);
+					if (auto* w = WinCap::get()) w->runCommand(id);
+				} });
+			}
+		}
+	}
+	const int windowKeyCount = static_cast<int>(windowKeys.size());
+	const int globalKeyCount = static_cast<int>(list.size());
+	HotkeyHook::setWindowKeyBindings(std::move(windowKeys), []() -> bool {
+		// 正在编辑画布文字：按键要交给输入法组字，不能被当成工具键吞掉
+		if (AnnotHost::textEditingAnywhere()) return false;
+		auto* w = WinCap::get();
+		if (!w || !w->hwnd) return false;
+		HWND fg = GetForegroundWindow();
+		if (!fg) return false;
+		// 前台必须是本软件：会话窗口、工具栏、属性栏都算 —— 点过工具栏之后键盘焦点会留在栏上，
+		// 按键要走 forwardKey 转一圈才回到会话窗口，只认「焦点在会话窗口」会把这条路径漏掉。
+		DWORD pid = 0;
+		GetWindowThreadProcessId(fg, &pid);
+		if (pid != GetCurrentProcessId()) return false;
+		// 唯一要避开的：焦点在文本框里（水印文字、序号数值、字体搜索）。Ling 的输入框是真正的
+		// Win32 Edit 窗口，按类名就能认出 —— 这时候 1~9、字母都是用户在打字或选候选词。
+		const DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+		GUITHREADINFO gti{};
+		gti.cbSize = sizeof(gti);
+		if (tid && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus) {
+			wchar_t cls[64]{};
+			if (GetClassNameW(gti.hwndFocus, cls, 64) && _wcsicmp(cls, L"Edit") == 0)
+				return false;
+		}
+		return true;
+	});
+	// 排查「按键录进去了、按了没反应」时先看这一行：窗口内按键挂了几条、全局挂了几条
+	RunLog::info(wfmt(L"syskeys: window=%d global=%d surface=%u",
+		windowKeyCount, globalKeyCount, surface));
 }
 
 // 中文输入法激活时，字符键会先被输入法处理：窗口收到的是 WM_KEYDOWN + VK_PROCESSKEY，
@@ -3146,9 +3311,13 @@ LRESULT CALLBACK WinCap::keySubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 	(void)id;
 	if (self && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_PROCESSKEY
 		&& !self->editingText) {
-		const UINT scan = ((UINT)lp >> 16) & 0xFFu;
-		const UINT ext = (((UINT)lp >> 24) & 1u) ? 0xE000u : 0u;
-		const UINT vk = MapVirtualKeyW(scan | ext, MAPVK_VSC_TO_VK_EX);
+		// 先问输入法要真实按键；拿不到再按扫描码反查（两条路互为兜底）
+		UINT vk = realKeyFromIme(h, (UINT)wp);
+		if (vk == VK_PROCESSKEY) {
+			const UINT scan = ((UINT)lp >> 16) & 0xFFu;
+			const UINT ext = (((UINT)lp >> 24) & 1u) ? 0xE000u : 0u;
+			vk = MapVirtualKeyW(scan | ext, MAPVK_VSC_TO_VK_EX);
+		}
 		if (vk != 0 && vk != VK_PROCESSKEY) {
 			wp = vk;
 			if (HIMC himc = ImmGetContext(h)) {
@@ -3347,8 +3516,9 @@ bool WinCap::nudgeSelectionByArrow(int dx, int dy)
 	if (toolOcr) return false;
 	if (stage != CapStage::Adjust && !annotLive && !videoCanAdjust()) return false;
 	if (maskDragging || isPress) return false;
-	// 已有标注时方向键不挪选区
-	if (annotLive && hasAnnotShapes()) return false;
+	// 已有"真正的标注"时方向键不挪选区；水印 / 包浆 / 高亮是滤镜不算标注，
+	// 只开着它们时方向键照样可以微调选区（滤镜会跟着重铺）。
+	if (annotLive && hasRealAnnotShapes()) return false;
 	cutMask->translateBy((float)dx, (float)dy);
 	if (annotLive) syncViewportFilters();
 	if (annotLive) layoutTools();
@@ -3544,8 +3714,7 @@ void WinCap::copyCurrentStage()
     }
     else if (stage == CapStage::Long && capLong && capLong->hasImage()) {
         // 还没点"开始"滚动时一张图都没有（hasImage），此时不该收工
-        longCopyToClipboard();
-        close();
+        if (longCopyToClipboard()) close();
     }
     else if (stage == CapStage::Video && capVideo) {
         // 停录、存盘、关窗都在 ToolVideo 那边一条龙做完
@@ -3869,6 +4038,7 @@ void WinCap::onMove(POINT pos)
             ScreenToClient(hwnd, &cur);
             cutMask->adjust(cur);
             if (cutMask->isResizingEdge()) setPixForMask(cur);
+            syncViewportFiltersGeometry();   // 水印实时跟手（包浆等松手再重建）
             refresh();
             return;
         }
@@ -3894,6 +4064,7 @@ void WinCap::onMove(POINT pos)
         ScreenToClient(hwnd, &cur);
         cutMask->adjust(cur);
         if (cutMask->isResizingEdge()) setPixForMask(cur);
+        syncViewportFiltersGeometry();   // 水印实时跟手（包浆等松手再重建）
         syncQrcodePanel();
         refresh();
         return;
@@ -3941,6 +4112,7 @@ void WinCap::onMove(POINT pos)
             ScreenToClient(hwnd, &cur);
             cutMask->adjust(cur);
             if (cutMask->isResizingEdge()) setPixForMask(cur);
+            syncViewportFiltersGeometry();   // 没选工具但水印还留着时也要跟手
             syncQrcodePanel();
             refresh();
         }
@@ -3953,6 +4125,7 @@ void WinCap::onMove(POINT pos)
             ScreenToClient(hwnd, &cur);
             cutMask->adjust(cur);
             if (cutMask->isResizingEdge()) setPixForMask(cur);
+            syncViewportFiltersGeometry();
             syncQrcodePanel();
             refresh();
         }
@@ -5106,7 +5279,7 @@ bool WinCap::handleLayerCancel(bool fromToolbar)
 	// 5) 有标注工具 → 取消工具
 	if (toolCap && !toolCap->curId.empty()) {
 		// 水印输入过文字：右键只收属性栏，水印保留在画面上
-		const bool keepWm = toolCap->curId == L"watermark" && toolSub && !toolSub->watermarkText.empty();
+		const bool keepWm = toolCap->curId == L"watermark" && watermarkHasText();
 		toolCap->cancelSelect(!keepWm);   // 白板属性栏会保留，等后面的层级再收
 		refresh();
 		return false;
@@ -5214,6 +5387,14 @@ void WinCap::startAnnotate(const std::wstring& toolId)
 	refresh();
 }
 
+// 「快速贴屏」热键在截图会话里按下：直接贴当前选区，而不是读剪贴板里的旧内容。
+// 这正是「在哪儿截图，就在哪儿显示贴图」的行为——坐标与普通贴图完全一致。
+bool WinCap::canPinSelection() const
+{
+	if (!cutMask || !cutMask->hasRect() || demoMode) return false;
+	return stage != CapStage::Long && stage != CapStage::Video;
+}
+
 void WinCap::startPin(const std::wstring& /*toolId*/)
 {
 	if (!cutMask->hasRect()) return;
@@ -5283,9 +5464,18 @@ void WinCap::layoutTools()
 	}
 }
 
+void WinCap::onToolChanged()
+{
+	// 属性栏内部重建（如序号 Emoji ↔ 数字形态切换）会先 hide() + pendingShow_，
+	// 这里统一触发 layout 让 updatePosition 消费 pendingShow_，把属性栏重新摆出来。
+	layoutTools();
+}
+
 void WinCap::onHistoryChanged()
 {
 	AnnotHost::onHistoryChanged();
+	// 水印图标跟着"画面上有没有水印"走：撤销 / 删除 / 清空之后它可能刚熄灭或刚亮起
+	if (toolCap) toolCap->syncActionStates();
 	if (capVideo) capVideo->notifyHistoryChanged();
 	if (capLong) capLong->notifyHistoryChanged();
 	// 停在某张快照上时的标注改动（新增/擦除/撤销…）都算这张快照有未保存修改
@@ -5317,25 +5507,16 @@ bool WinCap::queryMainBarAnchor(MainBarAnchor& out) const
 void WinCap::showAnnotToolBar(const std::wstring& toolId)
 {
 	if (!toolSub) return;
-	if (toolId == L"rect") toolSub->showRectTools();
-	else if (toolId == L"arrow") {
-		if (toolSub->isLine) toolSub->showLineTools();
-		else toolSub->showArrowTools();
-	}
-	else if (toolId == L"pen") toolSub->showPenTools();
-	else if (toolId == L"text") toolSub->showTextTools();
-	else if (toolId == L"number") toolSub->showNumberTools();
-	else if (toolId == L"mosaic") toolSub->showMosaicTools();
-	else if (toolId == L"eraser") toolSub->showEraserTools();
-	else toolSub->hideTools();
+	// 属性栏内容只由 AnnotHost 那一份映射决定（截图栏 / 录屏栏 / 长图栏共用）
+	showToolPanel(toolId);
 	presentSelectedAnnotStyle();
 	layoutTools();
 	refresh();
 }
 
-void WinCap::startVideoAnnotate(const std::wstring& toolId)
+bool WinCap::startVideoAnnotate(const std::wstring& toolId)
 {
-	if (stage != CapStage::Video || toolId.empty()) return;
+	if (stage != CapStage::Video || toolId.empty()) return false;
 	setMouseTransparent(false);
 	ensureHistory();
 	if (toolSub) toolSub->bindOwner(hwnd);
@@ -5345,6 +5526,11 @@ void WinCap::startVideoAnnotate(const std::wstring& toolId)
 	// 保留已选标注：点所属工具应出属性栏，不应取消选中
 	setForcedToolId(toolId);
 	showAnnotToolBar(toolId);
+	// 自检：属性栏必须真的换成了这个工具。漏换时的界面症状就是
+	// "点亮的按钮是箭头、属性栏却还是标注" —— 至少让运行日志能直接看出来
+	if (toolSub && toolSub->currentToolId() != toolId)
+		RunLog::warn(L"video: property bar shows " + toolSub->currentToolId() + L", expected " + toolId);
+	return true;
 }
 
 void WinCap::clearVideoAnnotTool()
@@ -5376,15 +5562,18 @@ void WinCap::toggleLongEdit()
 	refresh();
 }
 
-void WinCap::startLongAnnotate(const std::wstring& toolId)
+bool WinCap::startLongAnnotate(const std::wstring& toolId)
 {
-	if (stage != CapStage::Long || !capLong || toolId.empty()) return;
+	if (stage != CapStage::Long || !capLong || toolId.empty()) return false;
 	if (!capLong->isEditMode()) capLong->setEditMode(true);
 	ensureHistory();
 	if (toolSub) toolSub->bindOwner(hwnd);
 	annotLive = true;
 	setForcedToolId(toolId);
 	showAnnotToolBar(toolId);
+	if (toolSub && toolSub->currentToolId() != toolId)
+		RunLog::warn(L"long: property bar shows " + toolSub->currentToolId() + L", expected " + toolId);
+	return true;
 }
 
 void WinCap::clearLongAnnotTool()
@@ -5570,9 +5759,12 @@ bool WinCap::longSaveToFile()
     return capLong ? capLong->saveToFile() : false;
 }
 
-void WinCap::longCopyToClipboard()
+bool WinCap::longCopyToClipboard()
 {
-    if (capLong) capLong->copyToClipboard();
+    if (!capLong) return false;
+    // 先记下长图选区：截图完成后再按「快速贴屏」时，贴图才会回到这块屏/这个位置。
+    rememberLastRegion();
+    return capLong->copyToClipboard();
 }
 
 void WinCap::hollowWin()
@@ -6923,6 +7115,8 @@ void WinCap::finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool kee
     // 完成动作四档：保存并复制图片 / 保存并复制文件 / 保存并剪切文件 / 仅复制图片（不落盘、不进历史）
     auto* st = Setting::get();
     const int action = st ? st->getCaptureFinishAction() : 0;
+    RunLog::info(wfmt(L"output: image action=%d keepOpen=%d forceImage=%d size=%dx%d",
+        action, keepOpen ? 1 : 0, forceImageClipboard ? 1 : 0, cw, ch));
     const bool saveFile = !keepOpen && action != 3;
     // 「以图片复制」的语义就是剪贴板拿图片：即使设置为复制/剪切文件也放进图片本身
     const bool copyAsFile = !forceImageClipboard && action == 1;
@@ -6973,6 +7167,9 @@ void WinCap::saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, boo
         if (FAILED(hr)) return;
         const bool ok = Util::saveToFile(path, cw, ch, px->data());
         CoUninitialize();
+        RunLog::info(wfmt(L"output: background save %s %s",
+            ok ? L"ok" : L"failed",
+            std::filesystem::path(path).filename().wstring().c_str()));
         if (!ok) return;
         auto* app = Ling::App::get();
         if (!app) return;
@@ -7233,6 +7430,9 @@ void WinCap::toggleShowCursor()
     showCursor = !showCursor;
     // 光标快照只在会话开始时抓一次（那时鼠标下面是真实窗口，见 primeCursorForCapture）。
     // 这里**不**补抓 —— 此刻鼠标下的已经是我们自己的覆盖窗，补抓只会抓到"我们的框选光标"。
+    // 按钮的亮灭与提示文字只由这个状态推出来：点按钮和按系统按键走同一条路，
+    // 以前点按钮时手工改样式，用快捷键就只改状态不改样式（图标不亮但功能已生效）。
+    if (toolCap) toolCap->syncActionStates();
     refresh();
 }
 
@@ -7314,7 +7514,11 @@ void WinCap::startKeyOverlay()
 	const bool keyOverlay = s->getKeyOverlayPos() != Setting::kKeyOverlayNone;
 	// WH_KEYBOARD_LL / WH_MOUSE_LL 的钩子过程在本进程、装它的线程（UI 线程）上执行，不需要注入 DLL。
 	// 鼠标单击效果改由 updateMouseFx 轮询，不再需要鼠标钩子。
-	if (keyOverlay && !g_keyHook) g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHookProc, mod, 0);
+	if (keyOverlay && !g_keyHook) {
+		// 新会话从"没有键按着"开始，避免上一轮遗留的按下状态把连击算错
+		memset(g_keyIsDown, 0, sizeof(g_keyIsDown));
+		g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHookProc, mod, 0);
+	}
 	if (keyOverlay && !g_mouseHook)
 		g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseHookProc, mod, 0);
 }
@@ -7330,6 +7534,10 @@ void WinCap::stopKeyOverlay()
 		g_mouseHook = nullptr;
 	}
 	keyOverlayLines_.clear();
+	keyOverlayCounts_.clear();
+	keyOverlayComboRestart_ = false;
+	keyOverlayTick_ = 0;
+	memset(g_keyIsDown, 0, sizeof(g_keyIsDown));
 	keyOverlayUntil_ = 0;
 	killTimer(keyOverlayTimerId);
 }
@@ -7339,22 +7547,60 @@ void WinCap::onGlobalKeyCombo(const std::wstring& text)
 	if (text.empty()) return;
 	// 覆盖层只记录"鼠标穿透后操作被录程序"的那段时间
 	if (!isMouseTransparent) return;
-	if (!keyOverlayLines_.empty()) {
-		const std::wstring& prev = keyOverlayLines_.back();
-		// 同一个组合在补全（"Ctrl + " → "Ctrl + C"）：替换最后一条，不新增历史。
-		// 也顺便挡住了按住不放产生的重复按键（prev == text 同样走替换）。
-		if (prev.size() <= text.size() && text.compare(0, prev.size(), prev) == 0) {
-			keyOverlayLines_.back() = text;
-		}
-		else {
-			keyOverlayLines_.push_back(text);
-			if (keyOverlayLines_.size() > 3) keyOverlayLines_.erase(keyOverlayLines_.begin());
-		}
-	}
-	else {
+	const ULONGLONG now = GetTickCount64();
+	// 滚轮会连发一串，修饰键本身也不是「一次操作」：这两类只显示、不累计数量
+	const bool wheel = text.rfind(L"滚轮", 0) == 0;
+	const bool modifierPrefix = text.size() >= 3
+		&& text.compare(text.size() - 3, 3, L" + ") == 0;
+	const bool withinBurst = now - keyOverlayTick_ <= kKeyOverlayBurstMs;
+
+	if (keyOverlayLines_.empty())
+	{
 		keyOverlayLines_.push_back(text);
+		keyOverlayCounts_.assign(1, 1);
+		keyOverlayComboRestart_ = false;
 	}
-	keyOverlayUntil_ = GetTickCount64() + 1500;
+	else
+	{
+		// 保证数量表与文本行一一对应（老会话 / 中途变化时也不会越界）
+		keyOverlayCounts_.resize(keyOverlayLines_.size(), 1);
+		std::wstring& prev = keyOverlayLines_.back();
+		if (prev == text)
+		{
+			// 1) 同一个动作又来了：数量 +1；间隔太久 / 滚轮 / 纯修饰键则重新从 1 计数
+			if (!wheel && !modifierPrefix && withinBurst) ++keyOverlayCounts_.back();
+			else keyOverlayCounts_.back() = 1;
+			keyOverlayComboRestart_ = false;
+		}
+		else if (modifierPrefix && prev.size() > text.size() && prev.compare(0, text.size(), text) == 0)
+		{
+			// 2) 组键回到前缀（"Ctrl + C" → "Ctrl + "）：退回前缀形态，数量保留，
+			//    等下面补全成完整组合时再 +1
+			prev = text;
+			keyOverlayComboRestart_ = true;
+		}
+		else if (prev.size() < text.size() && text.compare(0, prev.size(), prev) == 0)
+		{
+			// 3) 前缀补全（"Ctrl + " → "Ctrl + C"）：替换成完整组合
+			prev = text;
+			if (keyOverlayComboRestart_ && !wheel) ++keyOverlayCounts_.back();
+			keyOverlayComboRestart_ = false;
+		}
+		else
+		{
+			// 4) 换成别的动作：新起一条
+			keyOverlayLines_.push_back(text);
+			keyOverlayCounts_.push_back(1);
+			keyOverlayComboRestart_ = false;
+			if (keyOverlayLines_.size() > 3)
+			{
+				keyOverlayLines_.erase(keyOverlayLines_.begin());
+				keyOverlayCounts_.erase(keyOverlayCounts_.begin());
+			}
+		}
+	}
+	keyOverlayTick_ = now;
+	keyOverlayUntil_ = now + 1500;
 	setTimer(1500, keyOverlayTimerId);   // 每来一个键就续期，停手 1.5s 后消失
 	refresh();
 }
@@ -7364,6 +7610,8 @@ void WinCap::onKeyOverlayTimer()
 	killTimer(keyOverlayTimerId);
 	keyOverlayUntil_ = 0;
 	keyOverlayLines_.clear();
+	keyOverlayCounts_.clear();
+	keyOverlayComboRestart_ = false;
 	refresh();
 }
 
@@ -7406,8 +7654,12 @@ void WinCap::paintKeyOverlay(ID2D1DeviceContext* ctx)
 	std::vector<Item> items;
 	items.reserve(keyOverlayLines_.size());
 	float totalH = 0.f;
-	for (const auto& line : keyOverlayLines_) {
-		auto layout = Ling::D2D::makeTextLayout(line, fontH);
+	for (size_t i = 0; i < keyOverlayLines_.size(); ++i) {
+		// 同一动作连续出现时带上次数（"鼠标左键 ×3"），让观众看清点了几下
+		std::wstring shown = keyOverlayLines_[i];
+		const int count = (i < keyOverlayCounts_.size()) ? keyOverlayCounts_[i] : 1;
+		if (count > 1) shown += L" ×" + std::to_wstring(count);
+		auto layout = Ling::D2D::makeTextLayout(shown, fontH);
 		if (!layout) continue;
 		DWRITE_TEXT_METRICS tm{};
 		if (FAILED(layout->GetMetrics(&tm))) continue;
@@ -7456,4 +7708,3 @@ void WinCap::compositeCursor(std::vector<BYTE>& pixels, int w, int h, int origin
         }
     }
 }
-

@@ -2,6 +2,7 @@
 #include "TranslateModelManager.h"
 #include "BergamotEngine.h"
 #include "TranslateLangs.h"
+#include "TranslatePackTable.h"
 #include "../Ocr/PluginPaths.h"
 #include "../Net/HttpClient.h"
 #include <thread>
@@ -51,80 +52,28 @@ namespace {
 		return p;
 	}
 
-	// 语言包顺序与 WinSettingPlugins 的 kLangPacks 一致
+	// 语言包顺序 / 模型目录 / UI 文案统一由 TranslatePackTable.h 提供。
+	// 增删语言包只改那一张表，下载清单与设置页下拉不会再各手写一份。
 	const std::vector<PackSpec>& allPacks()
 	{
 		static const std::vector<PackSpec> all = [] {
 			std::vector<PackSpec> out;
-			{
-				PackSpec p; p.id = L"zh-en";
-				p.pairs = {
-					pairShared(L"zh-en", L"models/zh-en/cjk_icu_base_LQeOIbF7Sbq3XA8lsRPotw/exported", L"zhen"),
-					pairSplit(L"en-zh", L"models/en-zh/llmaat_finetune10M_qe8_f2_ByQcSxGXQRqGi-UTxYE43g/exported", L"enzh"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"zh-Hant";
-				p.pairs = {
-					pairSplit(L"zh_hant-en", L"models/zh_hant-en/zh_hant_openlid_zh_tw_lr0002_WJi5Ozi7SZWC6hgfD5GhTA/exported", L"zh_hanten"),
-					pairSplit(L"en-zh_hant", L"models/en-zh_hant/zh_hant_llmaat_finetune10M_qe8_f2_aQ8azdOMQOSBVjBDOVDIZQ/exported", L"enzh_hant"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"ru";
-				p.pairs = {
-					pairShared(L"ru-en", L"models/ru-en/spring-2024_QrcdYgbwS7e7xbhtOSdoNQ/exported", L"ruen"),
-					pairShared(L"en-ru", L"models/en-ru/student_base_AYqN3ysXRp2EGkEqeaA5Rg/exported", L"enru"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"ko";
-				p.pairs = {
-					pairShared(L"ko-en", L"models/ko-en/cjk_icu_base_BnKgBdd0Rzq87oUYN3L9-A/exported", L"koen"),
-					pairShared(L"en-ko", L"models/en-ko/cjk_hplt2_Fzrv_XPwTs6KVNkktUeuOA/exported", L"enko"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"ja";
-				p.pairs = {
-					pairShared(L"ja-en", L"models/ja-en/cjk_icu_base_U4VUAW3STh-bF0Sr-dX69g/exported", L"jaen"),
-					pairSplit(L"en-ja", L"models/en-ja/llmaat_finetune10M_qe8_f2_ApiGGQIwTKuF9i_k3n9Q2Q/exported", L"enja"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"fr";
-				p.pairs = {
-					pairShared(L"fr-en", L"models/fr-en/retrain_hr_EFgIftH_RrCyzl5gjemVNg/exported", L"fren"),
-					pairShared(L"en-fr", L"models/en-fr/retrain_hr_NLIxDbE1TBGyOTI-zwZagw/exported", L"enfr"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"es";
-				p.pairs = {
-					pairShared(L"es-en", L"models/es-en/retrain_hr_HbNjJ60BTwmVTbhfFxuduA/exported", L"esen"),
-					pairShared(L"en-es", L"models/en-es/retrain_hr_fix_names_CUAEXUHoQum_cFqh-ZAryw/exported", L"enes"),
-				};
-				out.push_back(p);
-			}
-			{
-				PackSpec p; p.id = L"de";
-				p.pairs = {
-					pairShared(L"de-en", L"models/de-en/retrain_hr2_WZOW24i4QJmIib61LeHfwg/exported", L"deen"),
-					pairShared(L"en-de", L"models/en-de/retrain_hr_fix_names_SCgGhxUPQ2WAECHLRtzrMg/exported", L"ende"),
-				};
-				out.push_back(p);
+			out.reserve(kTranslatePackCount);
+			for (const auto& def : kTranslatePacks) {
+				PackSpec p;
+				p.id = def.id;
+				p.pairs.reserve(2);
+				for (const auto& pair : { def.pairA, def.pairB }) {
+					p.pairs.push_back(pair.splitVocab
+						? pairSplit(pair.pairId, pair.dir, pair.stem)
+						: pairShared(pair.pairId, pair.dir, pair.stem));
+				}
+				out.push_back(std::move(p));
 			}
 			return out;
 		}();
 		return all;
 	}
-
 	const PackSpec* packById(const std::wstring& id)
 	{
 		const auto& all = allPacks();

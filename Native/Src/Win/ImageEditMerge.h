@@ -46,6 +46,8 @@ public:
     bool renderPage(int index, std::vector<BYTE>& pixels, int& width, int& height);
 
     std::function<void()> onChanged;
+    // 窗口层注入：返回 true 表示该点落在浮层（内嵌取色板）上，卡片区应忽略。
+    std::function<bool(POINT)> inputBlocked;
 
 private:
     void paintScene(ID2D1RenderTarget* rt);

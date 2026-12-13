@@ -78,6 +78,8 @@ private:
 	int64_t clock0{ 0 };
 	bool isDash{ false };
 	bool isSoft{ false };
+	// 笔迹两端的收头：圆头 / 平头（画笔属性栏「圆头」）
+	bool isRound{ true };
 	bool isFade{ false };
 	bool fadeDone{ false };
 	// Shift 画直线：分段语义（只约束按下 Shift 之后画出的那一段）

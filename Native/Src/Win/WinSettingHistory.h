@@ -39,10 +39,14 @@ private:
 	void maybeScrollGrew();
 	// 光标停在哪张缩略图上，就浮出哪张的 复制/贴图/删除（其余隐藏）
 	void updateHover(POINT pos);
-	// 当前导航分类（0 全部 / 1 截图 / 2 录屏 / 3 其他 / 4 剪切板）是否包含该条目
+	// 导航分类（0 全部 / 1 截图 / 2 录屏 / 3 其他 / 4 贴图 / 5 剪切板）是否包含该条目
 	bool matchSourceTab(const Setting::HistoryItem& it) const;
 	// 分类本身的归属（不看标签筛选）：「全部」里只有用自定义标签筛选时才把「其他/剪切板」带出来
 	bool baseTabMatch(const Setting::HistoryItem& it) const;
+	// 同上，但按指定导航分类判断（搜索框输入「全部/截图…」的首字母时要用）
+	bool baseTabMatchFor(const Setting::HistoryItem& it, int tab) const;
+	// 关键词命中的导航分类下标（qb → 全部、jt → 截图）。关键词变了才算一次，按条目复用
+	const std::vector<int>& tabsHitByKeyword(const std::wstring& kw) const;
 	// 导航分类 + 时间范围 + 标签 + 关键词（全部叠加）
 	bool matchFilters(const Setting::HistoryItem& it) const;
 	// 筛选气泡：页内绘制、箭头指向筛选按钮
@@ -117,8 +121,11 @@ private:
 	Ling::Node* topRowDim{ nullptr };       // 顶行压暗层（排在筛选按钮之前，按钮因此保持高亮）
 	int panelMode{ 0 };                     // 0 首页（搜索+标签）/ 1 时间区间
 	HistoryFilter filter;
-	SettingUi::SegmentedPillsRef navPills;  // 顶部导航：全部 / 截图 / 录屏 / 其他 / 剪切板
-	int sourceTab{ 0 };                     // 0 全部 / 1 截图 / 2 录屏 / 3 其他 / 4 剪切板
+	// 关键词命中的导航分类缓存（见 tabsHitByKeyword）：matchFilters 按条目调用，别重复算
+	mutable std::wstring navHitKeyword_;
+	mutable std::vector<int> navHitTabs_;
+	SettingUi::SegmentedPillsRef navPills;  // 顶部导航：全部 / 截图 / 录屏 / 其他 / 贴图 / 剪切板
+	int sourceTab{ 0 };                     // 0 全部 / 1 截图 / 2 录屏 / 3 其他 / 4 贴图 / 5 剪切板
 	Ling::Button* clearBtn{ nullptr };      // 底部「清空…」：文案随导航切换
 	Ling::Button* openDirBtn{ nullptr };    // 底部「打开历史目录」：剪切板分类隐藏（只存路径，没有本地目录）
 	Ling::Button* blacklistBtn{ nullptr };  // 底部「窗口黑名单」：只在剪切板导航显示
@@ -132,7 +139,14 @@ private:
 	bool blacklistDismissingClick{ false };
 	bool blacklistSyncing{ false };
 	bool installedAppsLoaded{ false };
-	std::vector<std::wstring> installedApps;
+	// 开始菜单里的应用名 + 预先算好的搜索键（小写名字 + 换行 + 缩写键）。
+	// 键只在装载时算一次：输入每个字都去 towlower / 重算首字母，几百条也会拖慢补全。
+	struct InstalledApp
+	{
+		std::wstring name;
+		std::wstring key;
+	};
+	std::vector<InstalledApp> installedApps;
 
 	// —— 分屏渲染状态 ——
 	int shownCount{ 9 };                    // 目标渲染条数（只会随滚动增大）

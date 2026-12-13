@@ -50,7 +50,29 @@ public:
 	virtual void penAddPoint(float x, float y, bool straight) { (void)x; (void)y; (void)straight; }
 	virtual void penPreviewPoint(float x, float y, bool straight) { (void)x; (void)y; (void)straight; }
 	virtual void penClearPreview() {}
+	// 点按中指针是否停在已落下的锚点上（宿主据此给手型，提示可拖动）
+	virtual bool penHoverAnchor(float x, float y, float dpi) const { (void)x; (void)y; (void)dpi; return false; }
+	// 点按中删除一个锚点：优先删指针下的那个，指针不在锚点上时删最后落的一个
+	virtual bool penRemoveAnchorAt(float x, float y, float dpi) { (void)x; (void)y; (void)dpi; return false; }
+	// 点按中撤销最近一个落点（只退一个锚点，不收笔、不删整条形状）
+	virtual bool penRemoveLastAnchor() { return false; }
+	// 点按中按"步骤"撤销：落点、删点、拖锚点、断点切换都能逐级退回
+	virtual bool penUndoStep() { return false; }
+	// 点按中按住已落下的锚点拖动（还没收笔时）：返回 true 表示这次按下被锚点拖动接管
+	virtual bool penAnchorBegin(float x, float y, float dpi) { (void)x; (void)y; (void)dpi; return false; }
+	virtual void penAnchorDrag(float x, float y) { (void)x; (void)y; }
+	virtual void penAnchorEnd(float x, float y) { (void)x; (void)y; }
+	// 收笔（右键/切工具）：闭合类形状在这里把路径收拢（箭头等开口形状无动作）
+	virtual void penFinish() {}
+	// 刚落的这个点是否已经让路径自然结束（例如吸附回起点 = 闭合），宿主据此自动收笔
+	virtual bool penWantsFinish() const { return false; }
 	virtual int penPointCount() const { return 0; }
+	// 收笔时至少要几个锚点才算成立（闭合形状需要 3 个）
+	virtual int penMinPoints() const { return 2; }
+	// 锚点模式能不能作用在这个形状上（自定义形状 / 箭头）：可拖锚点、可框选多个锚点
+	virtual bool anchorEditable() const { return false; }
+	// 锚点模式下从空白处起手：开始框选锚点（返回 true 表示已接管这次按下）
+	virtual bool anchorMarqueeBegin(float x, float y) { (void)x; (void)y; return false; }
 	// 水印/包浆：视口滤镜，不可点选，选工具即生效
 	virtual bool isViewportFilter() { return false; };
 	// 渐隐画笔等：不可点选，淡出后自动移除

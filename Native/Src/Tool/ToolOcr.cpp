@@ -2824,7 +2824,7 @@ void ToolOcr::rebuildEditors()
 			layerBox->setScrollBarVisible(false);   // 个别行字号取整后可能超高：禁止弹滚动条
 			layerBox->setVerticalCenter(false);
 			layerBox->setColor(0xFFFFFF00);              // 常态不可见
-			// 参考仓库贴图 OCR 的 SelectionOnly：只画半透明蓝底、不画选中文字。
+			// 贴图 OCR 的 SelectionOnly 口径：只画半透明蓝底、不画选中文字。
 			// 蓝框贴着墨迹盒，原文字形完整落在框内；白字会因控件高度被裁，故不画。
 			layerBox->setSelectionBgColor(0x1890FF73);
 			layerBox->setSelectionTextColor(0xFFFFFF00);

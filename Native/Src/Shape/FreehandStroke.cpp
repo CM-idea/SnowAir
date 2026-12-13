@@ -220,7 +220,7 @@ static std::vector<StrokePoint> getStrokePoints(std::vector<Vec> pts, std::vecto
 	return out;
 }
 
-static std::vector<Vec> getStrokeOutline(const std::vector<StrokePoint>& pts, float size, float thinning)
+static std::vector<Vec> getStrokeOutline(const std::vector<StrokePoint>& pts, float size, float thinning, bool roundCap)
 {
 	if (pts.empty() || size <= 0) return {};
 
@@ -300,22 +300,33 @@ static std::vector<Vec> getStrokeOutline(const std::vector<StrokePoint>& pts, fl
 	out.reserve(left.size() + right.size() + 48);
 	out.insert(out.end(), left.begin(), left.end());
 
-	{
+	// 收头：圆头补一段半圆；平头把交界两侧的点各重复一次 —— pathFromOutline 是按
+	// "相邻点中点"串贝塞尔的，点重复后该段的控制点与端点重合，闭合边就退化成一条直线
+	// （真正切平）；只留交点不重复的话会被平滑成圆弧，看起来和圆头没区别
+	if (roundCap) {
 		const Vec c = pts.back().point;
 		const float r = std::max(0.01f, radiusAt(size, thinning, pts.back().pressure));
 		const Vec start = add(c, mul(per(neg(pts.back().vector)), r));
 		for (int k = 1; k < 16; ++k)
 			out.push_back(rotAround(start, c, kFixedPi * 1.5f * (k / 16.f)));
 	}
+	else {
+		out.push_back(left.back());
+		out.push_back(right.back());
+	}
 
 	for (int i = (int)right.size() - 1; i >= 0; --i)
 		out.push_back(right[i]);
 
-	{
+	if (roundCap) {
 		const Vec c = pts.front().point;
 		const Vec start = right.front();
 		for (int k = 1; k <= 8; ++k)
 			out.push_back(rotAround(start, c, kFixedPi * (k / 8.f)));
+	}
+	else {
+		out.push_back(right.front());
+		out.push_back(left.front());
 	}
 	return out;
 }
@@ -347,7 +358,7 @@ static ComPtr<ID2D1PathGeometry> pathFromOutline(ID2D1Factory* factory, const st
 } // namespace
 
 ComPtr<ID2D1PathGeometry> outline(ID2D1Factory* factory, const std::vector<D2D1_POINT_2F>& pts,
-	float strokeWidth, bool softPen, const std::vector<int64_t>& times)
+	float strokeWidth, bool softPen, const std::vector<int64_t>& times, bool roundCap)
 {
 	if (!factory || pts.empty()) return {};
 
@@ -404,7 +415,7 @@ ComPtr<ID2D1PathGeometry> outline(ID2D1Factory* factory, const std::vector<D2D1_
 
 	const float thinning = softPen ? kSoftThinning : 0.f;
 	const auto sp = getStrokePoints(std::move(raw), std::move(pr), size, true);
-	const auto poly = getStrokeOutline(sp, size, thinning);
+	const auto poly = getStrokeOutline(sp, size, thinning, roundCap);
 	return pathFromOutline(factory, poly);
 }
 

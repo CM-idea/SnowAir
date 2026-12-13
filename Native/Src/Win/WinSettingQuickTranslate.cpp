@@ -51,6 +51,8 @@ namespace {
 	constexpr float kLangDdlW{ 150.f };
 	constexpr float kProviderDdlW{ 100.f };
 	constexpr float kToneDdlW{ 88.f };        // 语气下拉：只放两三个字，比服务栏更窄
+	// 语言下拉默认露几行（其余滚轮查看）：语种已经扩到在线服务的全量主流语种
+	constexpr int kLangBoxRows{ 7 };
 	// 下拉箭头：本页下拉栏高 28（小于其他页的 ctrlH 32），同一字号会显得偏大，故比
 	// 全局 DropSize(16) 再小一档。
 	constexpr float kQuickDropSize{ 14.f };
@@ -136,6 +138,11 @@ WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent, bool c
 	: Ling::Node(parent), compact_(compact), bubbleMaxW_(compact ? 280.f : kBubbleMaxW),
 	  histW_(compact ? 180.f : kHistW), histGap_(compact ? 10.f : kGapSidebar)
 {
+	// 必须在 buildTranslateTab 之前注册：TextBox 的 onMouseDown 会先于这里把
+	// 「点在输入框外」变成 blur()，之后再读 isFocused() 就晚了。
+	inputFocusWatchTok = win->onMouseDown.add([this](POINT, bool) {
+		inputFocusedBeforePress_ = input && input->isFocused();
+	});
 	auto host = makeChild<Ling::Node>();
 	host->setFlexGrow(1.f);
 	host->setFlexShrink(1.f);   // 允许随窗口变矮收缩（默认 flexShrink=0 会拒绝压缩）
@@ -220,6 +227,7 @@ WinSettingQuickTranslate::~WinSettingQuickTranslate()
 	if (histAnimRunning) win->killTimer(kAnimTimerId);
 	win->onTimer.remove(timerTok);
 	win->onMouseDown.remove(mouseDownTok);
+	win->onMouseDown.remove(inputFocusWatchTok);
 	win->onMouseMove.remove(mouseMoveTok);
 	win->onCursor.remove(cursorTok);
 	win->onMouseDown.remove(sendClickTok);
@@ -242,76 +250,106 @@ void WinSettingQuickTranslate::submitText(const std::wstring& text)
 	doTranslate(text);
 }
 
-HWND WinSettingQuickTranslate::optionsPopupHwnd() const
-{
-	return optionsPopup ? optionsPopup->hwnd : nullptr;
-}
-
 // ============ 语言选项弹层 ============
 
 void WinSettingQuickTranslate::showOptionsBox(Ling::Button* anchor,
-	const std::vector<std::wstring>& options, int current, float boxW, std::function<void(int)> onPick)
+	const std::vector<std::wstring>& options, int current, float boxW, std::function<void(int)> onPick,
+	int maxRows, bool searchable, const std::wstring& placeholder,
+	const std::vector<std::wstring>& searchKeys)
 {
+	// 只有「打开第一个下拉」时记录；从一个下拉切到另一个下拉不能重新覆盖。
+	if (!optionsPopup) {
+		restoreInputFocusAfterPopup_ = inputFocusedBeforePress_ || (input && input->isFocused());
+	}
 	hideOptionsBox();
 	auto weak = getWeakThis();
 	const float itemH = 30.f;
-	const float itemGap = 4.f;   // 选项之间 4px 间距
-	const float itemN = (float)options.size();
-	const float boxH = itemH * itemN + itemGap * std::max(0.f, itemN - 1.f) + 8.f;   // 弹层逻辑高度（4 + 项 + 间距 + 4）
-	optionsPopup = std::make_unique<SettingUi::Popup>(win, boxW, boxH);
+	const float itemGap = 4.f;
+	const bool attach = searchable;
+	const float extra = attach ? 0.f : 8.f;
+	const float searchRowH = (anchor && win && win->dpi > 0.f && anchor->h > 0.f) ? anchor->h / win->dpi : 0.f;
+	// 窗口内下拉不能比宿主客户区还高：按可用高度减少可见行数（整行），
+	// 否则面板被压扁时底部 4px 留白会被裁掉，看起来比左右窄。
+	int rows = maxRows;
+	if (win && win->dpi > 0.f) {
+		const float fixed = (searchable ? searchRowH : 0.f) + 8.f + extra;
+		const float avail = win->h / win->dpi - 16.f - fixed;
+		const int fit = std::max(1, (int)std::floor((avail + itemGap) / (itemH + itemGap)));
+		if (rows <= 0 || fit < rows) rows = fit;
+	}
+	const float boxH = SettingUi::popupOptionListHeight((int)options.size(), itemH, itemGap,
+		rows, searchable, searchRowH) + extra;
+	optionsPopup = std::make_unique<SettingUi::InlinePopup>(win, anchor, boxW, boxH);
 	auto* box = optionsPopup->box();
 	box->setBg(SettingTheme::popover);
-	box->setBorder(1.f, SettingTheme::border);
+	box->setBorder(0.f, 0);
 	box->setBorderRadius(SettingTheme::radius);
-	box->setPadding(4.f, 4.f, 4.f, 4.f);
-	for (int i = 0; i < (int)options.size(); i++) {
-		auto* it = box->makeChild<Ling::Button>();
-		it->setText(options[i]);
-		it->setHeight(itemH);
-		it->setWidthPercent(100.f);
-		it->setFlexDirection(Ling::FlexDirection::Row);
-		it->setJustifyContent(Ling::Justify::Start);
-		it->setAlignItems(Ling::Align::Center);
-		it->setPadding(10.f, 0, 10.f, 0);
-		it->setBorderRadius(SettingTheme::radiusInner);   // 内层小框：与外框(10)同心
-		if (i + 1 < (int)options.size()) it->setMarginBottom(itemGap);
-		bool sel = i == current;
-		// 与其它下拉（SettingUi::selectDdl）保持一致：悬停/选中只换浅色底(popupSelBg)，文字恒用
-		// popupFg 不变色。此前非选中项没设 hoverColor，悬停会退回 Button 默认的深灰文字色 ——
-		// 表现为"停悬时文字变色"而不是浅色底，即本页下拉与其它下拉观感不一致的根因。
-		it->setColor(SettingTheme::popupFg);
-		it->setBg(sel ? SettingTheme::popupSelBg : 0);
-		it->setHoverBg(SettingTheme::popupSelBg);
-		it->setHoverColor(SettingTheme::popupFg);
-		it->onClick.add([this, weak, i, onPick](Ling::Button*) {
-			// 在回调内销毁弹层自身（独立窗口，不触碰宿主 hwnd），随后再触发回调。
+	if (attach) {
+		box->setPadding(0.f);
+		optionsPopup->setAttachTop(true);
+		optionsPopup->setAttachInset(0.f);
+	} else {
+		box->setPadding(4.f);
+	}
+	SettingUi::popupOptionList(optionsPopup.get(), extra, options, current, itemH, itemGap,
+		rows, searchable, placeholder, searchKeys,
+		[this, weak, onPick](int i) {
 			if (!weak.lock()) return;
 			hideOptionsBox();
 			if (onPick) onPick(i);
-			});
+			restoreFocusAfterPopup();
+		},
+		[this, weak]() {
+			if (!weak.lock()) return;
+			hideOptionsBox();
+			restoreFocusAfterPopup();
+		}, searchRowH, kQuickDropSize);
+
+	optionsPopup->onDismiss = [this, weak]() {
+		if (!weak.lock()) return;
+		// 点外部 / 窗口失焦：不强行把焦点抢回输入框（失焦可能是用户切到别的程序）。
+		// 输入框的编辑态由「打开时是否聚焦」决定，见 showOptionsBox 开头的记录。
+		hideOptionsBox();
+	};
+	// 延迟打开：窗口内层在 open 时订阅宿主事件，不能改变当前点击事件的订阅列表。
+	auto* popup = optionsPopup.get();
+	const bool restoreFocus = restoreInputFocusAfterPopup_;
+	if (auto* app = Ling::App::get()) {
+		app->dq.TryEnqueue([this, popup, weak, restoreFocus]() {
+			popup->open();
+			// 打开下拉本身不该把输入框的编辑态弄丢：按下时 TextBox 已先 blur，
+			// 这里在弹层打开后把焦点还给输入框；下拉的搜索框仍可在用户点击时接管。
+			if (restoreFocus && weak.lock()) focusInput();
+		});
+	} else {
+		popup->open();
+		if (restoreFocus) focusInput();
 	}
-	optionsPopup->setAnchor(anchor);
-	optionsPopup->onDismiss = [this]() { hideOptionsBox(); };
-	optionsPopup->open();
+}
+
+void WinSettingQuickTranslate::restoreFocusAfterPopup()
+{
+	if (!win || !win->hwnd) return;
+	const bool restore = restoreInputFocusAfterPopup_;
+	restoreInputFocusAfterPopup_ = false;
+	if (!restore) return;
+	// 下拉与输入框同属一个窗口：打开前输入框是聚焦态，关闭后把编辑焦点还回去。
+	// focusInput() 内部会 SetFocus(win->hwnd)，这里不用再调一次。
+	if (input) focusInput();
+	else SetFocus(win->hwnd);
 }
 
 void WinSettingQuickTranslate::hideOptionsBox()
 {
 	if (!optionsPopup) return;
-	// 延迟销毁：optionsPopup 往往在宿主 onMouseDown 事件订阅回调中被关闭（点击弹层外部、
-	// 或点击打开它的按钮切换当前下拉）。若在这里同步 optionsPopup.reset()，会在宿主事件迭代
-	// 中途触发 Popup 析构 → removeHostHooks() → host->onMouseDown.remove(当前正在执行的 token)，
-	// 使 winrt::event 的订阅列表迭代器失效；同时析构里还会 UnhookWindowsHookEx + DestroyWindow，
-	// 是在钩子回调内部执行 Win32 重入危险操作，表现为 UI 线程未响应、多次重复后崩溃。
-	// 把所有权移入 pending 推迟到调度队列再真正析构，既避开事件迭代期间的自我销毁，
-	// 又不会影响紧随其后创建的新弹层。
+	optionsPopup->hide();
+	// 析构会解绑宿主事件并移除窗口内节点；在事件回调里关闭时推迟到派发结束后执行。
 	auto* app = Ling::App::get();
 	if (app) {
-		auto pending = std::make_shared<std::unique_ptr<SettingUi::Popup>>();
-		*pending = std::move(optionsPopup);
+		auto pending = std::make_shared<std::unique_ptr<SettingUi::InlinePopup>>(std::move(optionsPopup));
 		app->dq.TryEnqueue([pending]() { pending->reset(); });
 	} else {
-		optionsPopup.reset();   // 无调度队列时兜底：同步析构（正常路径不会走到）
+		optionsPopup.reset();
 	}
 }
 
@@ -776,26 +814,34 @@ void WinSettingQuickTranslate::ensureTargetWhenSrcZh()
 void WinSettingQuickTranslate::showLangBox(Ling::Button* btn, bool target)
 {
 	auto* s = Setting::get();
-	// 离线服务只能翻「已经下载的语言包」：下拉里只列这些。在线服务照旧列全部主流语种
-	// —— 用户只装了中/英/日，下拉就不该还能选到法语，选了也只是白白回退到在线。
+	// 离线服务只能翻「已经下载的语言包」：下拉里只列离线覆盖得到的语种。在线服务照旧列全部
+	// 主流语种 —— 用户只装了中/英/日，下拉就不该还能选到法语，选了也只是白白回退到在线。
 	std::vector<std::wstring> codes;
 	codes.reserve(kPopularLangCount);
 	for (int i = 0; i < kPopularLangCount; i++) codes.push_back(kPopularLangs[i].code);
 	if (_wcsicmp(s->getTranslateProvider().c_str(), TranslateProvider::Offline) == 0) {
+		// 离线方向都以英语为枢轴（X-en + en-X），所以「能翻」的语种 = 英语 + 已装语言包对应的
+		// 语种。不再对每个方向调 canServeOffline：语种数 × 语种数 次目录扫描会让下拉卡一下。
 		auto& mgr = TranslateModelManager::instance();
+		std::vector<std::wstring> serve;
+		if (mgr.isDllInstalled()) {
+			serve.push_back(L"en");
+			for (const auto& id : mgr.installedPacks()) {
+				// 语言包 id → 本页语种码（zh-en = 简中⇄英，zh-Hant = 繁中⇄英，其余同名）
+				if (id == L"zh-en") serve.push_back(L"zh-CN");
+				else if (id == L"zh-Hant") serve.push_back(L"zh-TW");
+				else serve.push_back(id);
+			}
+		}
 		std::vector<std::wstring> keep;
 		for (const auto& code : codes) {
-			// 源语言看「从它翻出去」，目标语言看「翻进它」；非英语之间可能还要经 en 枢轴
-			bool ok = false;
-			for (const auto& other : codes) {
-				if (_wcsicmp(code.c_str(), other.c_str()) == 0) continue;
-				const bool hit = target ? mgr.canServeOffline(other, code) : mgr.canServeOffline(code, other);
-				if (hit) { ok = true; break; }
+			for (const auto& ok : serve) {
+				if (_wcsicmp(code.c_str(), ok.c_str()) == 0) { keep.push_back(code); break; }
 			}
-			if (ok) keep.push_back(code);
 		}
-		// 未安装任何语言包：保持完整清单，避免下拉框为空（实际请求会由服务链回退到在线）
-		if (!keep.empty()) codes.swap(keep);
+		// 至少两种语言才谈得上互译；一个语言包都没有时保持完整清单，避免下拉框为空
+		// （实际请求会由服务链回退到在线）
+		if (keep.size() >= 2) codes.swap(keep);
 	}
 
 	std::vector<std::wstring> ids, labs;
@@ -821,11 +867,12 @@ void WinSettingQuickTranslate::showLangBox(Ling::Button* btn, bool target)
 	for (int i = 0; i < (int)ids.size(); i++)
 		if (_wcsicmp(ids[i].c_str(), cur.c_str()) == 0) curIdx = i;
 	// 浮层的语言下拉是 flexGrow 的（占满整行），弹层宽度取按钮实际宽度对齐
+	// 浮层宽度取触发按钮的实际宽度：两者必须严格同宽，展开后才像一整块（否则边缘透出按钮）
 	float boxW = kLangDdlW;
-	if (compact_) {
-		boxW = (btn && win && win->dpi > 0.f) ? btn->w / win->dpi : 146.f;
-		if (boxW < 100.f) boxW = 146.f;
-	}
+	if (btn && win && win->dpi > 0.f && btn->w >= 60.f) boxW = btn->w / win->dpi;
+	if (boxW < 100.f) boxW = 146.f;
+	// 语种多：默认只露 kLangBoxRows 行，其余滚轮查看；顶部搜索框支持
+	// 语言名 / 拼音首字母（dy → 德语）/ 语种代码（de），搜索键就用 ids。
 	showOptionsBox(btn, labs, curIdx, boxW, [this, target, ids](int i) {
 		if (i < 0 || i >= (int)ids.size()) return;
 		auto* st = Setting::get();
@@ -842,7 +889,7 @@ void WinSettingQuickTranslate::showLangBox(Ling::Button* btn, bool target)
 			ensureTargetWhenSrcZh();
 		}
 		refreshTopBar();
-		});
+		}, kLangBoxRows, true, Lang::get(L"setting.langSearch"), ids);
 }
 
 void WinSettingQuickTranslate::refreshProviderBtn()

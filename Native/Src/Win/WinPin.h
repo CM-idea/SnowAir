@@ -38,6 +38,9 @@ public:
 	void pulseDuplicate();
 	// 太小的贴图放不下悬停控件（锁/编辑/关闭），只保留右键菜单
 	bool hidesHoverChrome() const;
+	// 锁定 + 半透明 = 当参考图用：默认鼠标穿透，能直接操作贴图下面的内容；
+	// 只把右上角的锁定按钮留出来，否则没法解锁。
+	bool pinClickThrough() const;
 	bool hidesEditClose() const;
 	bool isEditing() const { return editing; }
 	bool isBorderVisible() const { return borderVisible; }
@@ -57,6 +60,7 @@ private:
 	void onCreated() override;
 	void layout() override;
 	void onMinMaxInfo(MINMAXINFO* mmi) override;
+	LRESULT onHitTest(const POINT pos) override;
 	void onDown(POINT pos, BOOL isRight);
 	void onMove(POINT pos);
 	void onUp(POINT pos, BOOL isRight);
@@ -76,8 +80,9 @@ private:
 	void refreshScaleTip();
 	void refreshTip();                             // 按 tipKind 重建左下角胶囊文字（缩放 / 透明度共用）
 	void showOpacityTip();
-	void adjustOpacityByWheel(float space);        // 滚轮调透明度（5%/格，夹在 10%~100%）
-	void paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWriteTextLayout* icon, uint32_t iconColor, bool hovered);
+	void adjustOpacityByWheel(float space);        // 滚轮调透明度（5%/格，夹在 5%~100%）
+	void paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWriteTextLayout* icon, uint32_t iconColor,
+		bool hovered, bool solid = false);
 	D2D1_RECT_F lockBtnRect() const;
 	D2D1_RECT_F closeBtnRect() const;
 	D2D1_RECT_F editBtnRect() const;
@@ -163,6 +168,19 @@ private:
 	// 对话框关闭后的短暂窗口：系统可能把取消点击回放到贴图上，这段内的按下直接忽略
 	ULONGLONG suppressMouseUntil{ 0 };
 	HoverBtn hoverBtn{ HoverBtn::None };
+	// —— 穿透态下的"长按锁定按钮 2 秒解锁" ——
+	// 穿透时整窗收不到鼠标消息，只能定时器轮询左键状态与光标位置，够了就解锁。
+	void ensureLockHoldTimer(bool on);
+	void pollLockHold();
+	// 按 pinClickThrough() 统一切换"整窗鼠标穿透"：WS_EX_TRANSPARENT + 长按检测定时器
+	void syncClickThrough();
+	bool lockHoldTimerOn_{ false };
+	bool lockHoldActive_{ false };
+	ULONGLONG lockHoldStart_{ 0 };
+	float lockHoldProgress_{ 0.f };   // 0–1，画绿色进度环用
+	static constexpr UINT kLockHoldTimerId{ 105 };
+	static constexpr UINT kLockHoldPollMs{ 40 };
+	static constexpr ULONGLONG kLockHoldMs{ 2000 };
 	std::wstring pendingTool;
 	// 进入编辑时的标注快照，取消时回滚
 	size_t editBaselineSize{ 0 };

@@ -16,6 +16,7 @@
 #include "Shape/ShapePatina.h"
 #include "Shape/ShapeWatermark.h"
 #include "Shape/ShapeHighlight.h"
+#include "Shape/ShapeCustom.h"
 
 namespace {
 // 白板"调整背景"的一步操作：本身不画任何东西，只负责在撤销/重做时把尺寸换回去。
@@ -142,10 +143,18 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
 {
     removeUndoShape();
     ShapeBase* result{nullptr};
+	// 图片编辑器的「标注」是独立工具 id，getCurToolId() 已统一归一成 arrow ——
+	// 落笔规则与截图工具的「标注」是同一套（arrow + isLine）
 	auto curId = win->getCurToolId();
     if (curId == L"rect") {
         if (win->toolSub->isEllipse) {
             auto shape = std::make_unique<ShapeEllipse>(win);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+        else if (win->toolSub->rectKind == ToolSub::CustomShape) {
+            // 自定义形状：复用箭头的钢笔式点按，右键收笔后首尾闭合
+            auto shape = std::make_unique<ShapeCustom>(win);
             result = shape.get();
             shapes.push_back(std::move(shape));
         }
@@ -159,43 +168,48 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
             shapes.push_back(std::move(shape));
         }
     }
-    else if (curId == L"dimension") {
-        // 独立「尺寸」工具（图片编辑器主按钮）：不依赖 toolSub 的线型状态，落笔必为尺寸
-        auto shape = std::make_unique<ShapeArrow>(win, ToolSub::ArrowAnnot, true);
-        result = shape.get();
-        shapes.push_back(std::move(shape));
+    else if (curId == L"line") {
+        // 标注组（独立工具 id = line，与箭头互不相干）：形态由属性栏决定，默认「尺寸」。
+        // 气泡/爆裂 = 带文字的外框；叉/勾 = 标记；波浪线/角度 = 折线；其余 = 尺寸
+        const int lk = win->toolSub->lineKind;
+        if (lk == ToolSub::LineBubble) {
+            auto shape = std::make_unique<ShapeText>(win, true);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+        else if (lk == ToolSub::LineBurst) {
+            // 爆裂：和气泡同一套文字/编辑交互，只是外框换成尖角爆炸轮廓
+            auto shape = std::make_unique<ShapeText>(win, true, true);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+        else if (lk == ToolSub::LineCross || lk == ToolSub::LineCheck) {
+            // 叉号 / 对勾：框选出现的标记，单击固定大小、拖拽自定义大小（见 ShapeRect）
+            const int mk = (lk == ToolSub::LineCross) ? ShapeRect::Cross : ShapeRect::Check;
+            auto shape = std::make_unique<ShapeRect>(win, mk, 0);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+        else if (lk == ToolSub::LineWave || lk == ToolSub::LineAngle) {
+            const int kind = (lk == ToolSub::LineWave) ? ShapeLine::Wave : ShapeLine::Angle;
+            auto shape = std::make_unique<ShapeLine>(win, false, kind);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+        else {
+            // 尺寸 = 标记箭头（标注箭头样式：两端是竖线）+ 中间自带文字，只有两个端点
+            auto shape = std::make_unique<ShapeArrow>(win, ToolSub::ArrowAnnot, true);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
+
     }
     else if (curId == L"arrow") {
+        // 箭头组（独立于标注）：默认画箭头；属性栏的「线段」开关打开时画一条直轴线
         if (win->toolSub->isLine) {
-            // 标注的形态：气泡 = 带默认文字的对话气泡；
-            // 尺寸 = 标记箭头的外观 + 中间自带文字（唯一区别是带不带文字）；
-            // 波浪线/角度走线段（角度是三点折线）
-            const int lk = win->toolSub->lineKind;
-            if (lk == ToolSub::LineBubble) {
-                auto shape = std::make_unique<ShapeText>(win, true);
-                result = shape.get();
-                shapes.push_back(std::move(shape));
-            }
-            else if (lk == ToolSub::LineBurst) {
-                // 爆裂：和气泡同一套文字/编辑交互，只是外框换成尖角爆炸轮廓
-                auto shape = std::make_unique<ShapeText>(win, true, true);
-                result = shape.get();
-                shapes.push_back(std::move(shape));
-            }
-            else if (lk == ToolSub::LineDimension) {
-                // 尺寸 = 标记箭头（标注箭头样式：两端是竖线）+ 中间自带文字，只有两个端点
-                auto shape = std::make_unique<ShapeArrow>(win, ToolSub::ArrowAnnot, true);
-                result = shape.get();
-                shapes.push_back(std::move(shape));
-            }
-            else {
-                const int kind = (lk == ToolSub::LineWave) ? ShapeLine::Wave
-                    : (lk == ToolSub::LineAngle) ? ShapeLine::Angle
-                    : ShapeLine::Straight;
-                auto shape = std::make_unique<ShapeLine>(win, false, kind);
-                result = shape.get();
-                shapes.push_back(std::move(shape));
-            }
+            auto shape = std::make_unique<ShapeLine>(win, false, ShapeLine::Straight);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
         }
         else {
             auto shape = std::make_unique<ShapeArrow>(win);
@@ -334,25 +348,76 @@ void History::syncViewportFilters(const std::wstring& toolId)
 	win->onHistoryChanged();
 }
 
-void History::clearAll()
+// 「清空画板」：不动任何数据，只把当前可见标注整体标成"已撤销"，
+// 于是 Ctrl+Z 能一次全部恢复（工具栏「清空」/ Ctrl+X 走这条）。
+bool History::clearAllCanvas()
 {
-	// 先快照一份指针再逐条删：removeShape 会改动 shapes，边遍历边删会使迭代器失效。
-	// 且必须走 removeShape —— 它同时收尾 hover / 选中 / 正在编辑的文本等关联状态，
-	// 直接 shapes.clear() 会让这些状态残留为悬空指针。
-	std::vector<ShapeBase*> victims;
-	victims.reserve(shapes.size());
-	for (auto& s : shapes) if (s) victims.push_back(s.get());
-	for (auto* v : victims) {
-		// 渐隐画笔这类临时笔迹不归清除管（它们自己会消失）
-		if (v->isEphemeral()) continue;
-		removeShape(v);
+	dropClearBatch();
+	// 先把已经撤销的尾巴丢掉：清空之后再重做不应把旧内容翻出来
+	removeUndoShape();
+	for (auto& s : shapes) {
+		if (!s || s->isEphemeral()) continue;
+		// 只翻可见性标记，不走 onUndoChanged：清空不是"撤销某一步"，
+		// 编辑步骤的回调会把几何回滚、目标失效时还会直接崩。
+		s->isUndo = true;
+		clearBatch_.push_back(s.get());
 	}
-	win->refresh();
-	win->onHistoryChanged();
+	clearBatchRestorable_ = false;
+	clearBatchTop_ = !clearBatch_.empty();
+	if (clearBatchTop_) {
+		win->shapeHover = nullptr;
+		win->refresh();
+		win->onHistoryChanged();
+	}
+	return clearBatchTop_;
+}
+
+// 剔除已经从列表里消失的指针（被真正删除的），避免撤销/重做时作用到野指针
+void History::pruneClearBatch()
+{
+	if (clearBatch_.empty()) return;
+	std::vector<ShapeBase*> keep;
+	keep.reserve(clearBatch_.size());
+	for (auto* s : clearBatch_) {
+		if (!s) continue;
+		bool alive = false;
+		for (auto& o : shapes) {
+			if (o.get() == s) { alive = true; break; }
+		}
+		if (alive) keep.push_back(s);
+	}
+	clearBatch_.swap(keep);
+	if (clearBatch_.empty()) {
+		clearBatchTop_ = false;
+		clearBatchRestorable_ = false;
+	}
+}
+
+void History::dropClearBatch()
+{
+	clearBatch_.clear();
+	clearBatchTop_ = false;
+	clearBatchRestorable_ = false;
 }
 
 void History::undo()
 {
+    // 「清空画板」是整体一步：一次撤销把所有被清掉的标注恢复回来
+    if (clearBatchTop_ && !clearBatch_.empty()) {
+        pruneClearBatch();
+        clearBatchTop_ = false;
+        clearBatchRestorable_ = !clearBatch_.empty();
+        for (auto* s : clearBatch_) {
+            // 与清空对称：只翻可见性标记
+            if (s) s->isUndo = false;
+        }
+        win->shapeHover = nullptr;
+        win->onHistoryChanged();
+        win->onHistoryUndoRedo();
+        return;
+    }
+    // 走普通撤销步：清空那一步已不是"最新动作"，分组随之作废
+    dropClearBatch();
     int i{ (int)(shapes.size() - 1) };
     for (; i >= 0; i--)
     {
@@ -381,6 +446,22 @@ void History::undo()
 
 void History::redo()
 {
+    // 与撤销对称：清空被撤回后，一次重做重新清掉整批标注
+    if (clearBatchRestorable_ && !clearBatch_.empty()) {
+        pruneClearBatch();
+        clearBatchRestorable_ = false;
+        clearBatchTop_ = !clearBatch_.empty();
+        for (auto* s : clearBatch_) {
+            if (s) s->isUndo = true;
+        }
+        win->shapeHover = nullptr;
+        win->onHistoryChanged();
+        win->onHistoryUndoRedo();
+        return;
+    }
+    // 刚清空：整批标注都处于"已撤销"，这时没有可重做的内容
+    if (clearBatchTop_ && !clearBatch_.empty()) return;
+    dropClearBatch();
     for (size_t i = 0; i < shapes.size(); i++)
     {
         auto cur = shapes[i].get();
@@ -400,8 +481,19 @@ void History::redo()
 
 bool History::canUndo() const
 {
+	if (clearBatchTop_ && !clearBatch_.empty()) return true;   // 清空本身可撤销
 	for (auto& s : shapes) {
 		if (s && !s->isUndo && !s->isEphemeral()) return true;
+	}
+	return false;
+}
+
+bool History::canRedo() const
+{
+	if (clearBatchTop_ && !clearBatch_.empty()) return false;   // 刚清空：没有可重做的
+	if (clearBatchRestorable_ && !clearBatch_.empty()) return true;
+	for (auto& s : shapes) {
+		if (s && s->isUndo) return true;
 	}
 	return false;
 }
@@ -448,6 +540,8 @@ void History::removeShapeGroup(ShapeBase* target)
 
 void History::removeShape(ShapeBase* target)
 {
+    // 真的销毁一条标注：清空分组里可能还存着它，先整体作废
+    dropClearBatch();
     for (auto it = shapes.begin(); it != shapes.end(); ++it) {
         if (it->get() == target) {
             shapes.erase(it);
@@ -549,6 +643,8 @@ void History::addTextEditStep(ShapeBase* target,
 
 void History::removeUndoShape()
 {
+    // 丢弃重做栈的同时，「清空画板」的分组也一并失效：否则里面存的是马上要被销毁的指针
+    dropClearBatch();
     int i{ (int)(shapes.size() - 1) };
     for (; i >= 0; i--)
     {

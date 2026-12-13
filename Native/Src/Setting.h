@@ -18,6 +18,9 @@ public:
 	static void init();
 	static void dispose();
 	static Setting* get();
+	// 命令行 --reset：把当前 config.json 备份后移走，让本次启动读默认配置。
+	// 只动 config.json，不碰 local.json / 截图 / 剪贴板历史。返回 false 表示备份失败。
+	static bool resetConfigFile(std::wstring* backupPath = nullptr);
 	std::filesystem::path getDataPath();
 	// 缓存根目录（默认 %LocalAppData%\SnowAir\Cache）：缩略图/录屏封面、剪贴板图片都在这里。
 	// 用户可在「文件输出 → 保存路径 → 缓存文件路径」改成别的目录。
@@ -44,6 +47,9 @@ public:
 	// 全局热键「重复截图」：记住的上一块选区（屏幕坐标）。无记录返回 false。
 	bool getLastCaptureRect(int& x, int& y, int& w, int& h);
 	void setLastCaptureRect(int x, int y, int w, int h);
+	// 最近一次截图完成的时刻（GetTickCount64）。用于「快速贴屏」判断剪贴板里的图
+	// 是不是刚截的那张：是就贴回选区原位，而不是随便找块屏居中。
+	unsigned long long getLastCaptureTick() const { return lastCaptureTick_; }
 	// 全局热键「延时截图」：等待若干秒后进入区域截图（范围与默认值集中在这里，
 	// 设置页的输入框和读取逻辑共用，避免各处再写一遍范围 / 默认值）
 	static constexpr int kCaptureDelayMinSeconds{ 1 };
@@ -190,6 +196,16 @@ public:
 	// 悬停预览：历史记录 / 剪切板卡片停悬时弹出预览（默认关闭）
 	bool getHoverPreview();
 	void setHoverPreview(bool on);
+	// 记住浮窗尺寸：拖过快捷翻译 / 剪切板的边角后，下次呼出沿用上次的尺寸（默认关闭）
+	bool getRememberFloatSize();
+	void setRememberFloatSize(bool on);
+	// 记住的浮窗尺寸（逻辑像素）；<= 0 = 没存过。只在上面开关打开时使用。
+	int getClipboardPanelW();
+	int getClipboardPanelH();
+	void setClipboardPanelSize(int w, int h);
+	int getQuickTranslateW();
+	int getQuickTranslateH();
+	void setQuickTranslateSize(int w, int h);
 	// 剪切板浮层「窗口固定」：持久保存，下次呼出仍是固定的（默认不固定）
 	bool getClipboardPinned();
 	void setClipboardPinned(bool on);
@@ -467,6 +483,11 @@ public:
 		std::vector<std::wstring> searchTags;
 		// 隐藏 OCR 全文：只参与搜索的包含匹配，不在卡片/标签面板显示。
 		std::wstring ocrText;
+		// 文字条目附带的一张图：同一次复制里既有文字又有位图（Office 表格、网页、聊天工具常见）。
+		// 卡片上显示缩略图 —— 点缩略图只复制图、点正文只复制文字、点卡片其余部分两者一起复制。
+		std::wstring imagePath;
+		int imageW{ 0 };
+		int imageH{ 0 };
 		// 来源进程的 exe 完整路径（仅剪贴板条目；用来在卡片上显示来源应用图标）。
 		// 老数据 / 取不到来源时为空。
 		std::wstring sourceApp;
@@ -498,12 +519,21 @@ public:
 		bool favoritesOnly{ false };
 		std::vector<std::wstring> favoriteIds;   // 收藏分类用的条目 id
 		std::wstring search;              // 关键词（空 = 不过滤）
+		// 关键词顺带命中的「分类名」（含拼音首字母）：搜索框输入 tp → 图片、wz → 文字。
+		// UI 层按当前分类名匹配好塞进来，SQL 把这些分类下的条目和正文命中一起 OR 出来。
+		// 标签名不在这里：标签是逐条存的，SQL 里用 snowair_initials(tags) 直接匹配缩写。
+		bool searchAll{ false };                 // 命中「全部」：不再按关键词过滤
+		std::vector<int> searchKinds;            // 命中的内置分类（2/3/4/9/10）
+		std::vector<std::wstring> searchFavoriteIds;   // 命中「收藏」时的收藏条目 id
 		long long createdAfter{ 0 };      // 只取这个时间之后（ms；0 = 不限）
 		long long createdBefore{ 0 };     // 只取这个时间之前（ms；0 = 不限）
 	};
 	// 每页条数：浮层 / 历史页 / 信封共用（滚动到底再取下一页）
 	static constexpr size_t kClipboardPageSize{ 1000 };
 	bool clipboardDbQueryCount(const ClipboardQuery& query, size_t& total);
+	// 自检（--selftest）：搜索 WHERE 子句 + snowair_initials 在临时内存库上跑一遍。
+	// 返回 0 = 通过，非 0 = 失败步骤号（写进自检日志便于定位）
+	static int selfTestClipboardSearchSql();
 	bool clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, size_t limit,
 		std::vector<ClipboardItem>& out, size_t* rawCount = nullptr);
 	bool clipboardDbAllIds(std::set<std::wstring>& out);
@@ -540,6 +570,9 @@ public:
 	bool setClipboardText(const std::wstring& id, const std::wstring& text);
 	void addClipboardImage(int w, int h, const std::vector<BYTE>& bgra,
 		const std::wstring& sourceApp = L"");
+	// 文字 + 图片同一次复制：合成**一条**记录，卡片上带缩略图（点图 / 点字 / 点卡片分别输出）
+	void addClipboardTextWithImage(const std::wstring& text, int w, int h,
+		const std::vector<BYTE>& bgra, const std::wstring& sourceApp = L"");
 	// 文件列表（资源管理器 / Word / PPT 等复制的文件）：只记路径，可以一次多个
 	void addClipboardFiles(const std::vector<std::wstring>& files,
 		const std::wstring& sourceApp = L"");
@@ -565,6 +598,11 @@ public:
 	bool clipboardStoreUnreadable() const { return clipboardUnreadable_.load(); }
 	// 本软件自己往剪切板写入内容后调用：记住当前序列号，监听端不再把这次写入记成新条目
 	void markOwnClipboardWrite();
+	// 同上，针对图片再记一份像素指纹：输入法 / 剪贴板工具等第三方程序随后重写剪贴板会让
+	// 序列号变化，只靠序列号挡不住；监听端按指纹确认"这就是本软件刚放上去的那张图"，
+	// 这类图只进落盘的历史记录，不在剪贴板历史里重复记一条。
+	void markOwnClipboardImage(int w, int h, const BYTE* bgra);
+	bool isOwnClipboardImage(int w, int h, const std::vector<BYTE>& bgra) const;
 	// 剪切板历史变化通知：设置页停在「剪切板」页时据此即时刷新列表。
 	// 删除 / 改标签 / 置顶 / 复制历史条目等任何写入都会触发。
 	std::function<void()> clipboardChanged;
@@ -602,6 +640,12 @@ private:
 	// .fow 读取缓存：历史页一次刷新会读 2–3 次，而 DPAPI 30 KB 约 3–4 ms。
 	// 用「文件修改时间 + 大小」做键；本进程写盘后直接刷新。
 	std::atomic<bool> clipboardUnreadable_{ false };
+	// 本软件最近放进剪贴板的图片（尺寸 + RGB 像素指纹 + 时间戳），见 markOwnClipboardImage。
+	// 可能从后台线程写入，监听端在 UI 线程读，所以用原子量分开存。
+	std::atomic<unsigned> ownClipImageHash_{ 0 };
+	std::atomic<int> ownClipImageW_{ 0 };
+	std::atomic<int> ownClipImageH_{ 0 };
+	std::atomic<unsigned long long> ownClipImageTick_{ 0 };
 	bool clipboardCacheValid_{ false };
 	unsigned long long clipboardCacheStamp_{ 0 };
 	std::vector<ClipboardItem> clipboardCacheItems_;
@@ -693,6 +737,8 @@ private:
 	bool configReadOnly{ false };
 	UINT_PTR hotkeyRetryTimer{ 0 };
 	int hotkeyRetryTick{ 0 };
+	// 见 getLastCaptureTick()：只存在进程内，截图完成时刷新，不落盘。
+	unsigned long long lastCaptureTick_{ 0 };
 	UINT_PTR captureDelayTimer{ 0 };
 	// 全屏窗口检测把全局热键临时摘掉了（退出全屏后自动恢复）
 	bool hotkeysSuppressed_{ false };

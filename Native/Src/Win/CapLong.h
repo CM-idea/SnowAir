@@ -28,7 +28,9 @@ public:
 	void onTimerCB(UINT timerId);
 	void setCursor();
 	void paint(ID2D1DeviceContext* ctx);
-	void copyToClipboard();
+	// 点「完成」：四档都先把位图放进剪贴板，再按档位决定落盘/文件复制。
+	// 返回 false 表示导出像素失败（调用方不要关窗，允许用户重试）。
+	bool copyToClipboard();
 	bool saveToFile();
 	void pin();
 	bool hasImage() const { return resultH > 0; }

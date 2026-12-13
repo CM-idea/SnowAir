@@ -15,6 +15,7 @@
 #include "../Ocr/LwPpOcrEngine.h"
 #include "../Ocr/PluginPaths.h"
 #include "../Translate/TranslateModelManager.h"
+#include "../Translate/TranslatePackTable.h"
 #include "../Translate/BergamotEngine.h"
 #include "../Update.h"
 #include "../Lang.h"
@@ -285,24 +286,16 @@ namespace {
 	constexpr UINT kDotsTimerId{ 0x3C00 };
 	constexpr UINT kDotsIntervalMs{ 420 };
 
-	// 离线翻译语言包
-	struct LangPack {
-		const wchar_t* id;
-		const wchar_t* labelKey;
-		// 下载体积提示（= 该语言包所有 .gz 的 Content-Length 之和，四舍五入到 MB）。
-		// 每行都显示；只有「当前选中项」因为显示在下拉首行（=触发框复刻）而看不到自己。
-		const wchar_t* sizeHint;
-	};
-	constexpr LangPack kLangPacks[] = {
-		{ L"zh-en",   L"setting.plugLangZhEn",   L"83m"   },
-		{ L"zh-Hant", L"setting.plugLangZhHant", L"71m"   },
-		{ L"ru",      L"setting.plugLangRu",     L"45m"   },
-		{ L"ko",      L"setting.plugLangKo",     L"94m"   },
-		{ L"ja",      L"setting.plugLangJa",     L"81m"   },
-		{ L"fr",      L"setting.plugLangFr",     L"50m"   },
-		{ L"de",      L"setting.plugLangDe",     L"49m"   },
-	};
-	constexpr int kLangPackCount = (int)(sizeof(kLangPacks) / sizeof(kLangPacks[0]));
+	// 语言包清单 / 顺序 / 文案键 / 体积提示统一在 TranslatePackTable.h 的
+	// kTranslatePacks 里；下载清单（TranslateModelManager）和本页下拉读同一张表。
+
+	// 标题行内嵌下拉的宽度（= 离线文字识别「模型档位」下拉的宽度）。
+	// 离线翻译的语言包下拉要在这个宽度上再加「两个标题的文字宽度差」，右缘才和上一个卡片对齐
+	// （见 build：中文「离线文字识别」比「离线翻译」宽两个汉字，英文差得更多，必须实测）。
+	constexpr float kTitleDdlW = 120.f;
+	// 语言包下拉一屏露几行（其余滚轮查看）。搜索模式下没有「当前选中项」首行复刻，
+	// 这里的 6 行就是用户实际看到的 6 个选项。
+	constexpr int kLangPackVisibleRows = 6;
 }
 
 WinSettingPlugins::WinSettingPlugins(Ling::WinBase* parent) : Ling::Node(parent)
@@ -443,6 +436,17 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.delBtn->setAlignItems(Ling::Align::Center);
 	ui.delBtn->setVisible(false);
 
+	// 下载 / 删除（含更新）共用右上角同一个 36×36 槽位：两个都绝对定位叠在一起。
+	// ⚠ 不能只靠 setVisible 切换：setVisible 只改视觉可见性、不写 display:none，
+	//   被隐藏的那个仍然参与 Yoga 排版，删除按钮会被排到下载按钮下方 36px，
+	//   表现为"已安装卡片的按钮没贴右上角、果核看图（只有下载按钮）却正常"。
+	ui.dlBtn->setPositionType(Ling::Position::Absolute);
+	ui.dlBtn->setPosition(Ling::Edge::Left, 0.f);
+	ui.dlBtn->setPosition(Ling::Edge::Top, 0.f);
+	ui.delBtn->setPositionType(Ling::Position::Absolute);
+	ui.delBtn->setPosition(Ling::Edge::Left, 0.f);
+	ui.delBtn->setPosition(Ling::Edge::Top, 0.f);
+
 	// 徽章行（默认隐藏）：由 refreshStatus 按安装情况填充绿色徽章
 	ui.badgeRow = ui.card->makeChild<Ling::Node>();
 	ui.badgeRow->setFlexDirection(Ling::FlexDirection::Row);
@@ -499,13 +503,13 @@ void WinSettingPlugins::refreshStatus()
 	std::vector<std::wstring> trBadges;
 	for (const auto& id : trMgr.installedPacks()) {
 		std::wstring label = id;
-		for (int i = 0; i < kLangPackCount; i++)
-			if (id == kLangPacks[i].id) { label = Lang::get(kLangPacks[i].labelKey); break; }
+		for (int i = 0; i < kTranslatePackCount; i++)
+			if (id == kTranslatePacks[i].id) { label = Lang::get(kTranslatePacks[i].labelKey); break; }
 		trBadges.push_back(label);
 	}
 	setBadges(trBadgeRow, trBadges);
 	// 当前下拉选中项是否已装（决定显示下载还是删除）
-	const std::wstring trPackId = kLangPacks[trPackIdx].id;
+	const std::wstring trPackId = kTranslatePacks[trPackIdx].id;
 	const bool trOk = trMgr.isDllInstalled() && trMgr.isPackInstalled(trPackId);
 
 	// —— 悬停状态（下载/删除按钮本身由 updateHover 控制显隐）——
@@ -622,7 +626,7 @@ void WinSettingPlugins::build()
 				LwPpOcrEngine::release();   // 换档要重建引擎
 				this->refreshStatus();
 			});
-		sel->setWidth(120.f);
+		sel->setWidth(kTitleDdlW);
 		sel->setMarginLeft(6.f);
 		sel->setFlexShrink(0.f);
 		sel->setBorder(0.f, 0);
@@ -647,18 +651,40 @@ void WinSettingPlugins::build()
 	trProgress = tr.progress;
 	{
 		std::vector<std::wstring> labels, sizes;
-		labels.reserve(kLangPackCount);
-		sizes.reserve(kLangPackCount);
-		for (const auto& p : kLangPacks) {
+		labels.reserve(kTranslatePackCount);
+		sizes.reserve(kTranslatePackCount);
+		for (const auto& p : kTranslatePacks) {
 			labels.push_back(Lang::get(p.labelKey));
 			sizes.push_back(p.sizeHint ? p.sizeHint : L"");
 		}
+		// 下拉里装下全部语言包（默认只露 6 行，其余滚轮查看），并带搜索框：
+		// 按语言名 / 拼音首字母 / 语言包 id（fr、de…）过滤。
+		SettingUi::DdlPopupOptions popupOpts;
+		popupOpts.maxVisibleRows = kLangPackVisibleRows;
+		popupOpts.searchable = true;
+		popupOpts.searchPlaceholder = Lang::get(L"setting.plugLangSearch");
+		popupOpts.noMatchKey = L"setting.plugLangNoMatch";
+		popupOpts.searchKeys.reserve(kTranslatePackCount);
+		for (const auto& p : kTranslatePacks) popupOpts.searchKeys.emplace_back(p.id);
 		auto* sel = SettingUi::selectDdl(tr.titleRow, labels, trPackIdx,
 			[this](int i, const std::wstring&) {
 				this->trPackIdx = i;
 				this->refreshStatus();
-			}, false, sizes);
-		sel->setWidth(120.f);              // 宽度 120
+			}, false, sizes, L"", popupOpts);
+		// 右缘与上一张卡片的「模型档位」下拉对齐：两个标题文字宽度不同（中文差两个汉字，
+		// 英文差得更多），按实测宽度差把语言包下拉补宽；标题反而更长时不缩窄。
+		auto titleW = [this](const wchar_t* key) {
+			const float d = (win->dpi > 0.f) ? win->dpi : 1.f;
+			float w = 0.f;
+			if (auto layout = Ling::D2D::makeTextLayout(Lang::get(key), SettingTheme::fontBase * d)) {
+				DWRITE_TEXT_METRICS m{};
+				if (SUCCEEDED(layout->GetMetrics(&m))) w = m.width / d;
+			}
+			return w;
+		};
+		const float extraW = (std::max)(0.f,
+			titleW(L"setting.plugOcrTitle") - titleW(L"setting.plugTransTitle"));
+		sel->setWidth(kTitleDdlW + extraW);
 		sel->setMarginLeft(6.f);
 		sel->setFlexShrink(0.f);
 		sel->setBorder(0.f, 0);            // 无边框
@@ -971,9 +997,9 @@ void WinSettingPlugins::startTrDownload()
 	setCardProgress(c, 0.f);
 	// 进度行带语言包名（正在下载「英语」...）
 	startDots(trProgress, Lang::get(L"setting.plugDownloading") + L"「"
-		+ Lang::get(kLangPacks[trPackIdx].labelKey) + L"」");
+		+ Lang::get(kTranslatePacks[trPackIdx].labelKey) + L"」");
 
-	const std::wstring packId = kLangPacks[trPackIdx].id;
+	const std::wstring packId = kTranslatePacks[trPackIdx].id;
 	auto weak = getWeakThis();
 	TranslateModelManager::instance().download(packId,
 		[this, weak](const TranslateModelManager::DownloadProgress& dp) {
@@ -1161,7 +1187,7 @@ void WinSettingPlugins::deleteCard(int idx)
 				OcrRuntimeManager::instance().uninstall(v);
 		}
 		else if (idx == CardTr) {
-			TranslateModelManager::instance().uninstallPack(kLangPacks[trPackIdx].id);
+			TranslateModelManager::instance().uninstallPack(kTranslatePacks[trPackIdx].id);
 		}
 		else if (idx == CardRack) {
 			PluginHost::instance().uninstallRack();

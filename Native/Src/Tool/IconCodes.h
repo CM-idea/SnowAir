@@ -62,6 +62,7 @@ namespace Icon
 	inline constexpr const wchar_t* Fill = L"\ue629";           // 填充
 	inline constexpr const wchar_t* Bold = L"\ue62e";           // 加粗
 	inline constexpr const wchar_t* Italic = L"\ue625";         // 斜体
+	inline constexpr const wchar_t* Underline = L"\ue69f";      // 下划线（新字库）
 	inline constexpr const wchar_t* Stroke = L"\ue687";         // 文字描边（新字库）
 	inline constexpr const wchar_t* Pierce = L"\ue634";         // 穿透模式：沿用「显示光标」的光标图标
 	inline constexpr const wchar_t* Opacity = L"\ue66b";        // 透明度
@@ -104,6 +105,9 @@ namespace Icon
 	inline constexpr const wchar_t* Folder = L"\ue61c";         // 文件夹
 	inline constexpr const wchar_t* Open = L"\ue634";           // 打开（光标 1）
 	inline constexpr const wchar_t* RoundCap = L"\ue609";       // 圆头
+	inline constexpr const wchar_t* DotEnd = L"\ue69e";         // 圆点箭头（圆头箭头）
+	inline constexpr const wchar_t* MarkCross = L"\ue624";      // 叉（取消字形）
+	inline constexpr const wchar_t* MarkCheck = L"\ue616";      // 勾（完成字形）
 
 	// —— 设置页 / 下拉 / 折叠（新字库 e649-e651）——
 	inline constexpr const wchar_t* Plugin = L"\ue649";         // 插件集成
@@ -179,6 +183,9 @@ namespace Icon
 	inline constexpr const wchar_t* Snapshot = L"\ue698";           // 快照
 	inline constexpr const wchar_t* NoTail = L"\ue699";             // 停用尾巴
 	inline constexpr const wchar_t* CreateSnapshot = L"\ue69a";     // 创建快照
+	// —— 新字库 5228143 形状（e69d、e6a0）——
+	inline constexpr const wchar_t* CustomShape = L"\ue69d";        // 自定义形状
+	inline constexpr const wchar_t* Diamond = L"\ue6a0";            // 菱形
 	// —— 新字库 5228143 布局图标（e68c-e68e）——
 	inline constexpr const wchar_t* LayoutFree = L"\ue68c";         // 自由布局
 	inline constexpr const wchar_t* LayoutLR = L"\ue68d";           // 左右布局

@@ -7,6 +7,7 @@
 #include "LinkGeom.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace {
 	constexpr float kPi = 3.14159265358979323846f;
@@ -47,14 +48,17 @@ ShapeRect::ShapeRect(AnnotHost* win, int kind, int sides) :ShapeBase(win), dragg
 	d2d->deviceContext->CreateSolidColorBrush(toolSub->getSelectedColor(), brushPaint.GetAddressOf());
 	opacity = std::clamp(toolSub->rectOpacity, 10, 100) / 100.f;
 	strokeWidth = toolSub->getSliderVal();
-	isFill = toolSub->isRectFill;
-	isDash = toolSub->isRectDash && !isFill;
-	kind_ = (kind == Polygon || kind == Star) ? kind : Rect;
+	kind_ = (kind >= Rect && kind <= Check) ? kind : Rect;
 	sides_ = std::clamp(sides, 3, 20);
+	isFill = toolSub->isRectFill && !isMarkKind(kind_);
+	// 叉号 / 对勾属于「标注」组：虚线 / 圆头都跟着标注组自己的开关
+	isDash = (isMarkKind(kind_) ? toolSub->isLineDash : toolSub->isRectDash) && !isFill;
+	isRound = toolSub->isLineRound;
 	// 圆角按百分比（0–100）存：100 = 该形状能到的最大圆角，跟着形状尺寸走
 	radiusPct_ = std::clamp(toolSub->cornerRadius, 0.f, 100.f);
 	uniformPct_ = true;
 	if (isDash) strokeStyle = makeDashStroke(strokeWidth);
+	if (isMarkKind(kind_)) markStrokeStyle = makeMarkStroke(isDash, strokeWidth, isRound);
 }
 
 ShapeRect::~ShapeRect()
@@ -84,9 +88,13 @@ void ShapeRect::applyStyle()
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
 	strokeWidth = std::max(1.f, ts->getSliderVal());
-	isFill = ts->isRectFill;
-	isDash = ts->isRectDash && !isFill;
+	// 叉号 / 对勾是两条线，填充没有意义（填充会把线围成的区域涂掉）
+	isFill = ts->isRectFill && !isMarkKind(kind_);
+	// 叉号 / 对勾属于「标注」组：虚线 / 圆头都跟着标注组自己的开关
+	isDash = (isMarkKind(kind_) ? ts->isLineDash : ts->isRectDash) && !isFill;
+	isRound = ts->isLineRound;
 	strokeStyle = isDash ? makeDashStroke(strokeWidth) : nullptr;
+	if (isMarkKind(kind_)) markStrokeStyle = makeMarkStroke(isDash, strokeWidth, isRound);
 	brush->SetColor(ts->getSelectedColor());
 	opacity = std::clamp(ts->rectOpacity, 10, 100) / 100.f;
 	// 圆角仅在统一百分比模式下跟随；已单独拖动的角不被覆盖。
@@ -100,11 +108,21 @@ void ShapeRect::syncToolFromShape() const
 {
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
+	// 叉号 / 对勾属于「标注」形态：同步标注组的线型与线宽，不是形状/箭头工具的形态
+	if (isMarkKind(kind_)) {
+		ts->lineKind = (kind_ == Cross) ? ToolSub::LineCross : ToolSub::LineCheck;
+		ts->isLineDash = isDash;
+		ts->isLineRound = isRound;
+		ts->setShapeSliderVal(L"line", strokeWidth);
+		return;
+	}
 	ts->isEllipse = false;
 	ts->isRectFill = isFill;
 	ts->isRectDash = isDash;
 	ts->rectKind = kind_ == Polygon ? ToolSub::PolygonShape
-		: (kind_ == Star ? ToolSub::StarShape : ToolSub::RectShape);
+		: (kind_ == Star ? ToolSub::StarShape
+			: (kind_ == Diamond ? ToolSub::DiamondShape
+				: (kind_ == Custom ? ToolSub::CustomShape : ToolSub::RectShape)));
 	ts->cornerRadius = std::clamp(radiusPct_, 0.f, 100.f);
 	if (ts->cornerRadius > 0.f) ts->lastCornerRadius = ts->cornerRadius;
 	ts->rectOpacity = (int)std::lround(opacity * 100.f);
@@ -130,7 +148,7 @@ float ShapeRect::pctRadiusPx() const
 // 星形的凹口、圆角多边形被切掉的角，都不会再"点空白也选中"
 bool ShapeRect::hitShapeLocal(float lx, float ly, bool includeInterior) const
 {
-	auto geo = buildShape();
+	auto geo = shapeGeo();
 	if (!geo) return false;
 	const D2D1_POINT_2F p{ lx, ly };
 	BOOL inside = FALSE;
@@ -146,10 +164,57 @@ bool ShapeRect::hitShapeLocal(float lx, float ly, bool includeInterior) const
 Microsoft::WRL::ComPtr<ID2D1PathGeometry> ShapeRect::buildShape() const
 {
 	auto factory = Ling::D2D::get()->d2dFactory.Get();
+	if (isMarkKind(kind_)) return buildMarkPath();
 	if (!hasCornerDots()) return buildPolyPath();
 	float rr[4];
 	effectiveRadii(rr);
 	return RoundBox::build(factory, rect, rr);
+}
+
+// 叉号 / 对勾：整体按外接矩形缩放，只描边（不填充），控点仍是四个角
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> ShapeRect::buildMarkPath() const
+{
+	auto factory = Ling::D2D::get()->d2dFactory.Get();
+	const float w = rect.right - rect.left;
+	const float h = rect.bottom - rect.top;
+	if (!factory || w < 1.f || h < 1.f) return nullptr;
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry> path;
+	if (FAILED(factory->CreatePathGeometry(path.GetAddressOf())) || !path) return nullptr;
+	Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+	if (FAILED(path->Open(sink.GetAddressOf())) || !sink) return nullptr;
+	sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+	auto line = [&](D2D1_POINT_2F a, D2D1_POINT_2F b) {
+		sink->BeginFigure(a, D2D1_FIGURE_BEGIN_HOLLOW);
+		sink->AddLine(b);
+		sink->EndFigure(D2D1_FIGURE_END_OPEN);
+		};
+	if (kind_ == Cross) {
+		// 端点留半个线宽：圆头端点不会被外接框裁掉一半
+		const float p = strokeWidth * 0.5f;
+		line(D2D1::Point2F(rect.left + p, rect.top + p), D2D1::Point2F(rect.right - p, rect.bottom - p));
+		line(D2D1::Point2F(rect.right - p, rect.top + p), D2D1::Point2F(rect.left + p, rect.bottom - p));
+	}
+	else {
+		// 标准勾形：两段夹角严格 90°（两臂各 45°）。
+		// 外接框 = 形状框：勾铺满选框（选框紧贴笔画，不再像以前那样框比勾大一圈、左下全空）。
+		// 框的宽高比由 markAspect 固定，所以映射到框上仍等比 —— 非等比拖拽不会把 90° 拉歪。
+		const float p = strokeWidth * 0.5f;
+		// 中心线区域按笔画半径内缩半个线宽：圆头端点 / 圆角连接都画不出选框外
+		const float iw = (std::max)(2.f, w - strokeWidth);
+		const float ih = (std::max)(2.f, h - strokeWidth);
+		const float l = rect.left + p, t = rect.top + p;
+		const float t1 = 0.42f;   // 短臂
+		const float t2 = 0.95f;   // 长臂
+		const D2D1_POINT_2F corner{ l + iw * (t1 / (t1 + t2)), t + ih };
+		const D2D1_POINT_2F start{ l, t + ih * (1.f - t1 / t2) };
+		const D2D1_POINT_2F end{ l + iw, t };
+		sink->BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+		sink->AddLine(corner);
+		sink->AddLine(end);
+		sink->EndFigure(D2D1_FIGURE_END_OPEN);
+	}
+	sink->Close();
+	return path;
 }
 
 void ShapeRect::effectiveRadii(float out[4]) const
@@ -174,9 +239,34 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> ShapeRect::buildPolyGeometry(
 	const float cx = (r.left + r.right) * 0.5f;
 	const float cy = (r.top + r.bottom) * 0.5f;
 	const float rx = w * 0.5f, ry = h * 0.5f;
+	// 自定义花形：8 个圆瓣沿椭圆均分，瓣间在内缩点相接（二次贝塞尔，控制点在外顶上）
+	if (kind == Custom) {
+		const int lobes = 8;
+		const float kInner = 0.76f;
+		const float step = 2.f * kPi / (float)lobes;
+		const float t0 = -kPi * 0.5f;
+		auto at = [&](float ang, float k) {
+			return D2D1::Point2F(cx + std::cos(ang) * rx * k, cy + std::sin(ang) * ry * k);
+			};
+		Microsoft::WRL::ComPtr<ID2D1PathGeometry> path;
+		if (FAILED(factory->CreatePathGeometry(path.GetAddressOf())) || !path) return nullptr;
+		Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+		if (FAILED(path->Open(sink.GetAddressOf())) || !sink) return nullptr;
+		sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+		sink->BeginFigure(at(t0 - step * 0.5f, kInner), D2D1_FIGURE_BEGIN_FILLED);
+		for (int i = 0; i < lobes; i++) {
+			const float a = t0 + (float)i * step;
+			sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+				at(a, 1.f), at(a + step * 0.5f, kInner)));
+		}
+		sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+		sink->Close();
+		return path;
+	}
 	const int n = std::clamp(sides, 3, 20);
 	const bool star = kind == Star;
-	const int count = star ? n * 2 : n;
+	// 菱形 = 内接椭圆上的四个顶点（上 / 右 / 下 / 左）
+	const int count = (kind == Diamond) ? 4 : (star ? n * 2 : n);
 	const float inner = 0.45f;
 	std::vector<D2D1_POINT_2F> v((size_t)count);
 	for (int i = 0; i < count; i++) {
@@ -229,6 +319,54 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> ShapeRect::buildPolyPath() const
 	return buildPolyGeometry(rect, kind_, sides_, radiusPct_);
 }
 
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> ShapeRect::shapeGeo() const
+{
+	unsigned long long key = 1469598103934665603ULL;
+	auto mix = [&key](float v) {
+		unsigned int bits = 0;
+		std::memcpy(&bits, &v, sizeof(bits));
+		key ^= (unsigned long long)bits;
+		key *= 1099511628211ULL;
+	};
+	mix(rect.left); mix(rect.top); mix(rect.right); mix(rect.bottom);
+	mix((float)kind_); mix((float)sides_); mix(radiusPct_);
+	mix(radius[0]); mix(radius[1]); mix(radius[2]); mix(radius[3]);
+	mix(uniformPct_ ? 1.f : 0.f); mix(strokeWidth);
+	mix(isFill ? 1.f : 0.f); mix(win ? win->dpi : 1.f);
+	if (geoKeyValid_ && geoCache_ && key == geoKey_) return geoCache_;
+	geoCache_ = buildShape();
+	geoKey_ = key;
+	geoKeyValid_ = geoCache_ != nullptr;
+	return geoCache_;
+}
+
+// 控件的包围盒：多边形/星形/菱形/花形按实际路径 + 描边宽度取，而不是整块 rect。
+// 否则三角形下方那一大片空白也会被算进选框，选框明显大于看得见的图形。
+D2D1_RECT_F ShapeRect::chromeBox() const
+{
+	if (!tightChrome()) return rect;
+	unsigned long long key = 1469598103934665603ULL;
+	auto mix = [&key](float v) {
+		unsigned int bits = 0;
+		std::memcpy(&bits, &v, sizeof(bits));
+		key ^= (unsigned long long)bits;
+		key *= 1099511628211ULL;
+	};
+	mix(rect.left); mix(rect.top); mix(rect.right); mix(rect.bottom);
+	mix((float)kind_); mix((float)sides_); mix(radiusPct_); mix(strokeWidth);
+	if (chromeCache_.right > chromeCache_.left && key == chromeKey_) return chromeCache_;
+	chromeCache_ = rect;
+	if (auto path = shapeGeo()) {
+		D2D1_RECT_F b{};
+		const float sw = std::max(strokeWidth, 1.f);
+		if (SUCCEEDED(path->GetWidenedBounds(sw, nullptr, nullptr, &b))
+			&& b.right > b.left && b.bottom > b.top)
+			chromeCache_ = b;
+	}
+	chromeKey_ = key;
+	return chromeCache_;
+}
+
 // D2D CUSTOM dash 长度会再乘 strokeWidth，这里按目标像素反算，避免粗线几乎看不出虚线
 Microsoft::WRL::ComPtr<ID2D1StrokeStyle> ShapeRect::makeDashStroke(float strokeWidth)
 {
@@ -240,6 +378,23 @@ Microsoft::WRL::ComPtr<ID2D1StrokeStyle> ShapeRect::makeDashStroke(float strokeW
 			D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
 			D2D1_LINE_JOIN_MITER, 10.f, D2D1_DASH_STYLE_CUSTOM, 0.f),
 		dashes, ARRAYSIZE(dashes), style.GetAddressOf());
+	return style;
+}
+
+// 叉 / 勾：圆头 + 圆角连接。默认的斜接（miter）在勾的尖角会戳出一根长刺，看着就不像标准勾
+Microsoft::WRL::ComPtr<ID2D1StrokeStyle> ShapeRect::makeMarkStroke(bool dashed, float strokeWidth, bool roundCap)
+{
+	Microsoft::WRL::ComPtr<ID2D1StrokeStyle> style;
+	const float sw = std::max(strokeWidth, 1.f);
+	float dashes[] = { 10.f / sw, 8.f / sw };
+	// 圆头开关同时管端点和连接点：开 = 圆头 + 圆角连接；关 = 平头 + 斜接（勾的 90° 角
+	// 用斜接刚好是干净直角，不会像锐角那样戳出长刺）
+	const auto cap = roundCap ? D2D1_CAP_STYLE_ROUND : D2D1_CAP_STYLE_FLAT;
+	const auto join = roundCap ? D2D1_LINE_JOIN_ROUND : D2D1_LINE_JOIN_MITER;
+	Ling::D2D::get()->d2dFactory->CreateStrokeStyle(
+		D2D1::StrokeStyleProperties(cap, cap, cap, join, 4.f,
+			dashed ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID, 0.f),
+		dashed ? dashes : nullptr, dashed ? ARRAYSIZE(dashes) : 0, style.GetAddressOf());
 	return style;
 }
 
@@ -298,12 +453,14 @@ void ShapeRect::paint(ID2D1DeviceContext* ctx)
 {
 	withRotation(ctx, [&] {
 		// 四角可不同圆角，走自建路径（D2D 的 RoundedRect 只支持统一半径）
-		auto geo = buildShape();
+		auto geo = shapeGeo();
 		if (!geo) return;
 		auto c = brush->GetColor();
 		c.a *= opacity;
 		brushPaint->SetColor(c);
 		if (isFill) ctx->FillGeometry(geo.Get(), brushPaint.Get());
+		else if (isMarkKind(kind_))
+			ctx->DrawGeometry(geo.Get(), brushPaint.Get(), strokeWidth, markStrokeStyle.Get());
 		else ctx->DrawGeometry(geo.Get(), brushPaint.Get(), strokeWidth, strokeStyle.Get());
 	});
 }
@@ -312,9 +469,15 @@ void ShapeRect::paintDragger(ID2D1DeviceContext* ctx)
 {
 	// 选框 + 四角 + 圆角点；旋转改为「角外一圈悬停」，不再有独立旋转柄
 	withRotation(ctx, [&] {
-		ctx->DrawRectangle(selectionRect(rect), brushHandleBorder.Get(), win->dpi, selectionStroke());
-		static const int corners[] = { 0, 2, 4, 6 };
-		for (int i : corners) paintHandle(ctx, draggers[i]);
+		// 多边形/星形等按实际描边包围盒画，选框贴着看得见的轮廓
+		const auto box = chromeBox();
+		const auto sel = selectionRect(box);
+		ctx->DrawRectangle(sel, brushHandleBorder.Get(), win->dpi, selectionStroke());
+		const D2D1_POINT_2F corners[4]{
+			{ sel.left, sel.top }, { sel.right, sel.top },
+			{ sel.right, sel.bottom }, { sel.left, sel.bottom }
+		};
+		for (const auto& p : corners) paintHandle(ctx, D2D1::RectF(p.x, p.y, p.x, p.y));
 		// 圆角点：四角内侧各一个（只有矩形有圆角）
 		if (hasCornerDots()) {
 			const float inset = 14.f * win->dpi;
@@ -356,8 +519,10 @@ bool ShapeRect::translateBy(float dx, float dy)
 
 D2D1_RECT_F ShapeRect::bounds() const
 {
-	const float pad = strokeWidth * 0.5f + 2.f * win->dpi;
-	const auto r = rotatedBounds(rect, angle);
+	// 多边形/星形等的控件盒是"实际描边包围盒"，本身已含描边宽度，不再额外加半个描边
+	const bool tight = tightChrome();
+	const auto r = rotatedBounds(tight ? chromeBox() : rect, angle);
+	const float pad = (tight ? 0.f : strokeWidth * 0.5f) + 2.f * win->dpi;
 	return D2D1::RectF(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad);
 }
 
@@ -379,6 +544,8 @@ bool ShapeRect::scaleBy(float pivotX, float pivotY, float angleRad, float sx, fl
 	const auto nc = scalePoint(c.x, c.y, pivotX, pivotY, angleRad, sx, sy);
 	float lsx = 1.f, lsy = 1.f;
 	localScaleFor(angle, angleRad, sx, sy, lsx, lsy);
+	// 叉 / 勾：两轴用同一个缩放系数，组合缩放（非等比）也不会把 90° 角拉歪
+	if (isMarkKind(kind_)) lsx = lsy = (lsx + lsy) * 0.5f;
 	const float w = std::max(2.f, (rect.right - rect.left) * lsx);
 	const float h = std::max(2.f, (rect.bottom - rect.top) * lsy);
 	rect = D2D1::RectF(nc.x - w * 0.5f, nc.y - h * 0.5f, nc.x + w * 0.5f, nc.y + h * 0.5f);
@@ -388,6 +555,26 @@ bool ShapeRect::scaleBy(float pivotX, float pivotY, float angleRad, float sx, fl
 
 void ShapeRect::mouseDrag(const float x, const float y)
 {
+	// 叉 / 勾：按下后先保留固定大小，真正拖出 3px 才开始按框定义大小
+	if (markPress_) {
+		const float jitter = 3.f * win->dpi;
+		if (!markSized_ && (std::abs(x - markPressX_) > jitter || std::abs(y - markPressY_) > jitter))
+			markSized_ = true;
+		if (markSized_) {
+			// 按天然比例铺开：勾恒为 90°、选框恒贴着笔画，不会被拖扁
+			const float aspect = markAspect(kind_);
+			const float dw = std::abs(x - markPressX_);
+			const float dh = std::abs(y - markPressY_);
+			const float bw = std::max(dw, dh * aspect);
+			const float bh = bw / aspect;
+			const float left = (x >= markPressX_) ? markPressX_ : markPressX_ - bw;
+			const float top = (y >= markPressY_) ? markPressY_ : markPressY_ - bh;
+			rect = D2D1::RectF(left, top, left + bw, top + bh);
+			updateDraggers();
+			win->refresh();
+		}
+		return;
+	}
 	if (hoverDraggerIndex >= 10 && hoverDraggerIndex <= 13) {
 		// 圆角点：向内拖 = 加大圆角。位移先转回局部坐标，再投影到"指向框内"的对角线方向。
 		float dx = x - dotPressX, dy = y - dotPressY;
@@ -436,13 +623,51 @@ void ShapeRect::mouseDrag(const float x, const float y)
 		updateDraggers();
 		return;
 	}
-	// 缩放：固定对边（角=对角，边=对边中点），Shift 等比
-	rect = dragScale(x, y, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+	// 缩放：固定对边（角=对角，边=对边中点），Shift 等比；
+	// 叉 / 勾恒定等比 —— 天然比例是 90° 角成立的前提，任何柄拖出来都不拉歪
+	const auto vis = dragScale(x, y, isMarkKind(kind_) || (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+	if (scaleCreating || !tightChrome()) {
+		// 新建 / 矩形：视觉盒就是 rect 本身
+		rect = vis;
+	}
+	else {
+		// 多边形/星形：拖的是"实际描边包围盒"，按同一比例把逻辑矩形映射过去
+		const auto& ref = scaleRefBox_;
+		const auto& r0 = scaleRefRect_;
+		const float sx = (vis.right - vis.left) / std::max(1.f, ref.right - ref.left);
+		const float sy = (vis.bottom - vis.top) / std::max(1.f, ref.bottom - ref.top);
+		rect = D2D1::RectF(
+			vis.left + (r0.left - ref.left) * sx, vis.top + (r0.top - ref.top) * sy,
+			vis.left + (r0.right - ref.left) * sx, vis.top + (r0.bottom - ref.top) * sy);
+	}
 	updateDraggers();
 }
 
 void ShapeRect::mouseDown(const float x, const float y)
 {
+	// 叉 / 勾：单击以按点为心落一个默认大小的标记；按住拖则按天然比例自定义大小
+	if (isMarkKind(kind_) && hoverDraggerIndex == -1) {
+		if (rect.right - rect.left < 1.f || rect.bottom - rect.top < 1.f) {
+			// 新建（还没有几何）：默认 48 高、按天然比例取宽
+			const float half = 24.f * win->dpi;
+			const float hw = half * markAspect(kind_);
+			rect = D2D1::RectF(x - hw, y - half, x + hw, y + half);
+			markPress_ = true;
+			markSized_ = false;
+			markPressX_ = x;
+			markPressY_ = y;
+			pressX = x - rect.left;
+			pressY = y - rect.top;
+			updateDraggers();
+			win->refresh();
+			return;
+		}
+		// 已存在的叉 / 勾：点在框内空白处 = 整体移动（不再重置成默认尺寸）
+		pressX = x - rect.left;
+		pressY = y - rect.top;
+		hoverDraggerIndex = 8;
+		return;
+	}
 	if (hoverDraggerIndex == -1) {
 		beginScale(rect, angle, -1, x, y);   // 新建：按下点就是固定角
 		hoverDraggerIndex = 4;
@@ -474,11 +699,22 @@ void ShapeRect::mouseDown(const float x, const float y)
 		pressY = y - rect.top;
 		return;
 	}
-	beginScale(rect, angle, hoverDraggerIndex, x, y);
+	// 缩放柄画在视觉盒（真实描边包围盒）上：以它为参照拖，再把比例映射回 rect
+	scaleRefBox_ = chromeBox();
+	scaleRefRect_ = rect;
+	beginScale(scaleRefBox_, angle, hoverDraggerIndex, x, y);
 }
 
 void ShapeRect::mouseUp(const float x, const float y)
 {
+	// 叉 / 勾：落定（单击 = 固定大小，拖选 = 拖出的大小）
+	if (markPress_) {
+		markPress_ = false;
+		markSized_ = false;
+		updateDraggers();
+		win->refresh();
+		return;
+	}
 	// 圆角点上"单击不拖" = 选中/取消选中这个角；拖动（真的改了圆角）不动选中态
 	if (dotPressIndex >= 10 && dotPressIndex <= 13) {
 		if (std::hypot(x - dotPressX, y - dotPressY) < 3.f * win->dpi) {
@@ -510,14 +746,16 @@ void ShapeRect::mouseMove(const float x, const float y)
 	const float band = std::max(8.f * win->dpi, strokeWidth * 0.5f + 4.f * win->dpi);
 	float eff[4];
 	effectiveRadii(eff);
+	// 多边形/星形等的控件贴在真实描边上：命中与绘制用同一个盒子
+	const auto box = chromeBox();
 	// 未选中时，命中范围跟随实际形状：圆角切掉角部，拉满为圆形时包围盒四角不响应。
 	if (kind_ == Rect && !isSelected() && !hitRoundedRect(lx, ly, rect, eff, band)) return;
-	const int edge = hitBoxEdgeOrCorner(lx, ly, rect, band);
+	const int edge = hitBoxEdgeOrCorner(lx, ly, box, band);
 	if (edge >= 0) {
 		hoverDraggerIndex = edge;
 		return;
 	}
-	const int rotCorner = isSelected() ? hitRotateRing(lx, ly, rect) : -1;
+	const int rotCorner = isSelected() ? hitRotateRing(lx, ly, box) : -1;
 	if (rotCorner >= 0) {
 		hoverDraggerIndex = 9;
 		rotateCorner = rotCorner;
@@ -570,7 +808,8 @@ void ShapeRect::setCursor()
 {
 	if (applyUnselectedHoverCursor()) return;
 	if (hoverDraggerIndex == 9) {
-		setRotateCursor(rotateCorner, angle);
+		// 旋转拖动中固定用 0° 字形光标：按当前角度现造光标每 15° 卡一下，手感像齿轮
+		setRotateCursor(rotateCorner, win->annotDraggingNow() ? 0.f : angle);
 	}
 	else if (hoverDraggerIndex == 0 || hoverDraggerIndex == 4) {
 		SetCursor(LoadCursor(nullptr, IDC_SIZENWSE));

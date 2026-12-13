@@ -131,7 +131,12 @@ namespace {
 				endCurvatures(a1 - eps, b1, pa1, skip1);
 				const float errp = errOf(c0, pb0, c1, pa1);
 				const float derr = (errp - err) / eps;
-				step[(size_t)i] = (std::fabs(derr) > 1e-9f) ? err / derr : 0.f;
+				// 牛顿步长限幅：雅可比接近奇异时 err/derr 会非常大，切线一步跳几十度，
+				// 手柄随即甩出去（画面上就是偶发的一根毛刺）。限制到 ±0.35rad（约 20°），
+				// 迭代次数不变但收敛过程稳定，正常曲线几乎不受影响。
+				constexpr float kMaxStep = 0.35f;
+				const float raw = (std::fabs(derr) > 1e-9f) ? err / derr : 0.f;
+				step[(size_t)i] = std::clamp(raw, -kMaxStep, kMaxStep);
 				a0 = a1; b0 = b1; c0 = c1; k0b = k1b;
 			}
 			const float damp = std::tanh(0.25f * (float)(iter + 1));
@@ -185,6 +190,11 @@ std::vector<ArrowPolyState::PenSeg> ArrowPolyState::penSegments() const
 	if (anchors.size() < 2) { penCacheValid = false; return segs; }
 	const int segCount = (int)anchors.size() - 1;
 	straight.resize((size_t)segCount, false);
+	// 断点锚点：两侧当作两段独立行程分别求解（如同在该点重新起笔），
+	// 曲线本身不变直，只是切线不再互相牵制
+	auto isBreak = [this](int anchorIdx) {
+		return anchorIdx > 0 && anchorIdx < (int)penBreak.size() && penBreak[(size_t)anchorIdx];
+	};
 
 	// 几何不变就复用上一帧解：绘制与命中在同一帧内会多次取曲线点
 	unsigned long long key = 1469598103934665603ULL;
@@ -196,6 +206,7 @@ std::vector<ArrowPolyState::PenSeg> ArrowPolyState::penSegments() const
 	};
 	for (const auto& p : anchors) { mix(p.x); mix(p.y); }
 	for (bool s : straight) mix(s ? 1.f : 0.f);
+	for (int i = 1; i < (int)anchors.size(); ++i) mix(isBreak(i) ? 1.f : 0.f);
 	if (penCacheValid && key == penCacheKey) return penCache;
 
 	std::vector<D2D1_POINT_2F> ctrl1((size_t)segCount, D2D1::Point2F(0.f, 0.f));
@@ -204,7 +215,7 @@ std::vector<ArrowPolyState::PenSeg> ArrowPolyState::penSegments() const
 	for (int i = 0; i < segCount;) {
 		if (straight[i]) { i++; continue; }
 		int end = i;
-		while (end + 1 < segCount && !straight[end + 1]) end++;
+		while (end + 1 < segCount && !straight[end + 1] && !isBreak(end + 1)) end++;
 		std::vector<D2D1_POINT_2F> run(anchors.begin() + i, anchors.begin() + end + 2);
 		std::vector<D2D1_POINT_2F> runC1, runC2;
 		// 行程两端若紧邻直线段，把那条直线的方向作为端部切线，连接处不会折角
@@ -246,6 +257,53 @@ std::vector<ArrowPolyState::PenSeg> ArrowPolyState::penSegments() const
 	penCache = segs;
 	penCacheKey = key;
 	penCacheValid = true;
+	return segs;
+}
+
+// 闭环求解：把起点当作环上的一点（段数 = 锚点数）。
+// 收口切线用「前一点 → 起点 → 下一点」三点解出的方向（与起点作为内部点时的切线一致），
+// 再把它同时固定为行程首尾切线，收口处切线连续。
+// 另加一条方向校验：切线是"线"不是"向量"，若它同时和两侧弦都相反（近共线退化时
+// 会出现），就翻过来 —— 否则收口处会甩出一小截反方向的"毛刺"。
+// 注：断点（penBreak）只作用于开口路径；闭环按整环求解，不按断点拆分。
+std::vector<ArrowPolyState::PenSeg> ArrowPolyState::penSegmentsRing() const
+{
+	std::vector<PenSeg> segs;
+	const int n = (int)pts.size();
+	if (n < 3) return penSegments();
+	std::vector<D2D1_POINT_2F> run(pts.begin(), pts.end());
+	run.push_back(pts.front());
+
+	D2D1_POINT_2F seamDir{ pts[1].x - pts[0].x, pts[1].y - pts[0].y };
+	{
+		std::vector<D2D1_POINT_2F> tri{ pts.back(), pts[0], pts[1] };
+		std::vector<D2D1_POINT_2F> c1, c2;
+		solveRun(tri, c1, c2, false, D2D1::Point2F(0.f, 0.f), false, D2D1::Point2F(0.f, 0.f));
+		if (c1.size() >= 2) {
+			const float dx = c1[1].x - tri[1].x, dy = c1[1].y - tri[1].y;
+			const float l = std::hypot(dx, dy);
+			if (l > 1e-6f) seamDir = D2D1::Point2F(dx / l, dy / l);
+		}
+	}
+	{
+		const float outX = pts[1].x - pts[0].x, outY = pts[1].y - pts[0].y;
+		const float inX = pts[0].x - pts[n - 1].x, inY = pts[0].y - pts[n - 1].y;
+		const float dOut = seamDir.x * outX + seamDir.y * outY;
+		const float dIn = seamDir.x * inX + seamDir.y * inY;
+		if (dOut < 0.f && dIn < 0.f) { seamDir.x = -seamDir.x; seamDir.y = -seamDir.y; }
+	}
+
+	std::vector<D2D1_POINT_2F> ctrl1, ctrl2;
+	solveRun(run, ctrl1, ctrl2, true, seamDir, true, seamDir);
+	segs.reserve((size_t)n);
+	for (int i = 0; i < n; i++) {
+		PenSeg sg;
+		sg.p0 = run[(size_t)i];
+		sg.p1 = run[(size_t)i + 1];
+		if (i < (int)ctrl1.size()) { sg.c1 = ctrl1[(size_t)i]; sg.c2 = ctrl2[(size_t)i]; }
+		else sg.line = true;
+		segs.push_back(sg);
+	}
 	return segs;
 }
 
@@ -335,7 +393,7 @@ float ArrowPolyState::pointToSegDist(float px, float py, D2D1_POINT_2F a, D2D1_P
 
 std::vector<D2D1_POINT_2F> ArrowPolyState::transformAroundPivot(
 	const std::vector<D2D1_POINT_2F>& src, int pivotIdx,
-	D2D1_POINT_2F from, D2D1_POINT_2F to)
+	D2D1_POINT_2F from, D2D1_POINT_2F to, bool keepScale)
 {
 	if (pivotIdx < 0 || pivotIdx >= (int)src.size()) return src;
 	const auto pivot = src[pivotIdx];
@@ -344,7 +402,7 @@ std::vector<D2D1_POINT_2F> ArrowPolyState::transformAroundPivot(
 	const float oldLen = std::hypot(ox, oy);
 	if (oldLen < 0.001f) return src;
 	const float newLen = std::max(0.001f, std::hypot(nx, ny));
-	const float scale = std::max(0.05f, newLen / oldLen);
+	const float scale = keepScale ? 1.f : std::max(0.05f, newLen / oldLen);
 	const float ang = std::atan2(ny, nx) - std::atan2(oy, ox);
 	const float ca = std::cos(ang), sa = std::sin(ang);
 	std::vector<D2D1_POINT_2F> out;
@@ -604,8 +662,10 @@ void ArrowPolyState::dragTo(float x, float y)
 		pts[idx] = D2D1::Point2F(x, y);
 		return;
 	}
+	// 端点默认 = 绕对端旋转（不缩放）：多锚点箭头/曲线如果按距离比例缩放，
+	// 拖一下整条图形就会被放大好几倍，看着像"炸开"。要改长度就双击端点切到自由拖点。
 	const int pivotIdx = (drag == DragKind::Start) ? (int)pts.size() - 1 : 0;
-	pts = transformAroundPivot(dragOrigin, pivotIdx, dragOrigin[idx], D2D1::Point2F(x, y));
+	pts = transformAroundPivot(dragOrigin, pivotIdx, dragOrigin[idx], D2D1::Point2F(x, y), true);
 	pts[idx] = D2D1::Point2F(x, y);
 }
 

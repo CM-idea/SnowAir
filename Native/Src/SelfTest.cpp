@@ -4,6 +4,7 @@
 #include "Util.h"
 #include "BlacklistMatch.h"
 #include "ConfigMerge.h"
+#include "TextInitials.h"
 #include "Security/FowStore.h"
 #include "Shape/RoundBox.h"
 #include "Shape/LinkGeom.h"
@@ -103,6 +104,35 @@ int RunSelfTest()
 		L"ShapeBase::packColor 1/0.5/0/0.25 -> 0xFF800040");
 	check(ShapeBase::packColor(D2D1::ColorF(0.f, 0.f, 0.f, 0.f)) == 0x00000000u,
 		L"ShapeBase::packColor 全零 -> 0");
+
+	// —— 拼音首字母：字体搜索 / 窗口黑名单补全共用 ——
+	{
+		// 系统缺 zh-CN 排序数据时拿不到首字母：那种机器上只要求「不给错键」
+		const std::wstring yh = TextInitials::of(L"微软雅黑");
+		check(yh.empty() || yh == L"wryh", L"拼音首字母 微软雅黑 -> wryh");
+		const std::wstring wx = TextInitials::of(L"微信");
+		check(wx.empty() || wx == L"wx", L"拼音首字母 微信 -> wx");
+		check(TextInitials::of(L"Microsoft YaHei").empty(), L"拼音首字母 纯英文为空");
+		if (!wx.empty()) {
+			// 缩写键：中英混排的名字要把英文部分也带上（黑名单补全用）
+			check(TextInitials::abbreviation(L"QQ影音") == L"qqyy", L"拼音缩写 QQ影音 -> qqyy");
+			check(TextInitials::abbreviation(L"WPS 文字") == L"wpswz", L"拼音缩写 WPS 文字 -> wpswz");
+			// 名字命中：分类名 / 标签名按首字母也能搜到（剪切板 / 历史筛选用）
+			check(TextInitials::nameHits(L"图片", L"tp"), L"首字母命中 图片 -> tp");
+			check(TextInitials::nameHits(L"全部", L"qb"), L"首字母命中 全部 -> qb");
+			check(TextInitials::nameHits(L"工作", L"gz"), L"首字母命中 工作 -> gz");
+			check(!TextInitials::nameHits(L"图片", L"tpx"), L"首字母不命中 图片 -> tpx");
+			check(!TextInitials::nameHits(L"图片", L"t"), L"单字母不按首字母命中 图片 -> t");
+		}
+	}
+
+	// —— 剪切板搜索：分类名 / 标签首字母（临时 SQLite 内存库跑一遍）——
+	{
+		const int sqlStage = Setting::selfTestClipboardSearchSql();
+		wchar_t name[128]{};
+		swprintf_s(name, L"剪切板搜索 分类 / 标签首字母在 SQL 侧生效（stage=%d）", sqlStage);
+		check(sqlStage == 0, name);
+	}
 
 	// —— 钢笔曲线：曲率贴合样条 ——
 	{

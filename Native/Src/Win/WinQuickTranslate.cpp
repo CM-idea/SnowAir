@@ -239,9 +239,17 @@ WinQuickTranslate::WinQuickTranslate() : Ling::WinBase()
 {
 	uid_ = ++gQuickUid;
 	title = L"SnowAir " + Lang::get(L"setting.quick");
-	// 每次呼出都回到默认大小：拖边/拖角只影响当前这一次，关掉即重置
+	// 默认每这次呼出回到 360×520；打开「记住浮窗尺寸」后沿用上次拖过的大小
 	gChatW = 360.f;
 	gChatH = 520.f;
+	if (auto* st = Setting::get(); st && st->getRememberFloatSize()) {
+		const int savedW = st->getQuickTranslateW();
+		const int savedH = st->getQuickTranslateH();
+		if (savedW > 0) gChatW = static_cast<float>(savedW);
+		if (savedH > 0) gChatH = static_cast<float>(savedH);
+	}
+	gChatW = (std::max)(gChatW, kChatMinW);
+	gChatH = (std::max)(gChatH, kChatMinH);
 	POINT pt{};
 	GetCursorPos(&pt);
 	dpi = DpiUtil::dpiForPoint(pt);
@@ -361,6 +369,8 @@ void WinQuickTranslate::onCreated()
 	onKeyDown.add([this](UINT vk)
 	{
 		if (vk != VK_ESCAPE) return;
+		// 语言栏下拉展开时 Esc 只收下拉，不要把整个面板一起关掉
+		if (page_ && page_->hasOptionsPopup()) return;
 		// 输入法正在组字：Esc 先取消组字，不要把面板关掉
 		if (IsImeComposing()) return;
 		RequestClose(true);
@@ -564,12 +574,15 @@ void WinQuickTranslate::ShowNearCursor()
 	GetCursorPos(&pt);
 	dpi = DpiUtil::dpiForPoint(pt);
 	if (dpi <= 0.f) dpi = 1.f;
-	const int wpx = static_cast<int>(std::lround(gChatW * dpi));
-	const int hpx = static_cast<int>(std::lround(gChatH * dpi));
+	int wpx = static_cast<int>(std::lround(gChatW * dpi));
+	int hpx = static_cast<int>(std::lround(gChatH * dpi));
 	const int gap = static_cast<int>(std::lround(kCursorGap * dpi));
 	MONITORINFO mi{ sizeof(MONITORINFO) };
 	if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi))
 	{
+		// 记住的尺寸比工作区还大时按工作区收，避免整块露出屏幕
+		wpx = (std::min)(wpx, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+		hpx = (std::min)(hpx, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
 		// 快捷翻译默认落在光标的**右上角**（面板底边在光标上方、左边在光标右侧）：
 		// 与剪切板的"鼠标中心"区分开，同时不盖住刚选中的那段文字。
 		int x = pt.x + gap;
@@ -586,7 +599,7 @@ void WinQuickTranslate::ShowNearCursor()
 		baseY_ = y;
 	}
 	extraLogical_ = 0.f;
-	setSize(gChatW, gChatH);
+	setSize(static_cast<float>(wpx) / dpi, static_cast<float>(hpx) / dpi);
 	setPosition(baseX_, baseY_);
 	ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
@@ -666,6 +679,9 @@ void WinQuickTranslate::EndResize()
 	resizing_ = false;
 	resizeEdge_ = 0;
 	ReleaseCapture();
+	// 记住浮窗尺寸：拖完把这次的大小存下来，下次呼出沿用（开关关闭时不记）
+	if (auto* st = Setting::get(); st && st->getRememberFloatSize())
+		st->setQuickTranslateSize((int)std::lround(gChatW), (int)std::lround(gChatH));
 }
 
 void WinQuickTranslate::UpdateResize()
@@ -1086,9 +1102,6 @@ LRESULT CALLBACK WinQuickTranslate::MouseHookProc(int code, WPARAM wParam, LPARA
 			const HWND target = WindowFromPoint(ms->pt);
 			const HWND root = GetAncestor(target, GA_ROOT);
 			if (root == self->hwnd) return CallNextHookEx(nullptr, code, wParam, lParam);
-			// 语言/服务下拉是独立窗口，属于面板的一部分，点它不能把面板收掉
-			if (root && self->page_ && root == self->page_->optionsPopupHwnd())
-				return CallNextHookEx(nullptr, code, wParam, lParam);
 			self->RequestClose(false);
 		}
 	}

@@ -25,6 +25,10 @@ public:
 	void updateUndoEnabled();
 	void cancelAnnotSelect();
 	void syncPierce(bool on);
+	// 「这颗按钮在不在本栏上」：被「工具栏外观」删掉的槽位根本不会建控件。
+	// 命令键 = 点那颗按钮 —— 只看这一点，不看工具条此刻是否收起 / 被快捷键藏起来
+	//（栏的显隐和按键是两码事）。
+	bool slotPresent(const std::wstring& slot) const;
 	float getBtnCenterX() const;
 	const std::wstring& curAnnotId() const { return curAnnotId_; }
 private:

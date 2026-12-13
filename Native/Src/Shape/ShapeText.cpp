@@ -162,10 +162,13 @@ ShapeText::ShapeText(AnnotHost* win, bool bubble, bool burst) : ShapeBase(win),
 		fontSize = 24.f * win->dpi;
 		bubbleRadius_ = 14.f * win->dpi;
 		bubbleStroke_ = std::max(1.f, win->toolSub->getSliderVal());
-		frameDash_ = win->toolSub->isArrowDash;
-		frameRound_ = win->toolSub->isArrowRound;
+		// 气泡 / 爆裂属于「标注」组：线型读标注组自己的虚线 / 圆头
+		frameDash_ = win->toolSub->isLineDash;
+		frameRound_ = win->toolSub->isLineRound;
 		updateFrameStyle();   // 落笔这一刻取工具条当前的虚线/圆头状态
 		if (burst_) initBurstJitter();
+		// 气泡 / 爆裂的文字：右栏输入框里预填过内容就直接带上
+		if (!win->toolSub->lineFrameText.empty()) text = win->toolSub->lineFrameText;
 		makeTextLayout();
 		syncRectFromLayout();
 		if (bubble_) updateBubbleTail();
@@ -420,9 +423,11 @@ void ShapeText::updateFrameStyle()
 	// 只在落笔与二次选中修改样式时调用（见 applyStyle）；绘制路径不做逐帧同步。
 	const bool dashed = frameDash_;
 	const bool roundCap = frameRound_;
+	// 圆头开关同时管端点与连接点：开 = 圆头 + 圆角连接；
+	// 关 = 平头 + 斜接 —— 气泡的尾巴尖、爆裂的尖角都是「连接点」，
+	// 关掉圆头时必须是尖的（以前气泡固定用圆角连接，尾巴看着默认就是圆的）
 	const auto cap = roundCap ? D2D1_CAP_STYLE_ROUND : D2D1_CAP_STYLE_FLAT;
-	// 气泡圆角连接；爆裂保留尖角所需的 miter
-	const auto join = burst_ ? D2D1_LINE_JOIN_MITER : D2D1_LINE_JOIN_ROUND;
+	const auto join = roundCap ? D2D1_LINE_JOIN_ROUND : D2D1_LINE_JOIN_MITER;
 	const float sw = std::max(bubbleStroke_, 1.f);
 	if (dashed) {
 		const float gap = 6.f + (roundCap ? sw : 0.f);
@@ -1288,6 +1293,28 @@ void ShapeText::startEdit(bool selectAll)
 	// 文字与插入符由形状直接绘制，键盘由宿主 onChar/onKey 转发
 	win->setEditingText(this);
 	win->beginTextEdit();
+	syncEditingPanel();
+	win->refresh();
+}
+
+// 右栏「文字」输入框跟着这次的编辑内容走（与画布上是同一条文字）
+void ShapeText::syncEditingPanel()
+{
+	if (!isEditing) return;
+	win->syncEditingTextPanel(true, text);
+}
+
+// 反向：输入框里打字 = 直接改这条文字（整段替换，插入符落到末尾）
+void ShapeText::setTextFromPanel(const std::wstring& t)
+{
+	if (!isEditing || t == text) return;
+	text = t;
+	selectAll_ = false;
+	caretIndex_ = (int)text.size();
+	makeTextLayout();
+	if (attachTo) setAttachPose(attachCx, attachCy);
+	else if (!isFrame()) syncRectFromLayout();
+	syncEditingPanel();
 	win->refresh();
 }
 
@@ -1335,6 +1362,7 @@ void ShapeText::insertText(const std::wstring& s)
 	makeTextLayout();
 	if (attachTo) setAttachPose(attachCx, attachCy);
 	else if (!isFrame()) syncRectFromLayout();   // 普通文字随内容长；气泡保持拖出的框
+	syncEditingPanel();   // 右栏输入框跟着这条文字走
 	win->refresh();
 }
 
@@ -1348,6 +1376,7 @@ void ShapeText::backspace()
 		makeTextLayout();
 		if (attachTo) setAttachPose(attachCx, attachCy);
 		else if (!isFrame()) syncRectFromLayout();
+		syncEditingPanel();
 		win->refresh();
 		return;
 	}
@@ -1358,6 +1387,7 @@ void ShapeText::backspace()
 	makeTextLayout();
 	if (attachTo) setAttachPose(attachCx, attachCy);
 	else if (!isFrame()) syncRectFromLayout();
+	syncEditingPanel();
 	win->refresh();
 }
 
@@ -1371,6 +1401,7 @@ void ShapeText::deleteForward()
 		makeTextLayout();
 		if (attachTo) setAttachPose(attachCx, attachCy);
 		else if (!isFrame()) syncRectFromLayout();
+		syncEditingPanel();
 		win->refresh();
 		return;
 	}
@@ -1381,6 +1412,7 @@ void ShapeText::deleteForward()
 	makeTextLayout();
 	if (attachTo) setAttachPose(attachCx, attachCy);
 	else if (!isFrame()) syncRectFromLayout();
+	syncEditingPanel();
 	win->refresh();
 }
 
@@ -1438,10 +1470,13 @@ void ShapeText::applyStyle()
 	// 气泡字号固定（与文字工具默认字号一致；标注滑条调的是线宽，不能拿来改字号）；线宽跟着标注滑条
 	if (isFrame()) {
 		fontSize = 24.f * win->dpi;
-		if (win->getCurToolId() == L"arrow")
+		// 气泡 / 爆裂属于「标注」组：线宽、虚线、圆头都取标注组自己的状态
+		if (win->getCurToolId() == L"line")
 			bubbleStroke_ = std::max(1.f, win->toolSub->getSliderVal());
-		frameDash_ = win->toolSub->isArrowDash;
-		frameRound_ = win->toolSub->isArrowRound;
+		frameDash_ = win->toolSub->isLineDash;
+		frameRound_ = win->toolSub->isLineRound;
+		// 右栏输入框改文字：直接写进气泡 / 爆裂内部（下面会按新文字重排）
+		if (text != win->toolSub->lineFrameText) text = win->toolSub->lineFrameText;
 		updateFrameStyle();
 	}
 	if (isEditing) {
@@ -1463,17 +1498,25 @@ void ShapeText::syncToolFromShape() const
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
 	if (isFrame()) {
-		ts->isLine = true;   // 气泡/爆裂属于「标注」栏
+		// 气泡/爆裂属于「标注」组：只回写标注组的形态、文字、线型与线宽
 		ts->lineKind = burst_ ? ToolSub::LineBurst : ToolSub::LineBubble;
-		ts->isArrowDash = frameDash_;
-		ts->isArrowRound = frameRound_;
-		ts->setShapeSliderVal(L"arrow", bubbleStroke_);
+		ts->lineFrameText = text;
+		ts->isLineDash = frameDash_;
+		ts->isLineRound = frameRound_;
+		ts->setShapeSliderVal(L"line", bubbleStroke_);
 		return;
 	}
 	ts->isTextBold = isBold;
 	ts->isTextItalic = isItalic;
+	ts->isTextUnderline = isUnderline;
+	// 颜色条右边的百分比：文字自身的透明度
+	ts->rectOpacity = std::clamp((int)std::lround(color.a * 100.f), 10, 100);
+	ts->textFontFamily = fontFamily;
 	ts->isTextStroke = strokeEnabled_;
 	ts->selectStrokeColorByValue(strokeColorValue_);
+	// 描边透明度 = 描边色 alpha / 文字色 alpha（两者相乘过，除回去）
+	ts->textStrokeOpacity = color.a > 0.001f
+		? std::clamp((int)std::lround(strokeColor_.a / color.a * 100.f), 0, 100) : 100;
 	ts->setTextStrokeWidthPx(strokeWidth_);
 	ts->updateTextStrokeControls();
 	ts->setShapeSliderVal(L"text", fontSize);
@@ -1499,8 +1542,13 @@ void ShapeText::makeTextLayout()
 {
 	textLayout = Ling::D2D::get()->makeTextLayout(text, fontSize);
 	if (!textLayout) return;
+	// makeTextLayout 建在系统字体集合上，SetFontFamilyName 才能换到任意系统字体；
+	// 空族名（历史标注 / 默认）保持 YaHei 不变。
+	if (!fontFamily.empty())
+		textLayout->SetFontFamilyName(fontFamily.c_str(), { 0, INT_MAX });
 	textLayout->SetFontWeight(isBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL, { 0, INT_MAX });
 	textLayout->SetFontStyle(isItalic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, { 0, INT_MAX });
+	textLayout->SetUnderline(isUnderline, { 0, INT_MAX });
 	// 线上文字：行距压到"一个字" —— 用户是"自己回车换行来竖排"的（一个字符一行），
 	// 用字体默认行高（约 1.35 字）会把字与字的上下间距拉得比横排时的左右间距宽。
 	// 行距取**字体自己的 baseline（≈ 一个字）**：再小的话第一行的上伸就会顶出行框
@@ -1529,12 +1577,19 @@ void ShapeText::setAttr()
 	auto toolSub = win->toolSub.get();
 	colorValue = toolSub->getSelectedColorValue();
 	color = toolSub->getSelectedColor();
+	// 颜色条右边的百分比 = 文字（含气泡/爆裂描边）的不透明度
+	const float alpha = std::clamp(toolSub->rectOpacity, 10, 100) / 100.f;
+	color.a = alpha;
 	fontSize = toolSub->getSliderVal();
 	isBold = toolSub->isTextBold;
 	isItalic = toolSub->isTextItalic;
+	isUnderline = toolSub->isTextUnderline;
+	fontFamily = toolSub->textFontFamily;
 	strokeEnabled_ = toolSub->isTextStroke;
 	strokeColorValue_ = toolSub->getTextStrokeColorValue();
 	strokeColor_ = toolSub->getTextStrokeColor();
+	// 描边色自己的透明度：在文字透明度之上再乘一次（描边可以比文字更淡）
+	strokeColor_.a = alpha * std::clamp(toolSub->textStrokeOpacity, 0, 100) / 100.f;
 	strokeWidth_ = toolSub->getTextStrokeWidthPx();
 	auto d2d = Ling::D2D::get();
 	d2d->deviceContext->CreateSolidColorBrush(color, textBrush.ReleaseAndGetAddressOf());

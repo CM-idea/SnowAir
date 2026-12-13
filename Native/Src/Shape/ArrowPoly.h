@@ -33,6 +33,9 @@ struct ArrowPolyState {
 	// penPreview 是鼠标当前的预览落点，只在绘制/命中时临时并入锚点。
 	bool pen{ false };
 	std::vector<bool> penStraight;
+	// 断点锚点（与 pts 一一对应）：标记的锚点两侧各自求解、切线互不牵制，
+	// 相当于在该锚点重新起笔 —— 前后两段仍是曲线，只是互不影响
+	std::vector<bool> penBreak;
 	bool penPreview{ false };
 	D2D1_POINT_2F penPreviewPt{ 0.f, 0.f };
 	bool penPreviewStraight{ false };
@@ -42,6 +45,9 @@ struct ArrowPolyState {
 		bool line{ false };
 	};
 	std::vector<PenSeg> penSegments() const;
+	// 闭环求解（自由形状收口）：段数 = 锚点数，起点同时是首尾锚点。
+	// 首尾切线取"起点作为内部点"时的求解方向，收口处切线连续（不是直角）。
+	std::vector<PenSeg> penSegmentsRing() const;
 	// 曲线结果缓存：锚点与预览点未变时直接复用上一帧结果。
 	// 内容只由锚点几何决定，锚点一变就按当前锚点重算，不会和真实几何脱节。
 	mutable std::vector<PenSeg> penCache;
@@ -75,9 +81,11 @@ struct ArrowPolyState {
 	bool toggleFreeAt(float x, float y, float dpi);
 
 	static float pointToSegDist(float px, float py, D2D1_POINT_2F a, D2D1_POINT_2F b);
+	// 绕 pivot 做相似变换，把 from 转到 to 的方向。keepScale=true 时只旋转不缩放
+	// （端点拖动默认用这个：等比缩放会把多锚点箭头/曲线整体放大，看着像"炸开"）
 	static std::vector<D2D1_POINT_2F> transformAroundPivot(
 		const std::vector<D2D1_POINT_2F>& src, int pivotIdx,
-		D2D1_POINT_2F from, D2D1_POINT_2F to);
+		D2D1_POINT_2F from, D2D1_POINT_2F to, bool keepScale = false);
 	// 大箭头实心多边形（支持折线）
 	static std::vector<D2D1_POINT_2F> buildBigArrowPolygon(
 		const std::vector<D2D1_POINT_2F>& pts, float strokeWidth);

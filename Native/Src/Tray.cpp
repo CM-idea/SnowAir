@@ -16,6 +16,7 @@
 #include "Tool/DpiUtil.h"
 #include "Tool/ToolbarChrome.h"
 #include "Util.h"
+#include "RunLog.h"
 #include <cmath>
 #include <string>
 #include <vector>
@@ -281,6 +282,7 @@ private:
 
 	void runTrayCommand(UINT cmd)
 	{
+		RunLog::info(wfmt(L"tray: command=%u", cmd));
 		// 托盘动作会建截图窗口 / 抓屏：未固定的剪切板浮层先收起，避免被截进画面。
 		// 用户固定过的浮层保留 —— 固定就是"别乱收"，即使截图/录屏也不强制关闭。
 		WinClipboard::closeIfOpenUnlessPinned();
@@ -316,11 +318,20 @@ Tray::Tray()
 	mouseTok = lingApp->onTrayMouseEvent.add([this](bool isDown, bool isRight) {
 		if (isDown) return;
 		if (isRight) { this->onTrayRightClick(); return; }
-		switch (Setting::get()->getTrayClickAction()) {
-		case 1:  WinSetting::init(); break;
-		case 2:  break;
-		default: WinCap::init(); break;
-		}
+		const int action = Setting::get()->getTrayClickAction();
+		RunLog::info(wfmt(L"tray: click action=%d", action));
+		if (action == 2) return;
+		// 关键：不要在托盘消息回调里同步建/关窗口。
+		// 设置窗刚关掉时，它的 onDestroy 里还有一个 winSetting.reset() 排在
+		// DispatcherQueue 里；这里同步 WinSetting::init() 会先 reset 掉旧实例，
+		// 在旧窗口的销毁/切页回调还没走完时创建新窗口，偶发悬空回调闪退。
+		// 右键菜单命令本来就是 dq.TryEnqueue 的，左键这里保持一致。
+		auto run = [action]() {
+			if (action == 1) WinSetting::init();
+			else WinCap::init();
+		};
+		if (auto* app = Ling::App::get(); app && app->dq.TryEnqueue(run)) return;
+		run();
 	});
 }
 
