@@ -8,6 +8,7 @@ class ToolSub;
 class ShapeBase;
 class ShapeText;
 class ShapeLine;
+class ShapeNumber;
 class History;
 
 // 截图窗 / 桌面钉图共用的标注宿主（全屏纸或钉图纸）。Shape/History 只认这个，不再分两套。
@@ -216,6 +217,8 @@ public:
 	ShapeBase* lastCreatedShape_{ nullptr };
 	// 角度三点式：基线画完后等第三点的形状（下一次点击/拖拽继续给它）
 	ShapeLine* pendingAngle{ nullptr };
+	// 序号「第二次点击定方向」：刚落下、尾巴还在跟着鼠标转的序号（下一击只定方向，不新建）
+	ShapeNumber* pendingNumberTail{ nullptr };
 	// 钢笔式点按：箭头/线段已经落下锚点、等下一次左键或右键收笔
 	ShapeBase* pendingPen{ nullptr };
 	// 按下后锁定的控点索引；拖动全程强制使用，避免重探命中把旋转/缩放打断成移动
@@ -240,6 +243,8 @@ protected:
 	void annotUp(POINT pos, BOOL isRight);
 	// —— 钢笔式点按（箭头/线段）——
 	bool penPendingAlive() const;
+	// 序号定向挂起是否仍有效：序号还在历史里（没被撤销 / 删除）且工具没换
+	bool numberTailPendingAlive() const;
 	// 当前工具是否走钢笔式点按：箭头组，或形状工具里的「自定义形状」
 	bool penToolActive() const;
 	void finalizePendingPen();

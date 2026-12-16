@@ -35,6 +35,10 @@ public:
 	void syncToolFromShape() const override;
 	// 尾巴被动过（方向或长度不是初始值）：Delete/Backspace 先复位到初始位置与长度
 	bool retractTail() override;
+	// 有指示尾巴（数字/字母且未「停用尾巴」）：只有这种序号才需要「第二次点击定方向」
+	bool hasTail() const { return !isEmoji() && !noTail_; }
+	// 把尾巴指向指定点：只改方向，长度保持原样（默认短尾巴）
+	void aimTailAt(const float x, const float y);
 	// 序号值 / 序号样式（属性栏「当前序号」推算下一个值时要看已有形状）
 	int numberVal() const { return val; }
 	float stylePrimarySize() const override { return r; }

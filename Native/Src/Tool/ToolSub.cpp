@@ -121,7 +121,7 @@ namespace {
 		{ L"arrow",     { L"width",     1.f, 64.f,  4.f } },
 		{ L"line",      { L"width",     1.f, 64.f,  4.f } },
 		{ L"pen",       { L"width",     1.f, 64.f,  4.f } },
-		{ L"number",    { L"radius",    6.f, 200.f, 24.f } },
+		{ L"number",    { L"radius",    6.f, 200.f, 18.f } },
 		{ L"text",      { L"fontSize", 8.f, 333.f, 24.f } },
 		{ L"mosaic",    { L"width",     0.f, 100.f, 30.f } },
 		{ L"patina",    { L"width",     0.f, 100.f, 15.f } },
@@ -162,6 +162,13 @@ namespace {
 		auto* s = Setting::get();
 		return s && s->getRememberToolStyle();
 	}
+	// 序号大小：不受「记忆工具样式」开关约束，跨截图 / 重启一律记住。
+	// 序号是每次截图都要重调大小的工具，开关默认关闭时它每次都回到默认半径，
+	// 用户缩小过一次下次又变大 —— 这里单独放行，只影响序号的 radius / emojiSize。
+	bool alwaysRememberSize(const wchar_t* tool)
+	{
+		return tool && std::wstring(tool) == ToolKey::Number;
+	}
 	int rememberInt(const wchar_t* tool, const wchar_t* key, int def)
 	{
 		auto* s = Setting::get();
@@ -186,7 +193,7 @@ namespace {
 		float mn, float mx, float& out)
 	{
 		auto* s = Setting::get();
-		if (s && s->getRememberToolStyle()) {
+		if (s && (s->getRememberToolStyle() || alwaysRememberSize(tool))) {
 			const int v = s->getToolLastInt(tool, memKey, kNoLast);
 			if (v != kNoLast) {
 				out = std::clamp((float)v, mn, mx);
@@ -686,7 +693,9 @@ void ToolSub::flushRememberedSize()
 {
 	if (!hasTools || curToolId.empty() || curSliderKey.empty()) return;
 	auto* s = Setting::get();
-	if (!s || !s->getRememberToolStyle()) return;
+	if (!s) return;
+	// 序号大小无条件落盘；其它工具仍受「记忆工具样式」开关约束
+	if (!s->getRememberToolStyle() && !alwaysRememberSize(curToolId.c_str())) return;
 	s->setToolLastInt(curToolId, curSliderKey, (int)std::lround(sliderVal));
 }
 

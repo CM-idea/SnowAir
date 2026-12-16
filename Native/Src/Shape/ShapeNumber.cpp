@@ -132,6 +132,19 @@ ShapeNumber::~ShapeNumber()
 {
 }
 
+// 「第二次点击定方向」：把尾巴转向目标点，长度不动（长度仍由尾巴控制点拖）。
+void ShapeNumber::aimTailAt(const float x, const float y)
+{
+	if (!hasTail()) return;
+	const float dx = x - cx, dy = y - cy;
+	// 点在圆心上：方向无意义，保持原样
+	if (std::hypot(dx, dy) < 1.f) return;
+	angle = -std::atan2(dy, dx) * 180.f / kPi;
+	tailAnchored_ = false;
+	makePath();
+	updateDraggers();
+}
+
 void ShapeNumber::makeTextLayout()
 {
 	auto d2d = Ling::D2D::get();

@@ -90,7 +90,7 @@ namespace ToolInitial {
 		{ L"points", L"setting.tbInitialPoints", 3, 20, 5 },
 		{ L"width", L"setting.tbInitialWidth", 1, 64, 4 },
 	};
-	inline const std::vector<InitialNum> kNumberNums = { { L"radius", L"setting.tbInitialSize", 6, 200, 24 } };
+	inline const std::vector<InitialNum> kNumberNums = { { L"radius", L"setting.tbInitialSize", 6, 200, 18 } };
 	inline const std::vector<InitialNum> kTextNums   = { { L"fontSize", L"setting.tbInitialFontSize", 8, 333, 24 } };
 	// 马赛克 / 模糊：初始属性里叫「强度」
 	inline const std::vector<InitialNum> kMosaicNums = { { L"width", L"setting.tbInitialStrength", 0, 100, 30 } };
