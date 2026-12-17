@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 #include <atomic>
+#include <unordered_set>
 // 快速贴屏要读「资源管理器当前选中项」（Shell COM）与「前台窗口里拖选的文字」（UIA）
 #include <servprov.h>
 #include <shlguid.h>
@@ -551,40 +552,47 @@ namespace {
         return ok;
     }
 
+    // WIC 解码任意受支持格式（PNG / JPEG / BMP / GIF…）的内存字节 → top-down BGRA。
+    bool imageBytesToBgra(const void* data, SIZE_T size, int& outW, int& outH,
+        std::vector<BYTE>& out)
+    {
+        if (!data || size == 0) return false;
+        Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+        Microsoft::WRL::ComPtr<IWICStream> stream;
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+        if (FAILED(factory->CreateStream(stream.GetAddressOf()))
+            || FAILED(stream->InitializeFromMemory(
+                const_cast<BYTE*>(static_cast<const BYTE*>(data)), (DWORD)size))
+            || FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
+                WICDecodeMetadataCacheOnDemand, dec.GetAddressOf()))
+            || FAILED(dec->GetFrame(0, frame.GetAddressOf()))) return false;
+        UINT w = 0, h = 0;
+        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0
+            || FAILED(factory->CreateFormatConverter(conv.GetAddressOf()))
+            || FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+            return false;
+        out.resize((size_t)w * 4u * h);
+        if (FAILED(conv->CopyPixels(nullptr, w * 4, (UINT)out.size(), out.data()))) {
+            out.clear();
+            return false;
+        }
+        outW = (int)w;
+        outH = (int)h;
+        return true;
+    }
+
     // 剪切板里的 PNG（浏览器 / Electron / 本软件自己）→ BGRA
     bool pngToBgra(HGLOBAL handle, int& outW, int& outH, std::vector<BYTE>& out)
     {
         if (!handle) return false;
         void* data = GlobalLock(handle);
         if (!data) return false;
-        const SIZE_T size = GlobalSize(handle);
-        bool ok = false;
-        Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
-        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(factory.GetAddressOf())))) {
-            Microsoft::WRL::ComPtr<IWICStream> stream;
-            Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
-            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-            Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
-            if (SUCCEEDED(factory->CreateStream(stream.GetAddressOf()))
-                && SUCCEEDED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(data), (DWORD)size))
-                && SUCCEEDED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
-                    WICDecodeMetadataCacheOnDemand, dec.GetAddressOf()))
-                && SUCCEEDED(dec->GetFrame(0, frame.GetAddressOf()))) {
-                UINT w = 0, h = 0;
-                if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0
-                    && SUCCEEDED(factory->CreateFormatConverter(conv.GetAddressOf()))
-                    && SUCCEEDED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
-                        WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-                    out.resize((size_t)w * 4u * h);
-                    if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT)out.size(), out.data()))) {
-                        outW = (int)w;
-                        outH = (int)h;
-                        ok = true;
-                    }
-                }
-            }
-        }
+        const bool ok = imageBytesToBgra(data, GlobalSize(handle), outW, outH, out);
         GlobalUnlock(handle);
         return ok;
     }
@@ -690,6 +698,423 @@ namespace {
         return ok;
     }
 
+    bool startsWithNoCase(const std::string& s, const char* prefix)
+    {
+        const size_t n = strlen(prefix);
+        if (s.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::tolower(static_cast<unsigned char>(s[i]))
+                != std::tolower(static_cast<unsigned char>(prefix[i]))) return false;
+        }
+        return true;
+    }
+
+    bool equalsNoCaseAt(const std::string& s, size_t pos, const char* lit)
+    {
+        const size_t n = strlen(lit);
+        if (pos + n > s.size()) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::tolower(static_cast<unsigned char>(s[pos + i]))
+                != std::tolower(static_cast<unsigned char>(lit[i]))) return false;
+        }
+        return true;
+    }
+
+    std::string htmlUnescape(const std::string& in)
+    {
+        std::string out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i] != '&') { out.push_back(in[i]); continue; }
+            const size_t semi = in.find(';', i + 1);
+            if (semi == std::string::npos || semi - i > 8) { out.push_back(in[i]); continue; }
+            const std::string ent = in.substr(i + 1, semi - i - 1);
+            if (ent == "amp") out.push_back('&');
+            else if (ent == "quot") out.push_back('"');
+            else if (ent == "apos" || ent == "#39") out.push_back('\'');
+            else if (ent == "lt") out.push_back('<');
+            else if (ent == "gt") out.push_back('>');
+            else if (ent == "#x2f" || ent == "#X2F" || ent == "#47") out.push_back('/');
+            else out.append(in, i, semi - i + 1);
+            i = semi;
+        }
+        return out;
+    }
+
+    std::string percentDecode(const std::string& in)
+    {
+        std::string out;
+        out.reserve(in.size());
+        const auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i] == '%' && i + 2 < in.size()) {
+                const int a = hex(in[i + 1]), b = hex(in[i + 2]);
+                if (a >= 0 && b >= 0) {
+                    out.push_back(static_cast<char>(a * 16 + b));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(in[i]);
+        }
+        return out;
+    }
+
+    std::wstring widenHtmlBytes(const std::string& s)
+    {
+        if (s.empty()) return {};
+        UINT cp = CP_UTF8;
+        DWORD flags = MB_ERR_INVALID_CHARS;
+        int n = MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), nullptr, 0);
+        if (n <= 0) {
+            cp = CP_ACP;
+            flags = 0;
+            n = MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), nullptr, 0);
+        }
+        if (n <= 0) return {};
+        std::wstring w((size_t)n, L'\0');
+        MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), w.data(), n);
+        return w;
+    }
+
+    // HTML <img src="..."> 的本地文件路径（file:///C:/... 或直接盘符路径）。
+    // http(s) 远程地址不访问网络，免得监听线程卡在网络上。
+    bool htmlSrcToLocalPath(const std::string& raw, std::wstring& out)
+    {
+        std::string s = percentDecode(htmlUnescape(raw));
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (s.empty()) return false;
+        if (startsWithNoCase(s, "http:") || startsWithNoCase(s, "https:")
+            || startsWithNoCase(s, "data:") || startsWithNoCase(s, "//")) return false;
+        if (startsWithNoCase(s, "file:")) {
+            s.erase(0, 5);
+            if (s.rfind("//", 0) == 0) {
+                s.erase(0, 2);
+                if (startsWithNoCase(s, "localhost/")) s.erase(0, 9);
+            }
+            // file:///C:/... → C:/...；file:/C:/... → C:/...
+            if (!s.empty() && s[0] == '/' && s.size() > 2
+                && std::isalpha(static_cast<unsigned char>(s[1])) && s[2] == ':')
+                s.erase(0, 1);
+        }
+        for (auto& c : s) if (c == '/') c = '\\';
+        out = widenHtmlBytes(s);
+        return !out.empty();
+    }
+
+    // 从剪贴板 HTML Format 里找真正的图片：WPS / Word / Excel 选中「文字 + 图片」复制时，
+    // 位图格式常常只给整段选区的 EMF（把文字也画进去了），图片对象本身在 HTML 里以
+    // 临时文件路径（WPS: %TEMP%\\ksohtml*\\wps*.png，Word: msohtmlclip*\\...）出现。
+    // CF_HTML 片段起点：优先用头里的 StartFragment 偏移，否则退到 <body> 之后。
+    size_t htmlFragmentStart(const std::string& html)
+    {
+        const size_t p = html.find("StartFragment:");
+        if (p != std::string::npos) {
+            size_t i = p + 14;
+            size_t v = 0;
+            bool any = false;
+            while (i < html.size() && html[i] >= '0' && html[i] <= '9') {
+                v = v * 10 + static_cast<size_t>(html[i] - '0');
+                ++i;
+                any = true;
+            }
+            if (any && v < html.size()) return v;
+        }
+        for (size_t i = 0; i + 5 < html.size(); ++i) {
+            if (!equalsNoCaseAt(html, i, "<body")) continue;
+            const size_t e = html.find('>', i + 5);
+            if (e != std::string::npos) return e + 1;
+        }
+        return 0;
+    }
+
+    // 原始 HTML 片段里第一段可见内容是图片（true）还是文字（false）。
+    // 只跳过标签 / 注释 / script、style 内容，忽略空白，遇到第一个非空白字符即可判断。
+    bool htmlFirstVisibleIsImage(const std::string& html, size_t start, size_t imgPos, bool& imageFirst)
+    {
+        if (imgPos > html.size()) imgPos = html.size();
+        size_t i = start < imgPos ? start : 0;
+        while (i < imgPos) {
+            const unsigned char c = static_cast<unsigned char>(html[i]);
+            if (c == '<') {
+                if (i + 4 <= html.size() && html.compare(i, 4, "<!--") == 0) {
+                    const size_t e = html.find("-->", i + 4);
+                    i = (e == std::string::npos) ? html.size() : e + 3;
+                    continue;
+                }
+                const bool isStyle = equalsNoCaseAt(html, i + 1, "style");
+                const bool skipBlock = isStyle || equalsNoCaseAt(html, i + 1, "script");
+                const size_t e = html.find('>', i + 1);
+                if (e == std::string::npos) break;
+                i = e + 1;
+                if (skipBlock) {
+                    const char* closeTag = isStyle ? "</style" : "</script";
+                    const size_t ce = html.find(closeTag, i);
+                    if (ce == std::string::npos) break;
+                    const size_t cgt = html.find('>', ce);
+                    i = (cgt == std::string::npos) ? html.size() : cgt + 1;
+                }
+                continue;
+            }
+            if (!std::isspace(c)) {
+                imageFirst = false;
+                return true;
+            }
+            ++i;
+        }
+        imageFirst = true;
+        return true;
+    }
+
+    bool readHtmlClipboardImage(IDataObject* obj, int& outW, int& outH,
+        std::vector<BYTE>& out, bool* outImageFirst = nullptr)
+    {
+        static const UINT fmts[] = {
+            RegisterClipboardFormatW(L"HTML Format"),
+            RegisterClipboardFormatW(L"text/html") };
+        for (const UINT fmt : fmts) {
+            if (!fmt) continue;
+            std::string html;
+            if (!withHGlobal(obj, fmt, [&](HGLOBAL h) {
+                    if (!h) return false;
+                    const char* p = static_cast<const char*>(GlobalLock(h));
+                    const SIZE_T n = p ? GlobalSize(h) : 0;
+                    if (!p || n == 0) { if (p) GlobalUnlock(h); return false; }
+                    html.assign(p, n);
+                    GlobalUnlock(h);
+                    return true;
+                })) continue;
+
+            size_t pos = 0;
+            int bestW = 0, bestH = 0, scanned = 0;
+            size_t bestPos = 0;
+            std::vector<BYTE> best;
+            while (scanned < 32) {
+                const size_t lt = html.find('<', pos);
+                if (lt == std::string::npos) break;
+                if (!equalsNoCaseAt(html, lt, "<img")) { pos = lt + 1; continue; }
+                if (lt + 4 >= html.size()
+                    || !(std::isspace(static_cast<unsigned char>(html[lt + 4]))
+                        || html[lt + 4] == '>')) { pos = lt + 1; continue; }
+                size_t gt = html.find('>', lt + 4);
+                if (gt == std::string::npos) gt = html.size();
+                ++scanned;
+                pos = gt + 1;
+                const std::string tag = html.substr(lt, gt - lt + 1);
+                // 只看 src 属性（data-src / srcset 这类不算）
+                size_t srcPos = std::string::npos;
+                for (size_t i = 0; i + 4 < tag.size(); ++i) {
+                    if (!equalsNoCaseAt(tag, i, "src")) continue;
+                    if (i > 0 && !std::isspace(static_cast<unsigned char>(tag[i - 1]))) continue;
+                    size_t j = i + 3;
+                    while (j < tag.size() && std::isspace(static_cast<unsigned char>(tag[j]))) ++j;
+                    if (j >= tag.size() || tag[j] != '=') continue;
+                    ++j;
+                    while (j < tag.size() && std::isspace(static_cast<unsigned char>(tag[j]))) ++j;
+                    if (j < tag.size() && (tag[j] == '"' || tag[j] == '\'')) ++j;
+                    srcPos = j;
+                    break;
+                }
+                if (srcPos == std::string::npos || srcPos >= tag.size()) continue;
+                const char quote = (srcPos > 0 && (tag[srcPos - 1] == '"' || tag[srcPos - 1] == '\''))
+                    ? tag[srcPos - 1] : 0;
+                size_t endSrc = srcPos;
+                while (endSrc < tag.size()) {
+                    const char c = tag[endSrc];
+                    if (quote) { if (c == quote) break; }
+                    else if (std::isspace(static_cast<unsigned char>(c)) || c == '>' || c == '/')
+                        break;
+                    ++endSrc;
+                }
+                const std::string raw = tag.substr(srcPos, endSrc - srcPos);
+                if (raw.empty()) continue;
+
+                int tw = 0, th = 0;
+                std::vector<BYTE> tp;
+                bool ok = false;
+                if (startsWithNoCase(raw, "data:image/")) {
+                    const size_t comma = raw.find(',');
+                    const std::string meta = raw.substr(0, comma == std::string::npos ? raw.size() : comma);
+                    if (comma != std::string::npos && startsWithNoCase(meta, "data:image/")
+                        && meta.find(";base64") != std::string::npos) {
+                        const std::string b64 = raw.substr(comma + 1);
+                        std::string bytes;
+                        bytes.reserve(b64.size() * 3 / 4);
+                        int acc = 0, bits = 0;
+                        for (const char c : b64) {
+                            int v = -1;
+                            if (c >= 'A' && c <= 'Z') v = c - 'A';
+                            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+                            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+                            else if (c == '+') v = 62;
+                            else if (c == '/') v = 63;
+                            else if (c == '=') break;
+                            else continue;
+                            acc = (acc << 6) | v;
+                            bits += 6;
+                            if (bits >= 8) {
+                                bits -= 8;
+                                bytes.push_back(static_cast<char>((acc >> bits) & 0xFF));
+                            }
+                        }
+                        ok = imageBytesToBgra(bytes.data(), bytes.size(), tw, th, tp);
+                    }
+                }
+                else {
+                    std::wstring path;
+                    if (htmlSrcToLocalPath(raw, path)) {
+                        std::error_code ec;
+                        if (std::filesystem::exists(path, ec)) {
+                            auto [iw, ih, px] = Util::loadImagePixels(path);
+                            if (iw > 0 && ih > 0 && !px.empty()) {
+                                tw = iw;
+                                th = ih;
+                                tp = std::move(px);
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                if (!ok || tw < 16 || th < 16) continue;
+                if ((long long)tw * th > (long long)bestW * bestH) {
+                    bestW = tw;
+                    bestH = th;
+                    best = std::move(tp);
+                    bestPos = lt;
+                }
+            }
+            if (bestW > 0) {
+                if (outImageFirst) {
+                    bool first = true;
+                    htmlFirstVisibleIsImage(html, htmlFragmentStart(html), bestPos, first);
+                    *outImageFirst = first;
+                }
+                outW = bestW;
+                outH = bestH;
+                out.swap(best);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // HENHMETAFILE → BGRA（白底）。Word / WPS 复制图文时位图常常只有 EMF。
+    bool enhMetaFileToBgra(HENHMETAFILE hemf, int& outW, int& outH, std::vector<BYTE>& out)
+    {
+        if (!hemf) return false;
+        ENHMETAHEADER hdr{};
+        if (GetEnhMetaFileHeader(hemf, sizeof(hdr), &hdr) == 0) return false;
+        int w = hdr.rclBounds.right - hdr.rclBounds.left;
+        int h = hdr.rclBounds.bottom - hdr.rclBounds.top;
+        if (w <= 0 || h <= 0) {
+            // rclFrame 单位是 0.01mm：按 96 DPI 折算像素
+            w = MulDiv(hdr.rclFrame.right - hdr.rclFrame.left, 96, 2540);
+            h = MulDiv(hdr.rclFrame.bottom - hdr.rclFrame.top, 96, 2540);
+        }
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;   // 负 = 自上而下
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HDC mem = dib ? CreateCompatibleDC(screen) : nullptr;
+        if (!dib || !mem || !bits) {
+            if (mem) DeleteDC(mem);
+            if (dib) DeleteObject(dib);
+            ReleaseDC(nullptr, screen);
+            return false;
+        }
+        HGDIOBJ old = SelectObject(mem, dib);
+        const RECT rc{ 0, 0, w, h };
+        HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(mem, &rc, white);
+        DeleteObject(white);
+        const BOOL played = PlayEnhMetaFile(mem, hemf, &rc);
+        GdiFlush();
+        SelectObject(mem, old);
+        if (played) {
+            out.assign(static_cast<const BYTE*>(bits),
+                static_cast<const BYTE*>(bits) + (size_t)w * 4u * h);
+            for (size_t i = 3; i < out.size(); i += 4) out[i] = 0xFF;
+            outW = w;
+            outH = h;
+        }
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return played != 0;
+    }
+
+    bool emfBitsToBgra(const void* data, SIZE_T size, int& outW, int& outH,
+        std::vector<BYTE>& out)
+    {
+        if (!data || size < sizeof(ENHMETAHEADER) || size > 0xFFFFFFFFull) return false;
+        HENHMETAFILE hemf = SetEnhMetaFileBits((UINT)size, static_cast<const BYTE*>(data));
+        if (!hemf) return false;
+        const bool ok = enhMetaFileToBgra(hemf, outW, outH, out);
+        DeleteEnhMetaFile(hemf);
+        return ok;
+    }
+
+    bool readMetafileClipboardImage(IDataObject* obj, int& outW, int& outH,
+        std::vector<BYTE>& out)
+    {
+        // 首选 TYMED_ENHMF：直接拿到 HENHMETAFILE
+        {
+            STGMEDIUM stm{};
+            if (oleGetData(obj, CF_ENHMETAFILE, TYMED_ENHMF, stm)) {
+                const bool ok = stm.hEnhMetaFile
+                    && enhMetaFileToBgra(stm.hEnhMetaFile, outW, outH, out);
+                ReleaseStgMedium(&stm);
+                if (ok) return true;
+            }
+        }
+        // 有些数据对象把 EMF 放在 HGLOBAL / IStream 里（EMF 字节序列）
+        return withHGlobal(obj, CF_ENHMETAFILE, [&](HGLOBAL h) {
+            if (!h) return false;
+            void* p = GlobalLock(h);
+            if (!p) return false;
+            const bool ok = emfBitsToBgra(p, GlobalSize(h), outW, outH, out);
+            GlobalUnlock(h);
+            return ok;
+        });
+    }
+
+    // 厂商自定义图片格式兜底：WPS 的 Kingsoft Image Data = 20 字节头 + JPEG
+    bool readVendorClipboardImage(IDataObject* obj, int& outW, int& outH,
+        std::vector<BYTE>& out)
+    {
+        static const UINT cfKingsoft = RegisterClipboardFormatW(L"Kingsoft Image Data");
+        if (!cfKingsoft) return false;
+        return withHGlobal(obj, cfKingsoft, [&](HGLOBAL h) {
+            if (!h) return false;
+            const BYTE* p = static_cast<const BYTE*>(GlobalLock(h));
+            if (!p) return false;
+            const SIZE_T n = GlobalSize(h);
+            bool ok = false;
+            for (SIZE_T i = 0; !ok && i + 3 < n; ++i) {
+                if ((p[i] == 0xFF && p[i + 1] == 0xD8 && p[i + 2] == 0xFF)
+                    || (p[i] == 0x89 && p[i + 1] == 'P' && p[i + 2] == 'N' && p[i + 3] == 'G'))
+                    ok = imageBytesToBgra(p + i, n - i, outW, outH, out);
+            }
+            GlobalUnlock(h);
+            return ok;
+        });
+    }
+
     struct ClipboardSnapshot
     {
         std::vector<std::wstring> files;
@@ -697,6 +1122,7 @@ namespace {
         std::vector<BYTE> pixels;
         int width{ 0 }, height{ 0 };
         bool hasFiles{ false }, hasText{ false }, hasImage{ false };
+        bool imageFirst{ true };   // 原始 HTML 里图片在文字前（无 HTML 时按图片在前）
     };
 
     // 通过 OLE 数据对象读取，避免在读取期间独占系统剪贴板。
@@ -747,7 +1173,13 @@ namespace {
         // 读不到对应的剪贴板格式会立刻返回 false，纯文字复制不会为此多付代价。
         if (!out.hasFiles) {
             static const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-            if (pngFmt)
+            // 富文本（WPS / Word / Excel）选中文字 + 图片复制时，位图格式往往只给整段选区的
+            // EMF（文字也画在里面），真正的图片对象在 HTML Format 引用的本地临时文件里。
+            // 有文字时先取 HTML 里的图，缩略图/「只复制图片」拿到的才是图片本身，不夹正文。
+            if (!out.hasImage && out.hasText)
+                out.hasImage = readHtmlClipboardImage(obj.Get(), out.width, out.height, out.pixels,
+                    &out.imageFirst);
+            if (!out.hasImage && pngFmt)
                 out.hasImage = withHGlobal(obj.Get(), pngFmt,
                     [&](HGLOBAL h) { return pngToBgra(h, out.width, out.height, out.pixels); });
             if (!out.hasImage)
@@ -763,6 +1195,13 @@ namespace {
                     ReleaseStgMedium(&stm);
                 }
             }
+            if (!out.hasImage)
+                out.hasImage = readHtmlClipboardImage(obj.Get(), out.width, out.height, out.pixels,
+                    &out.imageFirst);
+            if (!out.hasImage)
+                out.hasImage = readMetafileClipboardImage(obj.Get(), out.width, out.height, out.pixels);
+            if (!out.hasImage)
+                out.hasImage = readVendorClipboardImage(obj.Get(), out.width, out.height, out.pixels);
         }
 
         return out.hasFiles || out.hasText || out.hasImage;
@@ -849,7 +1288,7 @@ namespace {
             && snap.width >= 16 && snap.height >= 16
             && !s->isOwnClipboardImage(snap.width, snap.height, snap.pixels)) {
             s->addClipboardTextWithImage(snap.text, snap.width, snap.height, snap.pixels,
-                g_clipSource.imagePath);
+                g_clipSource.imagePath, snap.imageFirst);
         }
         else {
             if (snap.hasText) s->addClipboardText(snap.text, true, g_clipSource.imagePath);
@@ -2120,6 +2559,9 @@ void Setting::setTranslateSourceLang(const std::wstring& v) { setFeatStr(L"trans
 // 默认目标语言为英语（即默认中译英）
 std::wstring Setting::getTranslateTargetLang() { return featStr(L"translateTargetLang", L"en"); }
 void Setting::setTranslateTargetLang(const std::wstring& v) { setFeatStr(L"translateTargetLang", v); }
+// 截图翻译的目标语言单独保存：未选择时自动判断方向，不沿用快捷翻译的目标语言。
+std::wstring Setting::getCapTranslateTargetLang() { return featStr(L"capTranslateTargetLang", L"auto"); }
+void Setting::setCapTranslateTargetLang(const std::wstring& v) { setFeatStr(L"capTranslateTargetLang", v); }
 bool Setting::getTranslateDictMode() { return featBool(L"translateDictMode", false); }
 bool Setting::getTranslateCopyImage() { return featBool(L"translateCopyImage", false); }
 void Setting::setTranslateCopyImage(bool on) { setFeatBool(L"translateCopyImage", on); }
@@ -2369,6 +2811,11 @@ bool Setting::getAutoSaveAfterCapture() { return featBool(L"autoSaveAfterCapture
 void Setting::setAutoSaveAfterCapture(bool on) { setFeatBool(L"autoSaveAfterCapture", on); }
 bool Setting::getSaveWindowName() { return featBool(L"saveWindowName", false); }
 void Setting::setSaveWindowName(bool on) { setFeatBool(L"saveWindowName", on); }
+int Setting::getClipboardOutputMode()
+{
+	return std::clamp(featInt(L"clipboardOutputMode", 0), 0, 3);
+}
+void Setting::setClipboardOutputMode(int v) { setFeatInt(L"clipboardOutputMode", std::clamp(v, 0, 3)); }
 std::wstring Setting::getSaveFormat() { return featStr(L"saveFormat", L"PNG (*.png)"); }
 void Setting::setSaveFormat(const std::wstring& v) { setFeatStr(L"saveFormat", v); }
 int Setting::getCaptureFinishAction()
@@ -2474,6 +2921,7 @@ void Setting::restoreFunctionOtherDefaults()
 	setClipboardRetentionDays(-1);
 	setClipboardAutoOcr(true);
 	setSaveWindowName(false);
+	setClipboardOutputMode(0);
 }
 
 // —— 与上面的 restore* 成对：判断该子页是否**仍是出厂值**（供「恢复默认」按钮置灰）——
@@ -2532,7 +2980,7 @@ bool Setting::functionOtherAtDefaults()
 		&& !getRememberFloatSize()
 		&& getSilentCapture() && getCaptureToolbarAlign() == 0
 		&& !getPauseHotkeysFullscreen() && getClipboardRetentionDays() == -1
-		&& getClipboardAutoOcr() && !getSaveWindowName();
+		&& getClipboardAutoOcr() && !getSaveWindowName() && getClipboardOutputMode() == 0;
 }
 
 int Setting::getVideoQuality() { return featInt(L"videoQuality", 4); }
@@ -4030,6 +4478,8 @@ bool Setting::isOwnHistoryFile(const std::wstring& filePath)
     return startsWith(prefixOf(manualFmt)) || startsWith(prefixOf(autoFmt)) || startsWith(prefixOf(recFmt));
 }
 
+namespace { bool isUnderDir(const std::wstring& file, const std::filesystem::path& dir); }
+
 std::vector<Setting::HistoryItem> Setting::getHistoryItemsForUi(bool forceRescan)
 {
     const auto nowTick = GetTickCount64();
@@ -4045,10 +4495,44 @@ std::vector<Setting::HistoryItem> Setting::getHistoryItemsForUi(bool forceRescan
     auto scanDir = [&](const std::filesystem::path& dir) {
         std::error_code ec;
         if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return;
+        // 缓存目录（缩略图 / 剪贴板原图 / 贴图历史等）不是用户截图：不能当历史文件扫描进来。
+        // 用户把截图目录和缓存目录设成父子关系时（例如 截图目录 E:\Temp\SnowAir、
+        // 缓存目录 E:\Temp\SnowAir\Cache），递归扫描截图目录会扫到 512px 历史缩略图，
+        // 于是同一张截图在剪贴板/历史里出现两张：原图 + 缓存缩略图。
+        const auto cacheRoot = cachePath.lexically_normal();
+        const auto scanRoot = dir.lexically_normal();
+        std::vector<std::filesystem::path> skipDirs;
+        if (cacheRoot == scanRoot) {
+            // 极端情况：缓存与截图共用同一目录。只跳过明确的缓存子目录，不能跳过整个目录。
+            skipDirs = { scanRoot / L"Images", scanRoot / L"Misc", scanRoot / L"CaptureTrail",
+                scanRoot / L"Thumb", scanRoot / L"Clipboard", scanRoot / L"PinHistory",
+                scanRoot / L"RackQuick", scanRoot / L"IconCache" };
+        }
+        else if (!cacheRoot.empty() && isUnderDir(cacheRoot.wstring(), scanRoot)) {
+            skipDirs.push_back(cacheRoot);
+        }
+        auto isSkippedCache = [&](const std::filesystem::path& path) {
+            if (skipDirs.empty()) return false;
+            const auto np = path.lexically_normal();
+            const std::wstring ws = np.wstring();
+            for (const auto& skip : skipDirs) {
+                const std::wstring ds = skip.lexically_normal().wstring();
+                if (ws.size() == ds.size() && _wcsicmp(ws.c_str(), ds.c_str()) == 0) return true;
+                if (ws.size() > ds.size()
+                    && _wcsicmp(ws.substr(0, ds.size()).c_str(), ds.c_str()) == 0
+                    && (ws[ds.size()] == L'\\' || ws[ds.size()] == L'/')) return true;
+            }
+            return false;
+        };
         for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code fec;
+            if (it->is_directory(fec)) {
+                if (isSkippedCache(it->path())) it.disable_recursion_pending();
+                continue;
+            }
             if (!it->is_regular_file(fec)) continue;
             const auto path = it->path();
+            if (isSkippedCache(path)) continue;
             const std::wstring ws = path.wstring();
             const bool video = historyExtMatch(ws, { L"mp4", L"gif", L"apng" });
             const bool image = historyExtMatch(ws, { L"png", L"jpg", L"jpeg", L"webp", L"bmp", L"avif", L"jxl" });
@@ -4556,6 +5040,22 @@ void Setting::pruneExpiredClipboard()
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         now.time_since_epoch()).count();
     const long long cutoff = nowMs - static_cast<long long>(days) * 24LL * 3600LL * 1000LL;
+    lastClipboardPruneMs_ = nowMs;
+
+    // 未加密的 SQLite 模式先用索引做一次「有没有过期行」的轻量检查：
+    // 没有过期行就直接返回，不再把整份剪切板历史读出来逐条扫描、拷贝。
+    if (!getClipboardEncrypt()) {
+        if (clipboardDb_ || openClipboardDb(nullptr)) {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_),
+                    "SELECT 1 FROM items WHERE createdAt < ?1 LIMIT 1;", -1, &st, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(st, 1, static_cast<sqlite3_int64>(cutoff));
+                const bool any = sqlite3_step(st) == SQLITE_ROW;
+                sqlite3_finalize(st);
+                if (!any) return;
+            }
+        }
+    }
 
     const auto favoriteKeys = favoriteKeysFromStore(loadHistoryStore());
 
@@ -4580,6 +5080,17 @@ void Setting::pruneExpiredClipboard()
         std::filesystem::remove(getHistoryThumbDir() / (it.id + L".png"), ec);
     }
     if (changed) writeClipboardItems(keep);
+}
+
+void Setting::pruneExpiredClipboardIfDue()
+{
+    if (getClipboardRetentionDays() < 0) return;
+    if (clipboardStoreUnreadable()) return;
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    constexpr long long kMinIntervalMs = 60LL * 60LL * 1000LL;   // 同一会话里最多每小时扫一次
+    if (lastClipboardPruneMs_ != 0 && nowMs - lastClipboardPruneMs_ < kMinIntervalMs) return;
+    pruneExpiredClipboard();
 }
 
 void Setting::pruneOrphanThumbCache()
@@ -4775,19 +5286,73 @@ namespace {
         return h;
     }
 
+    std::wstring lowerPathKey(const std::wstring& s)
+    {
+        std::wstring out = s;
+        for (auto& c : out) c = static_cast<wchar_t>(towlower(c));
+        return out;
+    }
+
+    // 同一页里成百上千个图片条目都在同一个缓存目录：不要逐个 exists/stat，
+    // 只枚举一次目录、把文件名放进集合里查。纯图片页的首屏由此少几百次文件系统调用。
+    struct ClipboardFileCheckCache
+    {
+        std::unordered_map<std::wstring, std::unordered_set<std::wstring>> dirs;
+        std::unordered_set<std::wstring> failedDirs;
+
+        bool exists(const std::wstring& path)
+        {
+            if (path.empty()) return false;
+            std::error_code ec;
+            const std::filesystem::path p(path);
+            const auto parent = p.parent_path();
+            if (parent.empty()) return std::filesystem::exists(p, ec);
+            const std::wstring key = lowerPathKey(parent.lexically_normal().wstring());
+            auto found = dirs.find(key);
+            if (found == dirs.end()) {
+                if (failedDirs.count(key)) return false;
+                std::unordered_set<std::wstring> names;
+                std::filesystem::directory_iterator dit(parent, ec);
+                if (ec) {
+                    failedDirs.insert(key);
+                    return std::filesystem::exists(p, ec);
+                }
+                bool failed = false;
+                for (const auto end = std::filesystem::directory_iterator{}; dit != end; ) {
+                    std::error_code fec;
+                    if (dit->is_regular_file(fec))
+                        names.insert(lowerPathKey(dit->path().filename().wstring()));
+                    dit.increment(ec);
+                    if (ec) { failed = true; break; }
+                }
+                if (failed) {
+                    failedDirs.insert(key);
+                    return std::filesystem::exists(p, ec);
+                }
+                found = dirs.emplace(key, std::move(names)).first;
+            }
+            return found->second.count(lowerPathKey(p.filename().wstring())) != 0;
+        }
+    };
+
     // 图片/文件路径失效、空文本就不显示（JSON 与 SQLite 两条读取路径共用同一判定）
-    bool clipboardItemUsable(const Setting::ClipboardItem& it)
+    bool clipboardItemUsable(const Setting::ClipboardItem& it,
+        ClipboardFileCheckCache* fileCache = nullptr)
     {
         if (it.type == L"image") {
             std::error_code ec;
-            if (it.filePath.empty() || !std::filesystem::exists(it.filePath, ec)) return false;
+            const bool exists = fileCache ? fileCache->exists(it.filePath)
+                : std::filesystem::exists(it.filePath, ec);
+            if (it.filePath.empty() || !exists) return false;
         }
         else if (it.type == L"files") {
             if (it.files.empty()) return false;
             bool anyExists = false;
             for (const auto& f : it.files) {
                 std::error_code ec;
-                if (std::filesystem::exists(f, ec)) { anyExists = true; break; }
+                const bool exists = fileCache ? fileCache->exists(f)
+                    : std::filesystem::exists(f, ec);
+                if (exists) { anyExists = true; break; }
             }
             if (!anyExists) return false;
         }
@@ -4843,6 +5408,7 @@ namespace {
             it.imagePath = o.GetNamedString(L"imagePath", L"").c_str();
             it.imageW = (int)o.GetNamedNumber(L"imageW", 0);
             it.imageH = (int)o.GetNamedNumber(L"imageH", 0);
+            it.imageFirst = o.GetNamedBoolean(L"imageFirst", true);
             if (!clipboardItemUsable(it)) continue;
             out.push_back(std::move(it));
         }
@@ -4890,7 +5456,8 @@ namespace {
         // 文字条目附带的一张图（同一次复制里既有文字又有位图）：卡片显示缩略图
         " imagePath TEXT,"
         " imageW INTEGER NOT NULL DEFAULT 0,"
-        " imageH INTEGER NOT NULL DEFAULT 0);"
+        " imageH INTEGER NOT NULL DEFAULT 0,"
+        " imageFirst INTEGER NOT NULL DEFAULT 1);"
         "CREATE INDEX IF NOT EXISTS idx_clip_created ON items(createdAt);"
         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v TEXT);";
 
@@ -5029,7 +5596,10 @@ namespace {
         if (a.id != b.id || a.type != b.type || a.createdAt != b.createdAt ||
             a.width != b.width || a.height != b.height || a.hash != b.hash ||
             a.filePath != b.filePath || a.files != b.files || a.tags != b.tags ||
-            a.ocrText != b.ocrText || a.text.size() != b.text.size())
+            a.ocrText != b.ocrText || a.text.size() != b.text.size() ||
+            a.imagePath != b.imagePath || a.imageW != b.imageW || a.imageH != b.imageH ||
+            a.imageFirst != b.imageFirst || a.sourceApp != b.sourceApp ||
+            a.pinned != b.pinned || a.searchTags != b.searchTags)
             return false;
         return a.text.empty() ||
                std::memcmp(a.text.data(), b.text.data(), a.text.size() * sizeof(wchar_t)) == 0;
@@ -5038,7 +5608,7 @@ namespace {
     constexpr int kColId = 0, kColType = 1, kColText = 2, kColPath = 3, kColWidth = 4,
                   kColHeight = 5, kColCreated = 6, kColHash = 7, kColTags = 8, kColFiles = 9,
                   kColSourceApp = 10, kColPinned = 11, kColSearchTags = 12, kColOcrText = 13,
-                  kColImagePath = 14, kColImageW = 15, kColImageH = 16;
+                  kColImagePath = 14, kColImageW = 15, kColImageH = 16, kColImageFirst = 17;
 
     void dbReadItem(sqlite3_stmt* st, Setting::ClipboardItem& it)
     {
@@ -5059,6 +5629,7 @@ namespace {
         it.imagePath = dbWide(sqlite3_column_text16(st, kColImagePath));
         it.imageW = sqlite3_column_int(st, kColImageW);
         it.imageH = sqlite3_column_int(st, kColImageH);
+        it.imageFirst = sqlite3_column_int(st, kColImageFirst) != 0;
     }
 
     void dbBindItem(sqlite3_stmt* st, const Setting::ClipboardItem& it)
@@ -5096,6 +5667,7 @@ namespace {
         bindText(17, it.imagePath);
         sqlite3_bind_int(st, 18, it.imageW);
         sqlite3_bind_int(st, 19, it.imageH);
+        sqlite3_bind_int(st, 20, it.imageFirst ? 1 : 0);
     }
 
     // 旧库补 textKind 列并回填一次：分类是否命中「色值 / 链接」由这一列决定。
@@ -5111,6 +5683,7 @@ namespace {
         dbExec(db, "ALTER TABLE items ADD COLUMN imagePath TEXT;", nullptr);
         dbExec(db, "ALTER TABLE items ADD COLUMN imageW INTEGER NOT NULL DEFAULT 0;", nullptr);
         dbExec(db, "ALTER TABLE items ADD COLUMN imageH INTEGER NOT NULL DEFAULT 0;", nullptr);
+        dbExec(db, "ALTER TABLE items ADD COLUMN imageFirst INTEGER NOT NULL DEFAULT 1;", nullptr);
         sqlite3_stmt* check = nullptr;
         bool done = false;
         if (sqlite3_prepare_v2(db, "SELECT 1 FROM meta WHERE k='textkind1' LIMIT 1;", -1,
@@ -5350,7 +5923,8 @@ bool Setting::clipboardDbLoadAll(std::vector<ClipboardItem>& out)
     auto* db = static_cast<sqlite3*>(clipboardDb_);
     sqlite3_stmt* st = nullptr;
     const char* sql =
-        "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText"
+        "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText,"
+        "imagePath,imageW,imageH,imageFirst"
         " FROM items ORDER BY pinned DESC, createdAt DESC, rowid DESC;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     // 原样装载：死行由 clipboardDbLoadIntoCache 统一删掉。
@@ -5569,7 +6143,7 @@ bool Setting::clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, s
     std::vector<std::wstring> params;
     const std::wstring sql =
         L"SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText,"
-        L"imagePath,imageW,imageH FROM items" +
+        L"imagePath,imageW,imageH,imageFirst FROM items" +
         dbWhereClause(query, params) + L" ORDER BY pinned DESC, createdAt DESC, rowid DESC LIMIT ? OFFSET ?;";
 
     // 分页读取时顺手清理死行（文件已不在 / 正文为空）：
@@ -5578,6 +6152,7 @@ bool Setting::clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, s
     //  - 删除都发生在当前 OFFSET 窗口内，后面的行整体前移，因此下一页只需
     //    offset += 本次返回的可用条数；COUNT 在删完之后查，两者口径始终一致；
     //  - 整页都是死行时在同一个 offset 上继续读，直到拿到可用条目或读完。
+    ClipboardFileCheckCache fileCache;
     for (;;) {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), toUtf8(sql).c_str(), -1, &st,
@@ -5595,7 +6170,7 @@ bool Setting::clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, s
         while (sqlite3_step(st) == SQLITE_ROW) {
             ClipboardItem it;
             dbReadItem(st, it);
-            const bool ok = clipboardItemUsable(it);
+            const bool ok = clipboardItemUsable(it, &fileCache);
             if (!ok) dead.push_back(it.id);
             usable.push_back(ok);
             page.push_back(std::move(it));
@@ -5698,8 +6273,9 @@ bool Setting::clipboardDbLoadIntoCache()
     // 删除失败时保留全量缓存，让缓存继续和库一致（下次加载或翻页时再清理）。
     {
         std::vector<std::wstring> dead;
+        ClipboardFileCheckCache fileCache;
         for (const auto& it : items)
-            if (!clipboardItemUsable(it)) dead.push_back(it.id);
+            if (!clipboardItemUsable(it, &fileCache)) dead.push_back(it.id);
         if (!dead.empty() && clipboardDbDeleteMany(dead)) {
             const std::set<std::wstring> deadSet(dead.begin(), dead.end());
             items.erase(std::remove_if(items.begin(), items.end(),
@@ -5725,8 +6301,8 @@ bool Setting::clipboardDbUpsert(const ClipboardItem& item)
     const char* sql =
         "INSERT OR REPLACE INTO items"
         " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags,ocrText,"
-        "imagePath,imageW,imageH)"
-        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19);";
+        "imagePath,imageW,imageH,imageFirst)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20);";
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
     dbBindItem(st, item);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
@@ -5782,8 +6358,9 @@ bool Setting::clipboardDbReplaceAll(const std::vector<ClipboardItem>& items)
     sqlite3_stmt* st = nullptr;
     if (ok && sqlite3_prepare_v2(db,
             "INSERT OR REPLACE INTO items"
-            " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags,ocrText)"
-            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16);",
+            " (id,type,text,filePath,width,height,createdAt,hash,tags,files,textKind,sourceApp,pinned,kind,searchTags,ocrText,"
+            "imagePath,imageW,imageH,imageFirst)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20);",
             -1, &st, nullptr) == SQLITE_OK) {
         for (const auto& it : items) {
             sqlite3_reset(st);
@@ -6154,6 +6731,7 @@ namespace {
                 o.SetNamedValue(L"imagePath", JsonValue::CreateStringValue(it.imagePath));
                 o.SetNamedValue(L"imageW", JsonValue::CreateNumberValue((double)it.imageW));
                 o.SetNamedValue(L"imageH", JsonValue::CreateNumberValue((double)it.imageH));
+                o.SetNamedValue(L"imageFirst", JsonValue::CreateBooleanValue(it.imageFirst));
             }
             arr.Append(o);
         }
@@ -6683,7 +7261,7 @@ void Setting::addClipboardText(const std::wstring& text, bool dedup, const std::
 // 卡片上带缩略图：点缩略图只复制图、点正文只复制文字、点卡片其余部分两者一起复制。
 // 缺任一半就退回各自单独记，至少两边都还能粘。
 void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
-    const std::vector<BYTE>& bgra, const std::wstring& sourceApp)
+    const std::vector<BYTE>& bgra, const std::wstring& sourceApp, bool imageFirst)
 {
     std::wstring s = text;
     while (!s.empty() && (s.back() == L'\0' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
@@ -6695,11 +7273,28 @@ void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
 
     const std::wstring key = normalizedClipboardText(s);
     const unsigned hash = dbTextHashOf(key);
+    // 同一段文字之前可能已经复制过（纯文字卡片）：这次带图也命中同一条，
+    // 在原记录上补/换缩略图并挪到最前，不再另建一张「文字 + 图片」卡。
     const auto promoteExisting = [&](std::vector<ClipboardItem>& items, long long nowMs) {
         return promoteClipboardItem(items, nowMs, [&](const ClipboardItem& it) {
             return it.type == L"text" && it.hash == hash
-                && normalizedClipboardText(it.text) == key && !it.imagePath.empty();
+                && normalizedClipboardText(it.text) == key;
         });
+    };
+    // 把这次复制里的图写到条目自己的 id.png，并同步宽高 / 历史小图。
+    const auto attachImage = [&](ClipboardItem& it) {
+        it.imageW = w;
+        it.imageH = h;
+        it.imageFirst = imageFirst;
+        it.imagePath = (getClipboardDir() / (it.id + L".png")).wstring();
+        std::vector<BYTE> copy = bgra;   // saveToFile 要非 const 指针
+        if (!Util::saveToFile(it.imagePath, w, h, copy.data())) {
+            it.imagePath.clear();
+            it.imageW = it.imageH = 0;
+        }
+        else {
+            writeHistoryThumb(it.id, w, h, copy.data());
+        }
     };
 
     if (!getClipboardEncrypt())
@@ -6713,7 +7308,10 @@ void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
             const int dup = promoteExisting(items, nowMs);
             if (dup >= 0) {
                 items.front().createdAt = nowMs;
+                items.front().text = s;
+                items.front().hash = hash;
                 items.front().sourceApp = sourceApp;
+                attachImage(items.front());
                 clipboardDbUpsert(items.front());
                 clipboardDbFinishWrite();
                 enqueueClipboardAutoOcr(items.front());   // 图里的字也要能搜到（已有标记会跳过）
@@ -6726,17 +7324,7 @@ void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
             it.createdAt = nowMs;
             it.hash = hash;
             it.sourceApp = sourceApp;
-            it.imageW = w;
-            it.imageH = h;
-            it.imagePath = (getClipboardDir() / (it.id + L".png")).wstring();
-            std::vector<BYTE> copy = bgra;   // saveToFile 要非 const 指针
-            if (!Util::saveToFile(it.imagePath, w, h, copy.data())) {
-                it.imagePath.clear();
-                it.imageW = it.imageH = 0;
-            }
-            else {
-                writeHistoryThumb(it.id, w, h, copy.data());
-            }
+            attachImage(it);
             items.insert(items.begin(), std::move(it));
             clipboardDbUpsert(items.front());
             clipboardDbFinishWrite();
@@ -6752,7 +7340,11 @@ void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
         std::chrono::system_clock::now().time_since_epoch()).count();
     const int dup = promoteExisting(items, nowMs);
     if (dup >= 0) {
+        items.front().createdAt = nowMs;
+        items.front().text = s;
+        items.front().hash = hash;
         items.front().sourceApp = sourceApp;
+        attachImage(items.front());
         writeClipboardItems(items);
         enqueueClipboardAutoOcr(items.front());
         return;
@@ -6764,17 +7356,7 @@ void Setting::addClipboardTextWithImage(const std::wstring& text, int w, int h,
     it.createdAt = nowMs;
     it.hash = hash;
     it.sourceApp = sourceApp;
-    it.imageW = w;
-    it.imageH = h;
-    it.imagePath = (getClipboardDir() / (it.id + L".png")).wstring();
-    std::vector<BYTE> copy = bgra;
-    if (!Util::saveToFile(it.imagePath, w, h, copy.data())) {
-        it.imagePath.clear();
-        it.imageW = it.imageH = 0;
-    }
-    else {
-        writeHistoryThumb(it.id, w, h, copy.data());
-    }
+    attachImage(it);
     items.insert(items.begin(), std::move(it));
     writeClipboardItems(items);
     enqueueClipboardAutoOcr(items.front());
@@ -7396,7 +7978,8 @@ void Setting::removeClipboardReferencesToPath(const std::wstring& filePath)
         if (!clipboardDbReady()) return;
         sqlite3_stmt* st = nullptr;
         const char* sql =
-            "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText"
+            "SELECT id,type,text,filePath,width,height,createdAt,hash,tags,files,sourceApp,pinned,searchTags,ocrText,"
+            "imagePath,imageW,imageH,imageFirst"
             " FROM items WHERE type='files';";
         if (sqlite3_prepare_v2(static_cast<sqlite3*>(clipboardDb_), sql, -1, &st, nullptr) != SQLITE_OK)
             return;

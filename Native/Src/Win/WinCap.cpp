@@ -2816,6 +2816,44 @@ void WinCap::samplePixColor()
 	pixSampleY_ = py;
 }
 
+bool WinCap::copyFrozenSnapshot(POINT& origin, int& width, int& height,
+	std::vector<BYTE>& bgra)
+{
+	if (!screenImg) return false;
+	const D2D1_SIZE_U sz = screenImg->GetPixelSize();
+	if (sz.width == 0 || sz.height == 0) return false;
+	auto d2d = Ling::D2D::get();
+	if (!d2d || !d2d->deviceContext) return false;
+	D2D1_BITMAP_PROPERTIES1 prop{};
+	prop.pixelFormat = screenImg->GetPixelFormat();
+	prop.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+	screenImg->GetDpi(&prop.dpiX, &prop.dpiY);
+	ComPtr<ID2D1Bitmap1> cpu;
+	if (FAILED(d2d->deviceContext->CreateBitmap(sz, nullptr, 0, &prop, cpu.GetAddressOf())) || !cpu)
+		return false;
+	D2D1_POINT_2U dest{ 0, 0 };
+	D2D1_RECT_U src{};
+	src.left = 0; src.top = 0; src.right = sz.width; src.bottom = sz.height;
+	if (FAILED(cpu->CopyFromBitmap(&dest, screenImg.Get(), &src))) return false;
+	D2D1_MAPPED_RECT mapped{};
+	if (FAILED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return false;
+	const size_t rowBytes = (size_t)sz.width * 4;
+	if (mapped.pitch < rowBytes) {
+		cpu->Unmap();
+		return false;
+	}
+	bgra.resize(rowBytes * sz.height);
+	for (UINT y = 0; y < sz.height; ++y) {
+		memcpy(bgra.data() + y * rowBytes,
+			mapped.bits + (size_t)y * mapped.pitch, rowBytes);
+	}
+	cpu->Unmap();
+	origin = POINT{ x, y };
+	width = (int)sz.width;
+	height = (int)sz.height;
+	return true;
+}
+
 std::wstring WinCap::pixColorText() const
 {
     const int r = GetRValue(pixColor_), g = GetGValue(pixColor_), b = GetBValue(pixColor_);
@@ -2998,6 +3036,45 @@ bool WinCap::commandFromChord(const std::wstring& chord)
 	if (editingText || chord.empty()) return false;
 	const std::wstring id = CommandKeys::actionForChord(chord, currentSurface());
 	return id.empty() ? false : runCommand(id);
+}
+
+bool WinCap::reuseLastSelection()
+{
+	if (!cutMask || demoMode || isPress) return false;
+	// 框选阶段和调整阶段都可以复用；长截图 / 录屏阶段不参与（它们有各自的会话）。
+	if (stage != CapStage::Select && stage != CapStage::Adjust) return false;
+	int lx = 0, ly = 0, lw = 0, lh = 0;
+	auto* setting = Setting::get();
+	if (!setting || !setting->getLastCaptureRect(lx, ly, lw, lh)
+		|| lw <= 0 || lh <= 0)
+		return false;
+	const auto clampf = [](float v, float lo, float hi)
+	{
+		return v < lo ? lo : (v > hi ? hi : v);
+	};
+	const D2D1_RECT_F rect = D2D1::RectF(
+		clampf(static_cast<float>(lx - x), 0.f, static_cast<float>(w)),
+		clampf(static_cast<float>(ly - y), 0.f, static_cast<float>(h)),
+		clampf(static_cast<float>(lx + lw - x), 0.f, static_cast<float>(w)),
+		clampf(static_cast<float>(ly + lh - y), 0.f, static_cast<float>(h)));
+	if (captureRectTooSmall(rect)) return false;
+	// 悬停高亮可能已经铺了另一个元素框/在途查询；先彻底停掉，再套用上次选区。
+	if (stage == CapStage::Select)
+	{
+		cutMask->cancelHoverQuery();
+		cutMask->clearRect();
+	}
+	cutMask->maskRect = rect;
+	cutMask->refreshLabel();
+	selectionFromElement_ = false;
+	isPress = false;
+	selectDragging_ = false;
+	stage = CapStage::Adjust;
+	onMaskRectChanged();
+	refresh();
+	scheduleCodeScan(true);
+	makeToolCap();
+	return true;
 }
 
 // 执行一条命令：窗口内按键（commandKey）与全局钩子（临时全局键）**共用这一段**
@@ -3205,7 +3282,7 @@ bool WinCap::runCommand(const std::wstring& id)
 		else toggleShowCursor();
 		return true;
 	}
-	if (id == L"cmd_scan_qrcode") { startQrcode(); return true; }
+	if (id == L"cmd_last_region") { reuseLastSelection(); return true; }
 	if (id == L"cmd_scroll_pause") { if (capLong) capLong->toggleCapture(); return true; }
 	// 长截图「编辑」：与长图工具条上那颗笔形按钮同一个入口，进 / 出编辑态都走它
 	if (id == L"cmd_scroll_edit") { toggleLongEdit(); return true; }
@@ -3243,7 +3320,14 @@ void WinCap::syncGlobalCommandKeys(unsigned surface, bool includeLongScroll)
 			}
 		}
 	}
-	HotkeyHook::setSessionBindings(std::move(list));
+	// 文字编辑期间把所有「系统按键」（会话临时全局键 + 窗口内无修饰键）
+	// 一起让给输入法：退格 / 空格 / 数字 / 字母都可能是在组字或选候选词。
+	const auto textInputAllowsKeys = []() -> bool {
+		if (AnnotHost::textEditingAnywhere()) return false;
+		if (ToolSub::textInputActive()) return false;
+		return true;
+	};
+	HotkeyHook::setSessionBindings(std::move(list), textInputAllowsKeys);
 
 	// 「窗口内按键」：不带修饰键的系统按键（`、1~9、W/Q/F…）在中文输入法下会被输入法直接吃掉，
 	// 窗口连 WM_KEYDOWN 都收不到（切英文就正常）。这类键只能在低级钩子上按**物理键位**判定：
@@ -3255,6 +3339,10 @@ void WinCap::syncGlobalCommandKeys(unsigned surface, bool includeLongScroll)
 				if (CommandKeys::scopeOf(id) == CommandKeys::Scope::Global) continue;   // 上面已挂
 				if (!CommandKeys::implemented(id)) continue;
 				if ((CommandKeys::surfaceMaskForId(id) & surface) == 0) continue;
+				// 删除标注只由会话窗口的 annotKey 处理（Backspace / Delete 同一入口）。
+				// cmd_delete_sel 在 runCommand 里是空实现；若挂在低级钩子上会把 Backspace
+				// 吞掉但不做任何事，表现为只剩 Delete 能删除。必须让它落到窗口消息。
+				if (id == L"cmd_delete_sel") continue;
 				const std::wstring chord = CommandKeys::binding(id);
 				if (chord.empty()) continue;
 				unsigned mods = 0, key = 0;
@@ -3269,9 +3357,8 @@ void WinCap::syncGlobalCommandKeys(unsigned surface, bool includeLongScroll)
 	}
 	const int windowKeyCount = static_cast<int>(windowKeys.size());
 	const int globalKeyCount = static_cast<int>(list.size());
-	HotkeyHook::setWindowKeyBindings(std::move(windowKeys), []() -> bool {
-		// 正在编辑画布文字：按键要交给输入法组字，不能被当成工具键吞掉
-		if (AnnotHost::textEditingAnywhere()) return false;
+	HotkeyHook::setWindowKeyBindings(std::move(windowKeys), [textInputAllowsKeys]() -> bool {
+		if (!textInputAllowsKeys()) return false;
 		auto* w = WinCap::get();
 		if (!w || !w->hwnd) return false;
 		HWND fg = GetForegroundWindow();
@@ -3281,8 +3368,8 @@ void WinCap::syncGlobalCommandKeys(unsigned surface, bool includeLongScroll)
 		DWORD pid = 0;
 		GetWindowThreadProcessId(fg, &pid);
 		if (pid != GetCurrentProcessId()) return false;
-		// 唯一要避开的：焦点在文本框里（水印文字、序号数值、字体搜索）。Ling 的输入框是真正的
-		// Win32 Edit 窗口，按类名就能认出 —— 这时候 1~9、字母都是用户在打字或选候选词。
+		// 唯一要避开的：焦点在文本框里。Ling 的 TextBox 是自绘控件、不是 Win32 Edit，
+		// 上面已按属性栏窗口焦点放过；这里再兜住宿主里真正的 Edit 控件。
 		const DWORD tid = GetWindowThreadProcessId(fg, nullptr);
 		GUITHREADINFO gti{};
 		gti.cbSize = sizeof(gti);
@@ -3782,9 +3869,10 @@ void WinCap::onDown(POINT pos, bool isRight)
     pressOnSelection_ = !isRight && !demoMode && cutMask && cutMask->hasRect()
         && cutMask->hitTest(pos) != MaskHit::None;
     if (!isRight) beginOcrLongPress(pos);
-    // 序号输入框常态编辑中：点画布结束编辑。左键不吞（继续原操作），右键只收编辑
-    if (toolSub && toolSub->numberEditActive()) {
+    // 序号 / 水印输入框常态编辑中：点画布结束编辑。左键不吞（继续原操作），右键只收编辑
+    if (toolSub && (toolSub->numberEditActive() || toolSub->watermarkEditActive())) {
         toolSub->endNumberEdit();
+        toolSub->endWatermarkEdit();
         if (isRight) return;
     }
     // 信息栏尺寸数字输入中：点到别处先按"确认"，别让输入框一直挂着
@@ -5443,7 +5531,9 @@ void WinCap::layoutTools()
 	const bool boardBar = toolSub->boardToolsBuilt();
 	const bool recBar = toolSub->demoRecToolsBuilt();
 	const bool snapBar = toolSub->demoSnapToolsBuilt();
-	if (!boardBar && !recBar && !snapBar && (!annotLive || !toolSub->hasContent() || getCurToolId().empty())) {
+	const bool translateBar = toolSub->translateToolsBuilt();
+	if (!boardBar && !recBar && !snapBar && !translateBar
+		&& (!annotLive || !toolSub->hasContent() || getCurToolId().empty())) {
 		if (getCurToolId().empty()) toolSub->hideTools();
 		return;
 	}
@@ -5640,7 +5730,23 @@ void WinCap::beginVideoCapture()
 	// 「录屏默认开启鼠标穿透」：开录即穿；录制中可用 ` 或工具条按钮临时开关
 	if (Setting::get()->getRecordDefaultPierce()) setMouseTransparent(true);
 	// 默认不穿透，便于边录边标；穿透按钮后续再开
+	syncVideoOverlay();
+}
+
+// 开录前把「选框已搬到排除捕获层」这一帧真正提交给合成器。
+// 动图采集线程启动后会立刻抓第一帧：主窗若还留着旧的选框描边（已经画进半透明层），
+// 第一帧就会把它录进去，后面帧才消失。这里同步重绘 + DwmFlush，保证线程开抓时屏幕
+// 已经是排除后的样子。
+void WinCap::syncVideoOverlay()
+{
+	if (!hwnd) return;
 	refresh();
+	UpdateWindow(hwnd);
+	if (chrome_ && chrome_->hwnd) {
+		chrome_->refresh();
+		UpdateWindow(chrome_->hwnd);
+	}
+	DwmFlush();
 }
 
 void WinCap::startLong()
@@ -5847,6 +5953,32 @@ void WinCap::setMouseTransparent(bool transparent)
     if (capVideo) capVideo->syncPierceBtn(transparent);
 }
 
+void WinCap::onTextInputEditingChanged(bool editing)
+{
+	if (!hwnd || isClosed) return;
+	if (editing) {
+		// 输入框里的 Esc 要先给输入法取消组字/候选，不能被会话的全局 Esc 截走。
+		if (CaptureEsc::isOwner(hwnd)) CaptureEsc::release(hwnd);
+	}
+	else if (!isMouseTransparent && !SettingUi::ConfirmDialog::isOpen()) {
+		CaptureEsc::claim(hwnd);
+	}
+}
+
+void WinCap::onEyedropperPicking(bool on)
+{
+	if (!hwnd) return;
+	// 吸色时把整个截图覆盖层临时排除出屏幕捕获：取色/放大镜读到屏幕原始亮度，
+	// 不再被选区外的压暗遮罩污染；屏幕上的显示不变。
+	if (on) {
+		App::excludeFromCapture(hwnd);
+		if (App::supportsCaptureExclusion()) DwmFlush();
+	}
+	else {
+		App::clearCaptureExclusion(hwnd);
+	}
+}
+
 // 白板按点穿透：光标当前没落在背景上时才让窗口整窗穿透。
 // 只在状态切换时改 ex-style，避免每帧 SetWindowPos 造成闪烁。
 void WinCap::demoBoardApplyPierce()
@@ -5899,6 +6031,33 @@ void WinCap::startTranslate()
 	}
 	startOcrInternal(true);
 	if (toolCap) { toolCap->cancelSelect(); toolCap->syncActionStates(); }
+	if (isTranslatePanel()) showTranslateLangBar();
+}
+
+void WinCap::retranslateSelection()
+{
+	if (!toolOcr || !toolOcr->translateMode() || !cutMask || !cutMask->hasRect()) return;
+	startOcrInternal(true);
+	if (isTranslatePanel() && (!toolSub || !toolSub->translateToolsBuilt()))
+		showTranslateLangBar();
+}
+
+void WinCap::showTranslateLangBar()
+{
+	if (!toolSub || !toolCap || !isTranslatePanel()) return;
+	toolSub->showTranslateTools();
+	setMainBarAnchorId(L"translate");
+	layoutTools();
+	refresh();
+}
+
+void WinCap::hideTranslateLangBar()
+{
+	if (toolSub && toolSub->translateToolsBuilt()) {
+		toolSub->hideTools();
+		layoutTools();
+		refresh();
+	}
 }
 
 bool WinCap::isTranslatePanel() const { return toolOcr && toolOcr->translateMode(); }
@@ -6384,6 +6543,8 @@ void WinCap::startOcrInternal(bool translateMode)
 	// 识别/翻译只看**原始截图内容**：不带上用户画的标注（会盖住原文字、干扰识别），
 	// 也不要导出效果（阴影加边会让图比选区大，叠加层会整缩一圈、对不上原文）
 	if (!exportSelection(pixels, cw, ch, false, false)) return;
+	const uint64_t runId = ++ocrRunId_;
+	if (!translateMode) hideTranslateLangBar();
 
 	// 建面板（含建窗、标注镜像、对齐选区）；翻译模式会先建一次空壳，识别完再填内容
 	auto makePanel = [&](OcrResult res, std::vector<BYTE> px, bool animate = true) {
@@ -6466,7 +6627,7 @@ void WinCap::startOcrInternal(bool translateMode)
 		TranslateRequest req;
 		req.provider = Setting::get()->getTranslateProvider();
 		req.sourceLang = Setting::get()->getTranslateSourceLang();
-		req.targetLang = Setting::get()->getTranslateTargetLang();
+		req.targetLang = Setting::get()->getCapTranslateTargetLang();
 		const std::wstring trKey = translateCacheKey(req);
 		// 选区没动 + 识别出来的文字一致 + 服务/方向一致 → 直接复用上次译文：
 		// 识别与翻译请求都省掉（框选没动，结果必然一样）。这种情况不播任何动效，直接出结果。
@@ -6477,9 +6638,9 @@ void WinCap::startOcrInternal(bool translateMode)
 				const TranslateResult tr = g_trCache;
 				if (toolOcr) toolOcr->suppressReveal();
 				HWND h = hwnd;
-				Ling::App::get()->dq.TryEnqueue([h, mergedNow, tr]() {
+				Ling::App::get()->dq.TryEnqueue([h, mergedNow, tr, runId]() {
 					auto* cap = WinCap::get();
-					if (!cap || cap->hwnd != h) return;
+					if (!cap || cap->hwnd != h || cap->ocrRunId_ != runId) return;
 					cap->finishOcrTranslate(mergedNow, tr);
 				});
 				return;
@@ -6491,15 +6652,15 @@ void WinCap::startOcrInternal(bool translateMode)
 
 		// 识别还要跑一段（首次还要加载模型）：扫描线已经在上面开始了。
 		HWND host = hwnd;
-		std::thread([host, sel, cached, cachedResult, ocrPixels, cw, ch, req, trKey]() {
+		std::thread([host, sel, cached, cachedResult, ocrPixels, cw, ch, req, trKey, runId]() {
 			// 后台线程里会碰 WinRT（系统 OCR），先初始化 apartment；已初始化会抛，忽略即可
 			try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
 
 			// 回 UI 线程干活（截图会话可能已经结束 → 用 host 校验；识别缓存只在这边写，避免跨线程）
-			auto toUi = [host](std::function<void(WinCap&)> fn) {
-				Ling::App::get()->dq.TryEnqueue([host, fn]() {
+			auto toUi = [host, runId](std::function<void(WinCap&)> fn) {
+				Ling::App::get()->dq.TryEnqueue([host, fn, runId]() {
 					auto* cap = WinCap::get();
-					if (!cap || cap->hwnd != host) return;
+					if (!cap || cap->hwnd != host || cap->ocrRunId_ != runId) return;
 					fn(*cap);
 				});
 			};
@@ -6589,7 +6750,7 @@ void WinCap::startOcrInternal(bool translateMode)
 
 	HWND host = hwnd;
 	const std::vector<BYTE> ocrPixels = toolOcr ? toolOcr->srcImage() : std::vector<BYTE>{};
-	std::thread([host, sel, ocrPixels, cw, ch]() {
+	std::thread([host, sel, ocrPixels, cw, ch, runId]() {
 		// 后台线程里会碰 WinRT（系统 OCR 兜底），先初始化 apartment；已初始化会抛，忽略即可
 		try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
 
@@ -6597,9 +6758,9 @@ void WinCap::startOcrInternal(bool translateMode)
 		const OcrResult merged = splitParagraphsByInk(
 			ocrResultMergedToLines(raw, ocrPixels, cw, ch), ocrPixels, cw, ch);
 
-		Ling::App::get()->dq.TryEnqueue([host, sel, raw, merged]() {
+		Ling::App::get()->dq.TryEnqueue([host, sel, raw, merged, runId]() {
 			auto* cap = WinCap::get();
-			if (!cap || cap->hwnd != host) return;   // 会话已结束
+			if (!cap || cap->hwnd != host || cap->ocrRunId_ != runId) return;   // 会话已结束或请求已过期
 			cap->storeOcrCache(raw, sel);
 			if (cap->toolOcr) {
 				cap->toolOcr->setResult(merged);
@@ -6683,6 +6844,11 @@ void WinCap::raiseToolsAboveOcr()
 
 void WinCap::clearOcrPanel()
 {
+	++ocrRunId_;
+	if (toolSub && toolSub->translateToolsBuilt()) {
+		toolSub->hideTools();
+		layoutTools();
+	}
 	toolOcr.reset();
 	// 面板被收起（改选区 / 用户再点一次 / 换模式）后，工具栏的「识别 / 翻译」选中态
 	// 必须跟着回到常态。否则按钮还亮着绿，但功能已经不在，用户得再按一次才恢复。

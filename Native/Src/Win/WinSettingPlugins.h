@@ -41,7 +41,7 @@ private:
 		bool installed{ false }; // 已安装（悬停显示删除）
 		bool update{ false };    // 已安装且检测到插件新版本（删除按钮改为绿色更新）
 	};
-	enum CardIndex { CardOcr = 0, CardTr = 1, CardRack = 2, CardGh = 3 };
+	enum CardIndex { CardOcr = 0, CardTr = 1, CardRack = 2 };
 
 	void build();
 	void refreshStatus();
@@ -80,7 +80,7 @@ private:
 	Ling::Label* rackProgress{ nullptr };
 	int trPackIdx{ 0 };            // 离线翻译当前选中的语言包下标
 	int ocrVariantIdx{ 0 };        // 离线文字识别当前选中的模型档位（0=轻量 1=标准）
-	std::vector<CardSlot> cards;   // [0]=OCR [1]=翻译 [2]=晾衣架 [3]=果核看图
+	std::vector<CardSlot> cards;   // [0]=OCR [1]=翻译 [2]=晾衣架
 	winrt::event_token hoverTok{};
 	winrt::event_token timerTok{};
 	winrt::event_token rackUpdateTok{};

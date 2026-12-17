@@ -157,6 +157,9 @@ private:
 	void toggleSelShadow();
 	void setRadiusFromSliderX(float x);
 	void pickShadowColor();
+	// 「记忆工具样式」：选区信息栏的圆角 / 投影（开关、大小、颜色）
+	void loadSelectionStyle();
+	void saveSelectionStyle() const;
 	void rebuildRadiusValueLayout();
 	void paintSelShadow(ID2D1DeviceContext* ctx) const;
 	// 描边 / 控点 / 尺寸标签：主窗口与录制期选框层共用

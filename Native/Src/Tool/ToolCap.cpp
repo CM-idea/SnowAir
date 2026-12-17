@@ -27,9 +27,12 @@ ToolCap::ToolCap(WinCap* capWin) : ToolbarWindow(), winCap(capWin)
 		if (winPin) winPin->forwardKey(key);
 		else if (winCap) winCap->forwardKey(key);
 	});
-	// 点工具栏（换工具/撤销/完成等）也结束序号输入框的常态编辑
+	// 点工具栏（换工具/撤销/完成等）也结束序号 / 水印输入框的常态编辑
 	onMouseDown.add([this](POINT, bool) {
-		if (auto* host = annotHost(); host && host->toolSub) host->toolSub->endNumberEdit();
+		if (auto* host = annotHost(); host && host->toolSub) {
+			host->toolSub->endNumberEdit();
+			host->toolSub->endWatermarkEdit();
+		}
 	});
 	onDpiChanged.add([this]() { dpiChanged = true; });
 	onSizeChanged.add([this]() {
@@ -47,9 +50,12 @@ ToolCap::ToolCap(WinPin* pin) : ToolbarWindow(), winPin(pin)
 	applyStoredLayout(3);   // 套用「贴图工具栏外观」里保存的槽位顺序（没存过则为内置默认）
 	refreshSize();
 	onKeyDown.add([this](UINT key) { this->winPin->forwardKey(key); });
-	// 点工具栏（换工具/撤销/完成等）也结束序号输入框的常态编辑
+	// 点工具栏（换工具/撤销/完成等）也结束序号 / 水印输入框的常态编辑
 	onMouseDown.add([this](POINT, bool) {
-		if (auto* host = annotHost(); host && host->toolSub) host->toolSub->endNumberEdit();
+		if (auto* host = annotHost(); host && host->toolSub) {
+			host->toolSub->endNumberEdit();
+			host->toolSub->endWatermarkEdit();
+		}
 	});
 	onDpiChanged.add([this]() { dpiChanged = true; });
 	onSizeChanged.add([this]() {
@@ -121,7 +127,7 @@ bool ToolCap::isAnnotationTool(const std::wstring& id)
 {
 	return id == L"rect" || id == L"arrow" || id == L"line" || id == L"pen" || id == L"number"
 		|| id == L"text" || id == L"mosaic" || id == L"patina"
-		|| id == L"watermark" || id == L"highlight" || id == L"eraser";
+		|| id == L"watermark" || id == L"invert" || id == L"highlight" || id == L"eraser";
 }
 
 bool ToolCap::isCapFeature(const std::wstring& id)
@@ -448,13 +454,13 @@ namespace {
 		};
 		static const std::vector<ToolPickItem> mosaicSubs = {
 			{ L"mosaic", Icon::Mosaic, L"tool.mosaic" },
+			{ L"invert", Icon::Invert, L"tool.invert" },
 			{ L"patina", Icon::Patina, L"tool.patina" },
 			{ L"watermark", Icon::Watermark, L"tool.watermark" },
 			{ L"highlight", Icon::Highlight, L"tool.highlight" },
 		};
 		// 文字识别气泡：只剩「文字识别」一项。
-		// 「识别二维码」不再占位 —— 框选完自动扫，命中就直接在码上浮按钮（见 WinCap::scheduleCodeScan）；
-		// 手动入口保留在快捷键 Q 上（cmd_scan_qrcode），给模糊/反光/竖排条码这类扫不出来的兜底。
+		// 「识别二维码」不再占位 —— 框选完自动扫，命中就直接在码上浮按钮（见 WinCap::scheduleCodeScan）。
 		static const std::vector<ToolPickItem> ocrSubs = {
 			{ L"ocr", Icon::Ocr, L"cap.ocr" },
 		};
@@ -636,9 +642,9 @@ void ToolCap::selectAnnotTool(const std::wstring& id)
 	if (auto* host = annotHost(); host && host->toolSub) host->toolSub->resetStyleToDefaults();
 	// 渐隐画笔 / 画笔 是同级一级槽位，底层都是 pen：先定好 isPenFade 再建属性栏
 	if (auto* host = annotHost(); host && host->toolSub) host->toolSub->setPenSlotMode(id);
-	// 包浆/水印/高亮是 mosaic 槽的子工具，工具栏按钮 id 仍是 mosaic
+	// 包浆/水印/反色/高亮是 mosaic 槽的子工具，工具栏按钮 id 仍是 mosaic
 	std::wstring slot = id;
-	if (id == L"patina" || id == L"watermark" || id == L"highlight") {
+	if (id == L"patina" || id == L"watermark" || id == L"invert" || id == L"highlight") {
 		slot = L"mosaic";
 		pickedSub[L"mosaic"] = id;
 		updateSlotButton(slot);

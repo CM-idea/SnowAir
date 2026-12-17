@@ -96,10 +96,16 @@ private:
 	void ScheduleOutputClose();
 	void CancelOutputClose();
 	// 点卡片 / 色值行输出后共用的收尾：安排面板收起、把焦点还给原窗口、稍后补一次 Ctrl+V。
-	void BeginPaste();
+	// secondShown >= 0：图文卡整体输出时先粘一部分（按原始顺序），
+	// 随后后台再补粘另一部分（secondPart：1 = 文字，2 = 图片）。
+	// 有些接收端一次粘贴只认图片或只认文字，分开两次粘两边都能收到。
+	void BeginPaste(int secondShown = -1, int secondPart = 0);
 	void PasteShown(int shownIndex);
 	void PasteShownPart(int shownIndex, int part);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
+	// 卡片内容的点击入口：单击输出模式下直接输出；双击输出模式下判断双击输出还是单击切换临时预览。
+	// part 0 = 整体，1 = 文字，2 = 图片；line >= 0 表示点中色值行。
+	void HandleCardOutputClick(int shownIndex, int part, int line, const std::wstring* lineText, POINT pos);
 	// 自适应托边：拖窗口边缘改大小，内容按栏数重排（不是把单栏等比拉宽）。
 	// 面板是自绘的，没有原生边框：边缘命中自己算，缩放用 SetCapture 跟手。
 	int ResizeEdgesAt(POINT pos) const;   // 1 左 / 2 右 / 4 上 / 8 下，边角按位或
@@ -141,7 +147,7 @@ private:
 	D2D1_RECT_F RowRectForShown(int shownIndex) const;
 	// 停悬预览（大图 / 文字 / 文件）：和设置页历史记录的停悬预览同一套窗口
 	void UpdateHoverPreview();
-	void HideHoverPreview();
+	void HideHoverPreview(bool clearClickPreview = true);
 
 	// —— 分类设置（漏斗图标）——
 	void BuildCategories();
@@ -298,6 +304,9 @@ private:
 		//（例如「图片」「贴图」）；没有就为空。
 		std::wstring typeTag2;
 		std::wstring imagePath;   // 图片/截图/录屏缩略图
+		// 卡片显示优先用已生成的 ≤512px 缓存图（原图可能很大，每次呼出解码原图会卡）；
+		// 不存在时回退 imagePath / attachedImage。复制/预览仍用原图路径。
+		std::wstring thumbPath;
 		std::wstring meta;        // 录屏/视频：1920×1080 · 00:32
 		std::vector<std::wstring> tags;
 		// 历史条目的隐藏 OCR 标签（只参与搜索，不显示）
@@ -323,6 +332,7 @@ private:
 		std::wstring attachedImage;
 		int attachedW{ 0 };
 		int attachedH{ 0 };
+		bool attachedImageFirst{ true };   // 原始复制里图片在文字前面
 		// measuredH 是在哪个「卡片内容宽」下量的：栏宽变了就作废，否则会把上一档的
 		// 折行高度带进新的栏宽里（窄栏正文被截掉、宽栏留一大片空）。
 		float measuredW{ -1.f };
@@ -405,6 +415,8 @@ private:
 	int hover_{ -1 };
 	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发
 	int pasteRetries_{ 0 };          // 前台仍是面板时的重试次数（有限次，超时放弃）
+	int pendingSecondShown_{ -1 };    // 第一次粘完、稍后还要补粘另一部分的行号
+	int pendingSecondPart_{ 0 };      // 补粘的是哪部分：1 = 文字，2 = 图片
 	bool fadeIn_{ true };             // 当前这段动画是淡入还是淡出
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
@@ -522,6 +534,16 @@ private:
 	// 停悬预览（大图 / 文字 / 文件；独立窗口，和设置页历史记录共用实现）
 	std::unique_ptr<ShotPreview> hoverPreview_;
 	int hoverPreviewShown_{ -1 };
+	// 双击输出模式下，单击卡片打开的临时预览（shown 下标）；与悬停预览开关无关。
+	int clickPreviewShown_{ -1 };
+	// 单击关闭临时预览后，鼠标还停在同一张卡上时不要立刻被「悬停预览」重新弹出来
+	int suppressHoverPreviewRow_{ -1 };
+	// 卡片点击的双击判定（按卡片、点击区域和屏幕位置判断）
+	int lastCardClickShown_{ -1 };
+	int lastCardClickPart_{ 0 };
+	int lastCardClickLine_{ -1 };
+	ULONGLONG lastCardClickAt_{ 0 };
+	POINT lastCardClickPos_{};
 	// 标签编辑弹窗（独立窗口，限制在面板范围内，标签再多也不会被面板裁掉）
 	std::unique_ptr<ClipTagWindow> tagEditor_;
 	std::wstring tipText_;

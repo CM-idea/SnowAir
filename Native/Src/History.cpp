@@ -245,6 +245,11 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
         result = shape.get();
         shapes.push_back(std::move(shape));
     }
+    else if (curId == L"invert") {
+        auto shape = std::make_unique<ShapeMosaic>(win, true);
+        result = shape.get();
+        shapes.push_back(std::move(shape));
+    }
     else if (curId == L"highlight") {
         auto shape = std::make_unique<ShapeHighlight>(win);
         result = shape.get();

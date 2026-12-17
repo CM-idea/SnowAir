@@ -9,6 +9,7 @@
 #include "ToolOcrCompare.h"
 #include "IconCodes.h"
 #include "ToolbarTheme.h"
+#include "DpiUtil.h"
 #include <timeapi.h>
 #include <cstring>
 #include <cmath>
@@ -3919,6 +3920,20 @@ void ToolOcr::syncToMask(const D2D1_RECT_F& maskRect, int hostX, int hostY)
 	const bool sizeChanged = (panelW != panelW_ || panelH != panelH_);
 	panelW_ = panelW;
 	panelH_ = panelH;
+	// 结果面板按选区所在显示器取 DPI：截图主窗可能跨屏，host->dpi 未必是选区屏的
+	// 缩放。否则文字仍按图缩放，但右上角复制/对比按钮这类纯逻辑尺寸的控件会停在旧 DPI。
+	const RECT selScreen{
+		hostX + (LONG)std::lround(maskRect.left),
+		hostY + (LONG)std::lround(maskRect.top),
+		hostX + (LONG)std::lround(maskRect.right),
+		hostY + (LONG)std::lround(maskRect.bottom)
+	};
+	const float targetDpi = DpiUtil::dpiForRect(selScreen);
+	if (targetDpi > 0.f && std::fabs(targetDpi - dpi) > 0.001f) {
+		dpi = targetDpi;
+		// 重新把逻辑尺寸套到当前 DPI，右上角按钮才会跟着选区屏缩放。
+		if (body) body->applyDpiChange();
+	}
 	applyMaskGeometry();
 	// 字号和坐标都是按 dpi 换算的：dpi 变了（换屏 / 改缩放）必须重排。
 	// dpi 的变化就发生在上面的 setPosition 里，所以放在这里判断。

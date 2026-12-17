@@ -32,7 +32,8 @@ namespace ToolbarChrome
 	// borderWidthPx 传 0 即无描边（悬停气泡不要边框）；borderRgba=0 时用工具栏主题的描边色
 	void paintPropBubble(ID2D1DeviceContext* ctx, float winW, float winH, float dpi,
 		ID2D1Brush* bg, float caretX, bool tipDown,
-		float borderWidthPx = ToolbarTheme::borderWidth, uint32_t borderRgba = 0);
+		float borderWidthPx = ToolbarTheme::borderWidth, uint32_t borderRgba = 0,
+		float radiusPx = 0.f);
 
 	// 内容区相对窗口的逻辑边距（与 paintPropBubble 配套）
 	struct ContentPad { float top, bottom; };

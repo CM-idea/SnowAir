@@ -12,6 +12,7 @@
 #include <mutex>
 #include <include/Ling.h>
 #include "CutMask.h"
+#include "../Setting.h"
 #include "../Tool/DpiUtil.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Tool/ToolbarChrome.h"
@@ -19,6 +20,19 @@
 using namespace Microsoft::WRL;
 
 namespace {
+	// 选区信息栏的圆角/投影不属于某个标注工具，用独立的记忆槽。
+	constexpr wchar_t kSelStyleTool[] = L"selection";
+	constexpr wchar_t kSelRadiusKey[] = L"radius";
+	constexpr wchar_t kSelRadiusLastKey[] = L"radiusLast";
+	constexpr wchar_t kSelShadowKey[] = L"shadow";
+	constexpr wchar_t kSelShadowColorKey[] = L"shadowColor";
+
+	bool rememberSelectionStyle()
+	{
+		auto* s = Setting::get();
+		return s && s->getRememberToolStyle();
+	}
+
 	bool isCloaked(HWND hwnd)
 	{
 		BOOL cloaked = FALSE;
@@ -1244,6 +1258,7 @@ namespace {
 
 CutMask::CutMask(Ling::WinBase* win) :win{ win }
 {
+	loadSelectionStyle();
 	// 会话开始：清掉上一会话留下的窗口快照/下钻树
 	HoverQuery::invalidateCache();
 	// 查询线程的结果回到 UI 线程后在这里落地：序号比当前投递旧的结果直接丢（光标早已经移开）
@@ -1724,6 +1739,7 @@ void CutMask::toggleSelRadius()
 	else {
 		selRadius_ = lastSelRadius_ > 0.f ? lastSelRadius_ : 20.f;
 	}
+	saveSelectionStyle();
 	makeLayout();
 	win->refresh();
 }
@@ -1737,6 +1753,7 @@ void CutMask::toggleSelShadow()
 	else {
 		selShadowW_ = lastSelShadowW_ > 0 ? lastSelShadowW_ : 10;
 	}
+	saveSelectionStyle();
 	makeLayout();
 	win->refresh();
 }
@@ -1789,7 +1806,43 @@ void CutMask::pickShadowColor()
 		| (uint32_t(GetGValue(cc.rgbResult)) << 16)
 		| (uint32_t(GetBValue(cc.rgbResult)) << 8)
 		| uint32_t(a);
+	saveSelectionStyle();
 	win->refresh();
+}
+
+void CutMask::loadSelectionStyle()
+{
+	selRadius_ = 0.f;
+	lastSelRadius_ = 20.f;
+	selShadowW_ = 0;
+	lastSelShadowW_ = 10;
+	selShadowColor_ = 0x00000040u;
+	if (!rememberSelectionStyle()) return;
+	auto* s = Setting::get();
+	if (!s) return;
+	const int radius = s->getToolLastInt(kSelStyleTool, kSelRadiusKey, -1);
+	if (radius >= 0) selRadius_ = (float)std::clamp(radius, 0, 256);
+	const int lastRadius = s->getToolLastInt(kSelStyleTool, kSelRadiusLastKey, -1);
+	if (lastRadius > 0) lastSelRadius_ = (float)std::clamp(lastRadius, 1, 256);
+	else if (selRadius_ > 0.f) lastSelRadius_ = selRadius_;
+	const int shadow = s->getToolLastInt(kSelStyleTool, kSelShadowKey, -1);
+	if (shadow >= 0) {
+		selShadowW_ = std::clamp(shadow, 0, 64);
+		if (selShadowW_ > 0) lastSelShadowW_ = selShadowW_;
+	}
+	const int color = s->getToolLastInt(kSelStyleTool, kSelShadowColorKey, INT_MIN);
+	if (color != INT_MIN) selShadowColor_ = static_cast<uint32_t>(color);
+}
+
+void CutMask::saveSelectionStyle() const
+{
+	if (!rememberSelectionStyle()) return;
+	auto* s = Setting::get();
+	if (!s) return;
+	s->setToolLastInt(kSelStyleTool, kSelRadiusKey, (int)std::lround(selRadius_));
+	s->setToolLastInt(kSelStyleTool, kSelRadiusLastKey, (int)std::lround(lastSelRadius_));
+	s->setToolLastInt(kSelStyleTool, kSelShadowKey, selShadowW_);
+	s->setToolLastInt(kSelStyleTool, kSelShadowColorKey, static_cast<int>(selShadowColor_));
 }
 
 InfoHit CutMask::hitInfoControl(POINT pos) const
@@ -1988,6 +2041,7 @@ bool CutMask::onInfoMove(POINT pos)
 
 void CutMask::onInfoUp()
 {
+	if (infoDrag_ == InfoHit::RadiusSlider) saveSelectionStyle();
 	infoDrag_ = InfoHit::None;
 }
 
@@ -2123,6 +2177,7 @@ void CutMask::clearRect()
 	lockRatio_ = 0.f;
 	selRadius_ = 0.f;
 	selShadowW_ = 0;
+	if (rememberSelectionStyle()) loadSelectionStyle();
 	lockBtnRect = radiusBtnRect = radiusSliderRect = radiusValueRect = {};
 	shadowBtnRect = shadowSwatchRect = splitterRect = {};
 	sizeTextX_ = 0.f;

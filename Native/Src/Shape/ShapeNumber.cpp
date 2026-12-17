@@ -24,8 +24,11 @@ ShapeNumber::ShapeNumber(AnnotHost* win) :ShapeBase(win),
 	draggers.assign(8, D2D1::RectF(0, 0, 0, 0));
 	auto toolSub = win->toolSub.get();
 	auto d2d = Ling::D2D::get();
-	d2d->deviceContext->CreateSolidColorBrush(toolSub->getSelectedColor(), brush.GetAddressOf());
-	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0XFFFFFF), brushText.GetAddressOf());
+	const float alpha = std::clamp(toolSub->rectOpacity, 10, 100) / 100.f;
+	auto color = toolSub->getSelectedColor();
+	color.a *= alpha;
+	d2d->deviceContext->CreateSolidColorBrush(color, brush.GetAddressOf());
+	d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0XFFFFFF, alpha), brushText.GetAddressOf());
 	if (emoji.empty()) emoji = SerialEmoji::Default;
 	if (!isEmoji()) noTail_ = win->toolSub->isNumberNoTail;
 	if (noTail_) syncRectFromCenter();
@@ -90,7 +93,11 @@ void ShapeNumber::applyStyle()
 	r = std::max(6.f, ts->getSliderVal());
 	isFill = ts->isNumberFill;
 	if (!isEmoji()) noTail_ = ts->isNumberNoTail;
-	brush->SetColor(ts->getSelectedColor());
+	const float alpha = std::clamp(ts->rectOpacity, 10, 100) / 100.f;
+	auto color = ts->getSelectedColor();
+	color.a *= alpha;
+	brush->SetColor(color);
+	if (brushText) brushText->SetColor(D2D1::ColorF(0XFFFFFF, alpha));
 	tailAnchored_ = false;
 	makePath();
 	makeTextLayout();
@@ -106,7 +113,18 @@ void ShapeNumber::syncToolFromShape() const
 	ts->numberStyle = styleKind;
 	ts->isNumberFill = isFill;
 	if (!isEmoji()) ts->isNumberNoTail = noTail_;
+	D2D1_COLOR_F c{};
+	if (brush) c = brush->GetColor();
+	ts->rectOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 	ts->setShapeSliderVal(L"number", r);
+}
+
+UINT32 ShapeNumber::styleColorValue() const
+{
+	D2D1_COLOR_F c{};
+	if (brush) c = brush->GetColor();
+	c.a = 1.f;   // 透明度由 rectOpacity 单独回填
+	return ShapeBase::packColor(c);
 }
 
 bool ShapeNumber::retractTail()

@@ -246,14 +246,15 @@ void paintBarWithCaret(ID2D1DeviceContext* ctx, const D2D1_RECT_F& bar, float ra
 }
 
 void paintPropBubble(ID2D1DeviceContext* ctx, float winW, float winH, float dpi,
-	ID2D1Brush* bg, float caretX, bool tipDown, float borderWidthPx, uint32_t borderRgba)
+	ID2D1Brush* bg, float caretX, bool tipDown, float borderWidthPx, uint32_t borderRgba,
+	float radiusPx)
 {
 	if (!ctx || !bg) return;
 	const float pad = ToolbarTheme::shadowPad * dpi;
 	const float caret = ToolbarTheme::caretSize * dpi;
 	const float left = pad;
 	const float right = std::floor(winW) - pad;
-	const float radius = ToolbarTheme::borderRadius * dpi;
+	const float radius = (radiusPx > 0.f ? radiusPx : ToolbarTheme::borderRadius) * dpi;
 	const float bw = borderWidthPx * dpi;
 	if (tipDown) {
 		const float barBottom = std::floor(winH) - pad - caret;

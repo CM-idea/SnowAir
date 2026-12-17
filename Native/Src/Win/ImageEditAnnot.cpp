@@ -96,7 +96,7 @@ void ImageEditAnnotHost::activateTool(const std::wstring& id)
     ensureHistory();
     ToolbarTheme::clearOverride();
     // 右栏颜色行 / 描边颜色行：图片编辑器里改用宿主的自绘取色窗
-    // （截图工具栏不设置这个回调，仍开原来的 ToolColorPanel）
+    // （截图工具栏不设置这个回调，由 ToolColorPanel 复用同一取色窗）
     if (toolSub && editor_) {
         toolSub->embedColorPickerHandler = [this](bool stroke, Ling::Button* anchor) {
             if (editor_) editor_->openToolColorPicker(stroke, anchor);

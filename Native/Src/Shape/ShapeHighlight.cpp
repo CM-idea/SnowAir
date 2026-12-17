@@ -9,7 +9,9 @@
 ShapeHighlight::ShapeHighlight(AnnotHost* win) : ShapeArea(win)
 {
 	auto d2d = Ling::D2D::get();
-	d2d->deviceContext->CreateSolidColorBrush(win->toolSub->getSelectedColor(), brushBorder.GetAddressOf());
+	auto color = win->toolSub->getSelectedColor();
+	color.a *= std::clamp(win->toolSub->rectOpacity, 10, 100) / 100.f;
+	d2d->deviceContext->CreateSolidColorBrush(color, brushBorder.GetAddressOf());
 	applyStyle();
 }
 
@@ -19,7 +21,9 @@ void ShapeHighlight::applyStyle()
 	strokeWidth = win->toolSub->getSliderVal();
 	isEllipse = win->toolSub->isHighlightEllipse;
 	showBorder = win->toolSub->isHighlightBorder;
-	if (brushBorder) brushBorder->SetColor(win->toolSub->getSelectedColor());
+	auto color = win->toolSub->getSelectedColor();
+	color.a *= std::clamp(win->toolSub->rectOpacity, 10, 100) / 100.f;
+	if (brushBorder) brushBorder->SetColor(color);
 }
 
 void ShapeHighlight::syncToolFromShape() const
@@ -28,7 +32,18 @@ void ShapeHighlight::syncToolFromShape() const
 	if (!ts) return;
 	ts->isHighlightEllipse = isEllipse;
 	ts->isHighlightBorder = showBorder;
+	D2D1_COLOR_F c{};
+	if (brushBorder) c = brushBorder->GetColor();
+	ts->rectOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 	ts->setShapeSliderVal(L"highlight", strokeWidth);
+}
+
+UINT32 ShapeHighlight::styleColorValue() const
+{
+	D2D1_COLOR_F c{};
+	if (brushBorder) c = brushBorder->GetColor();
+	c.a = 1.f;   // 透明度由 rectOpacity 单独回填
+	return ShapeBase::packColor(c);
 }
 
 D2D1_RECT_F ShapeHighlight::viewportOf(AnnotHost* win)

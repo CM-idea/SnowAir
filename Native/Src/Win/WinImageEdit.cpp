@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include <dwmapi.h>
 #include "../App.h"
 #include "../CommandKeys.h"
@@ -18,6 +18,7 @@
 #include "WinImageEdit.h"
 #include "../Shape/ShapeBase.h"
 #include "../Tool/IconCodes.h"
+#include "../Tool/ColorSwatch.h"
 #include "../Tool/ToolSub.h"
 #include <algorithm>
 #include <cwctype>
@@ -426,7 +427,7 @@ void WinImageEdit::buildLeftColumn()
     // 画布宿主：也是拼图/合并页面的绝对定位父级；宽度自适应，最小工作区宽由窗口最小尺寸保证
     canvasHost_ = leftCol_->makeChild<Ling::Node>();
     canvasHost_->setBg(ImageEditTheme::canvasBg);
-    canvasHost_->setBorderRadius(20.f);
+    canvasHost_->setBorderRadius(15.f);
     canvasHost_->setFlexGrow(1.f);
     canvasHost_->setWidthPercent(100.f);
     canvasHost_->setFlexDirection(Ling::FlexDirection::Column);
@@ -1738,7 +1739,7 @@ WinImageEdit::ColorRow& WinImageEdit::buildColorRow(Ling::Node* parent, float to
     leftBox->setBorderRadius(6.f);
 
     // 只有色块可点：打开取色窗；色号改成可直接编辑（与标注颜色行同一套逻辑）
-    auto* swatch = leftBox->makeChild<Ling::Label>();
+    auto* swatch = leftBox->makeChild<ColorSwatchCanvas>();
     swatch->setPositionType(Ling::Position::Absolute);
     swatch->setPosition(Ling::Edge::Left, 5.f);
     swatch->setPosition(Ling::Edge::Top, 5.f);
@@ -1833,6 +1834,8 @@ WinImageEdit::ColorRow& WinImageEdit::buildColorRow(Ling::Node* parent, float to
         if (syncingProps_) return;
         const int p = std::clamp(_wtoi(text.c_str()), 0, 100);
         out.percent = p;
+        out.color = (out.color & 0xFFFFFF00u) | (uint32_t)std::lround(p * 2.55);
+        if (out.swatch) out.swatch->setBg(out.color);
         if (apply) apply(out.color, p);
         });
     return out;
@@ -1844,7 +1847,7 @@ void WinImageEdit::updateColorRow(ColorRow& r)
     // 同 syncTrackRow：保留外层标志，避免 refreshToolProps 回填中途"解锁"引发递归
     const bool prev = syncingProps_;
     syncingProps_ = true;
-    r.swatch->setBg(r.color | 0xFFu);   // 色块本身不透：透明度看右侧百分比
+    r.swatch->setBg(r.color);           // 色块带透明度，底下棋盘格能透出来
     r.swatch->setBorder(0.f, 0);        // 不要描边：1px 描边在圆角上会糊成一圈噪点
     if (r.hex && !r.hex->isFocused()) {   // 正在输入的框不改写，避免打断输入
         wchar_t buf[16]{};
@@ -1871,23 +1874,19 @@ void WinImageEdit::openColorPicker(ColorRow& r, std::function<void(uint32_t, int
     colorPicker_ = raw;
     colorPickerAnchor_ = r.swatchBtn;
 
-    auto startFn = [this, raw, row, apply]() {
-        if (s_instance != this || colorPicker_ != raw) return;   // 期间窗口关闭 / 面板已被替换
-        raw->start(row->swatchBtn, canvasHost_, row->color, row->percent, 0, 100,
-            [this, row, apply](uint32_t rgba, int percent) {
-                row->color = rgba;
-                row->percent = percent;
-                updateColorRow(*row);
-                if (apply) apply(rgba, percent);
-                refresh();
-            },
-            [this, raw]() {
-                // 只关自己：旧面板延迟销毁期间的"点外面"不能误关新打开的面板
-                if (colorPicker_ == raw) closeColorPicker();
-            });
-    };
-    if (auto* app = Ling::App::get()) app->dq.TryEnqueue(startFn);
-    else startFn();
+    raw->start(row->swatchBtn, canvasHost_, row->color, row->percent, 0, 100,
+        [this, row, apply](uint32_t rgba, int percent) {
+            row->color = rgba;
+            row->percent = percent;
+            updateColorRow(*row);
+            if (apply) apply(rgba, percent);
+            refresh();
+        },
+        [this, raw]() {
+            // 只关自己：旧面板延迟销毁期间的"点外面"不能误关新打开的面板
+            if (colorPicker_ == raw) closeColorPicker();
+        });
+    scheduleColorPickerInput(raw);
 }
 
 // 内嵌属性栏的颜色行（填充色 / 文字描边色）→ 同一个内嵌取色板
@@ -1902,26 +1901,32 @@ void WinImageEdit::openToolColorPicker(bool stroke, Ling::Button* anchor)
 
     ToolSub* ts = annot_->toolSub.get();
     const uint32_t rgba = stroke ? ts->getTextStrokeColorValue() : ts->getSelectedColorValue();
-    const int percent = stroke ? std::clamp(ts->textStrokeOpacity, 0, 100) : ts->embedColorOpacity();
-    int minPct = 0, maxPct = 100;
+    const int percent = stroke ? std::clamp(ts->textStrokeOpacity, 10, 100) : ts->embedColorOpacity();
+    int minPct = 10, maxPct = 100;
     if (!stroke) ts->embedColorOpacityRange(minPct, maxPct);
 
     ImageEditColorPicker* raw = colorLayer_->makeChild<ImageEditColorPicker>();
     colorPicker_ = raw;
     colorPickerAnchor_ = anchor;
 
-    auto startFn = [this, raw, anchor, stroke, rgba, percent, minPct, maxPct]() {
-        if (s_instance != this || colorPicker_ != raw) return;
-        raw->start(anchor, canvasHost_, rgba, percent, minPct, maxPct,
-            [this, stroke](uint32_t color, int p) {
-                if (annot_ && annot_->toolSub) annot_->toolSub->applyEmbedColor(stroke, color, p);
-            },
-            [this, raw]() {
-                if (colorPicker_ == raw) closeColorPicker();
-            });
+    raw->start(anchor, canvasHost_, rgba, percent, minPct, maxPct,
+        [this, stroke](uint32_t color, int p) {
+            if (annot_ && annot_->toolSub) annot_->toolSub->applyEmbedColor(stroke, color, p);
+        },
+        [this, raw]() {
+            if (colorPicker_ == raw) closeColorPicker();
+        });
+    scheduleColorPickerInput(raw);
+}
+
+void WinImageEdit::scheduleColorPickerInput(ImageEditColorPicker* picker)
+{
+    auto fn = [this, picker]() {
+        if (s_instance != this || colorPicker_ != picker) return;
+        picker->attachInput();
     };
-    if (auto* app = Ling::App::get()) app->dq.TryEnqueue(startFn);
-    else startFn();
+    if (auto* app = Ling::App::get()) app->dq.TryEnqueue(fn);
+    else picker->attachInput();
 }
 
 void WinImageEdit::closeColorPicker()

@@ -2,6 +2,7 @@
 #include <include/Ling.h>
 #include <string>
 #include <vector>
+#include <functional>
 
 class ToolSub;
 
@@ -16,9 +17,14 @@ public:
 	~ToolFontPanel();
 
 	void open(const RECT& workArea);
+	// 同一个下拉外观复用于翻译目标语言：顶部搜索 + 可滚动列表。
+	struct LanguageOption { std::wstring code; std::wstring label; };
+	void openLanguages(const RECT& workArea, const std::vector<LanguageOption>& options,
+		const std::wstring& currentCode, std::function<void(const std::wstring&)> onPick);
 	void closePanel();
 	void updatePosition(const RECT& workArea);
 	bool isOpen() const { return open_; }
+	bool isLanguageMode() const { return languageMode_; }
 	// 重新压到置顶组最前：主工具栏/悬停气泡被再次置顶后，调用它把下拉盖回最上面
 	void raiseTopmost();
 	void setBorderless(bool on) { borderless_ = on; if (open_) refresh(); }
@@ -29,6 +35,8 @@ private:
 	void onMinMaxInfo(MINMAXINFO* mmi) override;
 	void paintChrome(ID2D1DeviceContext* ctx);
 	void paintList();
+	void openInternal(const RECT& workArea);
+	void applySearchText();
 	void applyTipDirection(bool tipDown);
 	void applyOwnerDpi();
 	void refreshSize();
@@ -40,6 +48,7 @@ private:
 	float maxScroll() const;
 	float viewH() const;
 	float rowH() const;
+	float rowStep() const;
 	float rowRight() const;   // 选项行/文字允许到达的右边界（不含滚动条与右间距）
 	int rowAt(POINT pos) const;
 	bool inList(POINT pos) const;
@@ -79,18 +88,24 @@ private:
 	// 这期间可能先收到一次 WM_KILLFOCUS；不设宽限期会在刚展开时立刻被 onBlur 收起。
 	ULONGLONG openedAt_{ 0 };
 	bool borderless_{ false };
+	bool languageMode_{ false };
+	std::vector<LanguageOption> languageOptions_;
+	std::wstring currentLanguage_;
+	std::function<void(const std::wstring&)> languagePicked_;
 	// 尖角方向与位置（与其它属性气泡同一套）：tipDown=true 表示面板在参考条上方、尖角朝下
 	bool tipDown_{ false };
 	float arrowX_{ 0.f };
 
 	// 逻辑尺寸（物理像素 = 逻辑 × dpi）
-	static constexpr float kContentW{ 202.f };
-	static constexpr float kPad{ 4.f };
+	static constexpr float kContentW{ 200.f };   // 与颜色选择器同宽
+	// 内容到气泡可见边缘留 4：气泡描边/抗锯齿会占掉约 2px，所以这里用 6。
+	static constexpr float kPad{ 6.f };
 	// 搜索框 / 选项 / 属性栏的字体框统一 24 高（与水印、序号输入框一致）
 	static constexpr float kSearchH{ 24.f };
 	static constexpr float kGap{ 4.f };
-	static constexpr float kListH{ 192.f };   // 8 行 × 24
+	static constexpr float kListH{ 220.f };   // 8 行 × 24 + 7 个 4 间距
 	static constexpr float kRowH{ 24.f };
+	static constexpr float kRowGap{ 4.f };    // 选项上下间距
 	static constexpr float kScrollW{ 4.f };
 	// 选项行右缘到滚动条固定 4px；滚动条右缘到面板边仍跟 kPad 一致
 	static constexpr float kRowRightGap{ 4.f };

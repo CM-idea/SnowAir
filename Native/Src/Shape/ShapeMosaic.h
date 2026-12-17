@@ -7,7 +7,7 @@ class ShapeMosaic : public ShapeArea
 public:
 	static constexpr uint64_t kTag = 1ull << 9;
 	virtual uint64_t typeMask() const override { return kTag | ShapeArea::kTag; }
-	ShapeMosaic(AnnotHost* win);
+	ShapeMosaic(AnnotHost* win, bool invert = false);
 	std::unique_ptr<ShapeBase> clone(AnnotHost* host) const override
 	{
 		auto p = std::make_unique<ShapeMosaic>(*this);
@@ -22,6 +22,7 @@ public:
 	float stylePrimarySize() const override { return strokeWidth; }
 	// 重新采样并生成效果位图：下层标注移动或改样式后必须调用，否则滤镜中仍是旧内容
 	void rebuildEffect() { buildEffectBitmap(); }
+	bool isInvert() const { return invert; }
 protected:
 	void onGeometryChanged() override;
 	void onGeometrySettled() override;
@@ -32,6 +33,7 @@ private:
 	D2D1_RECT_F sampleAabb() const; // 旋转后轴对齐包围盒
 	void mosaicPixels(BYTE* bits, UINT32 pitch, UINT32 width, UINT32 height, int blockSize);
 	void blurPixels(BYTE* bits, UINT32 pitch, UINT32 width, UINT32 height, int radius);
+	void invertPixels(BYTE* bits, UINT32 pitch, UINT32 width, UINT32 height);
 private:
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
 	Microsoft::WRL::ComPtr<ID2D1Bitmap> mosaicBitmap;
@@ -42,4 +44,6 @@ private:
 	D2D1_RECT_F mosaicSample{ 0, 0, 0, 0 }; // 含 pad 的取样区（轴对齐）
 	float strokeWidth{ 1.f };
 	bool isBlur{ false };
+	bool invert{ false };
+	uint32_t effectSeed_{ 0 };   // 马赛克/模糊的噪声种子（同一形状重建时保持稳定）
 };

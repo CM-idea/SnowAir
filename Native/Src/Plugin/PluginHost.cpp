@@ -150,7 +150,7 @@ std::vector<Setting::HistoryItem> g_entries;
 std::vector<std::wstring> g_entryTags;
 /* 剪贴板分页窗口 + id → 条目指针：信封按条取 label/正文时不再复制整份文本。 */
 std::shared_ptr<const std::vector<Setting::ClipboardItem>> g_clipSnapshot;
-/* 分页窗口：打开信封只取第一页（1000 条），插件滚到底再调 LoadMore。
+    /* 分页窗口：打开信封只取第一页（100 条），插件滚到底再调 LoadMore。
    库不可用（加密模式）时退回整份快照（g_clipSnapshot）。 */
 std::deque<Setting::ClipboardItem> g_clipPage;
 size_t g_clipOffset = 0;

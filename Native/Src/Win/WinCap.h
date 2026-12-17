@@ -113,6 +113,11 @@ public:
 	void onHistoryChanged() override;
 	bool queryMainBarAnchor(MainBarAnchor& out) const override;
 	void forwardKey(UINT key) override;
+	// 属性栏输入框开始/结束编辑：编辑期间临时让出全局 Esc，结束后再收回。
+	void onTextInputEditingChanged(bool editing) override;
+	void onEyedropperPicking(bool on) override;
+	bool copyFrozenSnapshot(POINT& origin, int& width, int& height,
+		std::vector<BYTE>& bgra) override;
 	// 点完工具栏 / 属性栏后把键盘焦点拉回会话窗口：浮栏是 WS_EX_NOACTIVATE，
 	// 点完焦点会留在栏上，窗口内按键要转发一圈才回来，字符键还会先被输入法吃掉一次。
 	void refocusSessionWindow(bool reclaimForeground = false);
@@ -132,6 +137,8 @@ public:
 	bool commandFromChord(const std::wstring& chord);
 	// 执行一条命令（窗口内按键与全局钩子**共用**这一段）；查表在 commandKey
 	bool runCommand(const std::wstring& id);
+	// 查找元素阶段沿用上次截图的选区，直接进入调整阶段（上次选区从 local.json 读取）
+	bool reuseLastSelection();
 	// 当前界面掩码（截图 / 录屏 / 全屏画布）
 	unsigned currentSurface() const;
 	// 会话期间把「系统按键」里的临时全局键挂到钩子上；surface=0 表示撤掉。
@@ -159,6 +166,8 @@ public:
 	void startVideo();
 	void startOcr();
 	void startTranslate();
+	// 目标语言切换后：用当前选区按新方向重新翻译（识别结果走缓存）。
+	void retranslateSelection();
 	void clearOcrPanel();
 	// 识别/翻译浮层是后建的 TOPMOST 窗口，会压在工具栏/属性栏上；
 	// 把它重新压到这两扇窗下面（点击浮层后也要保持）。
@@ -212,6 +221,8 @@ public:
 	bool longCopyToClipboard();
 	// 真正开录：藏信息栏、洞穿选区、鼠标穿透
 	void beginVideoCapture();
+	// 开录前同步重绘选框层并等一帧合成（动图第一帧不残留旧选框）
+	void syncVideoOverlay();
 	void setRecordPaused(bool on);
 	// 返回 false = 现在不处于录屏阶段，这次切换被拒。
 	// 调用方（工具栏）**先问结果再点亮按钮**：否则会出现"按钮亮的是箭头、工具/属性栏还是标注"。
@@ -279,6 +290,8 @@ private:
 	void copyCurrentStage();
 	void onDown(POINT pos, bool isRight);
 	void startOcrInternal(bool translateMode);
+	void showTranslateLangBar();
+	void hideTranslateLangBar();
 	// —— 框选后自动扫码 ——
 	// 选区停稳一小会儿才扫（拖动过程中每一下都扫纯属浪费）；结果回投时用代际号丢弃过期的。
 	// immediate=true：框选定格那一下直接开扫，不等去抖 —— 这是用户感知最强的一步。
@@ -374,6 +387,7 @@ private:
 	std::unique_ptr<CapLong> capLong;
 	std::unique_ptr<CapVideo> capVideo;
 	std::unique_ptr<ToolOcr> toolOcr;
+	uint64_t ocrRunId_{ 0 };   // 识别/翻译请求代次：结果回来时代次变了就丢弃
 	std::unique_ptr<ToolQrcode> toolQrcode;
 	std::unique_ptr<SelectionChrome> chrome_;
 	Ling::Canvas* canvas{ nullptr };

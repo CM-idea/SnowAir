@@ -25,7 +25,9 @@ namespace HotkeyHook
 	// 鼠标穿透、隐藏/显示工具栏）。只在对应会话期间存在，会话结束传空表即撤。
 	// 实现上是与主绑定**合并**后整体重装 —— 同一条钩子，不另起一个。
 	// 会话绑定**优先**匹配：录屏时 F1 为"开始/暂停录制"，不应被全局热键的"区域截图"截获。
-	void setSessionBindings(std::vector<Binding> bindings);
+	// allow 在钩子线程执行，返回 false 时会话绑定不生效、也不吞键。
+	// 用于属性栏 / 画布文字编辑期间临时把按键交还给输入法。
+	void setSessionBindings(std::vector<Binding> bindings, std::function<bool()> allow = {});
 	// 「窗口内按键」：会话窗口的**无修饰键**系统按键（`、1~9、W/Q/F…）。
 	// 中文输入法会把这些键直接吃掉，窗口收不到 WM_KEYDOWN（切到英文就正常）——
 	// 这类键只能在低级钩子上按**物理键位**判定。allow 在钩子线程执行，必须瞬时、无锁，

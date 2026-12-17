@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cwctype>
 #include "../Lang.h"
+#include "../TextInitials.h"
 #include "ToolFontPanel.h"
 #include "ToolSub.h"
 #include "SystemFonts.h"
@@ -250,8 +251,12 @@ void ToolFontPanel::applyTipDirection(bool tipDown)
 
 void ToolFontPanel::refreshSize()
 {
-	// 属性气泡：内容 202 宽，外加四周投影余量与尖角高度
-	const float logicW = kContentW + ToolbarTheme::shadowPad * 2.f;
+	// 属性气泡：字体下拉内容 200 宽（与颜色选择器同宽），外加投影余量与尖角高度
+	// 语言列表复用同一外壳，但和翻译属性栏同宽（语种名比字体名短，不需要 202 宽）。
+	float contentW = kContentW;
+	if (languageMode_ && owner && owner->dpi > 0.f && owner->w > 0.f)
+		contentW = owner->w / owner->dpi;
+	const float logicW = contentW + ToolbarTheme::shadowPad * 2.f;
 	const float logicH = kPad * 2.f + kSearchH + kGap + kListH
 		+ ToolbarTheme::caretSize + ToolbarTheme::shadowPad * 2.f;
 	setSize(logicW, logicH);
@@ -322,11 +327,13 @@ void ToolFontPanel::paintList()
 	auto brushThumb = makeBrush(Icon::ColorDisabled);
 
 	const float rh = rowH();
+	const float step = rowStep();
 	const float rowRightEdge = rowRight();
 	const int n = static_cast<int>(matches.size());
 
 	if (n == 0) {
-		auto lay = Ling::D2D::makeTextLayout(Lang::get(L"tool.fontEmpty"), 12.f * dpi);
+		auto lay = Ling::D2D::makeTextLayout(
+			Lang::get(languageMode_ ? L"setting.noMatch" : L"tool.fontEmpty"), 12.f * dpi);
 		if (lay) {
 			DWRITE_TEXT_METRICS tm{};
 			lay->GetMetrics(&tm);
@@ -338,21 +345,26 @@ void ToolFontPanel::paintList()
 		return;
 	}
 
+	const bool langs = languageMode_;
 	const auto& fonts = SystemFonts::list();
 	// 「当前字体」的族名：空 = 用默认字体（微软雅黑），否则高亮/选中会落到第一项
 	const std::wstring selectedFamily = (owner && !owner->textFontFamily.empty())
 		? owner->textFontFamily : SystemFonts::defaultFamily();
-	const int first = (std::max)(0, static_cast<int>(std::floor(scrollY / rh)));
-	const int last = (std::min)(n - 1, static_cast<int>(std::floor((scrollY + H) / rh)));
+	const int first = (std::max)(0, static_cast<int>(std::floor(scrollY / step)));
+	const int last = (std::min)(n - 1, static_cast<int>(std::floor((scrollY + H) / step)));
 
 	for (int i = first; i <= last; i++) {
-		const int fontIndex = matches[i];
-		if (fontIndex < 0 || fontIndex >= static_cast<int>(fonts.size())) continue;
-		const auto& entry = fonts[fontIndex];
-		const float y = static_cast<float>(i) * rh - scrollY;
+		const int idx = matches[i];
+		const bool valid = langs
+			? (idx >= 0 && idx < static_cast<int>(languageOptions_.size()))
+			: (idx >= 0 && idx < static_cast<int>(fonts.size()));
+		if (!valid) continue;
+		const bool isSelected = langs
+			? _wcsicmp(languageOptions_[(size_t)idx].code.c_str(), currentLanguage_.c_str()) == 0
+			: _wcsicmp(fonts[(size_t)idx].family.c_str(), selectedFamily.c_str()) == 0;
+		const float y = static_cast<float>(i) * step - scrollY;
 		const bool isCurrent = i == current;
 		const bool isHover = i == hover;
-		const bool isSelected = _wcsicmp(entry.family.c_str(), selectedFamily.c_str()) == 0;
 
 		// 悬停 / 键盘选中 = 一条浅底圆角行（与文件格式下拉的 hover 完全一致）
 		if (isCurrent || isHover) {
@@ -361,7 +373,8 @@ void ToolFontPanel::paintList()
 				brushHover.Get());
 		}
 
-		auto lay = Ling::D2D::makeTextLayout(entry.display, 12.f * dpi);
+		auto lay = Ling::D2D::makeTextLayout(
+			langs ? languageOptions_[(size_t)idx].label : fonts[(size_t)idx].display, 12.f * dpi);
 		if (!lay) continue;
 		lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 		DWRITE_TEXT_METRICS tm{};
@@ -393,6 +406,11 @@ float ToolFontPanel::rowH() const
 	return kRowH * dpi;
 }
 
+float ToolFontPanel::rowStep() const
+{
+	return (kRowH + kRowGap) * dpi;
+}
+
 float ToolFontPanel::rowRight() const
 {
 	if (!listCanvas) return 0.f;
@@ -409,13 +427,15 @@ float ToolFontPanel::viewH() const
 
 float ToolFontPanel::maxScroll() const
 {
-	const float contentH = static_cast<float>(matches.size()) * rowH();
+	const float contentH = matches.empty() ? 0.f
+		: static_cast<float>(matches.size()) * rowStep() - kRowGap * dpi;
 	return (std::max)(0.f, contentH - viewH());
 }
 
 float ToolFontPanel::thumbH() const
 {
-	const float contentH = static_cast<float>(matches.size()) * rowH();
+	const float contentH = matches.empty() ? 0.f
+		: static_cast<float>(matches.size()) * rowStep() - kRowGap * dpi;
 	if (contentH <= viewH() || contentH <= 0.f) return viewH();
 	return (std::max)(22.f * dpi, viewH() * viewH() / contentH);
 }
@@ -431,8 +451,8 @@ float ToolFontPanel::thumbY() const
 void ToolFontPanel::setScroll(float y)
 {
 	// 选项必须整行出现：滚动量吸附到行高整数倍，顶部/底部不会露出半行字。
-	const float rh = rowH();
-	const float snapped = std::round(y / rh) * rh;
+	const float step = rowStep();
+	const float snapped = std::round(y / step) * step;
 	const float next = std::clamp(snapped, 0.f, maxScroll());
 	if (std::fabs(next - scrollY) < 0.01f) return;
 	scrollY = next;
@@ -446,8 +466,10 @@ int ToolFontPanel::rowAt(POINT pos) const
 	const float ly = static_cast<float>(pos.y) - listCanvas->y;
 	if (lx < 0.f || lx >= listCanvas->w || ly < 0.f || ly >= listCanvas->h) return -1;
 	if (lx >= rowRight()) return -1;
-	const int idx = static_cast<int>((ly + scrollY) / rowH());
+	const float y = ly + scrollY;
+	const int idx = static_cast<int>(std::floor(y / rowStep()));
 	if (idx < 0 || idx >= static_cast<int>(matches.size())) return -1;
+	if (y - static_cast<float>(idx) * rowStep() >= rowH()) return -1;   // 落在选项之间的空隙
 	return idx;
 }
 
@@ -476,6 +498,22 @@ void ToolFontPanel::updateHover(POINT pos)
 void ToolFontPanel::rebuildMatches()
 {
 	matches.clear();
+	if (languageMode_) {
+		if (searchKeys.size() != languageOptions_.size()) {
+			searchKeys.clear();
+			searchKeys.reserve(languageOptions_.size());
+			for (const auto& opt : languageOptions_) {
+				searchKeys.push_back(lowerCopy(
+					opt.label + L"\n" + opt.code + L"\n" + TextInitials::abbreviation(opt.label)));
+			}
+		}
+		const std::wstring q = lowerCopy(trimSpaces(query));
+		for (size_t i = 0; i < languageOptions_.size(); ++i) {
+			if (q.empty() || searchKeys[i].find(q) != std::wstring::npos)
+				matches.push_back(static_cast<int>(i));
+		}
+		return;
+	}
 	const auto& fonts = SystemFonts::list();
 	if (searchKeys.size() != fonts.size()) {
 		searchKeys.clear();
@@ -504,9 +542,13 @@ void ToolFontPanel::scrollToCurrent()
 		scrollY = 0.f;
 		return;
 	}
+	if (current < 0) {
+		scrollY = 0.f;
+		return;
+	}
 	current = std::clamp(current, 0, static_cast<int>(matches.size()) - 1);
 	const float rh = rowH();
-	const float top = static_cast<float>(current) * rh;
+	const float top = static_cast<float>(current) * rowStep();
 	const float bottom = top + rh;
 	if (top < scrollY) scrollY = top;
 	else if (bottom > scrollY + viewH()) scrollY = bottom - viewH();
@@ -527,6 +569,14 @@ void ToolFontPanel::moveCurrent(int delta)
 void ToolFontPanel::pickCurrent()
 {
 	if (current < 0 || current >= static_cast<int>(matches.size())) return;
+	if (languageMode_) {
+		const int idx = matches[(size_t)current];
+		if (idx < 0 || idx >= static_cast<int>(languageOptions_.size())) return;
+		const std::wstring code = languageOptions_[(size_t)idx].code;
+		if (languagePicked_) languagePicked_(code);
+		closePanel();
+		return;
+	}
 	const auto& fonts = SystemFonts::list();
 	const int fontIndex = matches[current];
 	if (fontIndex < 0 || fontIndex >= static_cast<int>(fonts.size())) return;
@@ -544,20 +594,51 @@ void ToolFontPanel::updateSearchHint()
 	else searchHint->hide();
 }
 
+void ToolFontPanel::applySearchText()
+{
+	const std::wstring tip = Lang::get(languageMode_ ? L"setting.langSearch" : L"tool.fontSearch");
+	if (searchBox) searchBox->setPlaceholder(tip);
+	if (searchHint) searchHint->setText(tip);
+	updateSearchHint();
+}
+
 void ToolFontPanel::open(const RECT& workArea)
+{
+	languageMode_ = false;
+	applySearchText();
+	openInternal(workArea);
+}
+
+void ToolFontPanel::openLanguages(const RECT& workArea,
+	const std::vector<LanguageOption>& options, const std::wstring& currentCode,
+	std::function<void(const std::wstring&)> onPick)
+{
+	languageMode_ = true;
+	languageOptions_ = options;
+	currentLanguage_ = currentCode;
+	languagePicked_ = std::move(onPick);
+	searchKeys.clear();
+	applySearchText();
+	openInternal(workArea);
+}
+
+void ToolFontPanel::openInternal(const RECT& workArea)
 {
 	// 先把窗口搬到字体框所在屏让 DPI 落定，再按真实 dpi 算尺寸（同 ToolColorPanel）
 	if (!open_ && hwnd && owner && owner->hwnd) {
 		float left{ 0.f }, top{ 0.f }, tw{ 0.f }, th{ 0.f };
-		owner->getFontTriggerRect(left, top, tw, th);
+		if (languageMode_) owner->getTranslateLangTriggerRect(left, top, tw, th);
+		else owner->getFontTriggerRect(left, top, tw, th);
 		ToolbarChrome::settleDpiAt(this, static_cast<int>(left), static_cast<int>(top));
 	}
 	applyOwnerDpi();
 	refreshSize();
 
-	// 首次打开才真正枚举系统字体；同时把属性栏字体框的显示名换成当前界面语言
-	SystemFonts::list();
-	if (owner) owner->updateFontTrigger();
+	if (!languageMode_) {
+		// 首次打开才真正枚举系统字体；同时把属性栏字体框的显示名换成当前界面语言
+		SystemFonts::list();
+		if (owner) owner->updateFontTrigger();
+	}
 
 	syncingSearch = true;
 	if (searchBox) searchBox->setText(L"");
@@ -567,8 +648,8 @@ void ToolFontPanel::open(const RECT& workArea)
 	if (searchClear) searchClear->setVisible(false);
 	rebuildMatches();
 
-	current = 0;
-	if (owner) {
+	current = languageMode_ ? -1 : 0;
+	if (owner && !languageMode_) {
 		// 字体族名空 = 用默认字体（微软雅黑）：展开时也要选中并滚到它，而不是落到第一项
 		const std::wstring curFamily = owner->textFontFamily.empty()
 			? SystemFonts::defaultFamily() : owner->textFontFamily;
@@ -579,6 +660,18 @@ void ToolFontPanel::open(const RECT& workArea)
 				&& _wcsicmp(fonts[fi].family.c_str(), curFamily.c_str()) == 0) {
 				current = static_cast<int>(i);
 				break;
+			}
+		}
+	}
+	else if (languageMode_) {
+		if (!currentLanguage_.empty() && _wcsicmp(currentLanguage_.c_str(), L"auto") != 0) {
+			for (size_t i = 0; i < matches.size(); i++) {
+				const int idx = matches[i];
+				if (idx >= 0 && idx < static_cast<int>(languageOptions_.size())
+					&& _wcsicmp(languageOptions_[(size_t)idx].code.c_str(), currentLanguage_.c_str()) == 0) {
+					current = static_cast<int>(i);
+					break;
+				}
 			}
 		}
 	}
@@ -630,7 +723,10 @@ void ToolFontPanel::updatePosition(const RECT& workArea)
 	applyOwnerDpi();
 	// 与其它属性气泡同一套落点：贴属性栏外侧、间距 propBubbleGap，尖角指向字体框中心
 	float left{ 0.f }, top{ 0.f }, tw{ 0.f }, th{ 0.f };
-	if (owner) owner->getFontTriggerRect(left, top, tw, th);
+	if (owner) {
+		if (languageMode_) owner->getTranslateLangTriggerRect(left, top, tw, th);
+		else owner->getFontTriggerRect(left, top, tw, th);
+	}
 	const float triggerCX = left + tw * 0.5f;
 	const float subPad = ToolbarTheme::shadowPad * dpi;
 	const float gap = ToolbarTheme::propBubbleGap;

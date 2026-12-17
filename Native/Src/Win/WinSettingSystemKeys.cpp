@@ -110,7 +110,6 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 			// 局部放大：说明连按两次修饰键 / 修饰键+滚轮调倍率
 			if (id == L"cmd_toggle_magnifier")
 				SettingUi::helpTipButton(r.labRow, Lang::get(L"cmdkey.localMagnifierKeyTip"));
-
 			// 只读 / 未实装行：键位框换成只读展示框（不给手型、不可点），行名称保持正常色
 			if (!editable) {
 				SettingUi::staticBox(r.ctrlBox, chordDisplay(chord), kKeyBoxW);

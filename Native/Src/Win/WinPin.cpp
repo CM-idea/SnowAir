@@ -760,7 +760,10 @@ void WinPin::onCreated()
 	show();
 	if (Setting::get()->getPinAutoOcr() && !hasPinAnimation()) toggleOcrPanel();
 	if (hasPinAnimation()) startPinAnimationTimer();
-	if (!WinCap::get()) CaptureEsc::claim(hwnd);
+	// Esc 的归属看鼠标是否悬停在贴图上（不是看窗口焦点）：悬停时临时占住全局 Esc，
+	// 移开就释放；定时轮询兜住贴图在光标下出现 / 被别的窗口盖住 / 会话抢走 Esc 的情况。
+	updateHoverEsc();
+	setTimer(kEscHoverPollMs, kEscHoverTimerId);
 }
 
 D2D1_RECT_F WinPin::lockBtnRect() const
@@ -917,6 +920,37 @@ void WinPin::pollLockHold()
 		lockHoldProgress_ = progress;
 		refresh();
 	}
+}
+
+void WinPin::updateHoverEsc()
+{
+	if (!hwnd || isClosed) {
+		if (hwnd) CaptureEsc::release(hwnd);
+		return;
+	}
+	bool hover = cursorOverPin();
+	// 贴图必须是前台窗口且鼠标停在贴图上，才临时接管 Esc。
+	// 截图 / 录屏会话期间 Esc 归会话；属性栏输入框编辑中 Esc 归输入框，贴图都不抢。
+	if (hover && GetForegroundWindow() != hwnd) hover = false;
+	if (hover && (WinCap::get() || ToolSub::textInputActive())) hover = false;
+	if (hover) {
+		if (!CaptureEsc::isOwner(hwnd)) CaptureEsc::claim(hwnd);
+	}
+	else if (CaptureEsc::isOwner(hwnd)) {
+		CaptureEsc::release(hwnd);
+	}
+}
+
+bool WinPin::cursorOverPin() const
+{
+	if (!hwnd || isClosed || !IsWindowVisible(hwnd)) return false;
+	POINT pt{};
+	RECT rc{};
+	if (!GetCursorPos(&pt) || !GetWindowRect(hwnd, &rc)) return false;
+	if (pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom) return false;
+	// 贴图被别的窗口盖住时不算“在贴图上”；鼠标下的根窗口必须就是这张贴图。
+	HWND under = WindowFromPoint(pt);
+	return under && GetAncestor(under, GA_ROOT) == hwnd;
 }
 
 WinPin::HoverBtn WinPin::hitHoverBtn(POINT pos) const
@@ -1287,6 +1321,7 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 
 void WinPin::onMove(POINT pos)
 {
+	updateHoverEsc();
 	// 鼠标移出贴图（mouseLeave 以 INT_MAX 回调进来）：结束这次的"滚轮调透明度"会话，
 	// 下次重新悬停仍按常规显示原图（见 effectiveOpacity）。
 	if (!isMouseIn) opacityWheelShown = false;
@@ -1412,6 +1447,10 @@ void WinPin::annotAfterEmptyToolUp()
 
 void WinPin::onTimerCB(UINT id)
 {
+	if (id == kEscHoverTimerId) {
+		updateHoverEsc();
+		return;
+	}
 	if (id == PinShake::kTimerId) {
 		PinShake::tick(shakeState, hwnd);
 		return;
@@ -1513,7 +1552,7 @@ void WinPin::onKey(UINT key)
 	}
 	else if (key == VK_ESCAPE) {
 		if (editing) finishEditing(false);
-		else close();
+		else if (cursorOverPin() && GetForegroundWindow() == hwnd) close();
 	}
 }
 

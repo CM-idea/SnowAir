@@ -11,9 +11,13 @@
 #include <vector>
 #include <wrl/client.h>
 #include "../Tool/IconCodes.h"
+#include "../Tool/ColorSwatch.h"
 #include "../Tool/ToolbarChrome.h"
+#include "../Tool/ToolbarStore.h"
+#include "../Util.h"
 #include "ImageEditTheme.h"
 #include "ImageEditColorPopup.h"
+#include "ScreenCapture.h"
 
 using namespace Microsoft::WRL;
 
@@ -44,6 +48,7 @@ namespace {
     constexpr float kPadL{ 14.f }, kPadT{ 14.f }, kPadB{ 11.f };
     constexpr float kPanelW{ 200.f }, kPanelH{ 292.f };
     constexpr float kBoardW{ 174.f }, kBoardH{ 140.f }, kBoardRadius{ 10.f };
+    constexpr float kPanelRadius{ 15.f };                   // 截图浮动与图片编辑器取色器统一外框圆角
     constexpr float kRowGap{ 12.f };                        // 色板 → 滑条行
     constexpr float kStripW{ 132.f }, kStripH{ 12.f }, kStripRadius{ 6.f };
     constexpr float kStripGapY{ 14.f };                     // 色相条 → 透明度条
@@ -72,6 +77,81 @@ namespace {
     const uint32_t kPresets[6]{
         0xFF272CFF, 0x00FF40FF, 0x1677FFFF, 0xFFCC00FF, 0x0F0F0FFF, 0xFFFFFFFF
     };
+
+    // 取色器有两套互不关联的主题：
+    //   · 图片编辑器内嵌取色器 → 跟随软件外观（浅色 / 深色）
+    //   · 截图 / 贴图工具栏的浮动取色器 → 跟随工具栏主题
+    struct PickerPalette
+    {
+        uint32_t windowBg{ 0x262626FF };
+        uint32_t border{ 0x333333FF };
+        uint32_t inputBg{ 0x232323FF };
+        uint32_t controlBg{ 0x232323FF };
+        uint32_t controlHover{ 0x333333FF };
+        uint32_t fg{ 0xFAFAFAFF };
+        uint32_t fgMuted{ 0xA3A3A3FF };
+        uint32_t placeholder{ 0x737373FF };
+        uint32_t unitDim{ 0xFFFFFF33 };
+        bool dark{ true };
+    };
+
+    uint32_t pickerWithAlpha(uint32_t c, uint32_t a)
+    {
+        return (c & 0xFFFFFF00u) | (a & 0xFFu);
+    }
+
+    uint32_t pickerMixColor(uint32_t a, uint32_t b, float t)
+    {
+        auto mix = [t](uint32_t x, uint32_t y) {
+            return (int)std::lround((float)x + ((float)y - (float)x) * t);
+        };
+        const uint32_t r = (uint32_t)mix((a >> 24) & 0xFF, (b >> 24) & 0xFF);
+        const uint32_t g = (uint32_t)mix((a >> 16) & 0xFF, (b >> 16) & 0xFF);
+        const uint32_t bl = (uint32_t)mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
+        const uint32_t al = (uint32_t)mix(a & 0xFF, b & 0xFF);
+        return (r << 24) | (g << 16) | (bl << 8) | al;
+    }
+
+    bool pickerColorIsDark(uint32_t c)
+    {
+        const float r = (float)((c >> 24) & 0xFF);
+        const float g = (float)((c >> 16) & 0xFF);
+        const float b = (float)((c >> 8) & 0xFF);
+        return (0.2126f * r + 0.7152f * g + 0.0722f * b) < 128.f;
+    }
+
+    PickerPalette imageEditPickerPalette()
+    {
+        PickerPalette p;
+        p.windowBg = ImageEditTheme::windowBg;
+        p.border = ImageEditTheme::cardLine;
+        p.inputBg = ImageEditTheme::inputBg;
+        p.controlBg = ImageEditTheme::trackBg;
+        p.controlHover = ImageEditTheme::hoverBg;
+        p.fg = ImageEditTheme::fg;
+        p.fgMuted = ImageEditTheme::fgMuted;
+        p.placeholder = ImageEditTheme::placeholder;
+        p.unitDim = ImageEditTheme::unitDim;
+        p.dark = ImageEditTheme::dark;
+        return p;
+    }
+
+    PickerPalette toolbarPickerPalette()
+    {
+        const ToolbarStore::Colors c = ToolbarStore::current();
+        PickerPalette p;
+        p.windowBg = c.primary;
+        p.border = pickerWithAlpha(c.icon, 0x26u);
+        p.inputBg = c.hover;
+        p.controlBg = c.hover;
+        p.controlHover = pickerMixColor(c.hover, c.icon, 0.10f);
+        p.fg = c.icon;
+        p.fgMuted = pickerWithAlpha(c.icon, 0xB3u);
+        p.placeholder = pickerWithAlpha(c.icon, 0x66u);
+        p.unitDim = pickerWithAlpha(c.icon, 0x99u);
+        p.dark = pickerColorIsDark(c.primary);
+        return p;
+    }
 
     // 本文件内部统一用 packed RGB（0x00RRGGBB）表示颜色，透明度单独用 percent；
     // Ling 的 uint32 颜色是 RRGGBBAA，只在 apply 回调与色块赋值时转换。
@@ -141,6 +221,12 @@ namespace {
     public:
         explicit ChromeCanvas(Ling::WinBase* w) : Ling::Canvas(w) {}
         uint32_t bg{ 0x262626FF };
+        uint32_t borderRgba{ 0x333333FF };
+        // 截图工具栏的独立浮窗：同一块底板改成「描边气泡 + 指向色块的箭头」。
+        bool bubble{ false };
+        float bubbleArrowX{ 0.f };
+        bool bubbleTipDown{ false };
+        bool bubbleBorderless{ false };
 
         void layout() override
         {
@@ -157,8 +243,15 @@ namespace {
             ComPtr<ID2D1SolidColorBrush> brush;
             ctx->CreateSolidColorBrush(Ling::Color(bg).getD2DColor(), brush.GetAddressOf());
             if (brush && w > 0.f && h > 0.f) {
-                ToolbarChrome::paintRoundBar(ctx, D2D1::RectF(0.f, 0.f, w, h),
-                    20.f * d, brush.Get(), 0.f);
+                if (bubble) {
+                    ToolbarChrome::paintPropBubble(ctx, w, h, d, brush.Get(), bubbleArrowX,
+                        bubbleTipDown, bubbleBorderless ? 0.f : ToolbarTheme::borderWidth, borderRgba,
+                        kPanelRadius);
+                }
+                else {
+                    ToolbarChrome::paintRoundBar(ctx, D2D1::RectF(0.f, 0.f, w, h),
+                        kPanelRadius * d, brush.Get(), 0.f);
+                }
             }
             finishPaint();
         }
@@ -317,6 +410,9 @@ namespace {
             if (draw) draw(ctx, bw, bh);
             ctx->SetTarget(prevTarget.Get());
             ctx->SetTransform(prevXf);
+            // 这个位图马上会被当源贴回同一个 DeviceContext：按 Direct2D 的约定，
+            // 作为渲染目标写完后再当源使用必须先 Flush（否则第一帧可能读到还没写入的空位图）。
+            ctx->Flush();
             return bmp;
         }
 
@@ -502,11 +598,16 @@ namespace {
     class PickLoupe : public Ling::WinBase
     {
     public:
-        explicit PickLoupe(Ling::WinBase* owner)
+        PickLoupe(Ling::WinBase* owner, const PickerPalette& pal, bool externalSnapshot = false)
+            : palette(pal)
         {
             dpi = (owner && owner->dpi > 0.f) ? owner->dpi : 1.f;
             w = kW * dpi;
             h = kH * dpi;
+            // 取一帧完整桌面的静态快照，之后的跟随只从内存里采 7×7：
+            // GDI 读屏实测单次约 16ms 且与刷新率同步，每移动一次就 BitBlt 会让放大镜明显落后。
+            // 必须在创建放大镜窗口前抓，避免把放大镜自己的上一帧采进去。
+            if (!externalSnapshot) prepareSnapshot();
             createNativeWindow(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT, WS_POPUP);
             if (owner && owner->hwnd && hwnd)
@@ -522,9 +623,28 @@ namespace {
 
         ~PickLoupe()
         {
-            if (dib_) { DeleteObject(dib_); dib_ = nullptr; }
-            if (memDc_) { DeleteDC(memDc_); memDc_ = nullptr; }
             if (hwnd) { close(); hwnd = nullptr; }
+        }
+
+        void setExternalSnapshot(POINT origin, int w, int h, std::vector<BYTE> bgra)
+        {
+            snapshotRect_ = RECT{ origin.x, origin.y, origin.x + w, origin.y + h };
+            snapshotW_ = w;
+            snapshotH_ = h;
+            snapshot_ = std::move(bgra);
+        }
+
+        bool sampleColorAt(POINT screen, uint32_t& rgb) const
+        {
+            if (snapshotW_ <= 0 || snapshotH_ <= 0) return false;
+            const int x = screen.x - snapshotRect_.left;
+            const int y = screen.y - snapshotRect_.top;
+            if (x < 0 || y < 0 || x >= snapshotW_ || y >= snapshotH_) return false;
+            const size_t off = ((size_t)y * snapshotW_ + x) * 4;
+            if (off + 4 > snapshot_.size()) return false;
+            const BYTE* p = snapshot_.data() + off;
+            rgb = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+            return true;
         }
 
         // 跟随光标（屏幕坐标），刷新放大格与色号。
@@ -564,10 +684,10 @@ namespace {
                 ctx->CreateSolidColorBrush(Ling::Color(rgba).getD2DColor(), b.GetAddressOf());
                 return b;
             };
-            const auto white = brush(ImageEditTheme::windowBg);   // 跟随软件主题
-            const auto line = brush(ImageEditTheme::cardLine);
-            const uint32_t gridRgba = ImageEditTheme::dark ? 0xFFFFFF26u : 0x0000001Au;
-            const uint32_t hubRgba = ImageEditTheme::dark ? 0xFFFFFFAAu : 0x00000088u;
+            const auto white = brush(palette.windowBg);
+            const auto line = brush(palette.border);
+            const uint32_t gridRgba = palette.dark ? 0xFFFFFF26u : 0x0000001Au;
+            const uint32_t hubRgba = palette.dark ? 0xFFFFFFAAu : 0x00000088u;
             const D2D1_ROUNDED_RECT panel = D2D1::RoundedRect(
                 D2D1::RectF(0.5f, 0.5f, pw - 0.5f, ph - 0.5f), 10.f * d, 10.f * d);
             if (white) ctx->FillRoundedRectangle(panel, white.Get());
@@ -648,15 +768,17 @@ namespace {
             }
             if (!hintLay_) makeLayout(hintLay_, L"单击确认颜色", L"Microsoft YaHei UI", 10.f);
             if (!iconLay_) makeLayout(iconLay_, Icon::Cursor, Icon::Family, 16.f);
-            drawText(ctx, hexLay_.Get(), ImageEditTheme::fg, sx + 21.f * d, sy - 1.f * d);
+            drawText(ctx, hexLay_.Get(), palette.fg, sx + 21.f * d, sy - 1.f * d);
             // 提示行：光标1 图标（\ue634）+「单击确认颜色」
-            drawText(ctx, iconLay_.Get(), ImageEditTheme::fgMuted, sx, 38.f * d);
-            drawText(ctx, hintLay_.Get(), ImageEditTheme::fgMuted, sx + 21.f * d, 40.f * d);
+            drawText(ctx, iconLay_.Get(), palette.fgMuted, sx, 38.f * d);
+            drawText(ctx, hintLay_.Get(), palette.fgMuted, sx + 21.f * d, 40.f * d);
 
             if (line) ctx->DrawRoundedRectangle(panel, line.Get(), 1.f * d);
         }
 
     private:
+        void prepareSnapshot();
+
         bool makeLayout(ComPtr<IDWriteTextLayout>& slot, const std::wstring& text,
             const wchar_t* family, float sizeLogical)
         {
@@ -696,56 +818,73 @@ namespace {
             if (b) ctx->DrawTextLayout(D2D1::Point2F(x, y), lay, b.Get());
         }
 
-        // 以光标为中心抓 7×7 个屏幕像素（BGRA→RGB）。
-        // DIB/内存 DC 复用：跟随时每帧 CreateDIBSection + DeleteObject 是不必要的开销。
+        // 以光标为中心取 7×7 个屏幕像素（BGRA→RGB）。
         bool capture(POINT sp)
         {
-            HDC screen = GetDC(nullptr);
-            if (!screen) return false;
-            if (!memDc_) memDc_ = CreateCompatibleDC(screen);
-            if (!dib_) {
-                BITMAPINFO bi{};
-                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bi.bmiHeader.biWidth = kGrid;
-                bi.bmiHeader.biHeight = -kGrid;
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                bi.bmiHeader.biCompression = BI_RGB;
-                dib_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &dibBits_, nullptr, 0);
-            }
-            bool ok = false;
-            if (memDc_ && dib_ && dibBits_) {
-                HGDIOBJ old = SelectObject(memDc_, dib_);
+            // 优先从进入吸色时抓好的桌面快照取样：内存读取几乎零成本，放大镜才能真正跟手。
+            if (snapshotW_ > 0 && snapshotH_ > 0 && !snapshot_.empty()) {
                 const int half = kGrid / 2;
-                ok = BitBlt(memDc_, 0, 0, kGrid, kGrid, screen, sp.x - half, sp.y - half,
-                    SRCCOPY | CAPTUREBLT) != FALSE;
-                SelectObject(memDc_, old);
-                if (ok) {
-                    const BYTE* p = static_cast<const BYTE*>(dibBits_);
-                    for (int i = 0; i < kGrid * kGrid; ++i) {
-                        cells_[i] = ((uint32_t)p[i * 4 + 2] << 16)
-                            | ((uint32_t)p[i * 4 + 1] << 8) | p[i * 4];
+                const int left = sp.x - half - snapshotRect_.left;
+                const int top = sp.y - half - snapshotRect_.top;
+                if (left >= 0 && top >= 0 && left + kGrid <= snapshotW_
+                    && top + kGrid <= snapshotH_) {
+                    for (int y = 0; y < kGrid; ++y) {
+                        const BYTE* row = snapshot_.data()
+                            + (static_cast<size_t>(top + y) * snapshotW_ + left) * 4;
+                        for (int x = 0; x < kGrid; ++x) {
+                            const BYTE* p = row + x * 4;
+                            cells_[y * kGrid + x] = (static_cast<uint32_t>(p[2]) << 16)
+                                | (static_cast<uint32_t>(p[1]) << 8) | p[0];
+                        }
                     }
+                    return true;
                 }
             }
-            ReleaseDC(nullptr, screen);
-            return ok;
+            // 快照覆盖不到（极少数情况：抓屏失败 / 桌面尺寸变化）才退回逐次读屏兜底。
+            const int half = kGrid / 2;
+            const auto pixels = Util::captureScreen(sp.x - half, sp.y - half, kGrid, kGrid);
+            if (pixels.size() != static_cast<size_t>(kGrid) * kGrid * 4) return false;
+            for (int i = 0; i < kGrid * kGrid; ++i) {
+                const BYTE* p = pixels.data() + i * 4;
+                cells_[i] = (static_cast<uint32_t>(p[2]) << 16)
+                    | (static_cast<uint32_t>(p[1]) << 8) | p[0];
+            }
+            return true;
         }
 
         static constexpr float kW{ 200.f }, kH{ 64.f };
         static constexpr int kGrid{ 7 };
         LoupeCanvas* canvas_{ nullptr };
         bool shown_{ false };
+        PickerPalette palette;
         POINT lastSp_{ -1000000, -1000000 };
         uint32_t color_{ 0 };
         uint32_t cells_[kGrid * kGrid]{};
-        HDC memDc_{ nullptr };
-        HBITMAP dib_{ nullptr };
-        void* dibBits_{ nullptr };
+        std::vector<BYTE> snapshot_;
+        RECT snapshotRect_{};
+        int snapshotW_{ 0 }, snapshotH_{ 0 };
         // 文本布局缓存（提示行/图标常驻，色号随颜色重建）
         ComPtr<IDWriteTextLayout> hexLay_, hintLay_, iconLay_;
         uint32_t hexStamp_{ 0xFFFFFFFFu };
     };
+
+    void PickLoupe::prepareSnapshot()
+    {
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw <= 0 || vh <= 0) return;
+        ScreenCapture::dropCachedFrames();
+        snapshot_ = ScreenCapture::captureOrGdi(vx, vy, vw, vh);
+        if (snapshot_.size() != static_cast<size_t>(vw) * vh * 4) {
+            snapshot_.clear();
+            return;
+        }
+        snapshotRect_ = RECT{ vx, vy, vx + vw, vy + vh };
+        snapshotW_ = vw;
+        snapshotH_ = vh;
+    }
 
     void LoupeCanvas::layout()
     {
@@ -772,11 +911,15 @@ struct ImageEditColorPicker::Impl
     Ling::Node* contentArea{ nullptr };
     std::function<void(uint32_t, int)> apply;
     std::function<void()> dismiss;
+    std::function<void(bool)> pickingChanged;
+    ImageEditColorPicker::FrozenSnapshotProvider frozenSnapshotProvider;
+    bool hasFrozenSnapshot{ false };
 
     ChromeCanvas* chrome{ nullptr };
     PickerCanvas* canvas{ nullptr };
+    PickerPalette palette;
     Ling::Button* pickBtn{ nullptr };
-    Ling::Label* swatch{ nullptr };
+    ColorSwatchCanvas* swatch{ nullptr };
     Ling::TextBox* hexBox{ nullptr };
     Ling::TextBox* alphaBox{ nullptr };
 
@@ -819,13 +962,53 @@ struct ImageEditColorPicker::Impl
         panelH = kPanelH * d;
 
         buildUi();
-        attach();
         place();
         win->refresh();
     }
 
+    void startFloating(uint32_t rgba, int pct, int minPercent, int maxPercent,
+        std::function<void(uint32_t, int)> applyFn, std::function<void()> dismissFn,
+        bool ownChrome)
+    {
+        anchor = nullptr;
+        contentArea = nullptr;
+        apply = std::move(applyFn);
+        dismiss = std::move(dismissFn);
+        minPct = std::clamp(minPercent, 0, 100);
+        maxPct = std::clamp(maxPercent, minPct + 1, 100);
+        percent = std::clamp(pct, minPct, maxPct);
+        rgb = (rgba >> 8) & 0xFFFFFFu;
+        rgbToHsv(rgb, hue, sat, val);
+        const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+        panelW = kPanelW * d;
+        panelH = kPanelH * d;
+        buildUi(ownChrome);
+        self->setPositionType(Ling::Position::Absolute);
+        self->setPosition(Ling::Edge::Left, 0.f);
+        self->setPosition(Ling::Edge::Top, 0.f);
+        baseX = 0.f;
+        baseY = 0.f;
+        lastLeft = 0.f;
+        lastTop = 0.f;
+        if (win) win->refresh();
+    }
+
+    void setFloatingBubble(float arrowX, bool tipDown, bool borderless)
+    {
+        if (!chrome) return;
+        chrome->bubbleArrowX = arrowX;
+        chrome->bubbleTipDown = tipDown;
+        chrome->bubbleBorderless = borderless;
+        if (win) win->refresh();
+    }
+
+    void setPickingChanged(std::function<void(bool)> changed)
+    {
+        pickingChanged = std::move(changed);
+    }
+
     // 宿主窗口事件：点面板外面 = 收起；面板内部交给子控件/拖动区。
-    // 这些监听在触发它的点击派发结束后才挂（宿主用调度队列延后 start），
+    // 这些监听在触发它的点击派发结束后才挂（宿主用调度队列延后 attachInput），
     // 所以不会把"打开面板的那一次按下"当成点外面。
     void attach()
     {
@@ -840,18 +1023,13 @@ struct ImageEditColorPicker::Impl
                 return;
             }
             if (picking) {
-                // 吸色模式：再点吸管 = 取消；点面板其它地方 = 取消后正常操作；
-                // 点面板外任意位置 = 取该处颜色并结束
+                // 吸色模式：再点吸管 = 取消；其余位置（包括取色器面板自身）都取色并结束。
+                // 取色器界面也会叠回冻屏快照，所以从色板/预设上吸色同样有效。
                 if (inRect(pos, kPadL, kPadT + kPickY, kPickSize, kPickSize)) {
                     stopPicking();
                     return;
                 }
-                if (hitTest(pos)) {
-                    stopPicking();
-                    onDown(pos);
-                    return;
-                }
-                // 面板外单击 = 取色。先吞掉这次按下，等本次松开也吞掉后再退出吸色，
+                // 单击 = 取色。先吞掉这次按下，等本次松开也吞掉后再退出吸色，
                 // 否则松开会落到光标下面的其它窗口，像点了别人一下。
                 pickAtClient(pos);
                 finishing = true;
@@ -898,11 +1076,7 @@ struct ImageEditColorPicker::Impl
     {
         if (!attached || !win) return;
         attached = false;
-        if (picking) {
-            picking = false;
-            loupe.reset();
-            if (win->hwnd && GetCapture() == win->hwnd) ReleaseCapture();
-        }
+        if (picking) stopPicking();
         win->onMouseDown.remove(downTok);
         win->onMouseMove.remove(moveTok);
         win->onMouseUp.remove(upTok);
@@ -927,19 +1101,24 @@ struct ImageEditColorPicker::Impl
         return pos.x >= l && pos.x < l + w * d && pos.y >= t && pos.y < t + h * d;
     }
 
-    void buildUi()
+    void buildUi(bool ownChrome = true)
     {
+        palette = ownChrome ? imageEditPickerPalette() : toolbarPickerPalette();
         self->setPositionType(Ling::Position::Absolute);
-        self->setSize(kPanelW, kPanelH);
+        const float caret = ownChrome ? 0.f : ToolbarTheme::caretSize;
+        self->setSize(kPanelW, kPanelH + caret);
         self->setBg(0);
 
         // 底板（只画一次；圆角用工具栏气泡同一套超采样绘制，无锯齿）
+        // 截图浮窗模式：底板直接画成带描边、带箭头的属性栏气泡。
         chrome = self->makeChild<ChromeCanvas>();
         chrome->setPositionType(Ling::Position::Absolute);
         chrome->setPosition(Ling::Edge::Left, 0.f);
         chrome->setPosition(Ling::Edge::Top, 0.f);
-        chrome->setSize(kPanelW, kPanelH);
-        chrome->bg = ImageEditTheme::windowBg;
+        chrome->setSize(kPanelW, kPanelH + caret);
+        chrome->bg = palette.windowBg;
+        chrome->borderRgba = palette.border;
+        chrome->bubble = !ownChrome;
 
         // 色板 + 两条滑条画在同一块 Canvas 上（铺满面板宽、下方留出指针余量）
         canvas = self->makeChild<PickerCanvas>();
@@ -956,14 +1135,14 @@ struct ImageEditColorPicker::Impl
         pickBtn->setPosition(Ling::Edge::Left, kPadL);
         pickBtn->setPosition(Ling::Edge::Top, kPadT + kPickY);
         pickBtn->setSize(kPickSize, kPickSize);
-        pickBtn->setBg(ImageEditTheme::trackBg);
-        pickBtn->setHoverBg(ImageEditTheme::hoverBg);
+        pickBtn->setBg(palette.controlBg);
+        pickBtn->setHoverBg(palette.controlHover);
         pickBtn->setBorderRadius(5.f);
         pickBtn->setText(Icon::Eyedropper);
         pickBtn->setFontFamily(Icon::Family);
         pickBtn->setFontSize(20.f);
-        pickBtn->setColor(ImageEditTheme::fgMuted);
-        pickBtn->setHoverColor(ImageEditTheme::fg);
+        pickBtn->setColor(palette.fgMuted);
+        pickBtn->setHoverColor(palette.fg);
 
         // #RRGGBB 输入（左） + 透明度百分比输入（右），两个输入框与色板/滑条双向联动
         auto* hexRow = self->makeChild<Ling::Node>();
@@ -971,10 +1150,10 @@ struct ImageEditColorPicker::Impl
         hexRow->setPosition(Ling::Edge::Left, kPadL);
         hexRow->setPosition(Ling::Edge::Top, kPadT + kHexY);
         hexRow->setSize(kHexRowW, kRowH);
-        hexRow->setBg(ImageEditTheme::inputBg);
+        hexRow->setBg(palette.inputBg);
         hexRow->setBorderRadius(5.f);
 
-        swatch = hexRow->makeChild<Ling::Label>();
+        swatch = hexRow->makeChild<ColorSwatchCanvas>();
         swatch->setPositionType(Ling::Position::Absolute);
         swatch->setPosition(Ling::Edge::Left, 5.f);
         swatch->setPosition(Ling::Edge::Top, 5.f);
@@ -990,7 +1169,7 @@ struct ImageEditColorPicker::Impl
         hexBox->setPadding(0.f);
         hexBox->setSingleLine(true);
         hexBox->setVerticalCenter(true);
-        hexBox->setColor(ImageEditTheme::fg);
+        hexBox->setColor(palette.fg);
         hexBox->setFontSize(12.f);
         hexBox->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text) {
             if (syncing) return;
@@ -1012,7 +1191,7 @@ struct ImageEditColorPicker::Impl
         alphaRow->setPosition(Ling::Edge::Right, 12.f);
         alphaRow->setPosition(Ling::Edge::Top, kPadT + kHexY);
         alphaRow->setSize(kAlphaRowW, kRowH);
-        alphaRow->setBg(ImageEditTheme::inputBg);
+        alphaRow->setBg(palette.inputBg);
         alphaRow->setBorderRadius(5.f);
 
         alphaBox = alphaRow->makeChild<Ling::TextBox>();
@@ -1024,10 +1203,10 @@ struct ImageEditColorPicker::Impl
         alphaBox->setPadding(0.f);
         alphaBox->setSingleLine(true);
         alphaBox->setVerticalCenter(true);
-        alphaBox->setColor(ImageEditTheme::fg);
+        alphaBox->setColor(palette.fg);
         alphaBox->setFontSize(12.f);
         alphaBox->setPlaceholder(L"100");
-        alphaBox->setPlaceholderColor(ImageEditTheme::placeholder);
+        alphaBox->setPlaceholderColor(palette.placeholder);
         alphaBox->onTextChanged.add([this](Ling::TextBox*, const std::wstring& text) {
             if (syncing) return;
             const int p = std::clamp(_wtoi(text.c_str()), minPct, maxPct);
@@ -1048,7 +1227,7 @@ struct ImageEditColorPicker::Impl
         unit->setText(L"%");
         unit->setFontSize(10.f);
         unit->setJustifyContent(Ling::Justify::End);
-        unit->setColor(ImageEditTheme::unitDim);
+        unit->setColor(palette.unitDim);
 
         // 6 个预设色
         for (int i = 0; i < 6; ++i) {
@@ -1132,7 +1311,8 @@ struct ImageEditColorPicker::Impl
 
         syncing = true;
         if (swatch) {
-            swatch->setBg((rgb << 8) | 0xFFu);
+            const UINT32 a = (UINT32)std::lround(255.f * std::clamp(percent, 0, 100) / 100.f);
+            swatch->setBg((rgb << 8) | (a & 0xFFu));
             swatch->setBorder(0.f, 0);   // 无描边（圆角描边看起来像噪点）
         }
         if (hexBox && !hexBox->isFocused()) {
@@ -1150,6 +1330,19 @@ struct ImageEditColorPicker::Impl
         // 回给属性栏的是 Ling 的 RRGGBBAA
         const uint32_t alpha = (uint32_t)std::lround(percent * 2.55);
         if (apply) apply((rgb << 8) | alpha, percent);
+    }
+
+    void setFloatingColor(uint32_t rgba, int pct)
+    {
+        if (picking) return;
+        const uint32_t nextRgb = (rgba >> 8) & 0xFFFFFFu;
+        const int nextPct = std::clamp(pct, minPct, maxPct);
+        if (nextRgb == rgb && nextPct == percent) return;
+        rgb = nextRgb;
+        percent = nextPct;
+        rgbToHsv(rgb, hue, sat, val);
+        sync();
+        if (win) win->refresh();
     }
 
     int zoneAt(POINT pos) const
@@ -1223,6 +1416,14 @@ struct ImageEditColorPicker::Impl
     // 屏幕取色：1×1 DIB + BitBlt（失败再退回 GetPixel）
     uint32_t sampleScreen(POINT screen, bool* bltOk = nullptr, bool* pixelOk = nullptr) const
     {
+        if (hasFrozenSnapshot && loupe) {
+            uint32_t frozen = 0;
+            if (loupe->sampleColorAt(screen, frozen)) {
+                if (bltOk) *bltOk = true;
+                if (pixelOk) *pixelOk = true;
+                return frozen & 0xFFFFFFu;
+            }
+        }
         bool okBlt = false, okPix = false;
         HDC screenDc = GetDC(nullptr);
         if (!screenDc) return rgb;
@@ -1295,12 +1496,63 @@ struct ImageEditColorPicker::Impl
         emit();
     }
 
+    bool buildFrozenSnapshot(POINT& origin, int& width, int& height,
+        std::vector<BYTE>& bgra)
+    {
+        if (!frozenSnapshotProvider) return false;
+        if (!frozenSnapshotProvider(origin, width, height, bgra)
+            || width <= 0 || height <= 0
+            || bgra.size() < (size_t)width * height * 4)
+            return false;
+        // 颜色选择器是独立浮窗，不在冻结的底图里；把当前显示的取色窗叠回冻屏画面，
+        // 这样既仍从冻屏背景取色，又能直接从取色窗的色板/预设上吸色。
+        if (win && win->hwnd) {
+            RECT wr{};
+            if (GetWindowRect(win->hwnd, &wr)) {
+                const int rw = wr.right - wr.left, rh = wr.bottom - wr.top;
+                if (rw > 0 && rh > 0) {
+                    auto live = Util::captureScreen(wr.left, wr.top, rw, rh);
+                    if (live.size() == (size_t)rw * rh * 4) {
+                        const int l = (std::max)(wr.left, origin.x);
+                        const int t = (std::max)(wr.top, origin.y);
+                        const int r = (std::min)(wr.right, origin.x + width);
+                        const int b = (std::min)(wr.bottom, origin.y + height);
+                        for (int yy = t; yy < b; ++yy) {
+                            for (int xx = l; xx < r; ++xx) {
+                                const size_t fi = ((size_t)(yy - origin.y) * width
+                                    + (xx - origin.x)) * 4;
+                                const size_t li = ((size_t)(yy - wr.top) * rw
+                                    + (xx - wr.left)) * 4;
+                                memcpy(bgra.data() + fi, live.data() + li, 4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     void startPicking()
     {
         if (picking) return;
         picking = true;
         ignoreUp = true;
-        if (!loupe && win) loupe = std::make_unique<PickLoupe>(win);
+        if (pickingChanged) pickingChanged(true);
+        if (!loupe && win) {
+            POINT origin{};
+            int sw = 0, sh = 0;
+            std::vector<BYTE> frozen;
+            const bool gotFrozen = buildFrozenSnapshot(origin, sw, sh, frozen);
+            loupe = std::make_unique<PickLoupe>(win, palette, gotFrozen);
+            if (gotFrozen) {
+                loupe->setExternalSnapshot(origin, sw, sh, std::move(frozen));
+                hasFrozenSnapshot = true;
+            }
+            else {
+                hasFrozenSnapshot = false;
+            }
+        }
         if (win->hwnd) SetCapture(win->hwnd);
         win->setTimer(16, kPickTimer);
         SetCursor(LoadCursor(nullptr, IDC_CROSS));
@@ -1317,7 +1569,9 @@ struct ImageEditColorPicker::Impl
         if (win) win->killTimer(kPickTimer);
         if (win && win->hwnd && GetCapture() == win->hwnd) ReleaseCapture();
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        hasFrozenSnapshot = false;
         loupe.reset();
+        if (pickingChanged) pickingChanged(false);
         pickLog(L"stopPicking");
     }
 
@@ -1372,6 +1626,44 @@ void ImageEditColorPicker::start(Ling::Button* anchor, Ling::Node* contentArea,
 {
     impl_->start(anchor, contentArea, rgba, percent, minPercent, maxPercent,
         std::move(apply), std::move(dismiss));
+}
+
+void ImageEditColorPicker::startFloating(uint32_t rgba, int percent, int minPercent,
+    int maxPercent, std::function<void(uint32_t, int)> apply,
+    std::function<void()> dismiss, bool ownChrome)
+{
+    impl_->startFloating(rgba, percent, minPercent, maxPercent,
+        std::move(apply), std::move(dismiss), ownChrome);
+}
+
+void ImageEditColorPicker::setFloatingColor(uint32_t rgba, int percent)
+{
+    impl_->setFloatingColor(rgba, percent);
+}
+
+void ImageEditColorPicker::setFloatingBubble(float arrowX, bool tipDown, bool borderless)
+{
+    impl_->setFloatingBubble(arrowX, tipDown, borderless);
+}
+
+void ImageEditColorPicker::setPickingChanged(std::function<void(bool)> changed)
+{
+    impl_->setPickingChanged(std::move(changed));
+}
+
+void ImageEditColorPicker::cancelPicking()
+{
+    impl_->stopPicking();
+}
+
+void ImageEditColorPicker::setFrozenSnapshotProvider(FrozenSnapshotProvider provider)
+{
+    impl_->frozenSnapshotProvider = std::move(provider);
+}
+
+void ImageEditColorPicker::attachInput()
+{
+    impl_->attach();
 }
 
 void ImageEditColorPicker::place()

@@ -9,12 +9,12 @@
 // 静默截图提示音：清脆机械快门
 1001 WAVE "shutter.wav"
 // 图标字体（font_family）：字库更新后必须让本 .rc 重新编译（MSBuild 不跟踪 RCDATA 源文件）
-// FONT_BUILD 2026-12-02.6
+// FONT_BUILD 2026-12-18.1（新增反色图标 e6a1）
 icon.ttf RCDATA "SnowAirIcons.ttf"
 // 语言文件内嵌为资源；MSBuild 不把 RCDATA 的数据文件当作输入依赖，
 // 所以改动 lang.*.json 后需要让本 .rc 重新编译才能生效。
 // 2026-11-30：外观设置-晾衣架新增「隐藏信封 / 隐藏置物篮」，改这一行强制 rc 重编译。
-// LANG_BUILD_STAMP 2026-12-13.05（其他功能新增「记住浮窗尺寸」）
+// LANG_BUILD_STAMP 2026-12-18.05（图片自动识别说明文案）
 zh-CN RCDATA "lang.zh-CN.json"
 en-US RCDATA "lang.en-US.json"
 // 关于页顶部配图（520×176 展示位）。源图放在仓库根目录 images/About.png，
@@ -30,8 +30,8 @@ qrcode_black RCDATA "QRCodeBlack.png"
 qrcode_white RCDATA "QRCodeWhite.png"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,33,0
-PRODUCTVERSION 0,1,33,0
+ FILEVERSION 0,1,34,0
+ PRODUCTVERSION 0,1,34,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -48,12 +48,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "CM-idea"
             VALUE "FileDescription", "SnowAir 轻雪"
-            VALUE "FileVersion", "0.1.33.0"
+            VALUE "FileVersion", "0.1.34.0"
             VALUE "InternalName", "SnowAir.exe"
             VALUE "LegalCopyright", "Copyright (C) CM-idea"
             VALUE "OriginalFilename", "SnowAir.exe"
             VALUE "ProductName", "SnowAir 轻雪"
-            VALUE "ProductVersion", "0.1.33.0"
+            VALUE "ProductVersion", "0.1.34.0"
         END
     END
     BLOCK "VarFileInfo"

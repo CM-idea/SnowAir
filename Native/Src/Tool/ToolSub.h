@@ -9,6 +9,7 @@ class AnnotHost;
 class ShapeBase;
 class Tip;
 class ToolColorPanel;
+class ColorSwatchCanvas;
 class ToolFontPanel;
 class ToolNestedPanel;
 namespace SettingUi { class HoverTip; class InlinePopup; }
@@ -45,6 +46,9 @@ public:
 	void showNumberTools();
 	void showTextTools();
 	void showMosaicTools();
+	void showInvertTools();
+	void showTranslateTools();
+	bool translateToolsBuilt() const { return hasTools && curToolId == L"translate"; }
 	void showPatinaTools();
 	void showWatermarkTools();
 	void showHighlightTools();
@@ -71,6 +75,9 @@ public:
 	void refreshBoardState();
 
 	void hideTools();
+	// 是否有属性栏文字输入框正在编辑。WinCap 的窗口内快捷键钩子据此让路，
+	// 避免退格 / 空格 / 数字被快捷键吞掉。
+	static bool textInputActive();
 	// 显示属性栏但不抢激活（宿主是普通窗口时保持宿主标题栏/焦点不变灰）
 	void showNoActivate();
 	// 图片编辑器等嵌入场景：固定位置的无箭头平底板属性栏（不画气泡尖角/描边）
@@ -124,6 +131,8 @@ public:
 	void updatePosition(const RECT& workArea);
 	D2D1_COLOR_F getSelectedColor() const;
 	UINT32 getSelectedColorValue() const;
+	// 色块显示用：当前颜色 + 当前工具的透明度（色板本身只存 RGB）
+	UINT32 getSelectedColorDisplayValue() const;
 	// 文字描边
 	bool isTextStroke{ false };
 	float textStrokeWidth{ 2.f };          // 逻辑像素，滑条值
@@ -143,11 +152,24 @@ public:
 	}
 	// —— 内嵌（图片编辑器）自绘取色窗 ——
 	// 由宿主设置后，点击右栏颜色行 / 描边颜色行都改走宿主的自绘取色窗；
-	// 截图工具栏不设置，仍用原来的 ToolColorPanel。
+	// 截图工具栏不设置，由 ToolColorPanel 复用同一取色窗。
 	std::function<void(bool stroke, Ling::Button* anchor)> embedColorPickerHandler;
+	// 截图工具栏颜色面板：当前是否在改描边色 / 从面板内部请求收起
+	bool colorPanelIsForStroke() const { return colorPanelForStroke_; }
+	bool colorPanelIsOpen() const;
+	void dismissColorPanelFromPicker();
+	// 截图颜色面板吸色开始/结束：通知宿主临时让出抓屏内容（忽略压暗层）。
+	void setEyedropperActive(bool on);
+	// 吸管取色用的冻屏背景（截图会话才有；贴图/图片编辑器返回 false 回退实时取色）。
+	bool copyFrozenSnapshot(POINT& origin, int& width, int& height,
+		std::vector<BYTE>& bgra);
+	// 画布开始绘制标注时收起颜色面板（避免面板一直悬在画布上）。
+	void closeColorPanelForDrawing();
+	// 颜色面板的“点外面关闭”轮询：判断按下点是否落在属性栏/二级面板（它们自己处理开关）。
+	bool colorPanelClickInsideBars(POINT screenPos) const;
 	// 右栏颜色行 % 表示的透明度（画笔 = 颜色透明度 / 水印 = 水印不透明度 / 其它 = 形状不透明度）
 	int embedColorOpacity() const;
-	// 上面的透明度量程（形状 0–100 / 画笔 10–100 / 水印 5–50），自绘取色窗按它映射滑条
+	// 上面的透明度量程（统一 10–100），自绘取色窗按它映射滑条
 	void embedColorOpacityRange(int& mn, int& mx) const;
 	// 设置上面的透明度（按各工具量程夹取并记忆），随后刷新颜色行并通知样式变化
 	void setEmbedColorOpacity(int percent);
@@ -159,7 +181,12 @@ public:
 	void updateFontTrigger();
 	void onFontPicked(const std::wstring& family);
 	void getFontTriggerRect(float& left, float& top, float& w, float& h) const;
+	// 翻译目标语言下拉（属性栏复用文字字体选择的外观）
+	void refreshTranslateLangTrigger();
+	void getTranslateLangTriggerRect(float& left, float& top, float& w, float& h) const;
 	UINT32 getTextStrokeColorValue() const;
+	// 色块显示用：描边色 + 文字透明度 × 描边自身透明度
+	UINT32 getTextStrokeColorDisplayValue() const;
 	D2D1_COLOR_F getTextStrokeColor() const;
 	UINT strokeColorIndexValue() const { return strokeColorIndex; }
 	void setStrokeColorIndex(size_t index);
@@ -195,7 +222,7 @@ public:
 	struct ColorTriggerUi {
 		Ling::Button* btn{ nullptr };
 		Ling::Node* ring{ nullptr };
-		Ling::Label* swatch{ nullptr };
+		ColorSwatchCanvas* swatch{ nullptr };
 	};
 	ColorTriggerUi makeColorTrigger(Ling::Node* parent);
 	// 供 ToolColorPanel 读写色板
@@ -282,12 +309,16 @@ public:
 	// 二次选中序号标注后，输入框显示该标注当前文字；编辑时回写选中标注
 	void showSelectedNumberValue(const std::wstring& text);
 	void clearSelectedNumberValue();
-	// 鼠标进入画布前调用：让属性栏输入框失焦并释放它可能占着的鼠标捕获
+	// 鼠标进入画布前调用：让其它属性栏输入框失焦并释放残留鼠标捕获；
+	// 序号 / 水印的常态编辑不在这里结束（与鼠标移动无关）。
 	void blurInputs();
 	// 序号输入框的「常态编辑」：点进输入框即持续编辑（鼠标移出不退出），
-	// 只有点画布（左键照常生效）、右键、点别的工具栏才结束；Esc 不参与。
+	// 只有点画布（左键照常生效）、右键、点别的工具栏、回车 / Esc 才结束。
 	bool numberEditActive() const;
 	void endNumberEdit();
+	// 水印输入框的常态编辑：与序号一致，鼠标移出属性栏不退出，点画布/工具栏才结束。
+	bool watermarkEditActive() const;
+	void endWatermarkEdit();
 	// 鼠标滚轮停在序号输入框上（未处于编辑态）时加减序号，返回是否消费了这次滚轮
 	bool wheelNumberAt(int dir);
 	// 右栏颜色条右侧的百分比：悬停滚轮 ±1%（与图片编辑器固定属性行的颜色行同一套交互）
@@ -389,10 +420,16 @@ private:
 	// 内嵌宿主：内容直接挂在宿主的节点里，属性栏自己的窗口只做样式状态源（不显示）
 	Ling::Node* embedHost_{ nullptr };
 	Ling::WinBase* embedHostWin_{ nullptr };
+	bool textInputMode_{ false };
 	// 双缓冲：正在构建的新内容层（隐藏状态），commitEmbedContent 时替换旧内容
 	Ling::Node* embedStage_{ nullptr };
 	// 滑条的左右箭头光标：控件挂在宿主节点树里，鼠标事件归宿主窗口，光标也得注到宿主上
 	void bindEmbedCursor(Ling::WinBase* hostWin);
+	// 进入/退出属性栏文字编辑：首次点击就要真正激活属性栏并拿到键盘焦点，
+	// 同时通知宿主让出全局按键；退出时恢复 NOACTIVATE 并把焦点还给宿主。
+	void beginTextInputMode();
+	void endTextInputMode();
+	bool hitTextInput(POINT pos) const;
 	winrt::event_token embedCursorTok_{};
 	Ling::WinBase* embedCursorWin_{ nullptr };
 	// 属性栏整块在屏幕上的矩形（内嵌时取宿主节点）
@@ -404,13 +441,13 @@ private:
 	Ling::Button* customBtn{ nullptr };
 	Ling::Button* diamondBtn{ nullptr };
 	Ling::Button* dotEndBtn{ nullptr };   // 箭头属性栏：圆点端点
-	Ling::Label* embedColorSwatch{ nullptr };
+	ColorSwatchCanvas* embedColorSwatch{ nullptr };
 	Ling::TextBox* embedColorHex{ nullptr };
 	Ling::TextBox* embedColorAlpha{ nullptr };
 	bool updatingEmbedColor_{ false };
 	// 右栏文字：描边颜色整行（只有描边开启时出现）、文字输入框、下划线卡片
 	Ling::Node* embedStrokeColorRow_{ nullptr };
-	Ling::Label* embedStrokeSwatch_{ nullptr };
+	ColorSwatchCanvas* embedStrokeSwatch_{ nullptr };
 	Ling::TextBox* embedStrokeHex_{ nullptr };
 	Ling::TextBox* embedStrokeAlpha_{ nullptr };
 	bool updatingEmbedStroke_{ false };
@@ -465,7 +502,7 @@ public:
 	int patinaPlan{ 0 }; // 0 右下 / 1 右下角 / 2 中下
 	int patinaWmSize{ 20 };
 	float watermarkAngle{ 45.f };
-	// 水印不透明度（5–50，默认 15）
+	// 水印不透明度（10–100，默认 10）
 	int watermarkOpacity{ 10 };
 	std::wstring watermarkText;
 	std::wstring serialEmoji; // Emoji 序号当前表情
@@ -483,6 +520,8 @@ private:
 	void closeColorPanel();
 	void closeFontPanel();
 	void initFontTrigger();
+	void initTranslateLangTrigger();
+	void onTranslateLangPicked(const std::wstring& code);
 	// 字体行底色：展开期间常亮"悬停色"，收起回到常态（下拉面板与它连成一整块）
 	void setFontTriggerActive(bool on);
 	// 图片编辑器（内嵌右栏）的字体下拉：外观照合并文档的【文件格式下拉】，
@@ -579,11 +618,13 @@ private:
 	Ling::Button* noTailBtn{ nullptr };
 	Ling::Button* colorTrigger{ nullptr };
 	Ling::Node* colorTriggerRing{ nullptr };
-	Ling::Label* colorTriggerSwatch{ nullptr };
+	ColorSwatchCanvas* colorTriggerSwatch{ nullptr };
 	std::unique_ptr<ToolColorPanel> colorPanel;
 	// 文字工具：字体下拉框（属性栏最前面）
 	Ling::Button* fontTrigger{ nullptr };
 	Ling::TextBox* fontFieldBox{ nullptr };   // 字体行：显示当前字体的只读框
+	Ling::Button* translateLangTrigger{ nullptr };
+	Ling::TextBox* translateLangField{ nullptr };
 	Ling::Label* fontSearchHint_{ nullptr };  // 展开态「搜索字体」占位（点进搜索行后收掉）
 	std::unique_ptr<ToolFontPanel> fontPanel;
 	std::unique_ptr<ToolNestedPanel> nestedPanel;
@@ -662,6 +703,22 @@ private:
 	// 会话内数值记忆（按工具）：透明度 / 圆角；新一次截图（ToolSub 重建）时清空
 	std::unordered_map<std::wstring, int> opacityMem_;
 	std::unordered_map<std::wstring, float> cornerMem_;
+	// 会话内开关记忆（按工具）：填充 / 虚线 / 圆头 / 文字样式等，换工具回来沿用
+	struct SessionToggleState {
+		bool rectFill{}, rectDash{};
+		bool arrowDash{}, arrowRound{};
+		int arrowEnd{};
+		bool lineDash{}, lineRound{};
+		bool penDash{}, penRound{};
+		bool textBold{}, textItalic{}, textUnderline{}, textStroke{};
+		bool highlightBorder{}, highlightEllipse{};
+		bool numberFill{}, numberNoTail{};
+		bool mosaicBlur{};
+		float cornerRadius{}, lastCornerRadius{};
+	};
+	std::unordered_map<std::wstring, SessionToggleState> toggleMem_;
+	void saveSessionToggles();
+	void applySessionToggles(const std::wstring& toolId);
 	void capturePreviewSnapshot(StylePreviewSnapshot& s) const;
 	void restorePreviewSnapshot();
 	void mergePreviewSnapshot();

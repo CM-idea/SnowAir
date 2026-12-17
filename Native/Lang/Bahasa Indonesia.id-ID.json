@@ -20,6 +20,8 @@
         "openDir": "Buka Folder"
     },
     "tool": {
+        "translateTarget": "Bahasa target",
+        "translateTargetPlaceholder": "Pilih bahasa target",
         "rect": "Persegi",
         "ellipse": "Elips",
         "opacity": "Opak",

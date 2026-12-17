@@ -14,6 +14,7 @@ class ImageEditAnnotHost;
 class ImageEditColorPicker;
 class ShapeBase;
 class ToolSub;
+class ColorSwatchCanvas;
 
 // 图片编辑窗口：左列画布 + 底部素材条（拼图模式）+ 右列模式胶囊/尺寸行/属性区/保存。
 // 画布与文档内容分别由 ImageEditCollage（拼图）与 ImageEditMerge（合并文档）承载，
@@ -71,6 +72,8 @@ public:
     // 图片编辑器内嵌属性栏的颜色行（工具颜色 / 文字描边色）：用内嵌取色板，
     // anchor 是右栏那一整行色块按钮。截图工具栏不经过这里。
     void openToolColorPicker(bool stroke, Ling::Button* anchor);
+    // 取色板 UI 立即建好，鼠标监听延后一拍挂上（避免开面板的那次按下被当成点外面）。
+    void scheduleColorPickerInput(ImageEditColorPicker* picker);
     // 收起内嵌取色板（点外面 / 再点同一行 / 切工具 / 切模式）
     void closeColorPicker();
     // 该窗口坐标是否落在取色板上（画布/合并页据此让开鼠标，避免面板下面的内容被误操作）
@@ -132,7 +135,7 @@ private:
     struct ColorRow {
         Ling::Node* track{ nullptr };
         Ling::Button* swatchBtn{ nullptr };
-        Ling::Label* swatch{ nullptr };
+        ColorSwatchCanvas* swatch{ nullptr };
         Ling::TextBox* hex{ nullptr };   // 色号：可直接编辑
         Ling::TextBox* alpha{ nullptr };
         Ling::Label* unit{ nullptr };

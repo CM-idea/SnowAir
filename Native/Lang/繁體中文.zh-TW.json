@@ -20,6 +20,8 @@
     "openDir": "開啟目錄"
   },
   "tool": {
+    "translateTarget": "目標語言",
+    "translateTargetPlaceholder": "選擇目標語言",
     "rect": "矩形",
     "ellipse": "圓形",
     "opacity": "透明度",

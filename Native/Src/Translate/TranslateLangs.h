@@ -111,6 +111,13 @@ namespace TranslateLangs {
 			const std::wstring d = detect(text);
 			if (!d.empty()) src = d;
 		}
+		// 目标语言选「自动检测」：中文 → 英文；英文 → 中文；其余默认英文。
+		// 这样默认的自动方向与以前 auto→en 的实际表现一致。
+		if (tgt.empty() || _wcsicmp(tgt.c_str(), L"auto") == 0) {
+			if (isChineseLang(src)) tgt = L"en";
+			else if (_wcsicmp(src.c_str(), L"en") == 0) tgt = L"zh-CN";
+			else tgt = L"en";
+		}
 		// 仍为 auto（未能识别语种）：不切换目标，交由在线引擎自动识别
 		if (src.empty() || _wcsicmp(src.c_str(), L"auto") == 0) return;
 		// 源与目标撞车（默认 auto→en 遇到英文即 en→en）：只有当整段"确实基本就是目标语"时才换向，

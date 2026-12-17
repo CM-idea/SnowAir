@@ -120,6 +120,9 @@ public:
 	void setTranslateSourceLang(const std::wstring& v);
 	std::wstring getTranslateTargetLang();
 	void setTranslateTargetLang(const std::wstring& v);
+	// 截图翻译的目标语言：未选择时走自动方向（UI 显示「选择目标语言」）。
+	std::wstring getCapTranslateTargetLang();
+	void setCapTranslateTargetLang(const std::wstring& v);
 	bool getTranslateDictMode();
 	void setTranslateDictMode(bool on);
 	// 翻译完成（截图里的「完成」）时复制译文画面而不是文字
@@ -225,6 +228,11 @@ public:
 	// 关闭时焦点窗口截图仍按「手动保存文件名格式」命名。
 	bool getSaveWindowName();
 	void setSaveWindowName(bool on);
+	// 剪切板输出方式：
+	// 0 单击连续 / 1 单击合并 / 2 双击连续 / 3 双击合并。
+	// 连续 = 图片/文字分两次粘；合并 = 图片/文字一次粘。
+	int getClipboardOutputMode();
+	void setClipboardOutputMode(int v);
 	std::wstring getSaveFormat();
 	void setSaveFormat(const std::wstring& v);
 	// 截图完成时做什么：0 保存并复制图片 / 1 保存并复制文件 / 2 仅复制图片（不落盘）
@@ -344,6 +352,8 @@ public:
 	// 读取指定条目的隐藏搜索标签（后台 OCR 写完后的最终值，供面板刷新）。
 	std::vector<std::wstring> getClipboardSearchTags(const std::wstring& id);
 	void pruneExpiredClipboard();
+	// 呼出剪切板时用：按时间节流，避免每次打开都把整份剪切板历史拷一遍。
+	void pruneExpiredClipboardIfDue();
 	// 截图回溯深度：0 无 / 3 / 5 / 10 / 自定义 1-3333 / -1 不限制。
 	// 表示当前截图之外还能向前回溯的条数。
 	int getCaptureTrailDepth();
@@ -488,6 +498,9 @@ public:
 		std::wstring imagePath;
 		int imageW{ 0 };
 		int imageH{ 0 };
+		// 原始复制里图片在文字前面（true）还是文字在图片前面（false）：
+		// 点卡片整体输出 / 复制成富文本时按这个顺序排。
+		bool imageFirst{ true };
 		// 来源进程的 exe 完整路径（仅剪贴板条目；用来在卡片上显示来源应用图标）。
 		// 老数据 / 取不到来源时为空。
 		std::wstring sourceApp;
@@ -528,8 +541,9 @@ public:
 		long long createdAfter{ 0 };      // 只取这个时间之后（ms；0 = 不限）
 		long long createdBefore{ 0 };     // 只取这个时间之前（ms；0 = 不限）
 	};
-	// 每页条数：浮层 / 历史页 / 信封共用（滚动到底再取下一页）
-	static constexpr size_t kClipboardPageSize{ 1000 };
+	// 每页条数：浮层 / 历史页 / 信封共用（默认只读一页 100 条，滚到底再取下一页；
+	// 同类开源剪贴板管理器的懒加载页大小多在 50~100，首屏只加载当前可见所需的一小批）
+	static constexpr size_t kClipboardPageSize{ 100 };
 	bool clipboardDbQueryCount(const ClipboardQuery& query, size_t& total);
 	// 自检（--selftest）：搜索 WHERE 子句 + snowair_initials 在临时内存库上跑一遍。
 	// 返回 0 = 通过，非 0 = 失败步骤号（写进自检日志便于定位）
@@ -572,7 +586,8 @@ public:
 		const std::wstring& sourceApp = L"");
 	// 文字 + 图片同一次复制：合成**一条**记录，卡片上带缩略图（点图 / 点字 / 点卡片分别输出）
 	void addClipboardTextWithImage(const std::wstring& text, int w, int h,
-		const std::vector<BYTE>& bgra, const std::wstring& sourceApp = L"");
+		const std::vector<BYTE>& bgra, const std::wstring& sourceApp = L"",
+		bool imageFirst = true);
 	// 文件列表（资源管理器 / Word / PPT 等复制的文件）：只记路径，可以一次多个
 	void addClipboardFiles(const std::vector<std::wstring>& files,
 		const std::wstring& sourceApp = L"");
@@ -663,6 +678,7 @@ private:
 	// 用户主动清空后的空库不能被恢复逻辑重新灌回旧条目。
 	bool clipboardDbExisted_{ false };
 	bool localJsonClipboardStripped_{ false };
+	long long lastClipboardPruneMs_{ 0 };
 	// local.json 读取缓存（见 loadLocalData）：剪贴板历史很大时，一次刷新会重复取标签/分区，
 	// 每次都整文件解析会让「呼出剪贴板」变成秒级。用「修改时间 + 大小」做键。
 	bool localDataCacheValid_{ false };

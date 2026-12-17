@@ -388,6 +388,15 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.progress->setAlignItems(Ling::Align::FlexStart);
 	ui.progress->hide();
 
+	// 徽章行（默认隐藏）：只占左侧介绍列宽度，多个徽章放不下时自动换行。
+	ui.badgeRow = col->makeChild<Ling::Node>();
+	ui.badgeRow->setFlexDirection(Ling::FlexDirection::Row);
+	ui.badgeRow->setFlexWrap(Ling::Wrap::Wrap);
+	ui.badgeRow->setWidthPercent(100.f);
+	ui.badgeRow->setAlignItems(Ling::Align::FlexStart);
+	ui.badgeRow->setMarginTop(10.f);
+	ui.badgeRow->hide();
+
 	// 右列：右上角方形图标按钮（36×36）
 	auto* actions = top->makeChild<Ling::Node>();
 	actions->setFlexDirection(Ling::FlexDirection::Column);
@@ -439,7 +448,7 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	// 下载 / 删除（含更新）共用右上角同一个 36×36 槽位：两个都绝对定位叠在一起。
 	// ⚠ 不能只靠 setVisible 切换：setVisible 只改视觉可见性、不写 display:none，
 	//   被隐藏的那个仍然参与 Yoga 排版，删除按钮会被排到下载按钮下方 36px，
-	//   表现为"已安装卡片的按钮没贴右上角、果核看图（只有下载按钮）却正常"。
+	//   表现为"已安装卡片的按钮没贴右上角、只有下载按钮的卡片却正常"。
 	ui.dlBtn->setPositionType(Ling::Position::Absolute);
 	ui.dlBtn->setPosition(Ling::Edge::Left, 0.f);
 	ui.dlBtn->setPosition(Ling::Edge::Top, 0.f);
@@ -447,13 +456,6 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.delBtn->setPosition(Ling::Edge::Left, 0.f);
 	ui.delBtn->setPosition(Ling::Edge::Top, 0.f);
 
-	// 徽章行（默认隐藏）：由 refreshStatus 按安装情况填充绿色徽章
-	ui.badgeRow = ui.card->makeChild<Ling::Node>();
-	ui.badgeRow->setFlexDirection(Ling::FlexDirection::Row);
-	ui.badgeRow->setWidthPercent(100.f);
-	ui.badgeRow->setAlignItems(Ling::Align::Center);
-	ui.badgeRow->setMarginTop(10.f);
-	ui.badgeRow->hide();
 	return ui;
 }
 
@@ -513,7 +515,7 @@ void WinSettingPlugins::refreshStatus()
 	const bool trOk = trMgr.isDllInstalled() && trMgr.isPackInstalled(trPackId);
 
 	// —— 悬停状态（下载/删除按钮本身由 updateHover 控制显隐）——
-	if (cards.size() >= 4) {
+	if (cards.size() >= 3) {
 		const bool rackOk = PluginHost::instance().rackInstalled() ||
 		                    PluginHost::instance().loaded();
 		std::wstring rackVer = PluginHost::instance().rackVersion();
@@ -546,7 +548,6 @@ void WinSettingPlugins::refreshStatus()
 		cards[CardTr].installed = trOk;
 		cards[CardRack].installed = rackOk;
 		cards[CardRack].offer = !rackOk && !cards[CardRack].busy;
-		cards[CardGh].installed = false;   // 果核看图是外链，不提供删除
 		// 离线识别：已装但发布号落后 → 删除钮位置改成绿色刷新钮，点击直接更新
 		const bool ocrUpdate = OcrRuntimeManager::instance().hasOutdated(ocrVariant)
 			|| OcrModelManager::instance().hasOutdated(ocrVariant);
@@ -572,7 +573,6 @@ void WinSettingPlugins::refreshStatus()
 		}
 		cards[CardOcr].offer = !ocrOk && !ocrUpdate && !cards[CardOcr].busy;
 		cards[CardTr].offer = !trOk && !cards[CardTr].busy;
-		cards[CardGh].offer = true;      // 果核看图始终提供（外链）
 		for (auto& c : cards) {
 			// 下载中按钮常驻显示进度，不在这里隐藏
 			if (!c.offer && c.dlBtn && !c.busy) c.dlBtn->setVisible(false);
@@ -712,16 +712,6 @@ void WinSettingPlugins::build()
 		else this->deleteCard(CardRack);
 	});
 	cards.push_back({ rack.card, rack.dlBtn, rack.delBtn, false, false, false });
-
-	// —— 果核看图（作者推荐，外链，不内置下载）——
-	auto gh = makePack(cardsHost, Lang::get(L"setting.plugGhTitle"), Lang::get(L"setting.plugGhDesc"));
-	// 「?」说明：走统一的设置项问号（圆形按钮 + 停悬气泡，受「功能提示」总开关控制）
-	SettingUi::helpTipButton(gh.titleRow, Lang::get(L"setting.plugGhTip"));
-	gh.dlBtn->onClick.add([](Ling::Button*) {
-		ShellExecute(nullptr, L"open", L"https://pic.ghxi.com/",
-			nullptr, nullptr, SW_SHOWNORMAL);
-	});
-	cards.push_back({ gh.card, gh.dlBtn, gh.delBtn, false, false, false });
 
 	// —— 底部：左「自定义插件目录」方形按钮 +「打开组件目录」，右「已安装组件：N」
 	//    （对齐截图历史页右下角的计数文案）——
@@ -1093,7 +1083,7 @@ void WinSettingPlugins::finishDownload(int idx, const std::wstring& err)
 
 void WinSettingPlugins::startRackDownload()
 {
-	if (cards.size() < 4) return;
+	if (cards.size() < 3) return;
 	if (migrating) return;            // 目录迁移中：别往即将被清掉的旧目录里写组件
 	CardSlot& c = cards[CardRack];
 	if (c.busy) return;
@@ -1126,7 +1116,7 @@ void WinSettingPlugins::startRackDownload()
 
 		auto progress = [this, weak, title](uint64_t got, uint64_t total) {
 			onUi([this, weak, title, got, total]() {
-				if (!weak.lock() || cards.size() < 4) return;
+				if (!weak.lock() || cards.size() < 3) return;
 				const float p = total > 0 ? 0.9f * (float)got / (float)total : 0.f;
 				setCardProgress(cards[CardRack], p);
 				std::wstring text = Lang::get(L"setting.plugDownloading") + L"「" + title + L"」";
@@ -1146,7 +1136,7 @@ void WinSettingPlugins::startRackDownload()
 		}
 		else {
 			onUi([this, weak, title]() {
-				if (!weak.lock() || cards.size() < 4) return;
+				if (!weak.lock() || cards.size() < 3) return;
 				setCardProgress(cards[CardRack], 0.95f);
 				setDotsPrefix(Lang::get(L"setting.plugRackInstalling") + L"「" + title + L"」");
 			});
@@ -1174,7 +1164,7 @@ void WinSettingPlugins::deleteCard(int idx)
 	if (idx == CardOcr) msg = Lang::get(L"setting.plugDelOcrConfirm");
 	else if (idx == CardTr) msg = Lang::get(L"setting.plugDelTrConfirm");
 	else if (idx == CardRack) msg = Lang::get(L"setting.plugDelRackConfirm");
-	else return;   // 果核看图是外链，不提供删除
+	else return;
 	auto weak = getWeakThis();
 	SettingUi::ConfirmDialog::ask(win, msg, [this, weak, idx](bool ok) {
 		if (!ok || !weak.lock()) return;
@@ -1183,7 +1173,9 @@ void WinSettingPlugins::deleteCard(int idx)
 			OcrModelManager::instance().uninstall(v);
 			// 运行时为各档共用：另一档仍在则保留，不要删除仍可用的文件
 			const OcrPackVariant other = v == OcrPackVariant::Small ? OcrPackVariant::Tiny : OcrPackVariant::Small;
-			if (!OcrModelManager::instance().isInstalled(other))
+			auto& mm = OcrModelManager::instance();
+			// 旧发布号的模型文件仍可用，isInstalled 为 false 时还要看 hasOutdated。
+			if (!mm.isInstalled(other) && !mm.hasOutdated(other))
 				OcrRuntimeManager::instance().uninstall(v);
 		}
 		else if (idx == CardTr) {

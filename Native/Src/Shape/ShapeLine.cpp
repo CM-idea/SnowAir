@@ -38,6 +38,7 @@ ShapeLine::ShapeLine(AnnotHost* win, bool highlighter, int kind) : ShapeBase(win
 	}
 	else {
 		if (toolSub->isLineTransparent) color.a = 0.5f;
+		color.a *= std::clamp(toolSub->rectOpacity, 10, 100) / 100.f;
 		strokeWidth = toolSub->getSliderVal();
 		// 波浪线 / 角度属于「标注」组，读标注组自己的线型；线段属于箭头组
 		isDash = annotKind() ? toolSub->isLineDash : toolSub->isArrowDash;
@@ -120,7 +121,9 @@ void ShapeLine::applyStyle()
 	strokeWidth = std::max(1.f, ts->getSliderVal());
 	isDash = annotKind() ? ts->isLineDash : ts->isArrowDash;
 	isRound = annotKind() ? ts->isLineRound : ts->isArrowRound;
-	brush->SetColor(ts->getSelectedColor());
+	auto color = ts->getSelectedColor();
+	color.a *= std::clamp(ts->rectOpacity, 10, 100) / 100.f;
+	brush->SetColor(color);
 	ensureStrokeStyle();
 	win->refresh();
 }
@@ -145,6 +148,9 @@ void ShapeLine::syncToolFromShape() const
 		ts->setShapeSliderVal(L"pen", strokeWidth / HighlighterWidthScale);
 		return;
 	}
+	D2D1_COLOR_F c{};
+	if (brush) c = brush->GetColor();
+	ts->rectOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 	// 波浪线 / 角度属于「标注」组：只回写标注组的线型与线宽
 	if (annotKind()) {
 		ts->lineKind = (kind_ == Angle) ? ToolSub::LineAngle : ToolSub::LineWave;
@@ -163,9 +169,8 @@ UINT32 ShapeLine::styleColorValue() const
 {
 	D2D1_COLOR_F c{};
 	if (brush) c = brush->GetColor();
-	// 荧光笔的透明度由 penMarkerOpacity 单独表达：色板只认 RGB，
-	// 否则会把半透明色当成自定义色写进色板（自定义色块也跟着变透）
-	if (highlighter) c.a = 1.f;
+	// 透明度由 rectOpacity / penMarkerOpacity 单独回填，色板只匹配 RGB
+	c.a = 1.f;
 	return ShapeBase::packColor(c);
 }
 

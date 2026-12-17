@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <vector>
 #include <include/Ling.h>
 #include <imm.h>
 
@@ -45,6 +46,15 @@ public:
 	// 只保证"有上下文"，不改开/关状态 —— 否则会把用户刚在框里切好的中/英重置成
 	// 上次文字编辑的记忆，表现就是"有时能打中文、有时打不了"。
 	void ensureTextInputIme();
+	// 属性栏文字输入框进入/退出编辑态。宿主可借此临时让出自己占用的系统按键
+	// （例如截图会话的全局 Esc 热键），编辑结束后再收回来。
+	virtual void onTextInputEditingChanged(bool /*editing*/) {}
+	// 颜色面板吸色开始/结束：宿主可临时把压暗层排除出抓屏，让吸管读到原始颜色。
+	virtual void onEyedropperPicking(bool /*on*/) {}
+	// 吸管取色用的冻屏背景：导出当前冻结的整屏 BGRA（top-down）及其屏幕原点。
+	// 返回 false 时吸管回退到实时屏幕取色（图片编辑器 / 贴图窗口等）。
+	virtual bool copyFrozenSnapshot(POINT& /*origin*/, int& /*width*/, int& /*height*/,
+		std::vector<BYTE>& /*bgra*/) { return false; }
 	// 会话收工：把输入法还回窗口并清掉本宿主的状态（窗口销毁前调用，不进入编辑态）
 	void restoreAnnotTextIme();
 	// 供嵌入画布把标注画到自己的 D2D 上下文里（坐标系由调用方先设好）

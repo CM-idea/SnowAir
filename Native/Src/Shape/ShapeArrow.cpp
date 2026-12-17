@@ -13,7 +13,9 @@ ShapeArrow::ShapeArrow(AnnotHost* win, int headOverride, bool dimension) : Shape
 {
 	auto toolSub = win->toolSub.get();
 	auto d2d = Ling::D2D::get();
-	d2d->deviceContext->CreateSolidColorBrush(toolSub->getSelectedColor(), brush.GetAddressOf());
+	auto color = toolSub->getSelectedColor();
+	color.a *= std::clamp(toolSub->rectOpacity, 10, 100) / 100.f;
+	d2d->deviceContext->CreateSolidColorBrush(color, brush.GetAddressOf());
 	strokeWidth = toolSub->getSliderVal();
 	headStyle = headOverride >= 0 ? headOverride : toolSub->arrowHead;
 	isDimension_ = dimension;
@@ -92,7 +94,9 @@ void ShapeArrow::applyStyle()
 		curved_ = ts->isArrowCurve;
 		endKind_ = ts->arrowEnd;
 	}
-	brush->SetColor(ts->getSelectedColor());
+	auto color = ts->getSelectedColor();
+	color.a *= std::clamp(ts->rectOpacity, 10, 100) / 100.f;
+	brush->SetColor(color);
 	ensureStrokeStyle();
 	win->refresh();
 }
@@ -102,6 +106,9 @@ void ShapeArrow::syncToolFromShape() const
 {
 	auto* ts = win->toolSub.get();
 	if (!ts) return;
+	D2D1_COLOR_F c{};
+	if (brush) c = brush->GetColor();
+	ts->rectOpacity = std::clamp((int)std::lround(c.a * 100.f), 10, 100);
 	// 尺寸属于「标注」组：只回写标注组的线型/线宽，不碰箭头组的形态与开关
 	if (isDimension_) {
 		ts->lineKind = ToolSub::LineDimension;
@@ -122,6 +129,7 @@ UINT32 ShapeArrow::styleColorValue() const
 {
 	D2D1_COLOR_F c{};
 	if (brush) c = brush->GetColor();
+	c.a = 1.f;   // 透明度由 rectOpacity 单独回填，色板只匹配 RGB
 	return ShapeBase::packColor(c);
 }
 

@@ -3,6 +3,7 @@
 #include "../Tip.h"
 #include "ToolNestedPanel.h"
 #include "ToolSub.h"
+#include "ColorSwatch.h"
 #include "../Win/WinCap.h"
 #include "IconCodes.h"
 #include "ToolbarChrome.h"
@@ -29,6 +30,11 @@ void ToolNestedPanel::onCreated()
 {
 	tip = std::make_unique<Tip>(this);
 	body->setBg(0);
+	onMouseDown.add([this](POINT pos, bool) {
+		if (owner && owner->colorPanelIsForStroke() && owner->colorPanelIsOpen()
+			&& !(textStrokeTrigger_ && textStrokeTrigger_->isPosIn(pos)))
+			owner->closeColorPanelForDrawing();
+	});
 	auto d2d = Ling::D2D::get();
 	d2d->deviceContext->CreateSolidColorBrush(
 		Ling::Color(ToolbarTheme::background).getD2DColor(), brushBg.GetAddressOf());
@@ -316,8 +322,8 @@ void ToolNestedPanel::openWmOpacity(const RECT& workArea, Ling::Button* anchor)
 	clearContent();
 	prepareContentRow();
 	sliderTip_ = Lang::get(L"tool.opacity");
-	owner->watermarkOpacity = std::clamp(owner->watermarkOpacity, 5, 50);
-	addSlider(5.f, 50.f, (float)owner->watermarkOpacity, [this](float nv) {
+	owner->watermarkOpacity = std::clamp(owner->watermarkOpacity, 10, 100);
+	addSlider(10.f, 100.f, (float)owner->watermarkOpacity, [this](float nv) {
 		owner->watermarkOpacity = (int)std::lround(nv);
 		owner->notifyStyleChanged();
 	});
@@ -360,8 +366,9 @@ void ToolNestedPanel::openShapeSides(const RECT& workArea, Ling::Button* anchor,
 void ToolNestedPanel::refreshTextStrokeSwatch()
 {
 	if (kind_ != Kind::TextStroke || !textStrokeSwatch_) return;
-	textStrokeSwatch_->setBg(owner->getTextStrokeColorValue());
-	if (owner->getTextStrokeColorValue() == 0xFFFFFFFF)
+	const UINT32 c = owner->getTextStrokeColorDisplayValue();
+	textStrokeSwatch_->setBg(c);
+	if ((c & 0xFFFFFF00u) == 0xFFFFFF00u)
 		textStrokeSwatch_->setBorder(1.f, 0xA8A8A8FF);
 	else
 		textStrokeSwatch_->setBorder(0.f, 0);

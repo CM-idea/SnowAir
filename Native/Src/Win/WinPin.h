@@ -172,6 +172,10 @@ private:
 	// 穿透时整窗收不到鼠标消息，只能定时器轮询左键状态与光标位置，够了就解锁。
 	void ensureLockHoldTimer(bool on);
 	void pollLockHold();
+	// 鼠标是否正停在这张贴图上（且没被别的窗口盖住）。
+	bool cursorOverPin() const;
+	// 鼠标悬停在贴图上时临时持有全局 Esc（移开/被遮挡/会话占用时释放）。
+	void updateHoverEsc();
 	// 按 pinClickThrough() 统一切换"整窗鼠标穿透"：WS_EX_TRANSPARENT + 长按检测定时器
 	void syncClickThrough();
 	bool lockHoldTimerOn_{ false };
@@ -180,6 +184,8 @@ private:
 	float lockHoldProgress_{ 0.f };   // 0–1，画绿色进度环用
 	static constexpr UINT kLockHoldTimerId{ 105 };
 	static constexpr UINT kLockHoldPollMs{ 40 };
+	static constexpr UINT kEscHoverTimerId{ 106 };
+	static constexpr UINT kEscHoverPollMs{ 50 };
 	static constexpr ULONGLONG kLockHoldMs{ 2000 };
 	std::wstring pendingTool;
 	// 进入编辑时的标注快照，取消时回滚

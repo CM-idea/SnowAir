@@ -1430,8 +1430,14 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 	std::vector<OcrPackVariant> installed;
 	for (int i = 0; i < OcrPack::kCount; ++i) {
 		const auto v = OcrPack::clampVariant(i);
-		if (OcrModelManager::instance().isInstalled(v)
-			&& OcrRuntimeManager::instance().isInstalled(v))
+		// isInstalled 要求安装标记正好等于当前发布号，遇到更新时会返回 false；
+		// 但旧包的模型/运行时文件仍在、引擎也能正常加载，不能因此把 PP-OCRv6
+		// 从「文本识别模型」选项里隐藏掉（只在「插件集成」里提示可更新）。
+		const bool modelOk = OcrModelManager::instance().isInstalled(v)
+			|| OcrModelManager::instance().hasOutdated(v);
+		const bool runtimeOk = OcrRuntimeManager::instance().isInstalled(v)
+			|| OcrRuntimeManager::instance().hasOutdated(v);
+		if (modelOk && runtimeOk)
 			installed.push_back(v);
 	}
 
@@ -1785,7 +1791,41 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			L"setting.clipboardAutoOcrTip");
 	}
 
-	// 下一行：左「截图回溯」，右「保存窗口名」
+	// 下一行：左「剪切板输出」，右「全屏参考线」
+	{
+		auto* rowClip = halfRow(p);
+		rowClip->setMarginTop(SettingTheme::optionGap);
+		auto r = SettingUi::optionRow(halfCol(rowClip, false),
+			Lang::get(L"setting.clipboardOutput"), L"", true,
+			SettingTheme::ctrlH, Lang::get(L"setting.clipboardOutputTip"));
+		r.row->setMarginBottom(0.f);
+		const std::vector<std::wstring> labels{
+			Lang::get(L"setting.clipboardOutputClickContinuous"),
+			Lang::get(L"setting.clipboardOutputClickMerged"),
+			Lang::get(L"setting.clipboardOutputDoubleContinuous"),
+			Lang::get(L"setting.clipboardOutputDoubleMerged") };
+		const int cur = Setting::get()->getClipboardOutputMode();
+		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
+			[this](int i, const std::wstring&) {
+				if (i < 0 || i > 3) return;
+				Setting::get()->setClipboardOutputMode(i);
+				this->syncRestoreState();
+			});
+		ddl->setWidth(SettingTheme::dropdownWidth);
+		ddl->setFlexShrink(0.f);
+
+		// 右列：全屏参考线
+		mkStateToggle(halfCol(rowClip, true), L"setting.captureGuideLines",
+			[] { return Setting::get()->getCaptureGuideLines(); },
+			[](bool on) { Setting::get()->setCaptureGuideLines(on); },
+			[](bool) {
+				// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
+				if (auto* cap = WinCap::get()) cap->refresh();
+			},
+			L"setting.captureGuideLinesTip");
+	}
+
+	// 最末一行：左「截图回溯」，右「保存窗口名」
 	{
 		auto* rowLast = halfRow(p);
 		rowLast->setMarginTop(SettingTheme::optionGap);
@@ -1871,22 +1911,8 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			ddl->setWidth(SettingTheme::dropdownWidth);
 			ddl->setFlexShrink(0.f);
 		}
-		// 右列：全屏参考线
-		mkStateToggle(halfCol(rowLast, true), L"setting.captureGuideLines",
-			[] { return Setting::get()->getCaptureGuideLines(); },
-			[](bool on) { Setting::get()->setCaptureGuideLines(on); },
-			[](bool) {
-				// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
-				if (auto* cap = WinCap::get()) cap->refresh();
-			},
-			L"setting.captureGuideLinesTip");
-	}
-
-	// 最末一行：「保存窗口名」，只占左半栏
-	{
-		auto* rowSave = halfRow(p);
-		rowSave->setMarginTop(SettingTheme::optionGap);
-		mkStateToggle(halfCol(rowSave, false), L"setting.saveWindowName",
+		// 右列：保存窗口名
+		mkStateToggle(halfCol(rowLast, true), L"setting.saveWindowName",
 			[] { return Setting::get()->getSaveWindowName(); },
 			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
 			L"setting.saveWindowNameTip");

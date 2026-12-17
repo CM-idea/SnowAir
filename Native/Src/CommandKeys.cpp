@@ -102,10 +102,10 @@ namespace
 		{ L"cmd_video_record",    kGrpCapture, L"cmdkey.videoRecord",    Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_pin",             kGrpCapture, L"cmdkey.pin",            Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_ocr",             kGrpCapture, L"cmdkey.ocr",            Scope::Session, Scene::Capture, kCapture, true, false, L"W" },
-		// Native 使用 ZXing 实际解码，因此该命令已实装。
-		{ L"cmd_scan_qrcode",     kGrpCapture, L"cmdkey.scanQrcode",     Scope::Session, Scene::Capture, kCapture, true, false, L"Q" },
 		{ L"cmd_translate",       kGrpCapture, L"cmdkey.translate",      Scope::Session, Scene::Capture, kCapture, true, false, L"F" },
 		{ L"cmd_scroll_capture",  kGrpCapture, L"cmdkey.scrollCapture",  Scope::Session, Scene::Capture, kCapture, true, false, L"" },
+		// 直接沿用上次截图的框选区域；框选阶段和调整阶段都可用。
+		{ L"cmd_last_region",     kGrpCapture, L"cmdkey.lastRegion",     Scope::Session, Scene::Capture, kCapture, true, false, L"R" },
 		{ L"cmd_scroll_pause",    kGrpCapture, L"cmdkey.scrollPause",    Scope::Session, Scene::Capture, kCapture, true, false, L"Space" },
 		// 长截图的「编辑」：与长图工具条上那颗笔形按钮、右键逐层退出走同一个入口 toggleLongEdit，
 		// 进 / 出编辑态都是它（编辑态下工具条换成绘图工具，那颗按钮本身不在了，这里仍要能退出）
@@ -165,9 +165,6 @@ namespace
 		{ L"cmd_mouse_through",   L"mouse-through", L"" },
 		{ L"cmd_pin",             L"pin", L"" },
 		{ L"cmd_ocr",             L"ocr", L"" },
-		// 动作留空（不参与派发，runCommand 的显式分支负责 startQrcode）；子工具 id 供
-		// 「快捷键提示」反查 —— 识别气泡里选「二维码」时该按钮应显示 Q
-		{ L"cmd_scan_qrcode",     L"", L"qrcode" },
 		{ L"cmd_translate",       L"translate", L"" },
 		{ L"cmd_scroll_capture",  L"long", L"" },
 	};

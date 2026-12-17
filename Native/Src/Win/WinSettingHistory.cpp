@@ -2975,7 +2975,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			ResetClipboardPaging();
 		}
 	}
-	// 先保证已加载的剪切板行数够这次要渲染的条数（首屏 1000，滚动时按页补）
+	// 先保证已加载的剪切板行数够这次要渲染的条数（首屏 100，滚动时按页补）
 	if (ClipboardListIncluded()) {
 		if (clipStore_.empty() && !clipPaged_) LoadClipboardPage();
 		while (clipPaged_ && clipHasMore_ && clipStore_.size() < static_cast<size_t>(shownCount)) {

@@ -29,7 +29,7 @@ void ShapeWatermark::applyStyle()
 	if (text.empty()) text = L"请输入文字...";
 	if (brush) {
 		auto c = win->toolSub->getSelectedColor();
-		c.a = std::clamp(win->toolSub->watermarkOpacity, 5, 50) / 100.f;
+		c.a = std::clamp(win->toolSub->watermarkOpacity, 10, 100) / 100.f;
 		brush->SetColor(c);
 	}
 	format.Reset();

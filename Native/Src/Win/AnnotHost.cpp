@@ -1113,7 +1113,7 @@ std::wstring AnnotHost::toolIdOfShape(ShapeBase* s)
 	if (auto* t = castAs<ShapeText>(s))
 		return t->isFrame() ? L"line" : L"text";   // 气泡/爆裂属于「标注」组
 	if (castAs<ShapeNumber>(s)) return L"number";
-	if (castAs<ShapeMosaic>(s)) return L"mosaic";
+	if (auto* m = castAs<ShapeMosaic>(s)) return m->isInvert() ? L"invert" : L"mosaic";
 	if (castAs<ShapeHighlight>(s)) return L"highlight";
 	if (castAs<ShapePatina>(s)) return L"patina";
 	if (castAs<ShapeWatermark>(s)) return L"watermark";
@@ -1144,6 +1144,7 @@ void AnnotHost::showToolPanel(const std::wstring& toolId)
 	else if (toolId == L"mosaic") toolSub->showMosaicTools();
 	else if (toolId == L"patina") toolSub->showPatinaTools();
 	else if (toolId == L"watermark") toolSub->showWatermarkTools();
+	else if (toolId == L"invert") toolSub->showInvertTools();
 	else if (toolId == L"highlight") toolSub->showHighlightTools();
 	else if (toolId == L"eraser") toolSub->showEraserTools();
 	else if (toolId == L"opacity") toolSub->showOpacityTools();
@@ -2293,7 +2294,7 @@ void AnnotHost::paintSizePreview(ID2D1DeviceContext* ctx)
 	if (!toolSub || !ctx) return;
 	if (!sizePreviewHold && GetTickCount64() >= sizePreviewPulseUntil) return;
 	auto id = getCurToolId();
-	if (id.empty() || id == L"eraser" || id == L"mosaic" || id == L"patina"
+	if (id.empty() || id == L"eraser" || id == L"mosaic" || id == L"invert" || id == L"patina"
 		|| id == L"watermark" || id == L"highlight" || id == L"number"
 		|| id == L"opacity") return;
 	// 二次选中本工具的标注：变化直接出现在本体上，不再叠预览
@@ -2548,9 +2549,12 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 {
 	ensureHistory();
 	dropStaleEditingText();
-	// 序号输入框的常态编辑：点画布就退出。左键不吞（照常落笔/选中），右键只收编辑
-	if (toolSub && toolSub->numberEditActive()) {
+	// 画布落笔即收颜色面板：截图/贴图/图片编辑器的画布点击都走这里。
+	if (toolSub) toolSub->closeColorPanelForDrawing();
+	// 序号 / 水印输入框的常态编辑：点画布就退出。左键不吞（照常落笔/选中），右键只收编辑
+	if (toolSub && (toolSub->numberEditActive() || toolSub->watermarkEditActive())) {
 		toolSub->endNumberEdit();
+		toolSub->endWatermarkEdit();
 		if (isRight) return true;
 	}
 	if (toolSub) toolSub->blurInputs();

@@ -33,6 +33,7 @@ public:
 	void setDisplayLabel(const std::wstring& text);
 	void applyStyle() override;
 	void syncToolFromShape() const override;
+	UINT32 styleColorValue() const override;
 	// 尾巴被动过（方向或长度不是初始值）：Delete/Backspace 先复位到初始位置与长度
 	bool retractTail() override;
 	// 序号值 / 序号样式（属性栏「当前序号」推算下一个值时要看已有形状）

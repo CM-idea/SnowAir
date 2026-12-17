@@ -5,6 +5,7 @@
 #include <functional>
 
 class ToolSub;
+class ColorSwatchCanvas;
 
 // 属性栏二级气泡：圆角滑条 / 水印角度 / 包浆水印位置+大小
 class ToolNestedPanel : public Ling::WinBase
@@ -75,7 +76,7 @@ private:
 	Ling::Label* activeValue_{ nullptr };
 	Ling::Button* textStrokeTrigger_{ nullptr };
 	Ling::Node* textStrokeRing_{ nullptr };
-	Ling::Label* textStrokeSwatch_{ nullptr };
+	ColorSwatchCanvas* textStrokeSwatch_{ nullptr };
 	std::wstring sliderTip_;
 	bool sliderHover_{ false };
 	bool sidesHover_{ false };

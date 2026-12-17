@@ -20,6 +20,8 @@
         "openDir": "Открыть папку"
     },
     "tool": {
+        "translateTarget": "Целевой язык",
+        "translateTargetPlaceholder": "Выберите целевой язык",
         "rect": "Прямоугольник",
         "ellipse": "Эллипс",
         "opacity": "Прозрачность",

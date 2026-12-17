@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwctype>
 #include <cwchar>
+#include <cstdio>
 #include <mutex>
 #include "Util.h"
 #include "RunLog.h"
@@ -320,12 +321,12 @@ bool Util::openClipboardWithRetry(HWND owner, int attempts, DWORD delayMs)
 	return false;
 }
 
-void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
+bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 {
-	if (w <= 0 || h <= 0 || !data) return;
+	if (w <= 0 || h <= 0 || !data) return false;
 	const DWORD rowBytes = (DWORD)w * 4;
 	const unsigned long long imgBytes64 = (unsigned long long)rowBytes * (unsigned long long)h;
-	if (imgBytes64 >= 0xFFFFFFFFull) return;   // DIB 头字段按 32 位算，超过 4GB 放不下
+	if (imgBytes64 >= 0xFFFFFFFFull) return false;   // DIB 头字段按 32 位算，超过 4GB 放不下
 	const DWORD imgBytes = (DWORD)imgBytes64;
 	// 大图快速路径：PNG 编码和 24bpp 逐像素转换是导出/复制慢的主因。
 	// 8MP（4K）以上只放一份 32bpp CF_DIB：一次行拷贝即可，现代程序（浏览器 / Office / 聊天工具）
@@ -341,31 +342,31 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		// ---------- 1) PNG 编码（普通尺寸走 fpng，特别小的图仍用 WIC） ----------
 		if (useFpngForImage(w, h)) {
 			std::vector<uint8_t> png;
-			if (!encodePngFpngToMemory(w, h, data, png)) return;
+			if (!encodePngFpngToMemory(w, h, data, png)) return false;
 			hPng = GlobalAlloc(GMEM_MOVEABLE, png.size());
-			if (!hPng) return;
+			if (!hPng) return false;
 			auto dstPtr = GlobalLock(hPng);
-			if (!dstPtr) { GlobalFree(hPng); hPng = nullptr; return; }
+			if (!dstPtr) { GlobalFree(hPng); hPng = nullptr; return false; }
 			CopyMemory(dstPtr, png.data(), png.size());
 			GlobalUnlock(hPng);
 		}
 		else {
 			ComPtr<IStream> pngStream;
-			if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, pngStream.GetAddressOf()))) return;
-			if (!encodePng(pngStream.Get(), w, h, data)) return;
+			if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, pngStream.GetAddressOf()))) return false;
+			if (!encodePng(pngStream.Get(), w, h, data)) return false;
 			// 流内部的 HGLOBAL 尺寸可能大于实际字节数，拷一份精确大小的出来给剪切板
 			STATSTG stat{};
-			if (FAILED(pngStream->Stat(&stat, STATFLAG_NONAME))) return;
+			if (FAILED(pngStream->Stat(&stat, STATFLAG_NONAME))) return false;
 			SIZE_T pngSize = (SIZE_T)stat.cbSize.QuadPart;
-			if (pngSize == 0) return;
+			if (pngSize == 0) return false;
 			HGLOBAL hPngSrc{ nullptr };
-			if (FAILED(GetHGlobalFromStream(pngStream.Get(), &hPngSrc)) || !hPngSrc) return;
+			if (FAILED(GetHGlobalFromStream(pngStream.Get(), &hPngSrc)) || !hPngSrc) return false;
 			auto srcPtr = GlobalLock(hPngSrc);
-			if (!srcPtr) return;
+			if (!srcPtr) return false;
 			hPng = GlobalAlloc(GMEM_MOVEABLE, pngSize);
-			if (!hPng) { GlobalUnlock(hPngSrc); return; }
+			if (!hPng) { GlobalUnlock(hPngSrc); return false; }
 			auto dstPtr = GlobalLock(hPng);
-			if (!dstPtr) { GlobalUnlock(hPngSrc); GlobalFree(hPng); hPng = nullptr; return; }
+			if (!dstPtr) { GlobalUnlock(hPngSrc); GlobalFree(hPng); hPng = nullptr; return false; }
 			CopyMemory(dstPtr, srcPtr, pngSize);
 			GlobalUnlock(hPng);
 			GlobalUnlock(hPngSrc);
@@ -373,9 +374,9 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 
 		// ---------- 2) 构造 CF_DIBV5（带 alpha） ----------
 		hDibV5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + (SIZE_T)imgBytes);
-		if (!hDibV5) { GlobalFree(hPng); return; }
+		if (!hDibV5) { GlobalFree(hPng); return false; }
 		auto pv5 = static_cast<BYTE*>(GlobalLock(hDibV5));
-		if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return false; }
 		auto bv5 = reinterpret_cast<BITMAPV5HEADER*>(pv5);
 		*bv5 = {};
 		bv5->bV5Size = sizeof(BITMAPV5HEADER);
@@ -402,9 +403,9 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		DWORD dibRowBytes = ((DWORD)w * 3 + 3) & ~3u;
 		DWORD dibImgBytes = dibRowBytes * (DWORD)h;
 		hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (SIZE_T)dibImgBytes);
-		if (!hDib) { GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		if (!hDib) { GlobalFree(hDibV5); GlobalFree(hPng); return false; }
 		auto pDib = static_cast<BYTE*>(GlobalLock(hDib));
-		if (!pDib) { GlobalFree(hDib); GlobalFree(hDibV5); GlobalFree(hPng); return; }
+		if (!pDib) { GlobalFree(hDib); GlobalFree(hDibV5); GlobalFree(hPng); return false; }
 		auto bi = reinterpret_cast<BITMAPINFOHEADER*>(pDib);
 		*bi = {};
 		bi->biSize = sizeof(BITMAPINFOHEADER);
@@ -430,9 +431,9 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 	{
 		// 大图只放 32bpp CF_DIB：每行 memcpy 到自下而上的 DIB，不做 PNG、也不做 24bpp 转换。
 		hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (SIZE_T)imgBytes);
-		if (!hDib) return;
+		if (!hDib) return false;
 		auto pDib = static_cast<BYTE*>(GlobalLock(hDib));
-		if (!pDib) { GlobalFree(hDib); return; }
+		if (!pDib) { GlobalFree(hDib); return false; }
 		auto bi = reinterpret_cast<BITMAPINFOHEADER*>(pDib);
 		*bi = {};
 		bi->biSize = sizeof(BITMAPINFOHEADER);
@@ -454,7 +455,7 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		if (hPng) GlobalFree(hPng);
 		if (hDibV5) GlobalFree(hDibV5);
 		if (hDib) GlobalFree(hDib);
-		return;
+		return false;
 	}
 	// append=true：保留已有的 CF_HDROP（「保存并复制/剪切文件」档），只补图片格式。
 	// SetClipboardData 会替换同格式的旧数据，不会清掉其它格式。
@@ -473,12 +474,118 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		// 监听端会按指纹认出「这是本软件刚放上去的图」，不再在剪贴板历史里重复记一条。
 		s->markOwnClipboardImage(w, h, data);
 	}
+	return true;
 }
 
-// 文字 + 图片同一次复制：先把图片按常规写进去，再在同一条剪贴板内容里补一份 CF_UNICODETEXT
-// （第二次打开时**不清空**，两种格式共存）。粘到文本框出字、粘到画布出图。
+namespace {
+	std::string utilToUtf8(const std::wstring& s)
+	{
+		if (s.empty()) return {};
+		const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(),
+			nullptr, 0, nullptr, nullptr);
+		if (n <= 0) return {};
+		std::string out((size_t)n, '\0');
+		WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(),
+			out.data(), n, nullptr, nullptr);
+		return out;
+	}
+
+	std::string utilHtmlEscape(const std::string& s)
+	{
+		std::string out;
+		out.reserve(s.size() + 16);
+		for (const char c : s) {
+			switch (c) {
+			case '&': out += "&amp;"; break;
+			case '<': out += "&lt;"; break;
+			case '>': out += "&gt;"; break;
+			case '"': out += "&quot;"; break;
+			case '\r': break;
+			case '\n': out += "<br>"; break;
+			default: out.push_back(c); break;
+			}
+		}
+		return out;
+	}
+
+	std::string utilFileUrl(const std::wstring& path)
+	{
+		std::string u8 = utilToUtf8(path);
+		for (char& c : u8) if (c == '\\') c = '/';
+		std::string prefixed;
+		if (u8.rfind("//", 0) == 0) prefixed = "file:" + u8;
+		else prefixed = "file:///" + u8;
+		std::string out;
+		out.reserve(prefixed.size() + 16);
+		const char* hex = "0123456789ABCDEF";
+		for (const unsigned char c : prefixed) {
+			const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+				|| c == '~' || c == '/' || c == ':';
+			if (safe) out.push_back((char)c);
+			else {
+				out.push_back('%');
+				out.push_back(hex[c >> 4]);
+				out.push_back(hex[c & 0x0F]);
+			}
+		}
+		return out;
+	}
+
+	// 图文卡复制成「富文本」：HTML 里引用图片文件，WPS / Word / QQ 这类程序能一次粘出图文。
+	bool utilBuildClipboardHtml(const std::wstring& text, const std::wstring& imagePath,
+		bool imageFirst, std::string& out)
+	{
+		if (text.empty() || imagePath.empty()) return false;
+		const std::string imgUrl = utilFileUrl(imagePath);
+		if (imgUrl.empty()) return false;
+		static const std::string htmlPrefix =
+			"<html><head><meta charset=\"utf-8\"></head><body><!--StartFragment-->";
+		const std::string textDiv =
+			"<div style=\"font-family:'Microsoft YaHei',sans-serif;\">"
+			+ utilHtmlEscape(utilToUtf8(text)) + "</div>";
+		const std::string imgTag = "<img src=\"" + imgUrl + "\">";
+		const std::string fragment = imageFirst ? (imgTag + textDiv) : (textDiv + imgTag);
+		static const std::string htmlSuffix = "<!--EndFragment--></body></html>";
+		static const std::string headerTemplate =
+			"Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
+			"StartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+		const size_t startHtml = headerTemplate.size();
+		const size_t startFragment = startHtml + htmlPrefix.size();
+		const size_t endFragment = startFragment + fragment.size();
+		const size_t endHtml = endFragment + htmlSuffix.size();
+		char header[256]{};
+		std::snprintf(header, sizeof(header),
+			"Version:0.9\r\nStartHTML:%010llu\r\nEndHTML:%010llu\r\n"
+			"StartFragment:%010llu\r\nEndFragment:%010llu\r\n",
+			(unsigned long long)startHtml, (unsigned long long)endHtml,
+			(unsigned long long)startFragment, (unsigned long long)endFragment);
+		if (std::strlen(header) != startHtml) return false;
+		out = std::string(header) + htmlPrefix + fragment + htmlSuffix;
+		return true;
+	}
+
+	std::wstring utilClipboardRichImagePath(const std::wstring& preferred, int w, int h, BYTE* data)
+	{
+		std::error_code ec;
+		if (!preferred.empty() && std::filesystem::exists(preferred, ec)) return preferred;
+		wchar_t tmp[MAX_PATH]{};
+		if (GetTempPathW(MAX_PATH, tmp) == 0) return {};
+		std::filesystem::path dir = std::filesystem::path(tmp) / L"SnowAir";
+		std::filesystem::create_directories(dir, ec);
+		std::filesystem::path file = dir
+			/ (L"clipboard-rich-" + std::to_wstring(GetCurrentProcessId()) + L".png");
+		if (Util::saveToFile(file.wstring(), w, h, data)) return file.wstring();
+		return {};
+	}
+}
+
+// 文字 + 图片同一次复制：图片按常规写入，再补 CF_UNICODETEXT 与 HTML Format 富文本。
+// 只有图片+文字两种二进制格式时，WPS/Word 等会按自己的优先级只取文字；
+// 加一份 HTML（文字 + 引用图片）后，它们能像 WPS 自己复制的那样一次粘出图文。
 // 最后统一标一次「自己写的」，监听端不会把它当成一次新的复制再记一条。
-bool Util::saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h, BYTE* data)
+bool Util::saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h,
+	BYTE* data, const std::wstring& imagePath, bool imageFirst)
 {
 	if (text.empty()) {
 		if (w <= 0 || h <= 0 || !data) return false;
@@ -486,21 +593,55 @@ bool Util::saveTextAndImageToClipboard(const std::wstring& text, const int w, co
 		return true;
 	}
 	if (w > 0 && h > 0 && data) saveToClipboard(w, h, data);
-	if (!Util::openClipboardWithRetry(nullptr)) return false;
+
+	HGLOBAL hHtml = nullptr;
+	if (w > 0 && h > 0 && data) {
+		const std::wstring imgPath = utilClipboardRichImagePath(imagePath, w, h, data);
+		std::string html;
+		if (!imgPath.empty() && utilBuildClipboardHtml(text, imgPath, imageFirst, html)) {
+			hHtml = GlobalAlloc(GMEM_MOVEABLE, html.size() + 1);
+			if (hHtml) {
+				void* p = GlobalLock(hHtml);
+				if (p) {
+					memcpy(p, html.data(), html.size());
+					static_cast<char*>(p)[html.size()] = '\0';
+					GlobalUnlock(hHtml);
+				}
+				else {
+					GlobalFree(hHtml);
+					hHtml = nullptr;
+				}
+			}
+		}
+	}
+
+	if (!Util::openClipboardWithRetry(nullptr)) {
+		if (hHtml) GlobalFree(hHtml);
+		return false;
+	}
 	const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
 	HGLOBAL hText = GlobalAlloc(GMEM_MOVEABLE, bytes);
-	if (!hText) { CloseClipboard(); return false; }
+	if (!hText) {
+		if (hHtml) GlobalFree(hHtml);
+		CloseClipboard();
+		return false;
+	}
 	if (void* p = GlobalLock(hText)) {
 		memcpy(p, text.c_str(), bytes);
 		GlobalUnlock(hText);
 	}
 	else {
 		GlobalFree(hText);
+		if (hHtml) GlobalFree(hHtml);
 		CloseClipboard();
 		return false;
 	}
 	const bool ok = SetClipboardData(CF_UNICODETEXT, hText) != nullptr;
 	if (!ok) GlobalFree(hText);
+	if (hHtml) {
+		const UINT cfHtml = RegisterClipboardFormatW(L"HTML Format");
+		if (!cfHtml || !SetClipboardData(cfHtml, hHtml)) GlobalFree(hHtml);
+	}
 	CloseClipboard();
 	if (auto* s = Setting::get()) {
 		s->markOwnClipboardWrite();

@@ -102,6 +102,7 @@ namespace Icon
 	inline constexpr const wchar_t* FadePen = L"\ue619";        // 渐隐画笔
 	inline constexpr const wchar_t* Pen = L"\ue61a";            // 画笔
 	inline constexpr const wchar_t* Highlight = L"\ue603";      // 高亮
+	inline constexpr const wchar_t* Invert = L"\ue6a1";         // 反色
 	inline constexpr const wchar_t* Folder = L"\ue61c";         // 文件夹
 	inline constexpr const wchar_t* Open = L"\ue634";           // 打开（光标 1）
 	inline constexpr const wchar_t* RoundCap = L"\ue609";       // 圆头

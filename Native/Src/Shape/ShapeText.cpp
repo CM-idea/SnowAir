@@ -1516,7 +1516,7 @@ void ShapeText::syncToolFromShape() const
 	ts->selectStrokeColorByValue(strokeColorValue_);
 	// 描边透明度 = 描边色 alpha / 文字色 alpha（两者相乘过，除回去）
 	ts->textStrokeOpacity = color.a > 0.001f
-		? std::clamp((int)std::lround(strokeColor_.a / color.a * 100.f), 0, 100) : 100;
+		? std::clamp((int)std::lround(strokeColor_.a / color.a * 100.f), 10, 100) : 100;
 	ts->setTextStrokeWidthPx(strokeWidth_);
 	ts->updateTextStrokeControls();
 	ts->setShapeSliderVal(L"text", fontSize);
@@ -1589,7 +1589,7 @@ void ShapeText::setAttr()
 	strokeColorValue_ = toolSub->getTextStrokeColorValue();
 	strokeColor_ = toolSub->getTextStrokeColor();
 	// 描边色自己的透明度：在文字透明度之上再乘一次（描边可以比文字更淡）
-	strokeColor_.a = alpha * std::clamp(toolSub->textStrokeOpacity, 0, 100) / 100.f;
+	strokeColor_.a = alpha * std::clamp(toolSub->textStrokeOpacity, 10, 100) / 100.f;
 	strokeWidth_ = toolSub->getTextStrokeWidthPx();
 	auto d2d = Ling::D2D::get();
 	d2d->deviceContext->CreateSolidColorBrush(color, textBrush.ReleaseAndGetAddressOf());
