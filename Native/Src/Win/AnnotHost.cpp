@@ -1018,6 +1018,7 @@ void AnnotHost::resetInteractionForClear()
 	pendingEditText = nullptr;
 	pendingAngle = nullptr;
 	pendingPen = nullptr;
+	pendingNumberTail = nullptr;
 	shapeHover = nullptr;
 	extraSelection_.clear();
 	groupBox_ = D2D1::RectF(0.f, 0.f, -1.f, -1.f);
@@ -1681,6 +1682,8 @@ void AnnotHost::paintLinkHintText(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& 
 void AnnotHost::paintSerialCursor(ID2D1DeviceContext* ctx)
 {
 	if (!numberCursorFollow || !toolSub || !ctx) return;
+	// 定向中：下一击是给尾巴定方向，不再画「下一个序号」的跟手预览
+	if (pendingNumberTail) return;
 	if (annotMouseDown) return; // 落笔中由 shape 自身绘制
 	if (getCurToolId() != L"number") return;
 
@@ -1948,6 +1951,11 @@ ShapeBase* AnnotHost::probeShapeUnder(float x, float y, ShapeBase* preferFirst)
 void AnnotHost::applyAnnotCursor()
 {
 	numberCursorFollow = false;
+	// 序号定向中：给十字光标（系统光标可见），尾巴自己跟着鼠标转
+	if (pendingNumberTail && numberTailPendingAlive()) {
+		SetCursor(LoadCursor(nullptr, IDC_CROSS));
+		return;
+	}
 	auto groupHandleCursor = [this](int h) {
 		// 与矩形控件统一：上下边给上下箭头、左右边给左右箭头，只有四角给对角箭头。
 		switch (h) {
@@ -2480,6 +2488,15 @@ bool AnnotHost::penPendingAlive() const
 	return false;
 }
 
+bool AnnotHost::numberTailPendingAlive() const
+{
+	if (!pendingNumberTail || !history) return false;
+	for (auto& s : history->shapes) {
+		if (s.get() == pendingNumberTail && !s->isUndo) return true;
+	}
+	return false;
+}
+
 bool AnnotHost::penToolActive() const
 {
 	const auto t = getCurToolId();
@@ -2593,12 +2610,37 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 		return true;
 	}
 	if (isRight) {
+		// 序号定向中：右键 = 结束定向（保留当前方向），不进「逐层退出」
+		if (pendingNumberTail) {
+			pendingNumberTail = nullptr;
+			refresh();
+			applyAnnotCursor();
+			return true;
+		}
 		// 钢笔式笔画还没收笔：右键先把它收掉，不进入"逐层退出"
 		if (finishPenStroke(pos)) return true;
 		return annotRightClick();
 	}
 	annotLastDownTime = now;
 	annotLastDownPos = screenPos;
+
+	// 序号「第二次点击定方向」：上一枚序号刚落、尾巴还跟着鼠标 —— 这一下只把尾巴定到点击处，
+	// 不新建序号、也不进双击 / 点选流程（否则连点两下会把刚落的序号当成误操作撤销掉）。
+	if (pendingNumberTail) {
+		if (!numberTailPendingAlive() || getCurToolId() != L"number") {
+			pendingNumberTail = nullptr;   // 序号被撤销 / 删除，或用户换了工具：放弃衔接
+		}
+		else {
+			const auto aimPos = toImgPos(pos);
+			pendingNumberTail->aimTailAt((float)aimPos.x, (float)aimPos.y);
+			pendingNumberTail = nullptr;
+			annotLastDownTime = 0;   // 这一下不进双击序列
+			annotMouseDown = false;
+			refresh();
+			applyAnnotCursor();
+			return true;
+		}
+	}
 
 	// 钢笔式点按：后续左键继续落锚点（Shift = 最近一段直线），不进入拖拽/点选
 	if (pendingPen) {
@@ -3039,6 +3081,17 @@ void AnnotHost::annotMove(POINT pos)
 	auto imgPos = toImgPos(pos);
 	const auto tool = getCurToolId();
 
+	// 序号定向中：尾巴实时跟着鼠标转（只改方向）；这一下不落笔、不探命中
+	if (pendingNumberTail) {
+		if (!numberTailPendingAlive() || tool != L"number") pendingNumberTail = nullptr;
+		else {
+			pendingNumberTail->aimTailAt((float)imgPos.x, (float)imgPos.y);
+			refresh();
+			applyAnnotCursor();
+			return;
+		}
+	}
+
 	// 钢笔式笔画：未收笔前，鼠标位置只作为预览落点（Shift = 预览为直线）
 	if (pendingPen) {
 		if (!penPendingAlive() || !penToolActive()) {
@@ -3272,6 +3325,10 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 		lastCreatedShape_ = justCreated;
 		shapeHover = nullptr;
 	}
+	// 序号：落下一枚后挂起等「第二次点击定方向」（尾巴默认朝下，移动鼠标时实时跟手）
+	if (justCreated) {
+		if (auto* num = castAs<ShapeNumber>(justCreated); num && num->hasTail()) pendingNumberTail = num;
+	}
 	// 仅纯点选（无拖动）才载入标注样式；拖动 / 缩放 / 旋转只修改几何，不影响工具默认值。
 	// 交由定时器延后一拍执行，避免在鼠标抬起消息中重排属性栏。
 	if (styleLoadCandidate && styleLoadCandidate == shapeHover
@@ -3306,6 +3363,15 @@ void AnnotHost::annotKey(UINT key)
 		return;
 	}
 	if (!history) return;
+	// 挂起的序号若已被撤销 / 删除：先断开，别让指针悬着
+	if (pendingNumberTail && !numberTailPendingAlive()) pendingNumberTail = nullptr;
+	// 序号定向中按 Esc：结束定向（保留当前方向），这一下不去取消选中
+	if (key == VK_ESCAPE && pendingNumberTail) {
+		pendingNumberTail = nullptr;
+		refresh();
+		applyAnnotCursor();
+		return;
+	}
 	bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 	const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 	if (ctrl && key == 'Z') {
