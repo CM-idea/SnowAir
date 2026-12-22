@@ -168,11 +168,17 @@ public:
 	void markMainToolUserPlaced() { mainToolUserPlaced = true; }
 	void clearMainToolUserPlaced() { mainToolUserPlaced = false; }
 	bool isMainToolUserPlaced() const { return mainToolUserPlaced; }
-	// 标注坐标 → 窗口客户区（钉图乘 scale；长图按选区视口映射）
+	// —— 标注坐标 ↔ 窗口客户区 的唯一缩放映射 ——
+	// 宿主只需要实现 annotToClientPt / clientToAnnotPt；命中、文字编辑、视口滤镜范围
+	// 全部从这一对函数推导，不再另写 w/scale、w/imgW、dpi 之类的第二套换算。
+	// 默认：以原点为基准等比缩放 scale（细节由 WinCap 长图 / WinPin 取景 / 图片编辑器覆写）。
 	virtual D2D1_POINT_2F annotToClientPt(float ax, float ay) const;
 	virtual D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const;
-	// 标注坐标下的底图范围（视口滤镜铺满用）。空矩形表示由 History 按窗口/底图尺寸推断。
-	virtual D2D1_RECT_F annotContentRect() const { return D2D1::RectF(0.f, 0.f, -1.f, -1.f); }
+	// 由上面两个函数采样得到的「标注 → 客户区」D2D 变换：绘制与命中同源。
+	D2D1::Matrix3x2F annotToClientMatrix() const;
+	// 标注坐标下的底图范围：水印 / 包浆 / 高亮铺满的唯一依据。
+	// 默认取 screenImg 的像素尺寸（标注坐标 = 底图像素）；截图选区与图片编辑器各自覆写。
+	virtual D2D1_RECT_F annotContentRect() const;
 	// 滤镜（马赛克/油画）取样用的底图：默认是会话底图 screenImg。
 	// 演示画布选中快照时覆盖为快照的冻结画面（见 WinCap）。
 	virtual ID2D1Bitmap* annotSampleBitmap() const { return screenImg.Get(); }
@@ -209,6 +215,9 @@ protected:
 	// 尺寸预览中心：截图选区中心 / 钉图画面中心
 	virtual bool sizePreviewOrigin(float& cx, float& cy, float& halfSpan) const { return false; }
 	ShapeBase* probeShapeUnder(float x, float y, ShapeBase* preferFirst);
+	// 滚轮当前应作用的标注：已选中的优先（保持原有行为）；没有选中时只认刚画完的 lastCreatedShape_，
+	// 且鼠标确实悬停在它上面。只让新标注免点选直接滚轮调整，不会把其它未选中的旧标注也变成滚轮目标。
+	ShapeBase* annotWheelTargetAt(float x, float y);
 public:
 	float scale{ 1.f };
 	// 锚点模式（图片编辑器左上角按钮）：开启后自定义形状的锚点可直接拖拽/框选；

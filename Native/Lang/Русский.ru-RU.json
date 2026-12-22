@@ -225,8 +225,6 @@
         "fnTabBasic": "Основные",
         "fnTabVideo": "Запись",
         "fnTabOutput": "Вывод",
-        "fnTabOcr": "Распознавание",
-        "fnTabTrans": "Перевод",
         "fnTabRecognize": "Модель распознавания",
         "fnTabOther": "Другие функции",
         "toolbarAlign": "Выравнивание панели",

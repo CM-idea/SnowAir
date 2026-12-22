@@ -16,6 +16,17 @@ bool offlineCanServe(const std::wstring& sourceLang, const std::wstring& targetL
 	return TranslateModelManager::instance().canServeOffline(sourceLang, targetLang);
 }
 
+// 目标语是中文、原文含字母，但译文一个汉字都没有：显然是引擎/模型把原文原样吐回来了
+// （Index-Translate-2B 在源语种 auto 时会这样，表现为「英译英」）。不能当成功结果收下，
+// 要交给服务链里的下一个引擎；批量里有一行这样也要退回逐行重试。
+bool translationMissingChinese(const std::wstring& source, const std::wstring& translated,
+	const std::wstring& targetLang)
+{
+	if (!isChineseLang(targetLang)) return false;
+	if (TranslateLangs::countScripts(source).letters() == 0) return false;
+	return TranslateLangs::countScripts(translated).han == 0;
+}
+
 // 简繁字形转换：走系统 NLS（LCMapStringEx），零数据、零体积、不联网。
 // 上游模型库只有 X↔en 的翻译对（models/zh-en、models/zh_hant-en），没有 zh↔zh_hant，
 // 所以简繁只能用字形对照，不能交给翻译引擎。
@@ -86,12 +97,11 @@ TranslateResult TranslateService::translateOnce(const TranslateRequest& req)
 	// 简↔繁：离线这一档用本地字形转换（上游没有 zh↔zh_hant 模型，交给引擎只会绕英语重译）。
 	// 在线服务是词语级转换（后台→後臺、头发→頭髮），比本地逐字表准，所以那里照常发请求。
 	// （源码语可能是 auto，这里先补上再判）
-	{
+	if (resolveProvider(req.provider) == TranslateProvider::Offline) {
 		std::wstring src = req.sourceLang, tgt = req.targetLang;
-		TranslateLangs::resolveDirection(src, tgt, req.text);
+		TranslateLangs::resolveDirection(src, tgt, req.text, true, req.lockTarget);
 		// 只有走到离线这一档才本地转（在线服务是词语级转换，比本地逐字表准）
-		if (TranslateLangs::isZhScriptPair(src, tgt)
-			&& resolveProvider(req.provider) == TranslateProvider::Offline) {
+		if (TranslateLangs::isZhScriptPair(src, tgt)) {
 			TranslateResult r;
 			r.ok = true;
 			r.detectedSourceLang = src;
@@ -99,9 +109,13 @@ TranslateResult TranslateService::translateOnce(const TranslateRequest& req)
 			r.text = mapZhScript(req.text, TranslateLangs::baseCode(tgt) == L"zh_hant");
 			return r;
 		}
+		// 离线模型没有 auto 输入：调用方（含直接调 translateOnce 的路径）可能仍传 auto，
+		// 这里按离线旧规则补成具体语种；在线请求原样保留 auto。
+		TranslateRequest eff = req;
+		eff.sourceLang = src;
+		eff.targetLang = tgt;
+		return BergamotEngine::translateSync(eff);
 	}
-	if (resolveProvider(req.provider) == TranslateProvider::Offline)
-		return BergamotEngine::translateSync(req);
 
 	// 在线引擎是异步回调，这里同步等它回来（调用方本来就在工作线程上）
 	std::promise<TranslateResult> prom;
@@ -123,6 +137,10 @@ TranslateResult TranslateService::runChain(const TranslateRequest& base, std::ve
 		TranslateRequest r = base;
 		r.provider = chain[i];
 		auto res = translateOnce(r);
+		if (res.ok && translationMissingChinese(base.text, res.text, base.targetLang)) {
+			res.ok = false;
+			res.error = L"翻译结果未包含目标文字";
+		}
 		if (res.ok) {
 			// 命中的服务提到链首：多段翻译时后续分段直接用它，不再从头逐级试
 			std::rotate(chain.begin(), chain.begin() + i, chain.begin() + i + 1);
@@ -157,6 +175,10 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 	}
 
 	std::thread([segments, base, cb]() {
+		// 离线模型只有具体语种的方向，没有 auto 输入：只有「用户明确选离线」时才沿用旧的
+		// 拉丁字母→en 兜底；在线服务必须保留 auto，让服务端自己识别西语/法语/德语等（#261）。
+		const bool preferOffline = _wcsicmp(
+			resolveProvider(base.provider).c_str(), TranslateProvider::Offline) == 0;
 		// 先按**整段文本**定"整块"方向（比分段各自判更准）：源是 auto 就检测补上；
 		// 整块已经是目标语时自动换向（治"选中的英文配目标 en，等于没翻"的老问题）。
 		std::wstring joined;
@@ -167,7 +189,8 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 		const bool srcAuto = base.sourceLang.empty()
 			|| _wcsicmp(base.sourceLang.c_str(), L"auto") == 0;
 		TranslateRequest req = base;
-		TranslateLangs::resolveDirection(req.sourceLang, req.targetLang, joined);
+		TranslateLangs::resolveDirection(req.sourceLang, req.targetLang, joined, preferOffline,
+			base.lockTarget);
 
 		// 简繁对：在线服务的转换是词语级的（后台→後臺、头发→頭髮），比本地逐字表准，
 		// 所以只有"离线"这一档才在本地转；选在线就照常发给在线服务做转换。
@@ -206,8 +229,25 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 		// 简繁对不走"已是目标语就保留"：目标繁体、原文简体时，isSameLang 会把两者
 		// 当成同族直接保留原文（表现就是"简→繁出来的还是简体"）。
 		for (size_t i = 0; i < segments.size(); i++) {
+			const bool hasHan = TranslateLangs::countScripts(segments[i]).han > 0;
+			// 源语种自动时本来就按行检测；用户锁定目标时，源语种即使是显式设置的，
+			// 也要检测一下该行是否已经是目标语，避免把同语种行交给会"换向"的旧逻辑。
+			const bool needDetect = srcAuto || base.lockTarget;
+			const std::wstring detected = needDetect
+				? (preferOffline ? TranslateLangs::detectLegacy(segments[i])
+					: TranslateLangs::detect(segments[i]))
+				: std::wstring();
 			// 已是目标语的行原样保留，不送翻译。
-			if (!zhScriptPair && TranslateLangs::isSameLang(req.targetLang, segments[i])) {
+			if (!zhScriptPair && TranslateLangs::isSameLang(
+				req.targetLang, segments[i], needDetect ? &detected : nullptr)) {
+				plans[i].action = LineAction::Keep;
+				okCount++;
+				continue;
+			}
+			// 用户锁定了目标语言：英→英这种非 CJK 的同语种行也不得自动换向到对侧。
+			// （中文目标上面的 isSameLang 已覆盖；这里补拉丁字母语种的严格目标语义。）
+			if (base.lockTarget && !zhScriptPair && !detected.empty()
+				&& _wcsicmp(detected.c_str(), req.targetLang.c_str()) == 0) {
 				plans[i].action = LineAction::Keep;
 				okCount++;
 				continue;
@@ -215,10 +255,10 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 			LinePlan& plan = plans[i];
 			plan.sourceLang = req.sourceLang;
 			// 自动检测时按行定源语；显式指定源语时尊重用户设置。
-			const bool hasHan = TranslateLangs::countScripts(segments[i]).han > 0;
 			if (srcAuto) {
-				const std::wstring detected = TranslateLangs::detect(segments[i]);
-				if (!detected.empty()) plan.sourceLang = detected;
+				// 即使整段被粗判成英语，逐行仍以各行自己的结果为准；认不出的拉丁语种
+				// 保持 auto，不能继承整段的 en（否则一张截图里夹一行西语又会被当成英语）。
+				plan.sourceLang = detected.empty() ? L"auto" : detected;
 				if (!detected.empty() && !hasHan
 					&& _wcsicmp(detected.c_str(), req.targetLang.c_str()) == 0) {
 					plan.action = LineAction::Keep;
@@ -271,7 +311,16 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 						lines.push_back(std::move(line));
 						start = pos + 1;
 					}
-					if (lines.size() == end - i) {
+					bool linesOk = (lines.size() == end - i);
+					if (linesOk) {
+						for (size_t k = i; k < end; k++) {
+							if (translationMissingChinese(segments[k], lines[k - i], req.targetLang)) {
+								linesOk = false;
+								break;
+							}
+						}
+					}
+					if (linesOk) {
 						for (size_t k = i; k < end; k++) translated[k] = std::move(lines[k - i]);
 						okCount += end - i;
 						r.providerUsed = tr.providerUsed;

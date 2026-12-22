@@ -634,6 +634,11 @@ void CapVideo::startGif()
     });
 }
 
+void CapVideo::requestStop()
+{
+    if (gifParam) gifParam->isFinish = true;
+}
+
 // 录制中选区被挪动：把「当前裁剪区左上角（虚拟桌面坐标）」交给采集线程。
 // 采集线程据此平移裁剪框，落到别的显示器上还会换采集目标（见 VideoMp4 里的换屏跟随）。
 // 只报原点、不报尺寸 —— 录制期间选区尺寸锁死，采集侧的输出分辨率在开录时也定死了。

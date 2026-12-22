@@ -18,6 +18,7 @@
 #include "WinImageEdit.h"
 #include "../Shape/ShapeBase.h"
 #include "../Tool/IconCodes.h"
+#include "../Tool/ToolbarTheme.h"
 #include "../Tool/ColorSwatch.h"
 #include "../Tool/ToolSub.h"
 #include <algorithm>
@@ -108,14 +109,6 @@ namespace {
         const int frac = tenths % 10;
         if (frac != 0) s += L"." + std::to_wstring(frac);
         return s;
-    }
-
-    // 12px 字号下的文字宽度估算（只用于标签药丸宽度）：全角按 12、半角按 6.5
-    float labelWidth12(const std::wstring& s)
-    {
-        float w = 0.f;
-        for (wchar_t ch : s) w += (ch > 0x2E80) ? 12.f : 6.5f;
-        return w;
     }
 
     // 属性行尺寸（设计稿 Group 86 实测）：整行 202 = 滑轨 150 + 间距 10 + 数值栏 42
@@ -658,9 +651,9 @@ void WinImageEdit::buildToolbar()
 
     for (const auto& slot : kSlots) {
         if (!slot.glyph) {
-            // 分隔线：与截图工具栏同尺寸（1×18，左右各 8，竖向居中）
+            // 分隔线：与截图工具栏同规格（统一取 ToolbarTheme 的 1×18，左右各 8，竖向居中）
             auto* line = toolbar_->makeChild<Ling::Node>();
-            line->setSize(1.f, 18.f);
+            line->setSize(ToolbarTheme::splitterWidth, ToolbarTheme::splitterHeight);
             line->setMargin(8.f, 12.f, 8.f, 12.f);
             line->setBg(ImageEditTheme::hoverBg);
             continue;

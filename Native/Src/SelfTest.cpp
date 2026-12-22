@@ -13,6 +13,12 @@
 #include "Win/PixLens.h"
 #include "Win/CursorImage.h"
 #include "Win/LongMatch.h"
+#include "Translate/TranslateLangs.h"
+#include "ClipboardAlpha.h"
+#include "Ocr/OcrGeometry.h"
+#include "Win/LongCrop.h"
+#include "Win/ClipboardPlacement.h"
+#include "Win/ImageTransform.h"
 #include <cstdio>
 
 namespace
@@ -132,6 +138,13 @@ int RunSelfTest()
 		wchar_t name[128]{};
 		swprintf_s(name, L"剪切板搜索 分类 / 标签首字母在 SQL 侧生效（stage=%d）", sqlStage);
 		check(sqlStage == 0, name);
+	}
+	// —— 剪切板图文混排：HTML 按原始顺序拆成 [文字 / 图片 / 文字 …]，parts JSON 可往返 ——
+	{
+		const int richStage = Setting::selfTestClipboardRichParts();
+		wchar_t name[128]{};
+		swprintf_s(name, L"剪切板图文块 顺序 / 多图 / 实体 / JSON 往返（stage=%d）", richStage);
+		check(richStage == 0, name);
 	}
 
 	// —— 钢笔曲线：曲率贴合样条 ——
@@ -840,6 +853,200 @@ int RunSelfTest()
 		}
 		check(allReadable, L"任意底色/字色组合重绘后都可读（对比度 ≥ 2.9）");
 		if (g_log) fwprintf(g_log, L"      最低对比度 = %.2f\n", worst);
+	}
+
+	// —— 翻译方向：拉丁字母语种不能硬判成英语（#261）——
+	{
+		const std::wstring es = L"Hola, \u00bfc\u00f3mo est\u00e1s?";
+		const std::wstring fr = L"Bonjour, comment allez-vous ?";
+		const std::wstring de = L"Guten Morgen, wie geht es Ihnen?";
+		const std::wstring pt = L"Ol\u00e1, como vai voc\u00ea?";
+		const std::wstring en = L"This is a test for the translator.";
+		check(TranslateLangs::detect(es).empty(), L"翻译检测：西语不被强行判成英语");
+		check(TranslateLangs::detect(L"Hola, como estas?").empty(), L"翻译检测：无重音西语也不被当成英语");
+		check(TranslateLangs::detect(fr).empty(), L"翻译检测：法语不被强行判成英语");
+		check(TranslateLangs::detect(de).empty(), L"翻译检测：德语不被强行判成英语");
+		check(TranslateLangs::detect(pt).empty(), L"翻译检测：葡语不被强行判成英语");
+		check(TranslateLangs::detect(L"Ola, como vai voce?").empty(), L"翻译检测：无重音葡语也不被当成英语");
+		check(TranslateLangs::detect(L"As coisas sao boas").empty(), L"翻译检测：葡语常用词不被当成英语");
+		check(TranslateLangs::detect(en) == L"en", L"翻译检测：明显英语仍识别为 en");
+		check(TranslateLangs::detect(L"Please select an option:") == L"en",
+			L"翻译检测：Please…an 不再被德语 an 抵消成 auto（#250）");
+		check(TranslateLangs::detectLegacy(es) == L"en", L"翻译检测：离线旧兜底仍把拉丁当 en");
+
+		std::wstring src = L"auto", tgt = L"zh-CN";
+		TranslateLangs::resolveDirection(src, tgt, es);
+		check(src == L"auto" && tgt == L"zh-CN", L"翻译方向：auto→中文 西语保留 auto（谷歌走 sl=auto）");
+
+		src = L"auto"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, es);
+		check(src == L"auto" && tgt == L"en", L"翻译方向：auto→en 西语保留 auto，不误换向");
+
+		src = L"auto"; tgt = L"es";
+		TranslateLangs::resolveDirection(src, tgt, es);
+		check(src == L"auto" && tgt == L"es", L"翻译方向：auto→西语 保留 auto（同语种由服务端处理）");
+
+		src = L"auto"; tgt = L"auto";
+		TranslateLangs::resolveDirection(src, tgt, es);
+		check(src == L"auto" && tgt == L"zh-CN", L"翻译方向：截图目标自动 西语默认翻成中文");
+
+		src = L"auto"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, en);
+		check(src == L"en" && tgt == L"zh-CN", L"翻译方向：明显英语 + 目标 en 仍自动换向中文");
+
+		src = L"auto"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, L"Hello");
+		check(src == L"en" && tgt == L"zh-CN", L"翻译方向：简短英语问候仍自动换向中文");
+
+		src = L"auto"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, es, true);
+		check(src == L"en", L"翻译方向：离线模式保留旧兜底");
+
+		// 截图翻译用户明确选了目标语言：严格保留所选目标，哪怕源语与目标同名。
+		src = L"auto"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, en, false, true);
+		check(src == L"en" && tgt == L"en",
+			L"翻译方向：锁定目标 en，英文原文仍按 en→en（不自动换向中文）");
+
+		src = L"auto"; tgt = L"zh-CN";
+		TranslateLangs::resolveDirection(src, tgt, L"这是一个中文测试句子。", false, true);
+		check(src == L"zh-CN" && tgt == L"zh-CN",
+			L"翻译方向：锁定目标中文，中文原文仍按 zh→zh（不自动换向英语）");
+
+		src = L"en"; tgt = L"en";
+		TranslateLangs::resolveDirection(src, tgt, en, false, true);
+		check(tgt == L"en", L"翻译方向：显式源语也等于目标时，锁定目标不被改掉");
+
+		src = L"auto"; tgt = L"auto";
+		TranslateLangs::resolveDirection(src, tgt, en, false, false);
+		check(src == L"en" && tgt == L"zh-CN",
+			L"翻译方向：auto 目标仍保持原自动规则（未锁定时英文默认翻中文）");
+	}
+
+	// —— 剪贴板 24bpp DIB：透明圆角/投影不能直接丢 alpha 变黑（#256）——
+	{
+		// 预乘黑色投影：RGB=0、alpha=64，白底应得到浅灰（255-(255-64)=191），而不是纯黑
+		BYTE src[4]{ 0, 0, 0, 64 };
+		BYTE dst[3]{};
+		ClipboardAlpha::flattenOverWhite(src, 1, dst, true);
+		check(dst[0] == 191 && dst[1] == 191 && dst[2] == 191,
+			L"剪贴板透明：预乘黑色投影铺白底后为浅灰（不是 0 黑块）");
+		// 预乘彩色半透明：白底 = c + (255-a)
+		BYTE prem[4]{ 50, 100, 150, 128 };
+		ClipboardAlpha::flattenOverWhite(prem, 1, dst, true);
+		check(dst[0] == 177 && dst[1] == 227 && dst[2] == 255,
+			L"剪贴板透明：预乘彩色像素按 c+(255-a) 铺白底");
+		// 直通 alpha：白底 = (c*a + 255*(255-a) + 127) / 255
+		BYTE straight[4]{ 200, 100, 50, 128 };
+		ClipboardAlpha::flattenOverWhite(straight, 1, dst, false);
+		check(dst[0] == (BYTE)((200 * 128 + 255 * 127 + 127) / 255)
+			&& dst[1] == (BYTE)((100 * 128 + 255 * 127 + 127) / 255)
+			&& dst[2] == (BYTE)((50 * 128 + 255 * 127 + 127) / 255),
+			L"剪贴板透明：直通 alpha 按标准白底合成");
+		BYTE clear[4]{ 12, 34, 56, 0 };
+		ClipboardAlpha::flattenOverWhite(clear, 1, dst, true);
+		check(dst[0] == 255 && dst[1] == 255 && dst[2] == 255,
+			L"剪贴板透明：全透明像素铺白底为纯白");
+		BYTE opaque[4]{ 12, 34, 56, 255 };
+		ClipboardAlpha::flattenOverWhite(opaque, 1, dst, true);
+		check(dst[0] == 12 && dst[1] == 34 && dst[2] == 56,
+			L"剪贴板透明：不透明像素保持原色");
+		BYTE both[8]{ 1, 2, 3, 255, 4, 5, 6, 128 };
+		check(!ClipboardAlpha::hasTransparency(both, 1)
+			&& ClipboardAlpha::hasTransparency(both, 2),
+			L"剪贴板透明：大图快路径只在全不透明时启用");
+	}
+
+	// —— OCR 小图：行框收边 / 背景取色 / 行字高 / 译文定字号 / 合并分段 ——
+	{
+		g_fail += RunOcrOverlaySelfTest(g_log);
+		g_fail += RunOcrTextLayoutSelfTest(g_log);
+		// OcrService 对三个引擎统一调用的行框收边（这里直接测同一个共享算法）。
+		std::vector<OcrRegion> r(6);
+		r[0].x = 0;   r[0].w = 200; r[0].y = 0;  r[0].h = 20;  // center 10
+		r[1].x = 0;   r[1].w = 120; r[1].y = 14; r[1].h = 20;  // center 24 → 边界 17
+		r[2].x = 0;   r[2].w = 180; r[2].y = 30; r[2].h = 16;  // center 38 → 边界 31
+		r[3].x = 0;   r[3].w = 100; r[3].y = 46; r[3].h = 18;  // center 55 → 边界 46.5
+		r[4].x = 150; r[4].w = 20;  r[4].y = 4;  r[4].h = 40;  r[4].vertical = true;
+		r[5].x = 250; r[5].w = 50;  r[5].y = 3;  r[5].h = 12;
+		OcrGeometry::clampHorizontalRegionOverlap(r);
+		auto closeTo = [](float a, float b) { return std::fabs(a - b) <= 0.01f; };
+		const bool clamped = closeTo(r[0].y, 0.f) && closeTo(r[0].y + r[0].h, 17.f)
+			&& closeTo(r[1].y, 17.f) && closeTo(r[1].y + r[1].h, 31.f)
+			// r[2] 原始下沿就是 46，尚未碰到中心线边界 46.5；收边只会往里收，不能把框撑大。
+			&& closeTo(r[2].y, 31.f) && closeTo(r[2].y + r[2].h, 46.f)
+			&& closeTo(r[3].y, 46.5f) && closeTo(r[3].y + r[3].h, 64.f)
+			&& r[0].y + r[0].h <= r[1].y + 0.01f
+			&& r[1].y + r[1].h <= r[2].y + 0.01f
+			&& r[2].y + r[2].h <= r[3].y + 0.01f
+			&& closeTo(r[4].y, 4.f) && closeTo(r[4].h, 40.f)
+			&& closeTo(r[5].y, 3.f) && closeTo(r[5].h, 12.f);
+		check(clamped, L"OCR行框：三个引擎共用的收边不重叠，且不误伤竖排/跨列");
+	}
+
+	// —— 长截图四边裁剪导出矩形 ——
+	{
+		const auto zero = LongCrop::resolve(800, 1200, 0, 0, 0, 0);
+		check(zero.x0 == 0 && zero.x1 == 800 && zero.y0 == 0 && zero.y1 == 1200
+			&& zero.width() == 800 && zero.height() == 1200,
+			L"长截图裁剪：未裁剪时导出矩形就是整张画布");
+		const auto edges = LongCrop::resolve(800, 1200, 30, 40, 50, 60);
+		check(edges.x0 == 50 && edges.x1 == 740 && edges.y0 == 30 && edges.y1 == 1160
+			&& edges.width() == 690 && edges.height() == 1130,
+			L"长截图裁剪：上下左右同时裁剪后，宽高与四边都按源像素换算");
+		const auto single = LongCrop::resolve(800, 1200, 0, 0, 100, 25);
+		check(single.x0 == 100 && single.x1 == 775 && single.y0 == 0 && single.y1 == 1200,
+			L"长截图裁剪：只裁剪左右时高度不变，粘贴/复制用导出后的宽度");
+		const auto tiny = LongCrop::resolve(800, 1200, 5000, 5000, 5000, 5000);
+		check(tiny.width() == 1 && tiny.height() == 1 && tiny.x0 == 799 && tiny.x1 == 800
+			&& tiny.y0 == 1199 && tiny.y1 == 1200,
+			L"长截图裁剪：极端越界值夹紧到至少 1×1，不会导出越界或空图");
+	}
+
+	// —— 快捷浮窗弹出位置 ——
+	{
+		const RECT work{ 0, 0, 2560, 1600 };
+		int x = 0, y = 0;
+		ClipboardPlacement::resolve(work, POINT{ 1280, 700 }, 360, 520, 12, 0, x, y);
+		const bool centered = x == 1100 && y == 440;
+		ClipboardPlacement::resolve(work, POINT{ 1280, 700 }, 360, 520, 12, 1, x, y);
+		const bool below = x == 1100 && y == 712;
+		ClipboardPlacement::resolve(work, POINT{ 1280, 700 }, 360, 520, 12, 2, x, y);
+		const bool above = x == 1100 && y == 168;
+		ClipboardPlacement::resolve(work, POINT{ 1280, 700 }, 360, 520, 12, 3, x, y);
+		const bool upperRight = x == 1292 && y == 168;
+		ClipboardPlacement::resolve(work, POINT{ 1280, 700 }, 360, 520, 12, 4, x, y);
+		const bool lowerRight = x == 1292 && y == 712;
+		check(centered && below && above && upperRight && lowerRight,
+			L"快捷浮窗位置：默认居中、中下、中上、右上、右下五种位置换算正确");
+		const int uiOrder[] = { 0, 2, 1, 3, 4 };
+		bool orderOk = true;
+		for (int ui = 0; ui < 5; ++ui) {
+			const int pos = ClipboardPlacement::uiIndexToPosition(ui);
+			if (pos != uiOrder[ui] || ClipboardPlacement::positionToUiIndex(pos) != ui)
+				orderOk = false;
+		}
+		check(orderOk, L"快捷浮窗位置：下拉顺序为默认、中上、中下、右上、右下且与旧配置值对应");
+
+		ClipboardPlacement::resolve(RECT{ 0, 0, 1920, 1040 }, POINT{ 1000, 700 }, 360, 520, 12, 1, x, y);
+		const bool belowFlips = x == 820 && y == 168;
+		ClipboardPlacement::resolve(RECT{ 0, 0, 1920, 1040 }, POINT{ 1000, 700 }, 360, 520, 12, 2, x, y);
+		const bool aboveFits = x == 820 && y == 168;
+		check(belowFlips && aboveFits, L"快捷浮窗位置：下方空间不足时翻到上方，上方空间够时保持中上");
+
+		ClipboardPlacement::resolve(RECT{ 0, 0, 1920, 1040 }, POINT{ 1800, 700 }, 360, 520, 12, 3, x, y);
+		check(x == 1428 && y == 168, L"快捷浮窗位置：右上靠屏幕右边时翻到光标左侧");
+
+		ClipboardPlacement::resolve(RECT{ 0, 0, 1920, 1040 }, POINT{ 1800, 700 }, 360, 520, 12, 4, x, y);
+		check(x == 1428 && y == 168, L"快捷浮窗位置：右下靠屏幕右下角时翻到光标左上侧");
+	}
+
+	// —— 贴图垂直翻转 ——
+	{
+		std::vector<BYTE> px{ 1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12 };
+		ImageTransform::flipVertical(px, 1, 3);
+		check(px == std::vector<BYTE>{ 9, 10, 11, 12,  5, 6, 7, 8,  1, 2, 3, 4 },
+			L"贴图垂直翻转：上下两行互换，奇数行保持原地");
 	}
 
 	if (g_log)

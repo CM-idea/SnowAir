@@ -13,6 +13,7 @@
 #include "ToolbarTheme.h"
 #include "ToolbarStore.h"
 #include "../Setting.h"
+#include "../RunLog.h"
 
 namespace {
 	// 录屏栏运行时 id ↔ 设置页（ToolbarStore kind=1）id：设置页里穿透/录制/音频/麦克风/
@@ -88,7 +89,7 @@ float ToolVideo::contentPadRight() const
 
 float ToolVideo::contentWidth() const
 {
-	const float sep = spliterW + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
+	const float sep = ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
 	// 按当前槽位表累加：图标格 + 时长格 + 分隔符（默认布局下与旧版硬编码的 16 图标 + 时长 + 3 分隔一致）
 	float icons = 0.f, timer = 0.f, splits = 0.f;
 	for (const auto& id : resolveSlots()) {
@@ -103,7 +104,7 @@ float ToolVideo::contentWidth() const
 float ToolVideo::getBtnCenterX() const
 {
 	// 物理像素：相对工具条左缘到当前标注按钮中心；未选标注时对准播放钮
-	const float sep = (spliterW + (ToolbarTheme::splitterGap - hoverInset) * 2.f) * dpi;
+	const float sep = (ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f) * dpi;
 	float x = (ToolbarTheme::shadowPad + ToolbarTheme::paddingLeft
 		+ ToolbarTheme::dragIconSize + dragMarginRight()) * dpi;
 	float playCenter = -1.f;
@@ -151,8 +152,8 @@ void ToolVideo::drawChrome(ID2D1DeviceContext* ctx)
 Ling::Node* ToolVideo::makeSpliter()
 {
 	auto spliter = contentNode->makeChild<Ling::Node>();
-	spliter->setSize(spliterW, spliterH);
-	const float sepMarginV = (btnSize - spliterH) * 0.5f;
+	spliter->setSize(ToolbarTheme::splitterWidth, ToolbarTheme::splitterHeight);
+	const float sepMarginV = (btnSize - ToolbarTheme::splitterHeight) * 0.5f;
 	const float sepMarginH = ToolbarTheme::splitterGap - hoverInset;
 	spliter->setMargin(sepMarginH, sepMarginV, sepMarginH, sepMarginV);
 	spliter->setBg(ToolbarTheme::splitter);
@@ -308,8 +309,8 @@ void ToolVideo::makeSlot(const std::wstring& id)
 		tip->bind(btnUndo, Lang::get(L"tool.undo"));
 	}
 	else if (id == L"gif") {
-		// 一个图标打天下：不按 GIF / WebP / APNG 换字形，文案是「录制动图」
-		btnGif = makeIconBtn(Icon::Gif, L"gif");
+		// 图标跟随「动图格式」选项：GIF / WebP / APNG 各自用对应字形；文案始终是「录制动图」
+		btnGif = makeIconBtn(Icon::GifFormat(Setting::get()->getGifFormat()), L"gif");
 		btnGif->onClick.add([this](Ling::Button*) { onGifClick(); });
 		tip->bind(btnGif, Lang::get(L"video.outputGif"));
 		applyToggleStyle(btnGif, selectIndex == 1);
@@ -484,10 +485,18 @@ void ToolVideo::onGifClick()
 {
 	if (isRecording) return; // 开录后锁定格式
 	selectIndex = (selectIndex == 1) ? 0 : 1;
+	updateGifIcon();
 	applyToggleStyle(btnGif, selectIndex == 1);
 	// GIF 无音轨：音频钮灰显；取消 GIF 后恢复进入前的开关状态（selectSpeaker/Mic 未改）
 	updateAudioButtons();
 	updateTimerText();
+}
+
+// 「录制动图」按钮的图标跟随「动图格式」设置：GIF / WebP / APNG → GIF / WEBP / PNG 字形。
+void ToolVideo::updateGifIcon()
+{
+	if (!btnGif) return;
+	btnGif->setText(Icon::GifFormat(Setting::get()->getGifFormat()));
 }
 
 void ToolVideo::updateAudioButtons()
@@ -690,15 +699,26 @@ void ToolVideo::onTimerCB(UINT id)
 	if (selectIndex == 1 && totalSeconds >= 10 * 60) saveFile();
 }
 
+void ToolVideo::beginRecordFinish()
+{
+	hide();
+	killTimer(tickTimerId);
+	// 先把收工信号发给采集线程（它还在等下一拍/编最后一帧）：和 UI 收框并行，
+	// 少等一拍也少编一帧，点击 ✓ 到剪贴板就绪的窗口能明显缩短。
+	win->requestStopRecord();
+	// 收尾这几十~几百毫秒里给一个“还在忙”的提示（此时工具栏已经收起），别让人以为已经好了。
+	SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+	// 先把屏幕上的选框/遮罩收掉：stopRecord() 要等编码收尾，那几百毫秒不该让用户干等
+	win->hideRecordOverlay();
+}
+
 void ToolVideo::saveFile()
 {
 	if (!isRecording) return;
-	hide();
-	killTimer(tickTimerId);
-	// 先把屏幕上的选框/遮罩收掉：stopRecord() 要等编码收尾，那几百毫秒不该让用户干等
-	win->hideRecordOverlay();
+	beginRecordFinish();
 	auto srcPath = win->stopRecord();
 	if (srcPath.empty()) {
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 		win->close();
 		return;
 	}
@@ -717,6 +737,7 @@ void ToolVideo::saveFile()
 		addRecordHistory(tarPath, totalSeconds);
 	}
 	DeleteFile(srcPath.data());
+	SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 	win->close();
 }
 
@@ -751,23 +772,27 @@ bool ToolVideo::onSaveKey(bool toClipboard)
 
 void ToolVideo::finishRecord(bool toClipboard)
 {
-	hide();
-	killTimer(tickTimerId);
-	// 同 saveFile：先收屏幕上的选框/遮罩，再等编码收尾
-	win->hideRecordOverlay();
+	beginRecordFinish();
+	const ULONGLONG perfStart = GetTickCount64();
 	// 取消（✕）= 放弃这次录制（userAbort）：收尾阶段的失败不再弹「录屏失败」
 	auto srcPath = toClipboard ? win->stopRecord() : win->stopRecord(true);
+	const ULONGLONG afterStop = GetTickCount64();
 	if (toClipboard) {
 		if (!srcPath.empty()) {
 			// 剪贴板里要贴的是落在「录屏文件路径」里的成片，不是临时目录里的半成品
 			auto tarPath = Util::commitRecordedFile(srcPath);
 			Util::addFileToClipboard(tarPath.empty() ? srcPath : tarPath);
+			const ULONGLONG afterClip = GetTickCount64();
 			// 登记进历史，否则历史页只能按目录扫描把它当「其他」里的用户文件
 			if (!tarPath.empty()) addRecordHistory(tarPath, totalSeconds);
+			RunLog::info(wfmt(L"record: finish(copy) stopWait=%llums clipReady=%llums history=%llums total=%llums",
+				afterStop - perfStart, afterClip - afterStop, GetTickCount64() - afterClip,
+				GetTickCount64() - perfStart));
 		}
 	}
 	else {
 		if (!srcPath.empty()) DeleteFile(srcPath.data());
 	}
+	SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 	win->close();
 }

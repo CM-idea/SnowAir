@@ -1,6 +1,7 @@
 #include "pch.h"
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include "../Lang.h"
 #include "../Tool/DesignKeys.h"
 #include "../Setting.h"
@@ -71,6 +72,75 @@ namespace {
 		case 4: return c.selection;
 		}
 		return 0;
+	}
+
+	// 轻雪晾衣架「显示位置」的屏幕清单：按虚拟桌面坐标从左到右、从上到下排序。
+	// 下拉里的「屏幕 N」与插件端用同一套排序编号（rack.display_screen：-1 跟随鼠标，0..N-1 指定屏幕）。
+	std::vector<HMONITOR> rackMonitorHandles()
+	{
+		struct Entry { HMONITOR handle; RECT rect; };
+		std::vector<Entry> entries;
+		EnumDisplayMonitors(nullptr, nullptr,
+			[](HMONITOR monitor, HDC, LPRECT, LPARAM lParam) -> BOOL {
+				auto* list = reinterpret_cast<std::vector<Entry>*>(lParam);
+				MONITORINFO info{};
+				info.cbSize = sizeof(info);
+				if (GetMonitorInfoW(monitor, &info)) list->push_back({ monitor, info.rcMonitor });
+				return TRUE;
+			}, reinterpret_cast<LPARAM>(&entries));
+		std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+			if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+			if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
+			if (a.rect.right != b.rect.right) return a.rect.right < b.rect.right;
+			return a.rect.bottom < b.rect.bottom;
+		});
+		std::vector<HMONITOR> out;
+		out.reserve(entries.size());
+		for (const auto& entry : entries) out.push_back(entry.handle);
+		return out;
+	}
+
+	// 晾衣架的预览图（theme_0..3.png）新版编在 rack.dll 的 RCDATA 资源里；旧版
+	// （如 0.1.15）还没有这些资源，图片仍放在 rack/assets/theme_i.png。两条路都要兼容：
+	// Ling::ImageBox 只接受文件路径，所以新版资源按需写一份到缓存目录再加载，旧版直接读原图。
+	std::wstring rackThemePreviewPath(int idx)
+	{
+		wchar_t name[32]{};
+		swprintf_s(name, L"theme_%d.png", idx);
+		const auto dll = PluginPaths::root() / L"rack" / L"rack.dll";
+		HMODULE module = GetModuleHandleW(dll.c_str());
+		const bool temporary = module == nullptr;
+		if (!module) module = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+		if (!module) return {};
+		const HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(1020 + idx), RT_RCDATA);
+		const DWORD size = resource ? SizeofResource(module, resource) : 0;
+		const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
+		const void* data = loaded ? LockResource(loaded) : nullptr;
+		std::wstring out;
+		if (data && size > 0) {
+			auto* s = Setting::get();
+			if (s) {
+				std::error_code ec;
+				const auto dir = s->getCacheRoot() / L"RackThemePreview";
+				std::filesystem::create_directories(dir, ec);
+				const auto file = dir / name;
+				if (!ec) {
+					std::ofstream f(file, std::ios::binary | std::ios::trunc);
+					if (f) {
+						f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+						if (f.good()) out = file.wstring();
+					}
+				}
+			}
+		}
+		if (temporary) FreeLibrary(module);
+		if (out.empty()) {
+			// 兼容没有内置预览图的旧版插件：它仍把 theme_i.png 随包放在 assets 目录里。
+			std::error_code ec;
+			const auto legacy = PluginPaths::root() / L"rack" / L"assets" / name;
+			if (std::filesystem::is_regular_file(legacy, ec)) out = legacy.wstring();
+		}
+		return out;
 	}
 }
 
@@ -197,7 +267,7 @@ WinSettingAppearance::~WinSettingAppearance()
 
 void WinSettingAppearance::buildTabActions(Ling::Node* row)
 {
-    // 与子 Tab 同行的右侧操作：恢复默认 / 预览效果
+    // 与子 Tab 同行的右侧操作：初始属性 / 预览效果 / 恢复默认（方形图标按钮）
     auto mkOutline = [](Ling::Node* p, const std::wstring& text) {
         auto* b = p->makeChild<Ling::Button>();
         b->setText(text);
@@ -215,16 +285,17 @@ void WinSettingAppearance::buildTabActions(Ling::Node* row)
         b->setMarginLeft(8.f);
         return b;
         };
-    tbRestoreBtn = mkOutline(row, Lang::get(L"setting.tbRestore"));
-    tbRestoreBtn->onClick.add([this](Ling::Button*) { this->tbRestoreDefaults(); });
     tbInitialBtn = mkOutline(row, Lang::get(L"setting.tbInitial"));
     tbInitialBtn->onClick.add([this](Ling::Button*) { this->tbToggleInitialEditor(); });
     tbInitialBtn->hide();   // 只在「工具栏外观」子页显示
     tbPreviewBtn = mkOutline(row, Lang::get(L"setting.tbPreview"));
     tbPreviewBtn->onClick.add([this](Ling::Button*) { this->tbTogglePreview(); });
+    tbRestoreBtn = SettingUi::btnIconOutline(row, Icon::Reset,
+        [this]() { this->tbRestoreDefaults(); }, Lang::get(L"setting.tbRestore"));
+    tbRestoreBtn->setMarginLeft(8.f);
 }
 
-// 「恢复默认 / 初始属性 / 预览效果」三按钮的选中态（停悬背景常驻）
+// 「初始属性 / 预览效果 / 恢复默认」三按钮的选中态（停悬背景常驻）
 void WinSettingAppearance::tbRefreshActionState()
 {
     const uint32_t selBg = 0xE5E5E5FFu;   // #E5E5E5
@@ -557,10 +628,8 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
         preview->setFlexShrink(0.f);
         preview->setMarginRight(SettingTheme::sp3);
         preview->setBorderRadius(0.f);
-        const std::wstring previewPath =
-            (PluginPaths::root() / L"rack" / L"assets" /
-             (L"theme_" + std::to_wstring(idx) + L".png")).wstring();
-        preview->loadImg(previewPath, 232.f * win->dpi, 104.f * win->dpi);
+        const std::wstring previewPath = rackThemePreviewPath(idx);
+        if (!previewPath.empty()) preview->loadImg(previewPath, 232.f * win->dpi, 104.f * win->dpi);
 
         auto* name = cell->makeChild<Ling::Label>();
         name->setText(Lang::get(kNames[idx]));
@@ -603,7 +672,7 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
 
     SettingUi::groupLabel(host, Lang::get(L"setting.rackCollectGroup"));
     /* 这里的顺序就是设置页里的顺序（双栏，每两个一行）：
-       截图自动上绳 / 快速贴屏上绳 / 隐藏信封 / 隐藏篮子 / 显示方式 / 衣架尺寸 / 卡片数量。 */
+       截图自动上绳 / 快速贴屏上绳 / 隐藏信封 / 隐藏篮子 / 显示方式 / 衣架尺寸 / 显示位置 / 卡片数量。 */
     auto* optionGrid = SettingUi::grid2(host);
     auto* s = Setting::get();
     SettingUi::toggleRow(optionGrid, Lang::get(L"setting.rackAutoCapture"),
@@ -660,6 +729,31 @@ void WinSettingAppearance::buildRackTab(Ling::Node* host)
             Setting::get()->setRackInt(L"rack.size", std::clamp(i, 0, 2));
             PluginHost::instance().onSettingChanged(L"rack.size");
         }, true);
+    {
+        // 显示位置：-1 = 跟随鼠标（默认，在指针所在屏幕展开）；0..N-1 = 指定屏幕。
+        // 单屏只给「跟随鼠标」「目前的屏幕」两项；多屏按虚拟桌面坐标列出「屏幕 1..N」。
+        const auto monitors = rackMonitorHandles();
+        const int stored = s->getRackInt(L"rack.display_screen", -1);
+        std::vector<std::wstring> labels{ Lang::get(L"setting.rackDisplayPositionFollow") };
+        if (monitors.size() <= 1) {
+            labels.push_back(Lang::get(L"setting.rackDisplayPositionCurrent"));
+        }
+        else {
+            const std::wstring word = Lang::get(L"setting.rackDisplayPositionScreen");
+            for (size_t i = 0; i < monitors.size(); ++i)
+                labels.push_back(word + L" " + std::to_wstring(i + 1));
+        }
+        int current = 0;
+        if (stored >= 0 && stored < (int)monitors.size()) current = stored + 1;
+        rackDisplayPositionDdl = SettingUi::selectRow(optionGrid, Lang::get(L"setting.rackDisplayPosition"), L"",
+            labels, current,
+            [this](int i, const std::wstring&) {
+                auto* st = Setting::get();
+                st->setRackInt(L"rack.display_screen", i <= 0 ? -1 : i - 1);
+                PluginHost::instance().onSettingChanged(L"rack.display_screen");
+                this->tbRefreshRestore();
+            }, true);
+    }
     SettingUi::selectRow(optionGrid, Lang::get(L"setting.rackMaxMode"), L"",
         { Lang::get(L"setting.rackMaxModeAuto"),
           Lang::get(L"setting.rackMaxModeUnlimited") },
@@ -1371,7 +1465,8 @@ bool WinSettingAppearance::appearanceAtDefaults() const
         if (displayMode < 0) {
             displayMode = s->getRackFlag(L"rack.auto_retract", true) ? 0 : 2;
         }
-        return s->getRackInt(L"rack.theme", 0) == 0 && displayMode == 0;
+        return s->getRackInt(L"rack.theme", 0) == 0 && displayMode == 0
+            && s->getRackInt(L"rack.display_screen", -1) < 0;
     }
     // 「工具栏外观」页：布局与初始属性都为默认值
     auto def = ToolbarStore::defaultLayout(tbKind);
@@ -1397,8 +1492,12 @@ void WinSettingAppearance::tbRestoreDefaults()
         auto* s = Setting::get();
         s->setRackInt(L"rack.display_mode", 0);
         s->setRackFlag(L"rack.auto_retract", true);
+        s->setRackInt(L"rack.display_screen", -1);
         if (rackDisplayModeDdl) {
             rackDisplayModeDdl->setText(Lang::get(L"setting.rackDisplayModeHover"));
+        }
+        if (rackDisplayPositionDdl) {
+            rackDisplayPositionDdl->setText(Lang::get(L"setting.rackDisplayPositionFollow"));
         }
         PluginHost::instance().onSettingChanged(L"rack.display_mode");
         tbRefreshRestore();

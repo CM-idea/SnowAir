@@ -31,8 +31,12 @@ namespace VideoGif {
 
         // 在每帧抓取之前调用：睡到下一拍，再把下一拍推进一个帧长。
         // 编码/抓帧慢了超过一拍时丢掉积压的拍子，保证输出仍是真实时间。
+        // 在等拍子的间隙里检查 stop：用户点了 ✓ 之后不必睡满这一拍、
+        // 也不再多抓/多编一帧（那会让「点 ✓ → 剪贴板就绪」多等一整个帧周期）。
+        // 返回 false = 已收到收工信号，调用方直接跳出循环即可。
         template <class Rep, class Period>
-        void waitNext(std::chrono::duration<Rep, Period> interval)
+        bool waitNext(std::chrono::duration<Rep, Period> interval,
+            const std::atomic<bool>* stop)
         {
             const auto iv =
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(interval);
@@ -43,12 +47,25 @@ namespace VideoGif {
                 next = now;
             }
             if (next > now)
-                std::this_thread::sleep_until(next);
+            {
+                // 4ms 一拍地等：停止信号到得早就立刻醒，不用等满 66ms 的下一帧。
+                for (;;)
+                {
+                    if (stop->load(std::memory_order_relaxed)) return false;
+                    const auto t = std::chrono::steady_clock::now();
+                    if (t >= next) break;
+                    auto left = next - t;
+                    if (left > std::chrono::milliseconds(4)) left = std::chrono::milliseconds(4);
+                    std::this_thread::sleep_for(left);
+                }
+            }
+            if (stop->load(std::memory_order_relaxed)) return false;
 
             next += iv;
             const auto after = std::chrono::steady_clock::now();
             if (next + iv < after)   // 落后超过一拍：不追帧，重新起拍
                 next = after + iv;
+            return true;
         }
     };
 
@@ -466,7 +483,8 @@ namespace VideoGif {
         CaptureTick tick;
         while (!param->isFinish) {
             if (param->isPaused) { Sleep(50); tick.reset(); continue; }
-            tick.waitNext(std::chrono::duration<double, std::milli>(frameMs));
+            if (!tick.waitNext(std::chrono::duration<double, std::milli>(frameMs), &param->isFinish))
+                break;
             grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             std::vector<unsigned char> idat;
             if (!encodePngFrame(rgb_buffer.data(), ow, oh, ihdr, idat, factory)) break;
@@ -607,7 +625,7 @@ namespace VideoGif {
         CaptureTick tick;
         while (!param->isFinish) {
             if (param->isPaused) { Sleep(50); tick.reset(); continue; }
-            tick.waitNext(std::chrono::milliseconds(delayMs));
+            if (!tick.waitNext(std::chrono::milliseconds(delayMs), &param->isFinish)) break;
             grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             std::vector<unsigned char> chunks;
             if (!encodeWebpFrame(rgb_buffer.data(), ow, oh, chunks)) break;
@@ -665,7 +683,7 @@ namespace VideoGif {
                 tick.reset();
                 continue;
             }
-            tick.waitNext(std::chrono::milliseconds(actualDelayMs));
+            if (!tick.waitNext(std::chrono::milliseconds(actualDelayMs), &param->isFinish)) break;
             grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
             fconfig.pImageData = rgb_buffer.data();
             // 写盘失败（磁盘满/回调出错）直接收尾，别继续抓一堆编不进去的帧。

@@ -48,6 +48,7 @@ private:
 	// 录屏入历史：历史只记视频路径，封面取收工这一刻的选区画面
 	void addRecordHistory(const std::wstring& path, int durationSec);
 	void updateTimerText();
+	void updateGifIcon();
 	void applyToggleStyle(Ling::Button* btn, bool selected);
 	void applyAnnotSelect(const std::wstring& id);
 	void onAnnotClick(const std::wstring& id);
@@ -77,6 +78,7 @@ private:
 	static constexpr int peekStripPx{ 4 };          // 缩进后露出的条高（逻辑像素）
 	static constexpr UINT peekHideDelayMs{ 150 };   // 鼠标移出后多久缩回
 private:
+	void beginRecordFinish();
 	WinCap* win;
 	bool dpiChanged{ false };
 	bool draggingBar{ false };
@@ -105,8 +107,6 @@ private:
 	static constexpr float toolbarRadius{ ToolbarTheme::borderRadius };
 	static constexpr float hoverRadius{ ToolbarTheme::hoverRadius };
 	static constexpr float hoverInset{ 4.f };
-	static constexpr float spliterH{ 24.f };
 	static constexpr float timerW{ 56.f };
-	static constexpr float spliterW{ 1.f };
 	static constexpr UINT tickTimerId{ 100 };
 };

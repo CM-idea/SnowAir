@@ -41,10 +41,10 @@ float ToolLong::contentWidth() const
 {
 	const float drag = ToolbarTheme::paddingLeft + ToolbarTheme::dragIconSize + dragMarginRight();
 	if (!editMode_) {
-		// drag + long | edit | save | close | clipboard
-		return drag + btnSize * 5.f + contentPadRight();
+		// drag + long | edit | pin | save | close | clipboard
+		return drag + btnSize * 6.f + contentPadRight();
 	}
-	const float sep = spliterW + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
+	const float sep = ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
 	// drag + 7 annot + | + undo + | + save close clipboard
 	return drag + btnSize * 11.f + sep * 2.f + contentPadRight();
 }
@@ -238,15 +238,15 @@ Ling::Button* ToolLong::makeIconBtn(const std::wstring& code, const std::wstring
 Ling::Node* ToolLong::makeSpliter()
 {
 	auto wrap = contentNode->makeChild<Ling::Node>();
-	wrap->setWidth(spliterW + (ToolbarTheme::splitterGap - hoverInset) * 2.f);
+	wrap->setWidth(ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f);
 	wrap->setHeightPercent(100.f);
 	wrap->setAlignItems(Ling::Align::Center);
 	wrap->setJustifyContent(Ling::Justify::Center);
 	wrap->setFlexGrow(0.f);
 	wrap->setFlexShrink(0.f);
 	auto line = wrap->makeChild<Ling::Node>();
-	line->setWidth(spliterW);
-	line->setHeight(spliterH);
+	line->setWidth(ToolbarTheme::splitterWidth);
+	line->setHeight(ToolbarTheme::splitterHeight);
 	line->setBg(ToolbarTheme::splitter);
 	return wrap;
 }
@@ -285,6 +285,10 @@ void ToolLong::buildBar()
 		auto btnEdit = makeIconBtn(Icon::Pen, L"edit");
 		tip->bind(btnEdit, Lang::get(L"long.edit"));
 		btnEdit->onClick.add([this](Ling::Button* b) { onClick(b); });
+
+		auto btnPin = makeIconBtn(Icon::Pin, L"pin");
+		tip->bind(btnPin, Lang::get(L"tool.pin"));
+		btnPin->onClick.add([this](Ling::Button* b) { onClick(b); });
 
 		auto btnSave = makeIconBtn(Icon::Save, L"save");
 		tip->bind(btnSave, Lang::get(L"tool.save"));
@@ -422,6 +426,10 @@ void ToolLong::onClick(Ling::Button* btn)
 	if (btn->id == L"edit") {
 		win->toggleLongEdit();
 		return;
+	}
+	if (btn->id == L"pin") {
+		// 导出当前长图（含标注和四项裁剪）→ 贴到选区所在屏；失败就留在当前界面可重试。
+		if (!win->longPinToScreen()) return;
 	}
 	if (btn->id == L"clipboard") {
 		// 导出失败（像素还没拼好/D2D 合成失败）就别关窗，让用户能重试

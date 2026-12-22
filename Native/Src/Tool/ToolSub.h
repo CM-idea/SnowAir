@@ -23,8 +23,9 @@ public:
 	// 「标注」（原线段）：从箭头属性栏独立出来，只有虚线/圆头/颜色/粗细
 	// forceKind >= 0 时强制使用该形态（图片编辑器的独立「尺寸」主按钮用），否则沿用记忆/初始属性
 	void showLineTools(int forceKind = -1);
-	// 标注的形态：直线 / 波浪线 / 气泡 / 角度 / 尺寸 / 爆裂 / 叉号 / 对勾
-	enum LineKind : int { LineStraight = 0, LineWave = 1, LineBubble = 2, LineAngle = 3, LineDimension = 4, LineBurst = 5, LineCross = 6, LineCheck = 7 };
+	// 标注的形态：直线 / 波浪线 / 气泡 / 角度 / 尺寸 / 爆裂 / 叉号 / 对勾 / 放大镜
+	// 放大镜追加在末尾，保持已有数字值不漂移（旧配置里的形态编号才不乱）
+	enum LineKind : int { LineStraight = 0, LineWave = 1, LineBubble = 2, LineAngle = 3, LineDimension = 4, LineBurst = 5, LineCross = 6, LineCheck = 7, LineMagnifier = 8 };
 	int lineKind{ LineStraight };
 	// 矩形工具形态：矩形 / 多边形 / 星形 / 菱形 / 自定义花形（椭圆是单独的 isEllipse 开关）
 	enum RectKind : int { RectShape = 0, PolygonShape = 1, StarShape = 2, DiamondShape = 3, CustomShape = 4 };

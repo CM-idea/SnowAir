@@ -46,7 +46,7 @@ void ShapeWatermark::paint(ID2D1DeviceContext* ctx)
 	// 视口滤镜覆盖的永远是"整张底图"：这里按宿主当前画板**现算**一次，
 	// 不用等 setViewport 重新同步。否则画板尺寸一变（图片编辑器拖入布局 / 改画布），
 	// 水印还按旧矩形（甚至空画板时压根没建成）画，得再点一次工具才生效。
-	D2D1_RECT_F vp = annotImageRect(win);
+	D2D1_RECT_F vp = win->annotContentRect();
 	if (vp.right - vp.left < 2.f || vp.bottom - vp.top < 2.f) vp = rect;
 	const float rw = vp.right - vp.left;
 	const float rh = vp.bottom - vp.top;

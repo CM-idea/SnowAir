@@ -368,8 +368,14 @@ TranslateResult youdaoTranslate(const TranslateRequest& req)
 {
 	TranslateResult r;
 	r.providerUsed = TranslateProvider::Youdao;
+	// 以前这里写死 to=Auto，用户明确选了目标语也会被服务端按源语自动猜（选英文可能仍回中文）。
+	// Youdao 的语种码和 app 的不同：简体中文是 zh-CHS，繁体是 zh-CHT。
+	std::wstring youdaoTo = normalizeLang(req.targetLang);
+	if (youdaoTo == L"auto") youdaoTo = L"Auto";
+	else if (_wcsicmp(youdaoTo.c_str(), L"zh-CN") == 0) youdaoTo = L"zh-CHS";
+	else if (_wcsicmp(youdaoTo.c_str(), L"zh-TW") == 0) youdaoTo = L"zh-CHT";
 	auto resp = SnowHttp::post(L"https://aidemo.youdao.com/trans",
-		"q=" + wToUtf8(req.text) + "&from=Auto&to=Auto",
+		"q=" + wToUtf8(req.text) + "&from=Auto&to=" + wToUtf8(youdaoTo),
 		L"application/x-www-form-urlencoded");
 	if (!resp.ok) {
 		r.error = resp.error;
@@ -547,12 +553,21 @@ std::wstring indexPrompt(const TranslateRequest& req, const std::wstring& text)
 	const std::wstring alt = (tgt == L"简体中文" || tgt == L"繁体中文") ? L"英语" : L"简体中文";
 	std::wstring head;
 	if (src.empty()) {
-		// 源语种未知时让模型自己换向：输入本来就是目标语（如英文设成英文）时别原样返回
-		head = L"请将以下文本翻译为" + tgt + L"；如果原文已经是" + tgt + L"，就翻译成" + alt;
+		// 源语种未知时直接给目标语种，不要让 2B 模型自己判断换向。
+		// 之前写成「翻译为简体中文；如果原文已经是简体中文，就翻译成英语」，模型对短英文行
+		// 常原样返回英文或只改写措辞（#250：终端菜单 4 行只翻了 2 行 / 偶发英译英）。
+		// 是否已经是目标语由上层 TranslateLangs::isSameLang 判断并保留原文，这里无需再问模型。
+		head = tgt.empty() ? L"请将以下文本翻译为简体中文" : L"请将以下文本翻译为" + tgt;
 	}
 	else if (_wcsicmp(src.c_str(), tgt.c_str()) == 0) {
-		// 显式设成同语种（en→en）也按对侧翻，和 OCR 那条路的换向规则一致
-		head = L"请将以下" + src + L"文本翻译成" + alt;
+		if (req.lockTarget) {
+			// 截图里用户明确选了目标语言：即使检测/指定的源语与目标同名，也不能自行换到对侧。
+			head = L"请将以下" + src + L"文本保持" + tgt + L"输出，只输出结果，不要翻译成其他语言";
+		}
+		else {
+			// 自动方向下，显式同语种（en→en）仍按对侧翻，和 OCR 那条路的换向规则一致
+			head = L"请将以下" + src + L"文本翻译成" + alt;
+		}
 	}
 	else {
 		head = L"请将以下" + src + L"文本翻译为" + tgt;

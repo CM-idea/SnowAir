@@ -49,7 +49,7 @@ UINT32 ShapeHighlight::styleColorValue() const
 D2D1_RECT_F ShapeHighlight::viewportOf(AnnotHost* win)
 {
 	// 与包浆/水印同一口径：覆盖标注坐标下的整张底图（贴图缩放后也正确）
-	return annotImageRect(win);
+	return win->annotContentRect();
 }
 
 void ShapeHighlight::paintMerged(ID2D1DeviceContext* ctx, AnnotHost* win,

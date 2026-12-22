@@ -291,7 +291,11 @@ namespace ToolbarStore {
 		if (id == L"video-audio") return Icon::Audio;
 		if (id == L"video-mic") return Icon::MicOn;
 		if (id == L"video-folder") return Icon::Folder;
-		if (id == L"video-gif") return Icon::Gif;
+		if (id == L"video-gif") {
+			// 工具栏外观预览里的「录制动图」图标也跟随动图格式选项。
+			auto* s = Setting::get();
+			return Icon::GifFormat(s ? s->getGifFormat() : 0);
+		}
 		if (id == L"laser-pointer") return Icon::FadePen;
 		if (id == L"reset-canvas") return Icon::Redo;
 		if (id == L"mouse-through") return Icon::Cursor;   // 与截图栏「显示光标」同一图标

@@ -4,7 +4,9 @@
 #include <thread>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#include <winver.h>
 #include "WinSettingPlugins.h"
+#include "../App.h"
 #include "../Plugin/PluginHost.h"
 #include "../Net/HttpClient.h"
 #include "SettingWidgets.h"
@@ -20,6 +22,7 @@
 #include "../Update.h"
 #include "../Lang.h"
 #include "../Setting.h"
+#include "../RunLog.h"
 #include "../Tool/IconCodes.h"
 
 namespace {
@@ -91,17 +94,28 @@ namespace {
 	// /releases/latest/download/ 会永远指向最新 release，不再依赖版本号检查。
 	constexpr wchar_t kRackLatestUrl[] =
 		L"https://github.com/CM-idea/SnowAir-Rack/releases/latest/download/SnowAir-Rack.zip";
-	// 老 release 没有固定名资源时的兜底（也用于显示未知版本）。
-	constexpr wchar_t kRackVersion[] = L"0.1.2";
-	std::wstring rackDownloadUrl(const std::wstring& version)
+	// 读已安装插件的真实文件版本。插件未能加载时 rackVersion() 为空，徽章不能拿一个
+	// 过时的写死版本糊弄用户（那会让人以为刚装上来的是旧版）。
+	std::wstring rackFileVersion(const std::filesystem::path& dll)
 	{
-		return L"https://github.com/CM-idea/SnowAir-Rack/releases/download/v" + version
-			+ L"/SnowAir-Rack-v" + version + L".zip";
+		DWORD dummy = 0;
+		const DWORD size = GetFileVersionInfoSizeW(dll.c_str(), &dummy);
+		if (!size) return {};
+		std::vector<BYTE> data(size);
+		if (!GetFileVersionInfoW(dll.c_str(), 0, size, data.data())) return {};
+		VS_FIXEDFILEINFO* ffi = nullptr;
+		UINT bytes = 0;
+		if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&ffi), &bytes)
+			|| !ffi || bytes < sizeof(VS_FIXEDFILEINFO)) return {};
+		return wfmt(L"%u.%u.%u",
+			(unsigned)HIWORD(ffi->dwFileVersionMS), (unsigned)LOWORD(ffi->dwFileVersionMS),
+			(unsigned)HIWORD(ffi->dwFileVersionLS));
 	}
 
 	// 启动隐藏进程跑一条命令（解压 zip 用；避免弹出 PowerShell 窗口）
-	bool runHidden(const std::wstring& cmd)
+	bool runHidden(const std::wstring& cmd, DWORD* exitCode = nullptr)
 	{
+		if (exitCode) *exitCode = 0;
 		STARTUPINFOW si{ sizeof(si) };
 		si.dwFlags = STARTF_USESHOWWINDOW;
 		si.wShowWindow = SW_HIDE;
@@ -109,11 +123,14 @@ namespace {
 		std::vector<wchar_t> buf(cmd.begin(), cmd.end());
 		buf.push_back(0);
 		if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
-			CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+			CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+			if (exitCode) *exitCode = GetLastError();
 			return false;
+		}
 		WaitForSingleObject(pi.hProcess, INFINITE);
 		DWORD code = 1;
 		GetExitCodeProcess(pi.hProcess, &code);
+		if (exitCode) *exitCode = code;
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
 		return code == 0;
@@ -135,25 +152,105 @@ namespace {
 	{
 		std::error_code ec;
 		std::filesystem::remove_all(stage, ec);
+		if (ec) {
+			RunLog::warn(wfmt(L"rack update: clear stage failed (%lu) %s", ec.value(), stage.c_str()));
+			return false;
+		}
+		ec.clear();
 		std::filesystem::create_directories(stage, ec);
-		if (ec) return false;
+		if (ec) {
+			RunLog::warn(wfmt(L"rack update: create stage failed (%lu) %s", ec.value(), stage.c_str()));
+			return false;
+		}
 		std::wstring cmd = L"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath ";
 		cmd += psQuote(zip.wstring());
 		cmd += L" -DestinationPath ";
 		cmd += psQuote(stage.wstring());
 		cmd += L" -Force\"";
-		if (!runHidden(cmd)) return false;
+		DWORD exitCode = 0;
+		if (!runHidden(cmd, &exitCode)) {
+			RunLog::warn(wfmt(L"rack update: extract process failed (code=%lu) zip=%s stage=%s",
+				exitCode, zip.c_str(), stage.c_str()));
+			return false;
+		}
 		const auto dll = stage / L"rack" / L"rack.dll";
-		return std::filesystem::is_regular_file(dll, ec)
-			&& std::filesystem::file_size(dll, ec) > 100ull * 1024;
+		const bool regular = std::filesystem::is_regular_file(dll, ec);
+		if (!regular) {
+			RunLog::warn(wfmt(L"rack update: extracted rack.dll missing (ec=%lu) %s",
+				ec.value(), dll.c_str()));
+			return false;
+		}
+		const auto size = std::filesystem::file_size(dll, ec);
+		if (ec || size <= 100ull * 1024) {
+			RunLog::warn(wfmt(L"rack update: extracted rack.dll invalid (ec=%lu size=%llu) %s",
+				ec.value(), static_cast<unsigned long long>(ec ? 0 : size), dll.c_str()));
+			return false;
+		}
+		return true;
 	}
 
-	// 递归复制 stage/rack → 插件目录；保留旧的 data（用户晾衣架内容）不动
-	bool copyRackTree(const std::filesystem::path& from, const std::filesystem::path& to)
+	// 上一次更新换下来的旧文件：进程退出、占用解除后，下次更新顺手清掉。
+	void cleanupRackBackups(const std::filesystem::path& root)
 	{
 		std::error_code ec;
+		for (auto it = std::filesystem::directory_iterator(root, ec);
+			!ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+			if (!it->is_directory(ec)) continue;
+			const std::wstring name = it->path().filename().wstring();
+			if (name.rfind(L"_rack_backup_", 0) != 0) continue;
+			std::error_code rm;
+			std::filesystem::remove_all(it->path(), rm);
+			if (!rm) RunLog::info(wfmt(L"rack update: removed stale backup %s", it->path().c_str()));
+		}
+	}
+
+	// 把 stage/rack 安装到插件目录；保留旧的 data（用户晾衣架内容）不动。
+	// 不能直接 copy_file(overwrite_existing)：DirectWrite 会映射 iconfont.ttf，插件卸载后
+	// 这个映射仍可能留在进程里，覆盖写会稳定报 ERROR_USER_MAPPED_FILE(1224)。
+	// 这里先把旧文件改名移到同一父目录的备份区（映射中的文件允许改名），再写新文件；
+	// 任何一步失败都把已经动过的文件完整回滚，避免半新半旧。成功后的备份稍后清理，
+	// 仍被旧映射占用的留到下次更新清理。
+	bool copyRackTree(const std::filesystem::path& from, const std::filesystem::path& to)
+	{
+		struct BackupEntry {
+			std::filesystem::path target;
+			std::filesystem::path backup;
+			bool hadOld = false;
+		};
+		std::error_code ec;
 		std::filesystem::create_directories(to, ec);
-		if (ec) return false;
+		if (ec) {
+			RunLog::warn(wfmt(L"rack update: create destination failed (%lu) %s", ec.value(), to.c_str()));
+			return false;
+		}
+		const auto backupRoot = to.parent_path() /
+			(L"_rack_backup_" + std::to_wstring(GetTickCount64()));
+		std::filesystem::create_directories(backupRoot, ec);
+		if (ec) {
+			RunLog::warn(wfmt(L"rack update: create backup dir failed (%lu) %s",
+				ec.value(), backupRoot.c_str()));
+			return false;
+		}
+		std::vector<BackupEntry> entries;
+		auto rollback = [&]() {
+			for (auto rit = entries.rbegin(); rit != entries.rend(); ++rit) {
+				std::error_code re;
+				std::filesystem::remove(rit->target, re);
+				if (re) {
+					RunLog::warn(wfmt(L"rack update: rollback remove failed (%lu) %s",
+						re.value(), rit->target.c_str()));
+				}
+				if (rit->hadOld) {
+					std::filesystem::create_directories(rit->target.parent_path(), re);
+					std::filesystem::rename(rit->backup, rit->target, re);
+					if (re) {
+						RunLog::warn(wfmt(L"rack update: rollback restore failed (%lu) %s",
+							re.value(), rit->target.c_str()));
+					}
+				}
+			}
+		};
+		bool failed = false;
 		for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
 			!ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
 			const auto rel = std::filesystem::relative(it->path(), from, ec);
@@ -164,15 +261,83 @@ namespace {
 			const auto target = to / rel;
 			if (it->is_directory(ec)) {
 				std::filesystem::create_directories(target, ec);
+				if (ec) {
+					RunLog::warn(wfmt(L"rack update: create target dir failed (%lu) %s",
+						ec.value(), target.c_str()));
+					break;
+				}
+				continue;
 			}
-			else if (it->is_regular_file(ec)) {
-				std::filesystem::create_directories(target.parent_path(), ec);
-				if (!ec) std::filesystem::copy_file(it->path(), target,
-					std::filesystem::copy_options::overwrite_existing, ec);
+			if (!it->is_regular_file(ec)) {
+				if (ec) break;
+				continue;
 			}
-			if (ec) break;
+			std::filesystem::create_directories(target.parent_path(), ec);
+			if (ec) {
+				RunLog::warn(wfmt(L"rack update: create target parent failed (%lu) %s",
+					ec.value(), target.c_str()));
+				break;
+			}
+			const auto backup = backupRoot / rel;
+			entries.push_back({ target, backup, false });
+			auto& entry = entries.back();
+			const bool exists = std::filesystem::exists(target, ec);
+			if (ec) {
+				RunLog::warn(wfmt(L"rack update: probe target failed (%lu) %s",
+					ec.value(), target.c_str()));
+				break;
+			}
+			if (exists) {
+				if (!std::filesystem::is_regular_file(target, ec) || ec) {
+					RunLog::warn(wfmt(L"rack update: target is not a regular file %s", target.c_str()));
+					if (!ec) ec = std::make_error_code(std::errc::file_exists);
+					break;
+				}
+				std::filesystem::create_directories(backup.parent_path(), ec);
+				if (ec) {
+					RunLog::warn(wfmt(L"rack update: create backup parent failed (%lu) %s",
+						ec.value(), backup.c_str()));
+					break;
+				}
+				// 映射中的文件不能覆盖，但可以改名移走；旧句柄继续指向备份文件。
+				std::filesystem::rename(target, backup, ec);
+				if (ec) {
+					RunLog::warn(wfmt(L"rack update: move old aside failed (%lu) %s",
+						ec.value(), target.c_str()));
+					break;
+				}
+				entry.hadOld = true;
+			}
+			std::filesystem::copy_file(it->path(), target, std::filesystem::copy_options::none, ec);
+			if (ec) {
+				RunLog::warn(wfmt(L"rack update: write new file failed (%lu) src=%s dst=%s",
+					ec.value(), it->path().c_str(), target.c_str()));
+				break;
+			}
 		}
-		return !ec;
+		if (ec) {
+			RunLog::warn(wfmt(L"rack update: tree install ended with error (%lu) from=%s",
+				ec.value(), from.c_str()));
+			failed = true;
+		}
+		if (failed) {
+			rollback();
+			std::error_code rm;
+			std::filesystem::remove_all(backupRoot, rm);
+			if (rm) {
+				RunLog::warn(wfmt(L"rack update: rollback backup cleanup failed (%lu) %s",
+					rm.value(), backupRoot.c_str()));
+			}
+			return false;
+		}
+		std::error_code rm;
+		std::filesystem::remove_all(backupRoot, rm);
+		if (rm) {
+			// 旧字体/旧 DLL 的映射要等进程退出才释放，留给下次更新清理。
+			RunLog::info(wfmt(L"rack update: old files kept until next update (%lu) %s",
+				rm.value(), backupRoot.c_str()));
+		}
+		return true;
 	}
 
 	// 语言文案里的 %1 替换
@@ -322,6 +487,9 @@ WinSettingPlugins::WinSettingPlugins(Ling::WinBase* parent) : Ling::Node(parent)
 		POINT pt{}; GetCursorPos(&pt); ScreenToClient(win->hwnd, &pt);
 		this->updateHover(pt);
 		});
+	// 每日检查的记账跨进程保存，但查询结果只在内存里：同一天重启后再打开本页，
+	// 没有这次按需刷新就会一直拿不到晾衣架最新版本、更新按钮也不出现。
+	if (Update::rackLatestVersion().empty()) Update::checkRackUpdate(true);
 }
 
 WinSettingPlugins::~WinSettingPlugins()
@@ -519,9 +687,10 @@ void WinSettingPlugins::refreshStatus()
 		const bool rackOk = PluginHost::instance().rackInstalled() ||
 		                    PluginHost::instance().loaded();
 		std::wstring rackVer = PluginHost::instance().rackVersion();
-		if (rackVer.empty()) rackVer = kRackVersion;
+		if (rackVer.empty() && rackOk)
+			rackVer = rackFileVersion(PluginPaths::root() / L"rack" / L"rack.dll");
 		setBadges(rackBadgeRow, rackOk
-			? std::vector<std::wstring>{ L"晾衣架 v" + rackVer }
+			? std::vector<std::wstring>{ rackVer.empty() ? L"晾衣架" : L"晾衣架 v" + rackVer }
 			: std::vector<std::wstring>{});
 		// 有插件新版本：已安装卡片的删除按钮改成绿色刷新图标，点击直接更新
 		const bool rackUpdate = rackOk && Update::rackUpdateAvailable();
@@ -1096,23 +1265,27 @@ void WinSettingPlugins::startRackDownload()
 	const std::wstring title = Lang::get(L"setting.plugRackTitle");
 	startDots(rackProgress, Lang::get(L"setting.plugDownloading") + L"「" + title + L"」");
 
+	// 先记录安装前是否已有插件，用来区分“新装 / 重装”和“更新”。
+	const bool wasInstalled = PluginHost::instance().rackInstalled();
 	// 先卸载已加载的插件，释放 rack.dll；下载/解压/复制全部在后台线程做
 	PluginHost::instance().shutdown();
 
-	// 优先固定资源名：/releases/latest/download/SnowAir-Rack.zip 永远是最新 release。
-	// 老 release 还没传固定名时，退回按版本号拼 URL（不再把 0.1.0 当默认值）。
-	std::wstring fallbackVer = Update::rackLatestVersion();
-	if (fallbackVer.empty()) fallbackVer = kRackVersion;
+	// 固定资源名：/releases/latest/download/SnowAir-Rack.zip 永远指向最新 release。
+	// 和主程序更新下载 SnowAir-Lite.exe 一样，只认这一条链接；不再按版本号拼 URL，
+	// 更不能用写死的旧版本兜底。
+	const std::wstring latestKnown = Update::rackLatestVersion();
 	const std::wstring fixedUrl = kRackLatestUrl;
-	const std::wstring fallbackUrl = rackDownloadUrl(fallbackVer);
 
 	auto weak = getWeakThis();
-	std::thread([this, weak, title, fixedUrl, fallbackUrl]() {
+	std::thread([this, weak, title, fixedUrl, latestKnown, wasInstalled]() {
 		const auto root = PluginPaths::root();
 		const auto zip = root / L"_rack_download.zip";
 		const auto stage = root / L"_rack_stage";
 		std::error_code ec;
 		std::filesystem::create_directories(root, ec);
+		cleanupRackBackups(root);
+		RunLog::info(wfmt(L"rack update: start latestKnown=%s root=%s",
+			latestKnown.empty() ? L"unknown" : latestKnown.c_str(), root.c_str()));
 
 		auto progress = [this, weak, title](uint64_t got, uint64_t total) {
 			onUi([this, weak, title, got, total]() {
@@ -1124,10 +1297,9 @@ void WinSettingPlugins::startRackDownload()
 				setDotsPrefix(text);
 			});
 		};
-		// 固定名只试一次（404 时不值得重试三次），失败再走老版本号兜底
-		bool downloaded = SnowHttp::downloadFile(fixedUrl, zip, progress, 1);
-		if (!downloaded)
-			downloaded = SnowHttp::downloadFile(fallbackUrl, zip, progress, 3);
+		// 只重试这一条最新版固定地址；不退回版本号 URL，更不退回写死的旧版本。
+		bool downloaded = SnowHttp::downloadFile(fixedUrl, zip, progress, 2);
+		RunLog::info(wfmt(L"rack update: primary download %s", downloaded ? L"ok" : L"failed"));
 
 		bool ok = downloaded;
 		std::wstring err;
@@ -1140,16 +1312,26 @@ void WinSettingPlugins::startRackDownload()
 				setCardProgress(cards[CardRack], 0.95f);
 				setDotsPrefix(Lang::get(L"setting.plugRackInstalling") + L"「" + title + L"」");
 			});
-			ok = extractRackPackage(zip, stage)
-				&& copyRackTree(stage / L"rack", root / L"rack");
+			const bool extracted = extractRackPackage(zip, stage);
+			RunLog::info(wfmt(L"rack update: extract %s", extracted ? L"ok" : L"failed"));
+			ok = extracted && copyRackTree(stage / L"rack", root / L"rack");
+			RunLog::info(wfmt(L"rack update: install %s", ok ? L"ok" : L"failed"));
 			if (!ok) err = Lang::get(L"setting.plugRackInstallFailed");
 		}
 		std::filesystem::remove(zip, ec);
 		std::filesystem::remove_all(stage, ec);
 
-		onUi([this, weak, ok, err]() {
-			// 失败时也重新加载：恢复原来已安装的版本（没有安装时 init 会安全返回）
+		onUi([this, weak, ok, err, wasInstalled]() mutable {
+			// 安装成功就地在当前进程重新加载新版本（失败时也 init，恢复回滚后的旧版本）。
+			// 每次新装 / 重装都重置提示状态；更新保持已提示状态，不弹提示。
+			if (ok) {
+				if (auto* st = Setting::get()) {
+					st->setRackFlag(L"rack.install_seen", wasInstalled);
+				}
+			}
 			PluginHost::instance().init();
+			RunLog::info(wfmt(L"rack update: reload version=%s result=%s",
+				PluginHost::instance().rackVersion().c_str(), ok ? L"ok" : L"failed"));
 			if (!weak.lock()) return;
 			finishDownload(CardRack, ok ? std::wstring{} : err);
 		});

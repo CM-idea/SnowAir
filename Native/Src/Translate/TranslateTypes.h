@@ -66,6 +66,9 @@ struct TranslateRequest {
 	std::wstring targetLang{ L"zh-CN" };
 	std::wstring provider;
 	std::wstring tone;         // 微软翻译语气：standard / informal / formal（空 = 默认）
+	// 用户明确选了目标语言时锁死它：resolveDirection 不再按检测结果自动换向
+	// （中→中 / 英→英 也保留用户选的目标，不擅自翻到对侧）。auto 目标下仍自动判定。
+	bool lockTarget{ false };
 };
 
 struct TranslateResult {

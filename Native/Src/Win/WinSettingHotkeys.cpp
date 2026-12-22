@@ -2,6 +2,7 @@
 #include "../Lang.h"
 #include "../Setting.h"
 #include "../CommandKeys.h"
+#include "../Tool/IconCodes.h"
 #include "../Plugin/PluginHost.h"
 #include "WinSetting.h"
 #include "WinSettingHotkeys.h"
@@ -99,6 +100,7 @@ namespace {
         if (id == L"quick_translate") return Lang::get(L"shortcut.quickTranslateTip");
         if (id == L"make_collage") return Lang::get(L"shortcut.imageEditBetaTip");
         if (id == L"capture_delay") return Lang::get(L"shortcut.captureDelayTip");
+        if (id == L"toggle_hotkeys") return Lang::get(L"shortcut.toggleHotkeysTip");
         return std::wstring{};
     }
 
@@ -138,22 +140,22 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
     Ling::Node* titleRow = nullptr;
     SettingUi::sectionHeader(this, Lang::get(L"setting.hotkeys"),
         Lang::get(L"setting.hotkeysDesc"), Lang::get(L"setting.hotkeysTip"), &titleRow);
-    // 标题行右端：恢复默认（清掉用户设过的键位 → 逐条回落内置默认表，并整体重注册）
+    // 标题行右端：恢复默认（重置图标按钮；清掉用户设过的键位 → 逐条回落内置默认表，并整体重注册）
     if (titleRow) {
         auto* spacer = titleRow->makeChild<Ling::Node>();
         spacer->setFlexGrow(1.f);
         spacer->setFlexShrink(1.f);
-        restoreBtn = SettingUi::btnOutline(titleRow, Lang::get(L"setting.restoreDefault"), [this]() {
+        restoreBtn = SettingUi::btnIconOutline(titleRow, Icon::Reset, [this]() {
             if (Setting::get()->shortcutKeyAtDefaults()) return;   // 本来就是出厂键位
             this->capture_.end();          // 正在录制键位时先收尾（清掉转圈、恢复全局热键）
             Setting::get()->restoreShortcutKeyDefaults();
             for (auto* b : this->btns) applyShortcutLabel(b, b->id);
             this->syncRestoreState();
-        });
+        }, Lang::get(L"setting.restoreDefault"));
         restoreBtn->setMarginLeft(SettingTheme::sp3);
     }
 
-    // 4 分组 16 项（AI 对话组已随 AI 功能一并移除）
+    // 分组：截图 / 剪切板 / 翻译 / 热键开关 / 其他（AI 对话组已随 AI 功能一并移除）
     // 注：滚动已由外层 WinSetting 的内容 ScrollerBox 统一管理，本页不再自建滚动容器。
     struct Group { std::wstring title; std::vector<std::pair<std::wstring, std::wstring>> items; };
     std::vector<Group> groups = {
@@ -175,6 +177,10 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
         // 2 翻译组 1 项
         {Lang::get(L"setting.hotkeyGrpTranslate"),{
             { L"quick_translate",       Lang::get(L"shortcut.quick_translate") },
+        }},
+        // 热键开关 1 项：按一下临时停用其他全局热键（再按恢复），默认不绑键
+        {Lang::get(L"setting.hotkeyGrpToggle"),{
+            { L"toggle_hotkeys",        Lang::get(L"shortcut.toggle_hotkeys") },
         }},
         // 3 其他组 6 项
         {Lang::get(L"setting.hotkeyGrpOther"),{
@@ -507,4 +513,3 @@ std::wstring WinSettingHotkeys::labelOf(const std::wstring& id) const
     }
     return id;
 }
-

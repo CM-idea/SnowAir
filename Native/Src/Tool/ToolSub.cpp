@@ -1138,6 +1138,7 @@ void ToolSub::buildEmbedLineCards()
 	bubbleKindBtn = mkCard(Icon::Bubble, LineBubble, L"tool.bubble");
 	mkCard(Icon::ExplosionCloud, LineBurst, L"tool.burst");
 	angleKindBtn = mkCard(Icon::Angle, LineAngle, L"tool.angleAnnot");
+	mkCard(Icon::Magnifier, LineMagnifier, L"tool.magnifier");
 	waveKindBtn = mkCard(Icon::WaveLine, LineWave, L"tool.waveLine");
 	mkCard(Icon::MarkCross, LineCross, L"imageEdit.markCross");
 	mkCard(Icon::MarkCheck, LineCheck, L"imageEdit.markCheck");
@@ -1848,7 +1849,8 @@ void ToolSub::showLineTools(int forceKind)
 	int defaultLine = LineDimension;
 	{
 		const int d = designInt(ToolKey::Line, DesignKey::Form, LineDimension);
-		if (d == LineBubble || d == LineBurst || d == LineAngle || d == LineWave || d == LineDimension)
+		if (d == LineBubble || d == LineBurst || d == LineAngle || d == LineWave || d == LineDimension
+			|| d == LineMagnifier)
 			defaultLine = d;
 	}
 	lineKind = defaultLine;
@@ -1860,7 +1862,7 @@ void ToolSub::showLineTools(int forceKind)
 	else {
 		const int form = formRememberInt(ToolKey::Line, DesignKey::Form, defaultLine);
 		if (form == LineBubble || form == LineBurst || form == LineAngle
-			|| form == LineWave || form == LineDimension) {
+			|| form == LineWave || form == LineDimension || form == LineMagnifier) {
 			lineKind = form;
 		}
 		const int lw = designInt(ToolKey::Line, DesignKey::Width, -1);
@@ -1868,8 +1870,8 @@ void ToolSub::showLineTools(int forceKind)
 	}
 	if (fresh) applySessionToggles(ToolKey::Line);
 	if (embedded()) {
-		// 右栏标注属性栏：8 张卡片（气泡/爆裂/角度/波浪线/错误/正确/虚线/圆头）
-		initSize(8, false);
+		// 右栏标注属性栏：9 张卡片（气泡/爆裂/放大镜/角度/波浪线/错误/正确/虚线/圆头）
+		initSize(9, false);
 		buildEmbedLineCards();
 		initSlider();
 		initEmbedColorRow();
@@ -1877,7 +1879,7 @@ void ToolSub::showLineTools(int forceKind)
 		updateEmbedFrameTextBox();
 		return;
 	}
-	initSize(6, true);   // 4 个非默认形态 + 虚线 + 圆头，再加色块与滑条
+	initSize(7, true);   // 5 个非默认形态 + 虚线 + 圆头，再加色块与滑条
 	lineKindBtns.clear();
 	bubbleKindBtn = nullptr;
 	angleKindBtn = nullptr;
@@ -2771,7 +2773,7 @@ void ToolSub::showDemoRecTools()
 		[cap]() { if (cap) cap->demoRecToggleAudio(); });
 	recMicBtn = makeIcon(Icon::MicOn, Lang::get(L"video.recordMic"),
 		[cap]() { if (cap) cap->demoRecToggleMic(); });
-	recGifBtn = makeIcon(Icon::Gif, Lang::get(L"video.outputGif"),
+	recGifBtn = makeIcon(Icon::GifFormat(Setting::get()->getGifFormat()), Lang::get(L"video.outputGif"),
 		[cap]() { if (cap) cap->demoRecToggleGif(); });
 	recSaveBtn = makeIcon(Icon::Save, Lang::get(L"video.saveAs"),
 		[cap]() { if (cap) cap->demoRecSaveAs(); });
@@ -2824,6 +2826,7 @@ void ToolSub::refreshDemoRecState()
 	}
 	// 动图：开录后锁定
 	if (recGifBtn) {
+		recGifBtn->setText(Icon::GifFormat(Setting::get()->getGifFormat()));
 		applyToggleStyle(recGifBtn, gif);
 		setDisabled(recGifBtn, running);
 	}

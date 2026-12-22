@@ -911,6 +911,7 @@ struct ImageEditColorPicker::Impl
     Ling::Node* contentArea{ nullptr };
     std::function<void(uint32_t, int)> apply;
     std::function<void()> dismiss;
+    bool closeOnPreset{ false };   // 预设色点选后是否收起面板（截图工具栏开启）
     std::function<void(bool)> pickingChanged;
     ImageEditColorPicker::FrozenSnapshotProvider frozenSnapshotProvider;
     bool hasFrozenSnapshot{ false };
@@ -1254,6 +1255,7 @@ struct ImageEditColorPicker::Impl
                 rgbToHsv(rgb, hue, sat, val);
                 sync();
                 emit();
+                if (closeOnPreset && dismiss) dismiss();
                 });
         }
         sync();
@@ -1644,6 +1646,11 @@ void ImageEditColorPicker::setFloatingColor(uint32_t rgba, int percent)
 void ImageEditColorPicker::setFloatingBubble(float arrowX, bool tipDown, bool borderless)
 {
     impl_->setFloatingBubble(arrowX, tipDown, borderless);
+}
+
+void ImageEditColorPicker::setCloseOnPreset(bool on)
+{
+    impl_->closeOnPreset = on;
 }
 
 void ImageEditColorPicker::setPickingChanged(std::function<void(bool)> changed)

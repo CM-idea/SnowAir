@@ -202,6 +202,8 @@ void ToolColorPanel::buildPicker()
 			if (owner) owner->dismissColorPanelFromPicker();
 		},
 		false);
+	// 截图场景：点底部预设色 = 选完即走，顺手收起取色板，不再挡在画布上
+	picker_->setCloseOnPreset(true);
 	picker_->setFloatingBubble(arrowX, tipDown_, borderless_);
 	picker_->setPickingChanged([this](bool on) {
 		if (owner) owner->setEyedropperActive(on);

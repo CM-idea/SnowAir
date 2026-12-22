@@ -7,6 +7,7 @@
 #include <cmath>
 #include "TrayIcon.h"
 #include "Setting.h"
+#include "RunLog.h"
 #include "Tool/IconCodes.h"
 
 using Microsoft::WRL::ComPtr;
@@ -258,6 +259,12 @@ void apply()
 	// 每次 apply 都向 Ling 确认状态（幂等）；未注册时由 Ling 重新注册并重试。
 	app->setTrayVisible(true);
 	if (HICON ic = iconFor(s->getTrayIconStyle())) app->setTrayIcon(ic);
+	if (!app->isTrayVisible()) {
+		// 典型原因：exe 的完整性级别低于 Explorer（如 Medium exe 跑在 High 任务栏下），
+		// Shell_NotifyIcon 会被 UIPI 拒绝。以前这里静默失败，用户只看到「打开没有图标」。
+		// Ling 还会自动重试，但先把失败写进日志，避免以后再盲猜。
+		RunLog::warn(L"trayicon: Shell_NotifyIcon failed, tray icon is NOT registered (check exe integrity vs Explorer)");
+	}
 }
 
 // —— 截图成功的临时提醒：稍等片刻再换成成功勾（让反馈落在"截图完成"而不是"按下热键"），到点恢复 ——

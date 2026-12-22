@@ -475,13 +475,18 @@ bool readStaging(DxgiSession& s, std::vector<BYTE>& dst, int dstW, int dstH, int
 			// 没法整行 memcpy；只有这类屏幕才走这条路。
 			if (halfFloat) ensureLut(s);
 			const unsigned char* lut = s.lut.data();
+			// FP16 表面一像素 8 字节（RGBA 各 2 字节）。这里按字节算地址，不能沿用 4：
+			// 用 4 会取到像素中间的半通道 —— sp[1] 变成 alpha(≈1.0)、sp[2] 变成下一像素的 R，
+			// 色调映射后绿通道恒饱和、R/B 取自错位像素，整屏（压暗区最明显）发绿。
+			// 非旋转分支用的是 unsigned short* + sx*4（等于 8 字节），所以只有竖屏会踩到。
+			const size_t pixelBytes = halfFloat ? 8u : 4u;
 			for (int Y = y0; Y < y1; ++Y) {
 				BYTE* dp = dst.data() + ((size_t)Y * dstW + x0) * 4;
 				for (int X = x0; X < x1; ++X, dp += 4) {
 					int sx = 0, sy = 0;
 					ScreenCaptureSurfacePoint(s.rotation, X - dstX, Y - dstY, sw, sh, sx, sy);
 					if ((unsigned)sx >= (unsigned)sw || (unsigned)sy >= (unsigned)sh) continue;
-					const BYTE* src = base + (size_t)sy * map.RowPitch + (size_t)sx * 4;
+					const BYTE* src = base + (size_t)sy * map.RowPitch + (size_t)sx * pixelBytes;
 					if (halfFloat) {
 						const unsigned short* sp = reinterpret_cast<const unsigned short*>(src);
 						dp[0] = lut[sp[2]];

@@ -15,6 +15,7 @@
 #include <functional>
 #include <unordered_map>
 #include "CapLong.h"
+#include "LongCrop.h"
 #include "../RunLog.h"
 #include "WinCap.h"
 #include "CutMask.h"
@@ -359,8 +360,6 @@ void CapLong::syncPreviewPanToRatio(float ratio)
 
 void CapLong::updatePreviewLayout()
 {
-	// 先按裁剪范围夹滚动位置（放在函数开头，后面所有按 pan 算的几何都用夹好的值）
-	clampPreviewPanToTrim();
 	previewViewRect = {};
 	previewFullH = 0.f;
 	previewViewH = 0.f;
@@ -434,7 +433,6 @@ void CapLong::paintImgPreview(ID2D1DeviceContext* ctx)
 {
 	if (!imgPreview || !tool) return;
 	updatePreviewLayout();
-	clampPreviewPanToTrim();
 	if (previewViewH <= 0.f) return;
 	const auto sz = imgPreview->GetPixelSize();
 	const float rr = std::min(10.f * win->dpi,
@@ -503,7 +501,36 @@ void CapLong::paintPreviewViewFrame(ID2D1DeviceContext* ctx)
 // —— 编辑态：预览图上下两条手柄，做二次裁剪 ——
 // 长截图容易过长（页面末尾一大段空白、或者把无关内容也接进来），这里让用户在
 // 编辑态直接拖两条边把首尾去掉，导出的就是裁完的长度。
-namespace { constexpr int kTrimMinKeep = 40; }   // 至少保留的源像素高度
+namespace {
+constexpr int kTrimMinKeep = 40;   // 裁剪后至少保留的源像素
+
+void applyTrimDragX(int handle, int imgX, int imgW, int& trimLeft, int& trimRight)
+{
+	const int minW = std::min(kTrimMinKeep, imgW);
+	if (handle == 2) {
+		const int maxTrim = std::max(0, imgW - trimRight - minW);
+		trimLeft = std::clamp(imgX, 0, maxTrim);
+	}
+	else {
+		const int lo = trimLeft + minW;
+		const int rightX = std::clamp(imgX, std::min(lo, imgW), imgW);
+		trimRight = imgW - rightX;
+	}
+}
+
+void applyTrimDragY(int handle, int imgY, int total, int& trimTop, int& trimBottom)
+{
+	if (handle == 0) {
+		const int maxTrim = std::max(0, total - trimBottom - kTrimMinKeep);
+		trimTop = std::clamp(imgY, 0, maxTrim);
+	}
+	else {
+		const int lo = trimTop + kTrimMinKeep;
+		const int bot = std::clamp(imgY, std::min(lo, total), total);
+		trimBottom = total - bot;
+	}
+}
+}
 
 float CapLong::previewImgScale() const
 {
@@ -511,50 +538,59 @@ float CapLong::previewImgScale() const
 	return (float)imgPreview->GetPixelSize().height / (float)resultH;
 }
 
-// 裁剪只是"标记 + 置灰"，不是立刻丢弃：右侧预览仍按整张长图滚动，
-// 这样用户拖多了还能拖回来二次调整；真正裁掉发生在导出时（exportPixels）。
-void CapLong::clampPreviewPanToTrim()
+float CapLong::previewImgScaleX() const
 {
-}
-
-// 同上：不限制视口位置。裁剪边界只是标记，整张长图仍然全部可看、可拖回去改。
-void CapLong::clampInspectToTrim()
-{
+	if (!imgPreview || imgW <= 0) return 0.f;
+	return (float)imgPreview->GetPixelSize().width / (float)imgW;
 }
 
 int CapLong::hitTrimHandle(POINT p) const
 {
-	if (!isEditMode() || !imgPreview || previewViewH <= 0.f || resultH <= imgH) return -1;
+	if (!isEditMode() || !imgPreview || previewViewH <= 0.f) return -1;
 	if (p.x < previewViewRect.left || p.x > previewViewRect.right) return -1;
 	if (p.y < previewViewRect.top || p.y > previewViewRect.bottom) return -1;
-	const float scale = previewImgScale();
-	if (!(scale > 0.f)) return -1;
+	const float scaleY = previewImgScale();
+	const float scaleX = previewImgScaleX();
+	if (!(scaleY > 0.f) || !(scaleX > 0.f)) return -1;
 	const float band = std::max(6.f, 8.f * win->dpi);
-	auto pin = [this](float y) {
-		return std::clamp(y, previewViewRect.top + 2.f * win->dpi, previewViewRect.bottom - 2.f * win->dpi);
+	const float top = previewViewRect.top, bottom = previewViewRect.bottom;
+	const float left = previewViewRect.left, right = previewViewRect.right;
+	auto pinY = [&](float y) {
+		return std::clamp(y, top + 2.f * win->dpi, bottom - 2.f * win->dpi);
 	};
-	const float yTop = pin(previewViewRect.top + (float)trimTop_ * scale - previewPanY);
-	const float yBot = pin(previewViewRect.top + (float)(resultH - trimBottom_) * scale - previewPanY);
-	if (std::fabs((float)p.y - yTop) <= band) return 0;
-	if (std::fabs((float)p.y - yBot) <= band) return 1;
-	return -1;
+	auto pinX = [&](float x) {
+		return std::clamp(x, left + 2.f * win->dpi, right - 2.f * win->dpi);
+	};
+	const float yTop = pinY(top + (float)trimTop_ * scaleY - previewPanY);
+	const float yBot = pinY(top + (float)(resultH - trimBottom_) * scaleY - previewPanY);
+	const float xLeft = pinX(left + (float)trimLeft_ * scaleX);
+	const float xRight = pinX(left + (float)(imgW - trimRight_) * scaleX);
+	float best = band + 1.f;
+	int hit = -1;
+	auto consider = [&](float distance, int handle) {
+		if (distance <= band && distance < best) { best = distance; hit = handle; }
+	};
+	consider(std::fabs((float)p.y - yTop), 0);
+	consider(std::fabs((float)p.y - yBot), 1);
+	consider(std::fabs((float)p.x - xLeft), 2);
+	consider(std::fabs((float)p.x - xRight), 3);
+	return hit;
 }
 
-void CapLong::dragTrimTo(int handle, float clientY)
+void CapLong::dragTrimTo(int handle, POINT pos)
 {
-	const float scale = previewImgScale();
-	if (!(scale > 0.f)) return;
+	const float scaleY = previewImgScale();
+	const float scaleX = previewImgScaleX();
+	if (!(scaleY > 0.f) || !(scaleX > 0.f)) return;
 	const int total = resultH;
-	const float imgY = (clientY - previewViewRect.top + previewPanY) / scale;
-	if (handle == 0) {
-		const int maxTrim = std::max(0, total - trimBottom_ - kTrimMinKeep);
-		trimTop_ = std::clamp((int)std::lround(imgY), 0, maxTrim);
+	if (handle >= 2) {
+		const float imgX = ((float)pos.x - previewViewRect.left) / scaleX;
+		applyTrimDragX(handle, (int)std::lround(imgX), imgW, trimLeft_, trimRight_);
+		win->refresh();
+		return;
 	}
-	else {
-		const int lo = trimTop_ + kTrimMinKeep;
-		const int bot = std::clamp((int)std::lround(imgY), std::min(lo, total), total);
-		trimBottom_ = total - bot;
-	}
+	const float imgY = ((float)pos.y - previewViewRect.top + previewPanY) / scaleY;
+	applyTrimDragY(handle, (int)std::lround(imgY), total, trimTop_, trimBottom_);
 	// 主预览跟到手柄位置：正在裁的那条边放到视口中间，上下都留一截上下文，
 	// 这样松手前能看清到底切在哪一行。
 	{
@@ -566,7 +602,6 @@ void CapLong::dragTrimTo(int handle, float clientY)
 		inspectRatio = (float)top / (float)maxTop;
 		previewFollowTop = false;
 		previewFollowBottom = false;
-		clampInspectToTrim();
 		if (showSelViewport()) ensureSelPreviewBmp();   // 主预览换成这一段
 	}
 	win->refresh();
@@ -574,9 +609,10 @@ void CapLong::dragTrimTo(int handle, float clientY)
 
 void CapLong::paintTrimHandles(ID2D1DeviceContext* ctx)
 {
-	if (!isEditMode() || !imgPreview || previewViewH <= 0.f || resultH <= imgH) return;
-	const float scale = previewImgScale();
-	if (!(scale > 0.f)) return;
+	if (!isEditMode() || !imgPreview || previewViewH <= 0.f) return;
+	const float scaleY = previewImgScale();
+	const float scaleX = previewImgScaleX();
+	if (!(scaleY > 0.f) || !(scaleX > 0.f)) return;
 	auto d2d = Ling::D2D::get();
 	if (!trimDimBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.55f), trimDimBrush_.GetAddressOf());
 	if (!trimGripBrush_) d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34 / 255.f, 0xC7 / 255.f, 0x59 / 255.f, 1.f), trimGripBrush_.GetAddressOf());
@@ -587,8 +623,11 @@ void CapLong::paintTrimHandles(ID2D1DeviceContext* ctx)
 	const float top = previewViewRect.top;
 	const float bottom = previewViewRect.bottom;
 	auto pinY = [&](float y) { return std::clamp(y, top + 2.f * win->dpi, bottom - 2.f * win->dpi); };
-	const float yTop = pinY(top + (float)trimTop_ * scale - previewPanY);
-	const float yBot = pinY(top + (float)(resultH - trimBottom_) * scale - previewPanY);
+	auto pinX = [&](float x) { return std::clamp(x, left + 2.f * win->dpi, right - 2.f * win->dpi); };
+	const float yTop = pinY(top + (float)trimTop_ * scaleY - previewPanY);
+	const float yBot = pinY(top + (float)(resultH - trimBottom_) * scaleY - previewPanY);
+	const float xLeft = pinX(left + (float)trimLeft_ * scaleX);
+	const float xRight = pinX(left + (float)(imgW - trimRight_) * scaleX);
 
 	const float rr = std::min(10.f * win->dpi, std::min(right - left, bottom - top) * 0.5f);
 	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
@@ -596,13 +635,24 @@ void CapLong::paintTrimHandles(ID2D1DeviceContext* ctx)
 		D2D1::RoundedRect(previewViewRect, rr, rr), clipGeo.GetAddressOf());
 	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
 
-	const D2D1_RECT_F dimTop{ left, top, right, std::clamp(yTop, top, bottom) };
-	const D2D1_RECT_F dimBot{ left, std::clamp(yBot, top, bottom), right, bottom };
+	const float cutTop = std::clamp(yTop, top, bottom);
+	const float cutBottom = std::clamp(yBot, top, bottom);
+	const float cutLeft = std::clamp(xLeft, left, right);
+	const float cutRight = std::clamp(xRight, left, right);
+	const D2D1_RECT_F dimTop{ left, top, right, cutTop };
+	const D2D1_RECT_F dimBot{ left, cutBottom, right, bottom };
 	if (dimTop.bottom > dimTop.top) ctx->FillRectangle(dimTop, trimDimBrush_.Get());
 	if (dimBot.bottom > dimBot.top) ctx->FillRectangle(dimBot, trimDimBrush_.Get());
+	// 左右只在保留下来的上下范围内压暗，避免和上下两块的半透明叠加成四角更黑。
+	const D2D1_RECT_F dimLeft{ left, cutTop, cutLeft, cutBottom };
+	const D2D1_RECT_F dimRight{ cutRight, cutTop, right, cutBottom };
+	if (dimLeft.right > dimLeft.left && dimLeft.bottom > dimLeft.top)
+		ctx->FillRectangle(dimLeft, trimDimBrush_.Get());
+	if (dimRight.right > dimRight.left && dimRight.bottom > dimRight.top)
+		ctx->FillRectangle(dimRight, trimDimBrush_.Get());
 
 	const float stroke = std::max(2.f, 2.f * win->dpi);
-	const float cy = (left + right) * 0.5f;
+	const float cx = (left + right) * 0.5f;
 	for (float y : { yTop, yBot }) {
 		if (y < top - 1.f || y > bottom + 1.f) continue;
 		const float yy = std::clamp(y, top + stroke * 0.5f, bottom - stroke * 0.5f);
@@ -610,34 +660,60 @@ void CapLong::paintTrimHandles(ID2D1DeviceContext* ctx)
 		// 中间的把手做成圆角胶囊（不是方块）
 		const float pillW = 28.f * win->dpi;
 		const float pillH = 10.f * win->dpi;
-		const D2D1_RECT_F pill{ cy - pillW * 0.5f, yy - pillH * 0.5f, cy + pillW * 0.5f, yy + pillH * 0.5f };
+		const D2D1_RECT_F pill{ cx - pillW * 0.5f, yy - pillH * 0.5f, cx + pillW * 0.5f, yy + pillH * 0.5f };
 		ctx->FillRoundedRectangle(D2D1::RoundedRect(pill, pillH * 0.5f, pillH * 0.5f), trimGripBrush_.Get());
+	}
+	const float cy = (top + bottom) * 0.5f;
+	for (float x : { xLeft, xRight }) {
+		if (x < left - 1.f || x > right + 1.f) continue;
+		const float xx = std::clamp(x, left + stroke * 0.5f, right - stroke * 0.5f);
+		ctx->DrawLine(D2D1::Point2F(xx, top), D2D1::Point2F(xx, bottom), trimGripBrush_.Get(), stroke);
+		// 竖向手柄用竖胶囊，和横线的横胶囊在中间一眼能区分。
+		const float pillW = 10.f * win->dpi;
+		const float pillH = 28.f * win->dpi;
+		const D2D1_RECT_F pill{ xx - pillW * 0.5f, cy - pillH * 0.5f, xx + pillW * 0.5f, cy + pillH * 0.5f };
+		ctx->FillRoundedRectangle(D2D1::RoundedRect(pill, pillW * 0.5f, pillW * 0.5f), trimGripBrush_.Get());
 	}
 	ctx->PopLayer();
 }
 
 // 拖裁剪手柄时，在选区里画一条紫线，指向当前这条裁剪边落在长图上的哪一行。
 // 配合 dragTrimTo 里把主预览跟到该位置，就成了"边拖边看清切在哪"。
-// 主窗口里的裁剪线：只在缩略图拖过之后（trimArmed_）才出现，且要求当前没选标注工具
+// 主窗口里的裁剪线：要求当前没选标注工具
 int CapLong::hitTrimLineInSel(POINT p) const
 {
 	if (!win->cutMask) return -1;
 	if (win && !win->getCurToolId().empty()) return -1;   // 选了标注工具就不抢鼠标
-	if (trimTop_ <= 0 && trimBottom_ <= 0) return -1;
+	if (trimTop_ <= 0 && trimBottom_ <= 0 && trimLeft_ <= 0 && trimRight_ <= 0) return -1;
 	float scaleX = 1.f; int mapY = 0, mapH = 0;
 	if (!getSelViewMapping(scaleX, mapY, mapH)) return -1;
 	const auto& sel = win->cutMask->maskRect;
 	const float scaleY = (sel.bottom - sel.top) / (float)std::max(1, mapH);
-	if (p.x < sel.left - 4.f || p.x > sel.right + 4.f) return -1;
 	const float band = std::max(5.f, 6.f * win->dpi);
-	auto nearRow = [&](int row) {
-		const float y = sel.top + (float)(row - mapY) * scaleY;
-		if (y < sel.top - 2.f || y > sel.bottom + 2.f) return false;
-		return std::fabs((float)p.y - y) <= band;
+	float best = band + 1.f;
+	int hit = -1;
+	auto consider = [&](float distance, int handle) {
+		if (distance <= band && distance < best) { best = distance; hit = handle; }
 	};
-	if (trimTop_ > 0 && nearRow(trimTop_)) return 0;
-	if (trimBottom_ > 0 && nearRow(resultH - trimBottom_)) return 1;
-	return -1;
+	if (p.x >= sel.left - 4.f && p.x <= sel.right + 4.f) {
+		auto nearRow = [&](int row, int handle) {
+			const float y = sel.top + (float)(row - mapY) * scaleY;
+			if (y < sel.top - 2.f || y > sel.bottom + 2.f) return;
+			consider(std::fabs((float)p.y - y), handle);
+		};
+		if (trimTop_ > 0) nearRow(trimTop_, 0);
+		if (trimBottom_ > 0) nearRow(resultH - trimBottom_, 1);
+	}
+	if (p.y >= sel.top - 4.f && p.y <= sel.bottom + 4.f) {
+		auto nearCol = [&](int col, int handle) {
+			const float x = sel.left + (float)col * scaleX;
+			if (x < sel.left - 2.f || x > sel.right + 2.f) return;
+			consider(std::fabs((float)p.x - x), handle);
+		};
+		if (trimLeft_ > 0) nearCol(trimLeft_, 2);
+		if (trimRight_ > 0) nearCol(imgW - trimRight_, 3);
+	}
+	return hit;
 }
 
 bool CapLong::beginTrimLineDrag(POINT clientPos)
@@ -651,27 +727,23 @@ bool CapLong::beginTrimLineDrag(POINT clientPos)
 	return true;
 }
 
-// 主窗口里拖动裁剪线：主预览是 1:1 像素，所以行号直接由鼠标 y 反推，跟手最准
-void CapLong::dragTrimToInSel(int handle, float clientY)
+// 主窗口里拖动裁剪线：主预览是 1:1 像素，所以行号/列号直接由鼠标位置反推，跟手最准
+void CapLong::dragTrimToInSel(int handle, POINT pos)
 {
 	if (!win->cutMask) return;
 	const auto& sel = win->cutMask->maskRect;
 	const int total = resultH;
-	if (total <= 0) return;
+	if (total <= 0 || imgW <= 0) return;
 	float scaleX = 1.f; int mapY = 0, mapH = 0;
 	if (!getSelViewMapping(scaleX, mapY, mapH)) return;
 	const float scaleY = (sel.bottom - sel.top) / (float)std::max(1, mapH);
-	const int imgY = mapY + (int)std::lround((clientY - sel.top) / std::max(0.0001f, scaleY));
-	if (handle == 0) {
-		const int maxTrim = std::max(0, total - trimBottom_ - kTrimMinKeep);
-		trimTop_ = std::clamp(imgY, 0, maxTrim);
-		trimArmed_ = true;
+	if (handle >= 2) {
+		const int imgX = (int)std::lround((pos.x - sel.left) / std::max(0.0001f, scaleX));
+		applyTrimDragX(handle, imgX, imgW, trimLeft_, trimRight_);
 	}
 	else {
-		const int lo = trimTop_ + kTrimMinKeep;
-		const int bot = std::clamp(imgY, std::min(lo, total), total);
-		trimBottom_ = total - bot;
-		trimArmed_ = true;
+		const int imgY = mapY + (int)std::lround((pos.y - sel.top) / std::max(0.0001f, scaleY));
+		applyTrimDragY(handle, imgY, total, trimTop_, trimBottom_);
 	}
 	win->refresh();
 }
@@ -679,7 +751,7 @@ void CapLong::dragTrimToInSel(int handle, float clientY)
 // 拖主窗口裁剪线时的放大镜：跟随光标，放大当前位置上下几行，看清到底切在哪
 void CapLong::paintTrimMagnifier(ID2D1DeviceContext* ctx)
 {
-	if (trimDrag_ < 0 || !trimDragInSel_ || !fullPreviewBmp || !win->cutMask) return;
+	if (trimDrag_ < 0 || trimDrag_ > 1 || !trimDragInSel_ || !fullPreviewBmp || !win->cutMask) return;
 	if (fullPreviewW <= 0 || fullPreviewSrcH <= 0) return;
 	POINT cur{};
 	GetCursorPos(&cur);
@@ -759,10 +831,10 @@ void CapLong::paintTrimMagnifier(ID2D1DeviceContext* ctx)
 
 void CapLong::paintTrimLineInSel(ID2D1DeviceContext* ctx)
 {
-	// 只由"有没有裁剪"这个事实决定，不看 trimDrag_/trimArmed_/编辑态这些临时状态：
+	// 只由"有没有裁剪"这个事实决定，不看 trimDrag_/编辑态这些临时状态：
 	// 裁剪存在就该一直看得见，否则松手、滚一下、切一下工具就"线没了、灰也没了"。
 	if (!win->cutMask || resultH <= 0 || imgH <= 0) return;
-	if (trimTop_ <= 0 && trimBottom_ <= 0) return;
+	if (trimTop_ <= 0 && trimBottom_ <= 0 && trimLeft_ <= 0 && trimRight_ <= 0) return;
 	float scaleX = 1.f; int mapY = 0, mapH = 0;
 	if (!getSelViewMapping(scaleX, mapY, mapH)) return;
 	const auto& sel = win->cutMask->maskRect;
@@ -779,16 +851,26 @@ void CapLong::paintTrimLineInSel(ID2D1DeviceContext* ctx)
 	d2d->d2dFactory->CreateRectangleGeometry(sel, clipGeo.GetAddressOf());
 	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
 
-	// 两个边界各算各的：谁的线不在视野里就只跳过那条线，置灰照画（按选区边界夹紧）。
+	// 四条边各算各的：谁的线不在视野里就只跳过那条线，置灰照画（按选区边界夹紧）。
 	const float yTop = sel.top + (float)(trimTop_ - mapY) * scaleY;
 	const float yBot = sel.top + (float)((total - trimBottom_) - mapY) * scaleY;
+	const float xLeft = std::clamp(sel.left + (float)trimLeft_ * scaleX, sel.left, sel.right);
+	const float xRight = std::clamp(sel.left + (float)(imgW - trimRight_) * scaleX, sel.left, sel.right);
+	if (trimLeft_ > 0) {
+		const float cut = xLeft;
+		if (cut > sel.left) ctx->FillRectangle(D2D1::RectF(sel.left, sel.top, cut, sel.bottom), trimDimBrush_.Get());
+	}
+	if (trimRight_ > 0) {
+		const float cut = xRight;
+		if (cut < sel.right) ctx->FillRectangle(D2D1::RectF(cut, sel.top, sel.right, sel.bottom), trimDimBrush_.Get());
+	}
 	if (trimTop_ > 0) {
 		const float cut = std::clamp(yTop, sel.top, sel.bottom);
-		if (cut > sel.top) ctx->FillRectangle(D2D1::RectF(sel.left, sel.top, sel.right, cut), trimDimBrush_.Get());
+		if (cut > sel.top) ctx->FillRectangle(D2D1::RectF(xLeft, sel.top, xRight, cut), trimDimBrush_.Get());
 	}
 	if (trimBottom_ > 0) {
 		const float cut = std::clamp(yBot, sel.top, sel.bottom);
-		if (cut < sel.bottom) ctx->FillRectangle(D2D1::RectF(sel.left, cut, sel.right, sel.bottom), trimDimBrush_.Get());
+		if (cut < sel.bottom) ctx->FillRectangle(D2D1::RectF(xLeft, cut, xRight, sel.bottom), trimDimBrush_.Get());
 	}
 
 	const float stroke = std::max(2.f, 2.f * win->dpi);
@@ -806,6 +888,13 @@ void CapLong::paintTrimLineInSel(ID2D1DeviceContext* ctx)
 	};
 	if (trimTop_ > 0) drawLineAt(yTop);
 	if (trimBottom_ > 0) drawLineAt(yBot);
+	auto drawLineAtX = [&](float x) {
+		if (x < sel.left - 1.f || x > sel.right + 1.f) return;
+		ctx->DrawLine(D2D1::Point2F(x, sel.top), D2D1::Point2F(x, sel.bottom),
+			trimLineBrush_.Get(), stroke, trimDashStyle_.Get());
+	};
+	if (trimLeft_ > 0) drawLineAtX(xLeft);
+	if (trimRight_ > 0) drawLineAtX(xRight);
 
 	ctx->PopLayer();
 	paintTrimMagnifier(ctx);
@@ -916,7 +1005,7 @@ void CapLong::endLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F
 	ctx->PopLayer();
 }
 
-bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH)
+bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH, int* outW)
 {
 	if (!isCapturing && !isFinish) return false;
 	flushTail();
@@ -924,26 +1013,42 @@ bool CapLong::exportPixels(std::vector<BYTE>& out, int* outH)
 	if (!stitcher.ready() || stitcher.height() <= 0) return false;
 	resultH = stitcher.height();
 	if (resultH <= 0 || imgW <= 0) return false;
-	// 编辑态裁掉的首尾在这里生效：复制 / 存文件 / 贴图都走本函数，所以裁剪只需做一处
-	const int y0 = std::clamp(trimTop_, 0, std::max(0, resultH - 1));
-	const int y1 = std::clamp(resultH - trimBottom_, y0 + 1, resultH);
-	const int h = y1 - y0;
-	// 导出高度回传给调用方：裁剪生效时它 ≠ resultH，落盘 / 剪贴板 / 贴图都得用它，
-	// 否则按画布高读裁剪后的缓冲区就是越界读，编出来的文件也会是坏的。
+	// 编辑态裁掉的四边在这里生效：复制 / 存文件 / 贴图都走本函数，所以裁剪只需做一处
+	const LongCrop::Rect crop = LongCrop::resolve(imgW, resultH,
+		trimTop_, trimBottom_, trimLeft_, trimRight_);
+	const int y0 = crop.y0;
+	const int x0 = crop.x0;
+	const int h = crop.height();
+	const int w = crop.width();
+	// 导出宽高回传给调用方：裁剪生效时它们 ≠ imgW/resultH，落盘 / 剪贴板 / 贴图都得用
+	// 导出后的真实尺寸，否则按原尺寸读裁剪后的缓冲区就是越界读，文件/贴图的尺寸也会错。
+	if (outW) *outW = w;
 	if (outH) *outH = h;
 	const size_t rowBytes = (size_t)imgW * 4;
+	const size_t outRowBytes = (size_t)w * 4;
+	auto cropRows = [&](const BYTE* full) {
+		out.resize(outRowBytes * (size_t)h);
+		for (int y = 0; y < h; ++y) {
+			const BYTE* src = full + (size_t)(y0 + y) * rowBytes + (size_t)x0 * 4;
+			memcpy(out.data() + (size_t)y * outRowBytes, src, outRowBytes);
+		}
+	};
 	// 没有标注：直接从拼接缓冲裁出目标区域。走 composeAnnotOnImage 它会整张复制一遍再裁，
 	// 几千万像素的长图多这一次拷贝就是几十毫秒 + 一百多 MB 的瞬时内存。
 	if (!win->hasAnnotShapes()) {
-		const BYTE* src = stitcher.data() + (size_t)y0 * rowBytes;
-		out.assign(src, src + rowBytes * (size_t)h);
+		if (x0 == 0 && w == imgW) {
+			const BYTE* src = stitcher.data() + (size_t)y0 * rowBytes;
+			out.assign(src, src + rowBytes * (size_t)h);
+		}
+		else {
+			cropRows(stitcher.data());
+		}
 		return true;
 	}
 	std::vector<BYTE> full;
 	if (!win->composeAnnotOnImage(stitcher.data(), imgW, resultH, full)) return false;
-	if (h == resultH) { out = std::move(full); return true; }
-	const BYTE* src = full.data() + (size_t)y0 * rowBytes;
-	out.assign(src, src + rowBytes * (size_t)h);
+	if (h == resultH && w == imgW) { out = std::move(full); return true; }
+	cropRows(full.data());
 	return true;
 }
 
@@ -995,7 +1100,6 @@ void CapLong::nudgeInspectByDelta(float dyPx)
 	dyPx *= 0.28f;
 	const float oneScreen = std::max(1.f, previewFullH * ((float)std::max(1, imgH) / (float)std::max(1, resultH)));
 	setInspectRatio(inspectRatio + dyPx / (oneScreen * 2.2f), true);
-	clampInspectToTrim();
 }
 
 void CapLong::scrubInspectAtClientY(float clientY)
@@ -1028,7 +1132,6 @@ void CapLong::scrubInspectAtClientY(float clientY)
 	previewFollowBottom = (ratio >= 0.999f);
 	previewFollowTop = (ratio <= 0.001f);
 	inspectRatio = ratio;
-	clampInspectToTrim();
 	if (showSelViewport()) ensureSelPreviewBmp();
 	win->refresh();
 }
@@ -1174,8 +1277,13 @@ void CapLong::setCursor()
 	POINT cur{};
 	GetCursorPos(&cur);
 	ScreenToClient(win->hwnd, &cur);
-	if (hitTrimLineInSel(cur) >= 0) {
-		SetCursor(LoadCursor(nullptr, IDC_SIZENS));
+	if (const int trimHit = hitTrimLineInSel(cur); trimHit >= 0) {
+		SetCursor(LoadCursor(nullptr, trimHit >= 2 ? IDC_SIZEWE : IDC_SIZENS));
+		return;
+	}
+	// 缩略图里的四边手柄也给对应的缩放光标（横边↕、竖边↔），和其他裁剪实现一致。
+	if (const int previewTrim = hitTrimHandle(cur); previewTrim >= 0) {
+		SetCursor(LoadCursor(nullptr, previewTrim >= 2 ? IDC_SIZEWE : IDC_SIZENS));
 		return;
 	}
 	if (previewHot || previewPanning || selViewportPanning
@@ -1219,7 +1327,6 @@ void CapLong::onDown(POINT pos, bool isRight)
 	// 编辑态先判裁剪手柄：它压在预览窗里，必须先于拖动预览被认出来
 	if (const int h = hitTrimHandle(pos); h >= 0) {
 		trimDrag_ = h;
-		trimArmed_ = true;      // 在缩略图上拖过一次，主窗口才开始保留裁剪线
 		trimDragInSel_ = false;
 		ensureSelPreviewBmp();  // 主窗口的放大镜要用它
 		if (GetCapture() != win->hwnd) SetCapture(win->hwnd);
@@ -1266,11 +1373,11 @@ void CapLong::onMove(POINT pos)
 	}
 	if (trimDrag_ >= 0) {
 		if (trimDragInSel_) {
-			dragTrimToInSel(trimDrag_, (float)pos.y);
+			dragTrimToInSel(trimDrag_, pos);
 		}
 		else {
 			updatePreviewLayout();
-			dragTrimTo(trimDrag_, (float)pos.y);
+			dragTrimTo(trimDrag_, pos);
 		}
 		return;
 	}
@@ -2057,8 +2164,9 @@ void CapLong::resetStitchState()
 	hitMaxHeight = false;
 	trimTop_ = 0;
 	trimBottom_ = 0;
+	trimLeft_ = 0;
+	trimRight_ = 0;
 	trimDrag_ = -1;
-	trimArmed_ = false;
 	trimDragInSel_ = false;
 	lastPreviewMs = 0;
 	lastFullPreviewMs = 0;
@@ -2588,48 +2696,12 @@ void CapLong::setToolVisible(bool visible)
 
 void CapLong::layoutTool()
 {
-	if (!tool) return;
-	if (win->isMainToolUserPlaced()) return;
-	const int toolW = (int)(tool->w + 0.5f);
-	const int toolH = (int)(tool->h + 0.5f);
-	const int pad = (int)(ToolbarTheme::shadowPad * tool->dpi + 0.5f);
-	const int visualH = (std::max)(1, toolH - pad * 2);
-
-	const int maskLeftScr = win->x + (int)win->cutMask->maskRect.left;
-	const int maskTopScr = win->y + (int)win->cutMask->maskRect.top;
-	const int maskRightScr = win->x + (int)win->cutMask->maskRect.right;
-	const int maskBottomScr = win->y + (int)win->cutMask->maskRect.bottom;
-
-	RECT maskScrRect{ maskLeftScr, maskTopScr, maskRightScr, maskBottomScr };
-	HMONITOR hMon = MonitorFromRect(&maskScrRect, MONITOR_DEFAULTTONEAREST);
-	MONITORINFO mi{ sizeof(MONITORINFO) };
-	GetMonitorInfo(hMon, &mi);
-
-	const int gap = (int)(win->cutMask->strokeWidth + 2.f * tool->dpi + 0.5f);
-	const bool fitBelow = (maskBottomScr + gap + visualH) <= mi.rcWork.bottom;
-	const bool fitAbove = (maskTopScr - gap - visualH) >= mi.rcWork.top;
-
-	// 与贴图一致：相对截图视窗右对齐
-	int toolX = maskRightScr - toolW + pad;
-	int toolY = 0;
-	if (fitBelow) {
-		toolY = maskBottomScr + gap - pad;
-	}
-	else if (fitAbove) {
-		toolY = maskTopScr - gap - toolH + pad;
-	}
-	else {
-		const int overlapPad = (int)(3.f * tool->dpi + 0.5f);
-		toolX = maskRightScr - toolW + pad - overlapPad;
-		toolY = maskBottomScr - toolH + pad - overlapPad;
-	}
-
-	if (toolX < mi.rcWork.left) toolX = mi.rcWork.left;
-	if (toolX + toolW > mi.rcWork.right) toolX = mi.rcWork.right - toolW;
-	if (toolY < mi.rcWork.top) toolY = mi.rcWork.top;
-	if (toolY + toolH > mi.rcWork.bottom) toolY = mi.rcWork.bottom - toolH;
-	if (tool->x == toolX && tool->y == toolY) return;
-	tool->setPosition(toolX, toolY);
+	// 与截图栏复用同一套定位算法（含落点所在显示器的 DPI 校正、尺寸变化后重贴边），
+	// 唯一差别是固定右对齐、不跟随「工具栏对齐」设置。
+	// 此前这里是一份独立实现，且从不按落点显示器校正缩放：在高缩放 / 旋转屏 / 运行中改过
+	// 缩放的机器上，栏宽、间距与夹取范围全按宿主的系统 DPI 算，窗口尺寸和实际显示器对不上，
+	// 表现为整条长截图栏不可见（其余工具栏都走下面这个方法，所以只有它出问题）。
+	if (tool) win->layoutTool(tool.get(), 1);
 }
 
 bool CapLong::isEditMode() const
@@ -2788,16 +2860,17 @@ bool CapLong::copyToClipboard()
 {
 	std::vector<BYTE> pixels;
 	int outH = resultH;   // 可能被编辑态裁剪改小：落盘 / 剪贴板 / 历史都必须用导出后的真实高度
-	if (!exportPixels(pixels, &outH)) return false;
+	int outW = imgW;
+	if (!exportPixels(pixels, &outH, &outW)) return false;
 	// 与区域截图收工一致：按「截图完成执行」四档决定存不存文件、剪贴板放位图还是文件
 	auto* st = Setting::get();
 	if (!st) return false;
 	const int action = st->getCaptureFinishAction();
-	RunLog::info(wfmt(L"long: copy action=%d size=%dx%d", action, imgW, outH));
+	RunLog::info(wfmt(L"long: copy action=%d size=%dx%d", action, outW, outH));
 	// 四档统一：先把位图放进剪贴板。这样不管用户选的是哪一档，点「完成」后立刻 Ctrl+V
 	// 都至少有图；「保存并复制/剪切文件」档随后再把文件补进同一份剪贴板（见下面的回调）。
 	// 0.1.31 曾把复制放进后台落盘回调，默认档 0 根本没有写剪贴板的分支，长图就哪里都粘不出。
-	Util::saveToClipboard(imgW, outH, pixels.data());
+	Util::saveToClipboard(outW, outH, pixels.data());
 	// 只复制图片：像素直接进剪贴板，不落盘也就没有历史记录，这条路径本来就是快的
 	if (action == 3) return true;
 	// 其余三档都要落盘：路径先在 UI 线程算好（要读设置），编码 + 写文件丢后台。
@@ -2807,7 +2880,7 @@ bool CapLong::copyToClipboard()
 		Setting::defaultManualSaveFormat(), Util::extensionFromSaveFormat(st->getSaveFormat()), focus);
 	if (path.empty()) return true;   // 位图已经在剪贴板上
 	auto buf = std::make_shared<std::vector<BYTE>>(std::move(pixels));
-	const int w = imgW;
+	const int w = outW;
 	savePixelsInBackground(path, w, outH, buf, [buf, w, outH, action](const std::wstring& saved) {
 		// 落盘失败：位图在点完成时已经先放进剪贴板了，这里不用再覆盖
 		if (saved.empty()) {
@@ -2832,7 +2905,8 @@ bool CapLong::saveToFile()
 {
 	std::vector<BYTE> pixels;
 	int outH = resultH;
-	if (!exportPixels(pixels, &outH)) return false;
+	int outW = imgW;
+	if (!exportPixels(pixels, &outH, &outW)) return false;
 	auto* st = Setting::get();
 	if (!st) return false;
 	// 与截图/贴图的手动保存一致：默认名取「手动保存文件名格式」的末段，起始目录 = 桌面
@@ -2842,17 +2916,18 @@ bool CapLong::saveToFile()
 	auto path = Util::getImageSaveFilePath(win->hwnd,
 		Util::extensionFromSaveFormat(st->getSaveFormat()), defName, Util::desktopDir().wstring());
 	if (path.empty()) return false;
-	if (!Util::saveToFile(path, imgW, outH, pixels.data())) return false;
-	st->addHistoryFile(path, imgW, outH, L"long", &pixels);
+	if (!Util::saveToFile(path, outW, outH, pixels.data())) return false;
+	st->addHistoryFile(path, outW, outH, L"long", &pixels);
 	return true;
 }
 
-void CapLong::pin()
+bool CapLong::pin()
 {
 	std::vector<BYTE> pixels;
 	int outH = resultH;
-	if (!exportPixels(pixels, &outH)) return;
-	if (!win->cutMask) return;
+	int outW = imgW;
+	if (!exportPixels(pixels, &outH, &outW)) return false;
+	if (!win->cutMask) return false;
 	// 与普通截图「贴图」一致：落在选区所在的那块屏，而不是固定主屏
 	const auto& r = win->cutMask->maskRect;
 	const RECT selScr{
@@ -2865,7 +2940,7 @@ void CapLong::pin()
 	auto& workArea = mi.rcWork;
 	const int screenW = workArea.right - workArea.left;
 	const int screenH = workArea.bottom - workArea.top;
-	const int posX = imgW >= screenW ? workArea.left : workArea.left + (screenW - imgW) / 2;
+	const int posX = outW >= screenW ? workArea.left : workArea.left + (screenW - outW) / 2;
 	const int posY = outH >= screenH ? workArea.top : workArea.top + (screenH - outH) / 2;
-	WinPin::initFromData(posX, posY, imgW, outH, pixels);
+	return WinPin::initFromData(posX, posY, outW, outH, pixels) != nullptr;
 }

@@ -2,8 +2,6 @@
 #include <include/Ling.h>
 class ShapeBase;
 class AnnotHost;
-// 视口滤镜（水印 / 包浆 / 高光）应覆盖的范围：标注坐标下的整张底图
-D2D1_RECT_F annotImageRect(AnnotHost* win);
 class History
 {
 public:

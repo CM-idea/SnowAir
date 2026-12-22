@@ -18,6 +18,7 @@
 #include "CapVideo.h"
 #include "CursorImage.h"
 #include "MagLens.h"
+#include "ClipboardPlacement.h"
 #include <shobjidl.h>
 #include <commdlg.h>
 #include <cmath>
@@ -148,16 +149,17 @@ namespace {
 		if (depth > 0) return { -1, std::to_wstring(depth) + L" 张" };
 		return { 0, labels[0] };
 	}
-	// 某个子 Tab 是否仍是出厂值：0 基本功能 / 1 视频录制 / 2 文件输出 / 3 识别模型 / 4 其他功能
+	// 某个子 Tab 是否仍是出厂值：0 基本功能 / 1 视频录制 / 2 快捷浮窗 / 3 识别模型 / 4 文件输出 / 5 其他功能
 	//（与 build() 里给 segmentedPills 的标签顺序一致，也与 restoreBtn 的动作分派一致）
 	bool functionAtDefaults(int tab)
 	{
 		auto* s = Setting::get();
 		switch (tab) {
 		case 1:  return s->functionRecordAtDefaults();
-		case 2:  return s->functionOutputAtDefaults();
+		case 2:  return s->functionQuickFloatAtDefaults();
 		case 3:  return s->functionOcrAtDefaults() && s->functionTranslateAtDefaults();
-		case 4:  return s->functionOtherAtDefaults();
+		case 4:  return s->functionOutputAtDefaults();
+		case 5:  return s->functionOtherAtDefaults();
 		default: return s->functionScreenshotAtDefaults();
 		}
 	}
@@ -924,7 +926,7 @@ void WinSettingFeatures::paintPreview()
 
 void WinSettingFeatures::showTab(int index)
 {
-	if (index < 0 || index > 4) return;
+	if (index < 0 || index >= (int)tabs.size()) return;
 	// 切页时收起上一个 Tab 的预览（尤其线条/波纹还没走完的动画）
 	MagLens::get().hide();
 	restorePreviewCursor();
@@ -938,7 +940,7 @@ void WinSettingFeatures::showTab(int index)
 	tabIndex = index;
 	// 同步胶囊选中态（不触发 onChange，避免点击后递归）
 	segPills.select(index);
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < (int)tabs.size(); i++) {
 		if (tabs[i]) {
 			if (i == index) tabs[i]->show();
 			else tabs[i]->hide();
@@ -947,7 +949,7 @@ void WinSettingFeatures::showTab(int index)
 	syncRestoreState();
 }
 
-// 「恢复默认」的置灰：当前子页各项都还是出厂值 → 灰字（点击也不做事，见按钮回调）。
+// 「恢复默认」的置灰：当前子页各项都还是出厂值 → 灰色图标（点击也不做事，见按钮回调）。
 // 与「外观设置 > 工具栏外观」的 tbRefreshRestore 同款口径。
 void WinSettingFeatures::syncRestoreState()
 {
@@ -959,7 +961,7 @@ void WinSettingFeatures::syncRestoreState()
 
 void WinSettingFeatures::rebuildTab(int index)
 {
-	if (index < 0 || index > 4 || !tabs[index]) return;
+	if (index < 0 || index >= (int)tabs.size() || !tabs[index]) return;
 	// 重建会销毁行节点：预览触发区/动画先全部收掉，避免旧指针和新状态残留
 	MagLens::get().hide();
 	restorePreviewCursor();
@@ -975,8 +977,9 @@ void WinSettingFeatures::rebuildTab(int index)
 	tabs[index]->removeAllChildren();
 	if (index == 0) buildBasic(tabs[index]);
 	else if (index == 1) buildRecord(tabs[index]);
-	else if (index == 2) buildOutput(tabs[index]);
+	else if (index == 2) buildQuickFloat(tabs[index]);
 	else if (index == 3) buildRecognize(tabs[index]);
+	else if (index == 4) buildOutput(tabs[index]);
 	else buildOther(tabs[index]);
 	// 内容区只有外层 content 提供底部留白：清掉该 tab 末尾元素的 marginBottom。
 	SettingUi::trimTrailingGap(tabs[index]);
@@ -994,7 +997,8 @@ void WinSettingFeatures::build()
 {
 	const std::vector<std::wstring> labels = {
 		Lang::get(L"setting.fnTabBasic"), Lang::get(L"setting.fnTabVideo"),
-		Lang::get(L"setting.fnTabOutput"), Lang::get(L"setting.fnTabRecognize"),
+		Lang::get(L"setting.fnTabQuickFloat"), Lang::get(L"setting.fnTabRecognize"),
+		Lang::get(L"setting.fnTabOutput"),
 		Lang::get(L"setting.fnTabOther")
 	};
 	// 分段胶囊 Tab（点击滑块滑动）＋ 右侧「恢复默认」
@@ -1009,22 +1013,25 @@ void WinSettingFeatures::build()
 	auto* spacer = tabRow->makeChild<Ling::Node>();
 	spacer->setFlexGrow(1.f);
 	spacer->setFlexShrink(1.f);
-	// 「恢复默认」与外观页保持一致（Outline 变体：白底 + 边框），非 Ghost。
+	// 「恢复默认」与外观页保持一致：方形图标按钮（Outline 变体：白底 + 边框 + 重置图标），非 Ghost。
 	// 作用域 = **当前子 Tab**：把该子页的每一项写回出厂值，再整页重建以刷新控件；
 	// 该子页没改过时按钮置灰、点击不做事（见 syncRestoreState）。
-	restoreBtn = SettingUi::btnOutline(tabRow, Lang::get(L"setting.restoreDefault"), [this]() {
+	restoreBtn = SettingUi::btnIconOutline(tabRow, Icon::Reset, [this]() {
 		if (functionAtDefaults(tabIndex)) return;
 		auto* s = Setting::get();
 		switch (tabIndex) {
 		case 0:  s->restoreFunctionScreenshotDefaults(); break;
 		case 1:  s->restoreFunctionRecordDefaults();     break;
 		case 2:
-			s->restoreFunctionOutputDefaults();
-			WinSetting::applyHistoryMenuVisibility();
+			s->restoreFunctionQuickFloatDefaults();
 			break;
 		case 3:
 			s->restoreFunctionOcrDefaults();
 			s->restoreFunctionTranslateDefaults();
+			break;
+		case 4:
+			s->restoreFunctionOutputDefaults();
+			WinSetting::applyHistoryMenuVisibility();
 			break;
 		default:
 			s->restoreFunctionOtherDefaults();
@@ -1033,20 +1040,21 @@ void WinSettingFeatures::build()
 		}
 		rebuildTab(tabIndex);
 		syncRestoreState();
-	});
+	}, Lang::get(L"setting.restoreDefault"));
 	restoreBtn->setMarginLeft(SettingTheme::sp2);
 
 	// 注：滚动已由外层 WinSetting 的内容 ScrollerBox 统一管理，本页不再自建滚动容器。
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < (int)tabs.size(); i++) {
 		tabs[i] = makeChild<Ling::Node>();
 		tabs[i]->setFlexDirection(Ling::FlexDirection::Column);
 		tabs[i]->setWidthPercent(100.f);
 	}
 	buildBasic(tabs[0]);    SettingUi::trimTrailingGap(tabs[0]);
 	buildRecord(tabs[1]);   SettingUi::trimTrailingGap(tabs[1]);
-	buildOutput(tabs[2]);   SettingUi::trimTrailingGap(tabs[2]);
+	buildQuickFloat(tabs[2]); SettingUi::trimTrailingGap(tabs[2]);
 	buildRecognize(tabs[3]); SettingUi::trimTrailingGap(tabs[3]);
-	buildOther(tabs[4]);    SettingUi::trimTrailingGap(tabs[4]);
+	buildOutput(tabs[4]);   SettingUi::trimTrailingGap(tabs[4]);
+	buildOther(tabs[5]);    SettingUi::trimTrailingGap(tabs[5]);
 	showTab(0);
 }
 
@@ -1410,29 +1418,19 @@ void WinSettingFeatures::buildOutput(Ling::Node* p)
 		L"", L"setting.cacheDirTip");   // 只保留标题后的「?」提示，输入框不再重复
 }
 
-// 识别模型：一页两组 —— 文字识别 / 翻译模型（沿用各自原有的控件与回调）
+// 识别模型：不再分「识别组 / 翻译组」，也不再单独显示「模型规格」。
+// 识别模型下拉直接列 PP-OCRv6 标准 / 轻量 / 系统 OCR；下面按功能顺序铺两列：
+//   识别模型 | 识别结果版式
+//   翻译服务 | 字典模式
+//   贴图复制文字 | 始终新会话
+//   自动复制结果
 void WinSettingFeatures::buildRecognize(Ling::Node* p)
 {
-	// 同页两组统一 12：Tab 条 / OCR 行自带 12，组标题不再叠加。
-	auto* ocrLab = SettingUi::groupLabel(p, Lang::get(L"setting.fnTabOcr"));
-	if (ocrLab && ocrLab->parent) ocrLab->parent->setMarginTop(0.f);
-	buildOcr(p);
-	auto* transLab = SettingUi::groupLabel(p, Lang::get(L"setting.fnTabTrans"));
-	if (transLab && transLab->parent) transLab->parent->setMarginTop(0.f);
-	buildTranslate(p);
-}
-
-void WinSettingFeatures::buildOcr(Ling::Node* p)
-{
 	auto* s = Setting::get();
-	// Lite 版不提供云端 / API 识图：只保留本地 PP-OCRv6 与系统 OCR。
-	// PP-OCRv6 有轻量/标准两档；只有装了多档时才需要「模型规格」选择。
+	// 只列已装好的离线档位。旧包仍可加载（isInstalled 口径和原识别模型下拉一致）。
 	std::vector<OcrPackVariant> installed;
 	for (int i = 0; i < OcrPack::kCount; ++i) {
 		const auto v = OcrPack::clampVariant(i);
-		// isInstalled 要求安装标记正好等于当前发布号，遇到更新时会返回 false；
-		// 但旧包的模型/运行时文件仍在、引擎也能正常加载，不能因此把 PP-OCRv6
-		// 从「文本识别模型」选项里隐藏掉（只在「插件集成」里提示可更新）。
 		const bool modelOk = OcrModelManager::instance().isInstalled(v)
 			|| OcrModelManager::instance().hasOutdated(v);
 		const bool runtimeOk = OcrRuntimeManager::instance().isInstalled(v)
@@ -1441,89 +1439,50 @@ void WinSettingFeatures::buildOcr(Ling::Node* p)
 			installed.push_back(v);
 	}
 
-	std::vector<std::wstring> labels;
-	std::vector<int> engines;
-	if (!installed.empty()) { labels.push_back(L"PP-OCRv6"); engines.push_back(0); }
-	// 文本识别模型默认只有「系统 OCR」
-	labels.push_back(Lang::get(L"setting.fnOcrSystem")); engines.push_back(4);
-	int cur = 0;
-	for (int i = 0; i < (int)engines.size(); i++) {
-		if (engines[i] == s->getOcrEngine()) { cur = i; break; }
+	struct ModelChoice { std::wstring label; int engine; int variant; };
+	std::vector<ModelChoice> choices;
+	// 档位顺序：标准在前、轻量在后（与用户熟悉的产品命名一致）。只有一档时也只列它。
+	for (int i = OcrPack::kCount - 1; i >= 0; --i) {
+		const auto v = OcrPack::clampVariant(i);
+		if (std::find(installed.begin(), installed.end(), v) == installed.end()) continue;
+		choices.push_back({ OcrPack::label(v), 0, (int)v });
 	}
-	{
-		// 固定 50% 列容器：每列 = 半栏 − 半个列距，落单时也保持半宽
-		// （grid2Cells 按 flex 分配，单项会被拉满整行）
-		auto addResultRow = [s](Ling::Node* parent) {
-			SettingUi::selectRow(parent, Lang::get(L"setting.fnOcrResultMode"),
-				{ Lang::get(L"setting.fnOcrResultOverlay"), Lang::get(L"setting.fnOcrResultReflow") },
-				std::clamp(s->getOcrResultMode(), 0, 1),
-				[](int i, const std::wstring&) { Setting::get()->setOcrResultMode(i); }, true);
-		};
-		auto addPinCopyText = [s](Ling::Node* parent) {
-			SettingUi::toggleRow(parent, Lang::get(L"setting.pinCopyOcrText"), L"",
-				s->getPinCopyOcrText(),
-				[](bool on) { Setting::get()->setPinCopyOcrText(on); }, true,
-				Lang::get(L"setting.pinCopyOcrTextTip"));
-		};
-
-		const bool tierShown = (s->getOcrEngine() == 0 && installed.size() > 1);
-
-		auto* row1 = halfRow(p);
-		SettingUi::selectRow(halfCol(row1, false), Lang::get(L"setting.fnOcrModel"), labels, cur,
-			[this, engines](int i, const std::wstring&) {
-				if (i < 0 || i >= (int)engines.size()) return;
-				const bool changed = Setting::get()->getOcrEngine() != engines[i];
-				Setting::get()->setOcrEngine(engines[i]);
-				// 切到系统 OCR 时「模型规格」要收起来（反之亦然），按需重建本页
-				if (changed) this->deferRebuildTab(3);
-			}, true);
-
-		// 模型规格：只有选中 PP-OCRv6 且装了多档时才需要选择；只有一档不显示
-		if (tierShown) {
-			// 识别结果版式放第一行右列（与文本识别模型并排）
-			addResultRow(halfCol(row1, true));
-
-			// 第二行：模型规格 | 贴图并复制文字
-			std::vector<std::wstring> tiers;
-			std::vector<int> tierIds;
-			for (auto v : installed) {
-				tiers.push_back(OcrPack::tierLabel(v));
-				tierIds.push_back((int)v);
-			}
-			int curTier = 0;
-			for (int i = 0; i < (int)tierIds.size(); ++i)
-				if (tierIds[i] == s->getOcrPackVariant()) { curTier = i; break; }
-			auto* tierRow = halfRow(p);
-			// 「?」放在标题「模型规格」右侧（optionRow 的 helpText 就是干这个的）
-			auto tierOpt = SettingUi::optionRow(halfCol(tierRow, false), Lang::get(L"setting.fnOcrTier"), L"", true,
-				SettingTheme::ctrlH, Lang::get(L"setting.plugOcrTierTip"));
-			auto* ddl = SettingUi::selectDdl(tierOpt.ctrlBox, tiers, curTier,
-				[tierIds](int i, const std::wstring&) {
-					if (i < 0 || i >= (int)tierIds.size()) return;
-					Setting::get()->setOcrPackVariant(tierIds[i]);
-					LwPpOcrEngine::release();   // 换档要重建引擎
-				});
-			ddl->setWidth(SettingTheme::dropdownWidth);
-			ddl->setFlexShrink(0.f);
-			addPinCopyText(halfCol(tierRow, true));
-		}
-		else {
-			// 系统 OCR：没有模型规格，识别结果版式直接并到第一行右列
-			addResultRow(halfCol(row1, true));
-			auto* copyRow = halfRow(p);
-			addPinCopyText(halfCol(copyRow, false));
+	choices.push_back({ Lang::get(L"setting.fnOcrSystem"), 4, 0 });
+	std::vector<std::wstring> modelLabels;
+	modelLabels.reserve(choices.size());
+	for (const auto& c : choices) modelLabels.push_back(c.label);
+	int curModel = 0;
+	for (int i = 0; i < (int)choices.size(); ++i) {
+		const auto& c = choices[i];
+		if (c.engine == s->getOcrEngine()
+			&& (c.engine != 0 || c.variant == s->getOcrPackVariant())) {
+			curModel = i;
+			break;
 		}
 	}
-}
 
-void WinSettingFeatures::buildTranslate(Ling::Node* p)
-{
-	auto* s = Setting::get();
-	// 只提供非 AI 的翻译引擎：在线免费接口（微软/谷歌/有道/百度/Index-Translate）
-	// + 离线 Bergamot。
-	// （已移除 AI 模型翻译与「自定义 API」配置：不再有 URL / Key / 模型 / 提示词等设置。）
-	struct Item { const wchar_t* id; const wchar_t* labKey; };
-	const Item items[] = {
+	// 第一行：识别模型 | 识别结果版式
+	auto* row1 = halfRow(p);
+	SettingUi::selectRow(halfCol(row1, false), Lang::get(L"setting.fnOcrModel"),
+		modelLabels, curModel,
+		[choices](int i, const std::wstring&) {
+			if (i < 0 || i >= (int)choices.size()) return;
+			auto* st = Setting::get();
+			if (!st) return;
+			const ModelChoice c = choices[i];
+			const bool variantChanged = c.engine == 0 && st->getOcrPackVariant() != c.variant;
+			st->setOcrEngine(c.engine);
+			if (c.engine == 0) st->setOcrPackVariant(c.variant);
+			if (variantChanged) LwPpOcrEngine::release();   // 换档要重建引擎
+		}, true);
+	SettingUi::selectRow(halfCol(row1, true), Lang::get(L"setting.fnOcrResultMode"),
+		{ Lang::get(L"setting.fnOcrResultOverlay"), Lang::get(L"setting.fnOcrResultReflow") },
+		std::clamp(s->getOcrResultMode(), 0, 1),
+		[](int i, const std::wstring&) { Setting::get()->setOcrResultMode(i); }, true);
+
+	// 第二行：翻译服务 | 字典模式
+	struct ServiceItem { const wchar_t* id; const wchar_t* labKey; };
+	const ServiceItem services[] = {
 		{ L"youdao",    L"setting.fnTransYoudao" },
 		{ L"baidu",     L"setting.fnTransBaidu" },
 		{ L"index",     L"setting.fnTransIndex" },
@@ -1532,36 +1491,43 @@ void WinSettingFeatures::buildTranslate(Ling::Node* p)
 		{ L"offline",   L"setting.fnTransOffline" },
 	};
 	std::vector<std::wstring> svcLabs, svcIds;
-	for (auto& it : items) {
+	for (auto& it : services) {
 		svcLabs.push_back(Lang::get(it.labKey));
 		svcIds.push_back(it.id);
 	}
 	int si = 0;
-	auto curP = s->getTranslateProvider();
+	const auto curP = s->getTranslateProvider();
 	for (int i = 0; i < (int)svcIds.size(); i++)
 		if (_wcsicmp(svcIds[i].c_str(), curP.c_str()) == 0) si = i;
-
-	// 与文字识别「模型规格」同一套半栏布局：行 = 两个 50% 列，落单也保持半宽
-
-	// 第一行：翻译服务 | 字典模式
-	auto* row1 = halfRow(p);
-	SettingUi::selectRow(halfCol(row1, false), Lang::get(L"setting.fnTransService"), svcLabs, si,
+	auto* row2 = halfRow(p);
+	SettingUi::selectRow(halfCol(row2, false), Lang::get(L"setting.fnTransService"),
+		svcLabs, si,
 		[svcIds](int i, const std::wstring&) {
 			if (i >= 0 && i < (int)svcIds.size())
 				Setting::get()->setTranslateProvider(svcIds[i]);
 		}, true);
-	SettingUi::toggleRow(halfCol(row1, true), Lang::get(L"setting.fnDictMode"), s->getTranslateDictMode(),
+	SettingUi::toggleRow(halfCol(row2, true), Lang::get(L"setting.fnDictMode"),
+		s->getTranslateDictMode(),
 		[](bool on) { Setting::get()->setTranslateDictMode(on); }, true);
 
-	// 第二行：每次打开新建会话 | 以图片复制
-	auto* row2 = halfRow(p);
-	SettingUi::toggleRow(halfCol(row2, false), Lang::get(L"setting.quickNewSession"), s->getQuickTranslateNewSession(),
+	// 第三行：贴图复制文字 | 始终新会话
+	auto* row3 = halfRow(p);
+	SettingUi::toggleRow(halfCol(row3, false), Lang::get(L"setting.pinCopyOcrText"), L"",
+		s->getPinCopyOcrText(),
+		[](bool on) { Setting::get()->setPinCopyOcrText(on); }, true,
+		Lang::get(L"setting.pinCopyOcrTextTip"));
+	SettingUi::toggleRow(halfCol(row3, true), Lang::get(L"setting.quickNewSession"),
+		s->getQuickTranslateNewSession(),
 		[](bool on) { Setting::get()->setQuickTranslateNewSession(on); }, true);
-	SettingUi::toggleRow(halfCol(row2, true), Lang::get(L"setting.fnTransCopyImage"), L"",
-		s->getTranslateCopyImage(),
-		[](bool on) { Setting::get()->setTranslateCopyImage(on); }, true,
-		Lang::get(L"setting.fnTransCopyImageTip"));
+
+	// 第四行：自动复制结果（默认开）—— 单列不拉满整行。
+	auto* row4 = halfRow(p);
+	SettingUi::toggleRow(halfCol(row4, false), Lang::get(L"setting.ocrAutoCopyResult"), L"",
+		s->getOcrAutoCopyResult(),
+		[](bool on) { Setting::get()->setOcrAutoCopyResult(on); }, true,
+		Lang::get(L"setting.ocrAutoCopyResultTip"));
 }
+
 
 void WinSettingFeatures::showTrailDepthDialog(std::function<void(int)> onConfirm,
 	std::function<void()> onCancel)
@@ -1646,10 +1612,10 @@ void WinSettingFeatures::showRetentionCustomDialog(
 	else task();
 }
 
-// 其他功能：原「外观设置 > 其他外观」的四项开关搬到这里（2×2 双栏，保持原排版）
-void WinSettingFeatures::buildOther(Ling::Node* p)
+// 快捷浮窗：顶部为悬停预览 / 记住浮窗尺寸；下面「剪切板」分组依次是
+// 内容加密、保留时长、双击输出开关与输出模式（连续 / 合并）。
+void WinSettingFeatures::buildQuickFloat(Ling::Node* p)
 {
-	auto* grid = SettingUi::grid2(p);
 	// 开关的点击状态以 Setting 当前值为准（而非构建该行时捕获的值），
 	// 避免「恢复默认」程序化改写设置后，下一次点击仍按过期状态取反而失效
 	auto mkStateToggle = [&](Ling::Node* parent, const std::wstring& labelKey,
@@ -1671,49 +1637,29 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 				});
 			return sw;
 		};
-	mkStateToggle(grid, L"setting.featureTips",
-		[] { return Setting::get()->getFeatureTips(); },
-		[](bool on) { Setting::get()->setFeatureTips(on); },
-		[](bool) {
-			// 立刻把已经创建出来的「?」一起显示/隐藏，不用退出设置页才生效
-			SettingUi::applyFeatureTipsVisibility();
-		});
-	// 「快捷键提示」：开关只影响之后弹出的停悬气泡（已显示的提示仍带旧文字，属预期）
-	mkStateToggle(grid, L"setting.hotkeyTip",
-		[] { return Setting::get()->getHotkeyTip(); },
-		[](bool on) { Setting::get()->setHotkeyTip(on); }, {});
-	// 悬停预览：历史记录 / 剪切板卡片停悬时弹出大图或文字卡（默认关闭，避免误触打扰）
-	mkStateToggle(grid, L"setting.hoverPreview",
+
+	// 顶部两项：左「悬停预览」，右「记住浮窗尺寸」
+	auto* rowTop = halfRow(p);
+	mkStateToggle(halfCol(rowTop, false), L"setting.hoverPreview",
 		[] { return Setting::get()->getHoverPreview(); },
 		[](bool on) {
 			Setting::get()->setHoverPreview(on);
 			PluginHost::instance().onSettingChanged(L"hoverPreview");
 		}, {},
 		L"setting.hoverPreviewTip");
-	// 记忆工具样式：记住上次标注工具样式（如大箭头），下次截图自动复用；默认关闭
-	mkStateToggle(grid, L"setting.rememberToolStyle",
-		[] { return Setting::get()->getRememberToolStyle(); },
-		[](bool on) { Setting::get()->setRememberToolStyle(on); }, {});
-	SettingUi::grid2Cells(grid);
-
-	// 第三行双栏：左「静默截图」开关，右「记住浮窗尺寸」开关
-	auto* row = halfRow(p);
-	row->setMarginTop(SettingTheme::optionGap);
-	mkStateToggle(halfCol(row, false), L"setting.silentCapture",
-		[] { return Setting::get()->getSilentCapture(); },
-		[](bool on) { Setting::get()->setSilentCapture(on); }, {},
-		L"setting.silentCaptureTip");
-	mkStateToggle(halfCol(row, true), L"setting.rememberFloatSize",
+	mkStateToggle(halfCol(rowTop, true), L"setting.rememberFloatSize",
 		[] { return Setting::get()->getRememberFloatSize(); },
 		[](bool on) { Setting::get()->setRememberFloatSize(on); }, {},
 		L"setting.rememberFloatSizeTip");
 
-	// 第四行：左「剪切板」独立存储开关，右「全屏时暂停热键」开关
-	auto* row2 = halfRow(p);
-	row2->setMarginTop(SettingTheme::optionGap);
+	// 分组：剪切板
+	SettingUi::groupLabel(p, Lang::get(L"setting.fnGrpClipboard"));
+
+	// 剪切板第一行：左「内容加密」，右「保留时长」
+	auto* row1 = halfRow(p);
 	{
-		// 左列：剪切板独立存储
-		auto r = SettingUi::optionRow(halfCol(row2, false), Lang::get(L"setting.clipboardEncrypt"), L"", true,
+		// 左列：内容加密（即剪切板独立存储；切换涉及 local.json ↔ local.fow 的数据迁移，需确认）
+		auto r = SettingUi::optionRow(halfCol(row1, false), Lang::get(L"setting.clipboardEncrypt"), L"", true,
 			SettingUi::kToggleH, Lang::get(L"setting.clipboardEncryptTip"));
 		r.row->setMarginBottom(0.f);
 		auto* sw = r.ctrlBox->makeChild<Ling::Button>();
@@ -1737,16 +1683,8 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			});
 		});
 	}
-	// 右列：全屏时暂停热键
-	mkStateToggle(halfCol(row2, true), L"setting.pauseHotkeysFullscreen",
-		[] { return Setting::get()->getPauseHotkeysFullscreen(); },
-		[](bool on) { Setting::get()->setPauseHotkeysFullscreen(on); }, {},
-		L"setting.pauseHotkeysFullscreenTip");
-	// 第五行：左「剪切板记录」保留天数，右「图片自动识别」
 	{
-		auto* row5 = halfRow(p);
-		row5->setMarginTop(SettingTheme::optionGap);
-		auto r = SettingUi::optionRow(halfCol(row5, false),
+		auto r = SettingUi::optionRow(halfCol(row1, true),
 			Lang::get(L"setting.clipboardRetention"), L"", true,
 			SettingTheme::ctrlH, Lang::get(L"setting.clipboardRetentionTip"));
 		r.row->setMarginBottom(0.f);
@@ -1783,54 +1721,146 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		*ddlHolder = ddl;
 		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
-		// 右列：图片自动识别（复制新图片时后台快速 OCR，只提炼隐藏搜索标签；
-		// 不保存 OCR 全文、卡号或身份证号）
-		mkStateToggle(halfCol(row5, true), L"setting.clipboardAutoOcr",
-			[] { return Setting::get()->getClipboardAutoOcr(); },
-			[](bool on) { Setting::get()->setClipboardAutoOcr(on); }, {},
-			L"setting.clipboardAutoOcrTip");
 	}
 
-	// 下一行：左「剪切板输出」，右「全屏参考线」
+	// 剪切板第二行：左「双击输出」开关，右「输出模式」（连续输出 / 合并输出）
+	auto* row2 = halfRow(p);
+	row2->setMarginTop(SettingTheme::optionGap);
+	// 双击输出：bit1 = 0 关闭（单击直接输出）/ 1 开启（双击才输出）；bit0（输出模式）保持不动
+	mkStateToggle(halfCol(row2, false), L"setting.clipboardDoubleClickOutput",
+		[] { return (Setting::get()->getClipboardOutputMode() & 2) != 0; },
+		[](bool on) {
+			auto* s = Setting::get();
+			s->setClipboardOutputMode((s->getClipboardOutputMode() & 1) | (on ? 2 : 0));
+		}, {},
+		L"setting.clipboardDoubleClickOutputTip");
 	{
-		auto* rowClip = halfRow(p);
-		rowClip->setMarginTop(SettingTheme::optionGap);
-		auto r = SettingUi::optionRow(halfCol(rowClip, false),
+		auto r = SettingUi::optionRow(halfCol(row2, true),
 			Lang::get(L"setting.clipboardOutput"), L"", true,
 			SettingTheme::ctrlH, Lang::get(L"setting.clipboardOutputTip"));
 		r.row->setMarginBottom(0.f);
 		const std::vector<std::wstring> labels{
-			Lang::get(L"setting.clipboardOutputClickContinuous"),
-			Lang::get(L"setting.clipboardOutputClickMerged"),
-			Lang::get(L"setting.clipboardOutputDoubleContinuous"),
-			Lang::get(L"setting.clipboardOutputDoubleMerged") };
-		const int cur = Setting::get()->getClipboardOutputMode();
+			Lang::get(L"setting.clipboardOutputContinuous"),
+			Lang::get(L"setting.clipboardOutputMerged") };
+		// clipboardOutputMode 沿用旧编码：bit0 = 0 连续 / 1 合并，bit1 = 0 单击输出 / 1 双击输出。
+		// 开关与下拉各改自己那一位，另一位保持当前设置。
+		const int cur = Setting::get()->getClipboardOutputMode() & 1;
 		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
 			[this](int i, const std::wstring&) {
-				if (i < 0 || i > 3) return;
-				Setting::get()->setClipboardOutputMode(i);
+				if (i < 0 || i > 1) return;
+				auto* s = Setting::get();
+				s->setClipboardOutputMode((s->getClipboardOutputMode() & ~1) | i);
 				this->syncRestoreState();
 			});
 		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
-
-		// 右列：全屏参考线
-		mkStateToggle(halfCol(rowClip, true), L"setting.captureGuideLines",
-			[] { return Setting::get()->getCaptureGuideLines(); },
-			[](bool on) { Setting::get()->setCaptureGuideLines(on); },
-			[](bool) {
-				// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
-				if (auto* cap = WinCap::get()) cap->refresh();
-			},
-			L"setting.captureGuideLinesTip");
 	}
 
-	// 最末一行：左「截图回溯」，右「保存窗口名」
+	// 剪切板最末一项：呼出位置只作用于剪切板浮窗（快捷翻译始终固定在光标右上方）。
+	// 下拉展示顺序：默认 / 中上 ↑ / 中下 ↓ / 右上 ↗ / 右下 ↘；
+	// 配置值沿用 0 默认 / 1 中下 / 2 中上 / 3 右上 / 4 右下，所以这里做一次展示序号映射。
+	auto* rowPos = halfRow(p);
+	rowPos->setMarginTop(SettingTheme::optionGap);
+	SettingUi::selectRow(halfCol(rowPos, false), Lang::get(L"setting.clipboardFloatPosition"),
+		{ Lang::get(L"setting.clipboardFloatPositionDefault"),
+		  Lang::get(L"setting.clipboardFloatPositionAbove"),
+		  Lang::get(L"setting.clipboardFloatPositionBelow"),
+		  Lang::get(L"setting.clipboardFloatPositionUpperRight"),
+		  Lang::get(L"setting.clipboardFloatPositionLowerRight") },
+		ClipboardPlacement::positionToUiIndex(Setting::get()->getClipboardFloatPosition()),
+		[this](int i, const std::wstring&) {
+			Setting::get()->setClipboardFloatPosition(ClipboardPlacement::uiIndexToPosition(i));
+			this->syncRestoreState();
+		}, true);
+}
+
+
+// 其他功能：顺序按用户指定 —— 功能提示 / 快捷键提示 / 静默截图 / 记忆工具样式 /
+// 全屏参考线 / 全屏停用热键 / 以图片复制 / 图片自动识别 / 保存窗口名 / 截图回溯。
+// 剪切板 / 浮窗尺寸 / 悬停预览相关项在「快捷浮窗」。
+void WinSettingFeatures::buildOther(Ling::Node* p)
+{
+	auto* grid = SettingUi::grid2(p);
+	// 开关的点击状态以 Setting 当前值为准（而非构建该行时捕获的值），
+	// 避免「恢复默认」程序化改写设置后，下一次点击仍按过期状态取反而失效
+	auto mkStateToggle = [&](Ling::Node* parent, const std::wstring& labelKey,
+		std::function<bool()> get,
+		std::function<void(bool)> set,
+		std::function<void(bool)> after,
+		const std::wstring& helpKey = L"") -> Ling::Button* {
+			auto r = SettingUi::optionRow(parent, Lang::get(labelKey), L"", true, SettingUi::kToggleH,
+				helpKey.empty() ? L"" : Lang::get(helpKey));
+			r.row->setMarginBottom(0.f);   // 行距交给外层，保持与 grid2Cells 卡片一致
+			auto* sw = r.ctrlBox->makeChild<Ling::Button>();
+			SettingUi::styleToggle(sw, get());
+			sw->onClick.add([this, sw, get, set, after](Ling::Button*) {
+				const bool next = !get();
+				set(next);
+				SettingUi::styleToggle(sw, next);
+				if (after) after(next);
+				this->syncRestoreState();
+				});
+			return sw;
+		};
+	// 1. 功能提示
+	mkStateToggle(grid, L"setting.featureTips",
+		[] { return Setting::get()->getFeatureTips(); },
+		[](bool on) { Setting::get()->setFeatureTips(on); },
+		[](bool) {
+			// 立刻把已经创建出来的「?」一起显示/隐藏，不用退出设置页才生效
+			SettingUi::applyFeatureTipsVisibility();
+		});
+	// 2. 快捷键提示：开关只影响之后弹出的停悬气泡（已显示的提示仍带旧文字，属预期）
+	mkStateToggle(grid, L"setting.hotkeyTip",
+		[] { return Setting::get()->getHotkeyTip(); },
+		[](bool on) { Setting::get()->setHotkeyTip(on); }, {});
+	// 3. 静默截图：关闭后，全屏 / 重复截图 / 焦点窗口截图恢复工具栏，需手动点完成
+	mkStateToggle(grid, L"setting.silentCapture",
+		[] { return Setting::get()->getSilentCapture(); },
+		[](bool on) { Setting::get()->setSilentCapture(on); }, {},
+		L"setting.silentCaptureTip");
+	// 4. 记忆工具样式：记住上次标注工具样式（如大箭头），下次截图自动复用；默认关闭
+	mkStateToggle(grid, L"setting.rememberToolStyle",
+		[] { return Setting::get()->getRememberToolStyle(); },
+		[](bool on) { Setting::get()->setRememberToolStyle(on); }, {});
+	// 5. 全屏参考线：截图框选时显示贯穿全屏的十字参考线
+	mkStateToggle(grid, L"setting.captureGuideLines",
+		[] { return Setting::get()->getCaptureGuideLines(); },
+		[](bool on) { Setting::get()->setCaptureGuideLines(on); },
+		[](bool) {
+			// 截图会话正好开着：立刻重画一次，否则要等下一次鼠标移动才看得到参考线
+			if (auto* cap = WinCap::get()) cap->refresh();
+		},
+		L"setting.captureGuideLinesTip");
+	// 6. 全屏停用热键：录屏 / 全屏应用时临时让出全局热键
+	mkStateToggle(grid, L"setting.pauseHotkeysFullscreen",
+		[] { return Setting::get()->getPauseHotkeysFullscreen(); },
+		[](bool on) { Setting::get()->setPauseHotkeysFullscreen(on); }, {},
+		L"setting.pauseHotkeysFullscreenTip");
+	// 7. 以图片复制：翻译完成后复制 / 贴图输出译文画面，而非识别文字或原图
+	mkStateToggle(grid, L"setting.fnTransCopyImage",
+		[] { return Setting::get()->getTranslateCopyImage(); },
+		[](bool on) { Setting::get()->setTranslateCopyImage(on); }, {},
+		L"setting.fnTransCopyImageTip");
+	// 8. 图片自动识别：复制或截图后后台快速 OCR，只提炼隐藏搜索标签
+	mkStateToggle(grid, L"setting.clipboardAutoOcr",
+		[] { return Setting::get()->getClipboardAutoOcr(); },
+		[](bool on) { Setting::get()->setClipboardAutoOcr(on); }, {},
+		L"setting.clipboardAutoOcrTip");
+	SettingUi::grid2Cells(grid);
+
+	// 最末一行：左「保存窗口名」，右「截图回溯」
 	{
 		auto* rowLast = halfRow(p);
 		rowLast->setMarginTop(SettingTheme::optionGap);
+		// 9. 保存窗口名
+		mkStateToggle(halfCol(rowLast, false), L"setting.saveWindowName",
+			[] { return Setting::get()->getSaveWindowName(); },
+			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
+			L"setting.saveWindowNameTip");
+		// 10. 截图回溯
 		{
-			auto r = SettingUi::optionRow(halfCol(rowLast, false), Lang::get(L"setting.captureTrail"), L"", true,
+			auto r = SettingUi::optionRow(halfCol(rowLast, true), Lang::get(L"setting.captureTrail"), L"", true,
 				SettingTheme::ctrlH, Lang::get(L"setting.captureTrailTip"));
 			r.row->setMarginBottom(0.f);
 			const std::vector<std::wstring> labels{
@@ -1911,10 +1941,5 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			ddl->setWidth(SettingTheme::dropdownWidth);
 			ddl->setFlexShrink(0.f);
 		}
-		// 右列：保存窗口名
-		mkStateToggle(halfCol(rowLast, true), L"setting.saveWindowName",
-			[] { return Setting::get()->getSaveWindowName(); },
-			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
-			L"setting.saveWindowNameTip");
 	}
 }

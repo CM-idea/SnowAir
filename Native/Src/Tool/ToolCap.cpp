@@ -69,7 +69,7 @@ ToolCap::ToolCap(WinPin* pin) : ToolbarWindow(), winPin(pin)
 
 float ToolCap::splitterSlotW() const
 {
-	return spliterW + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
+	return ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
 }
 
 void ToolCap::refreshSize()
@@ -861,14 +861,14 @@ void ToolCap::onCreated()
 	initChrome(ToolbarTheme::paddingLeft, contentPadRight(),
 		ToolbarTheme::shadowPad, ToolbarTheme::shadowPad, Ling::FlexDirection::Row);
 	initDragHandle();
-	const float sepMarginV = (btnSize - spliterH) * 0.5f;
+	const float sepMarginV = (btnSize - ToolbarTheme::splitterHeight) * 0.5f;
 	const float sepMarginH = ToolbarTheme::splitterGap - hoverInset;
 	for (size_t i = 0; i < btnIds.size(); i++)
 	{
 		auto& id = btnIds[i];
 		if (id == L"|") {
 			auto spliter = contentNode->makeChild<Ling::Node>();
-			spliter->setSize(spliterW, spliterH);
+			spliter->setSize(ToolbarTheme::splitterWidth, ToolbarTheme::splitterHeight);
 			spliter->setMargin(sepMarginH, sepMarginV, sepMarginH, sepMarginV);
 			spliter->setBg(ToolbarTheme::splitter);
 			spliter->setFlexGrow(0.f);

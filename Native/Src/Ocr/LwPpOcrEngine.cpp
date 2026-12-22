@@ -696,7 +696,10 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 	// 单次推理。检测器长边上限通常取 960：小图直接送进去时检测器只按"最大边"缩小、
 	// 不会放大，细窄的竖列容易漏检/漏字（实测 539×730 会丢掉最左一列）。这里先把长边补到
 	// 960 再送，一次就够用；整屏大图不缩放。
-	// 只对**竖长/方图**补：这个问题来自竖排整列，横向小窗（如 800×600）放大既没必要也变慢。
+	// 横向小图也不能漏：513×57 的英文终端截图不放大时，标准模型把 "from Rich" 认成
+	// "frōm_Source"、"Run" 认成 "Rūn"（带重音的拉丁字母又会让语言检测退回 auto，#250
+	// 里的「英译英 / 只翻两句」就由此触发）。短边小的横向文字条同样补到长边 960；
+	// 800×600 这类正常窗口不放大，保持原来的速度。
 
 	// 收尾：把「引擎不可用」这个信号一并带出去（与「跑通了但没认出字」区分开）
 	auto finishWith = [&](std::vector<RawLine> lines) {
@@ -707,7 +710,8 @@ OcrResult LwPpOcrEngine::recognize(int w, int h, const BYTE* bgra)
 
 	std::vector<BYTE> scaled;
 	const int longSide = (std::max)(w, h);
-	if (longSide < 960 && h >= w) {
+	const int shortSide = (std::min)(w, h);
+	if (longSide < 960 && (h >= w || shortSide <= 240)) {
 		const float f = (std::min)(960.f / (float)longSide, 3.f);
 		const int nw = (int)std::lround((float)w * f);
 		const int nh = (int)std::lround((float)h * f);

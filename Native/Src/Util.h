@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <utility>
+#include <vector>
 
 // 一个被识别出来的二维码/条码：文本 + 格式名 + 在输入图里的包围盒（物理像素，相对输入图左上角）
 struct CodeHit
@@ -22,16 +23,25 @@ public:
 	// 有限次重试。默认 15 次 × 10ms（约 150ms），失败返回 false。
 	static bool openClipboardWithRetry(HWND owner = nullptr, int attempts = 15, DWORD delayMs = 10);
 	// 小图写 CF_DIBV5 + 24bpp CF_DIB + "PNG" 注册格式（兼容老软件 / 浏览器）；
-	// 大图（>=8MP，含 4K）只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制。
+	// 大图（>=8MP，含 4K）若不透明只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制；
+	// 带透明/半透明像素的大图仍走完整格式，否则忽略 alpha 的接收端会把圆角/投影显示成黑块。
+	// 24bpp CF_DIB 没有 alpha，会先按白底铺平；premultipliedAlpha 指明 data 是 D2D 预乘 BGRA
+	// （截图导出/贴图合成）还是直通 BGRA（文件解码/剪贴板历史），两种合成公式不同。
 	// append=true 时不清空现有剪贴板，只把图片格式追加进去 —— 用于「保存并复制文件」档：
 	// 文件（CF_HDROP）已经在剪贴板里，再把位图补上，聊天窗口就能直接粘图而不是只认文件。
-	static bool saveToClipboard(const int w, const int h, BYTE* data, bool append = false);
-	// 文字 + 图片同一次复制：同一条剪贴板内容里同时放 CF_UNICODETEXT、图片格式和
-	// HTML Format 富文本（文字 + 引用图片）。粘到文本框出字、粘到画布出图；
-	// WPS / Word / QQ 等能按富文本一次粘出图文（历史里的「整体复制」用它）。
-	// imageFirst：富文本里图片在文字前面（按最初复制时的顺序）。
-	static bool saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h,
-		BYTE* data, const std::wstring& imagePath = L"", bool imageFirst = true);
+	static bool saveToClipboard(const int w, const int h, BYTE* data, bool append = false,
+		bool premultipliedAlpha = false);
+	// 按原始顺序保存「文字 / 多张图片」的富文本（HTML 按 parts 顺序写出），
+	// 同时保留 CF_UNICODETEXT 与第一张图的位图格式。
+	struct ClipboardRichPart
+	{
+		bool image{ false };
+		std::wstring text;
+		std::wstring imagePath;
+	};
+	static bool saveRichToClipboard(const std::wstring& plainText,
+		const std::vector<ClipboardRichPart>& parts,
+		const int w, const int h, BYTE* data);
 	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效；PNG 的 1~99 色深量化
 	// 只有图片编辑的合并导出会传）；0 = 默认质量，截图保存与剪贴板都固定走 0。
 	// 1080×1080 以上的 PNG 自动走 fpng，小图仍用 WIC。

@@ -345,6 +345,31 @@ static uint8_t get_leave_node_index(const treeNode* root, const float* rgb) {
   }
 }
 
+/* Same lookup as get_leave_node_index, but reads the original uint8 RGB.
+   With dithering disabled (the setting used by SnowAir) the whole frame used to be
+   copied into a float[3*numPixel] buffer (11 MB at 720p) just for these comparisons. */
+static uint8_t get_leave_node_index_u8(const treeNode* root, const uint8_t* rgb) {
+  while(root->isLeave == 0) {
+    root = (rgb[root->cutDim] <= root->mean[root->cutDim]) ? root->child0 : root->child1;
+  }
+  return root->colIdx;
+}
+
+static void get_quantized_no_dither_u8(uint8_t* pImageData, const uint8_t* pImageDataRGB,
+    treeNode* root, uint32_t numPixel, uint8_t transIndex, cgif_chan_fmt fmtChan,
+    const uint8_t* pBef, cgif_chan_fmt befFmtChan, int hasAlpha) {
+  for(uint32_t i = 0; i < numPixel; ++i) {
+    const uint8_t* p = pImageDataRGB + (size_t)fmtChan * i;
+    if(hasAlpha) {
+      if(p[3] == 0) { pImageData[i] = transIndex; continue; }
+    } else if(pBef) {
+      const uint8_t* b = pBef + (size_t)befFmtChan * i;
+      if(p[0] == b[0] && p[1] == b[1] && p[2] == b[2]) { pImageData[i] = transIndex; continue; }
+    }
+    pImageData[i] = get_leave_node_index_u8(root, p);
+  }
+}
+
 /* free memory allocated for the tree */
 static void free_decision_tree(treeNode* root){
   if(root == NULL) {
@@ -542,17 +567,21 @@ static int quantize_and_dither(colHashTable* colhash, const uint8_t* pImageDataR
     if(root == NULL) {
       return -1;
     }
-    float* pImageDataRGBfloat = malloc(fmtChan * numPixel * sizeof(float)); // TBD fmtChan + only when hasAlpha
-    if(pImageDataRGBfloat == NULL) {
-      free_decision_tree(root);
-      return -1;
-    }
-    for(uint32_t i = 0; i < fmtChan * numPixel; ++i){
-      pImageDataRGBfloat[i] = pImageDataRGB[i];
-    }
     uint8_t transIndex = colMax;
-    get_quantized_dithered_image(pImageData, pImageDataRGBfloat, pPalette256, root, numPixel, width, dithering, transIndex, fmtChan, pBef, befFmtChan, hasAlpha); // do color quantization and dithering
-    free(pImageDataRGBfloat); // RGB image is not needed anymore
+    if(dithering) {
+      float* pImageDataRGBfloat = malloc(fmtChan * numPixel * sizeof(float)); // TBD fmtChan + only when hasAlpha
+      if(pImageDataRGBfloat == NULL) {
+        free_decision_tree(root);
+        return -1;
+      }
+      for(uint32_t i = 0; i < fmtChan * numPixel; ++i){
+        pImageDataRGBfloat[i] = pImageDataRGB[i];
+      }
+      get_quantized_dithered_image(pImageData, pImageDataRGBfloat, pPalette256, root, numPixel, width, dithering, transIndex, fmtChan, pBef, befFmtChan, hasAlpha); // do color quantization and dithering
+      free(pImageDataRGBfloat); // RGB image is not needed anymore
+    } else {
+      get_quantized_no_dither_u8(pImageData, pImageDataRGB, root, numPixel, transIndex, fmtChan, pBef, befFmtChan, hasAlpha);
+    }
     free_decision_tree(root); // tree for color quantization is not needed anymore
     colhash->cnt = colMax;
   } else { // no color-quantization is needed if the number of colors is small enough

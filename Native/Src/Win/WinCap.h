@@ -107,7 +107,8 @@ public:
 	// 退出演示的统一入口：有未保存快照时先弹确认，避免 ✕ / Esc 误触把快照一起清掉
 	void requestExitDemoCanvas();
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> getCutImg();
-	void layoutTool(ToolbarWindow* tool);
+	// alignOverride：-1 = 用「工具栏对齐」设置；0/1/2 = 强制左/右/居中（长截图栏固定右对齐）
+	void layoutTool(ToolbarWindow* tool, int alignOverride = -1);
 	void layoutTools() override;
 	void onToolChanged() override;
 	void onHistoryChanged() override;
@@ -211,6 +212,8 @@ public:
 	bool isAnnotating() const { return annotLive; }
 	void startMp4(bool useSpeaker, bool useMic);
 	void startGif();
+	// 录屏 ✓ 收尾的提前信号：让采集线程在收选框/工具栏之前就开始结束，缩短到剪贴板就绪的等待。
+	void requestStopRecord();
 	std::wstring stopRecord(bool userAbort = false);
 	// 录屏收工（点 ✓ / 保存）时先隐藏屏幕上的那层：编码收尾要 join 采集线程，
 	// 避免用户在选框与遮罩上多停留数百毫秒
@@ -219,6 +222,7 @@ public:
 	void longToggle();
 	bool longSaveToFile();
 	bool longCopyToClipboard();
+	bool longPinToScreen();
 	// 真正开录：藏信息栏、洞穿选区、鼠标穿透
 	void beginVideoCapture();
 	// 开录前同步重绘选框层并等一帧合成（动图第一帧不残留旧选框）
@@ -353,6 +357,7 @@ private:
 	POINT toImgPos(const POINT& pos) const override;
 	D2D1_POINT_2F annotToClientPt(float ax, float ay) const override;
 	D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const override;
+	D2D1_RECT_F annotContentRect() const override;
 	void updateInfoBarTip(POINT pos);
 	// 录屏工具条已出、尚未点「开始」：与 Adjust 一样可拖/缩放选区
 	bool videoCanAdjust() const;
@@ -574,10 +579,8 @@ private:
 	void paintMouseTrail(ID2D1DeviceContext* ctx);
 	void paintClickRipple(ID2D1DeviceContext* ctx);
 	void paintZoomCursor(ID2D1DeviceContext* ctx);   // 放大动画期间由覆盖层画实时光标
-	// 「全屏参考线」：把截图时的十字光标换成贯穿全屏的十字细线（0.5px 粗）
+	// 「全屏参考线」：在十字光标后面显示贯穿全屏的 1px 十字参考线
 	void paintGuideLines(ID2D1DeviceContext* ctx);
-	// 仅框选阶段：是否用全屏细线替代系统十字光标（Adjust 阶段的贴边线由 paintGuideLines 自己判）
-	bool guideLinesOn() const;
 	ID2D1Bitmap1* ensureCursorBitmap();               // 延迟建光标位图（paintCursor / 单击放大共用）
 	ID2D1SolidColorBrush* ensureMouseFxBrush();       // 轨迹/波纹共用笔刷（颜色变了才重建）
 	struct MouseClickFx { POINT pt; ULONGLONG t; };

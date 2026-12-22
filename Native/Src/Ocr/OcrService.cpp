@@ -2,6 +2,7 @@
 #include "OcrService.h"
 #include "SystemOcr.h"
 #include "LwPpOcrEngine.h"
+#include "OcrGeometry.h"
 #include "../Setting.h"
 
 #include <vector>
@@ -82,6 +83,10 @@ OcrResult OcrService::recognize(int w, int h, const BYTE* bgra)
 			got.error = L"OCR 引擎运行异常";
 			got.engineUnavailable = true;
 		}
+		// 系统 OCR、PP-OCRv6 轻量、PP-OCRv6 标准三条路径的统一几何后处理。
+		// 必须在任何按行取色/量字高/分段之前完成（WinCap 的 ocrResultMergedToLines 在之后）。
+		if (got.ok)
+			OcrGeometry::clampHorizontalRegionOverlap(got.regions);
 		if (got.ok) {
 			got.fellBack = (i > 0);   // 不是首选引擎给的结果
 			return got;

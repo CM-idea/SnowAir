@@ -254,6 +254,7 @@
     <ClCompile Include="Shape\ShapeEllipse.cpp" />
     <ClCompile Include="Shape\ShapeHighlight.cpp" />
     <ClCompile Include="Shape\ShapeLine.cpp" />
+    <ClCompile Include="Shape\ShapeMagnifier.cpp" />
     <ClCompile Include="Shape\ShapeMosaic.cpp" />
     <ClCompile Include="Shape\ShapeNumber.cpp" />
     <ClCompile Include="Shape\ShapePatina.cpp" />
@@ -304,6 +305,7 @@
     <ClCompile Include="Win\CutMask.cpp" />
     <ClCompile Include="Win\HotkeyHook.cpp" />
     <ClCompile Include="Win\KeyCapture.cpp" />
+    <ClCompile Include="Win\HotkeyToast.cpp" />
     <ClCompile Include="Win\ScreenCapture.cpp" />
     <ClCompile Include="Win\SettingWidgets.cpp" />
     <ClCompile Include="Win\WinCap.cpp" />
@@ -393,6 +395,7 @@
     <ClInclude Include="Shape\ShapeEllipse.h" />
     <ClInclude Include="Shape\ShapeHighlight.h" />
     <ClInclude Include="Shape\ShapeLine.h" />
+    <ClInclude Include="Shape\ShapeMagnifier.h" />
     <ClInclude Include="Shape\ShapeMosaic.h" />
     <ClInclude Include="Shape\ShapeNumber.h" />
     <ClInclude Include="Shape\ShapePatina.h" />
@@ -448,6 +451,7 @@
     <ClInclude Include="Win\DibUtil.h" />
     <ClInclude Include="Win\HotkeyHook.h" />
     <ClInclude Include="Win\KeyCapture.h" />
+    <ClInclude Include="Win\HotkeyToast.h" />
     <ClInclude Include="Win\ScreenCapture.h" />
     <ClInclude Include="Win\SettingTheme.h" />
     <ClInclude Include="Win\ImageEditTheme.h" />

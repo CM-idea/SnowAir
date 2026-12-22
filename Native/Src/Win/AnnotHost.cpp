@@ -25,6 +25,7 @@ std::atomic<bool> AnnotHost::s_textEditing{ false };
 #include "../Shape/ShapeWatermark.h"
 #include "../Shape/ShapeHighlight.h"
 #include "../Shape/ShapeCustom.h"
+#include "../Shape/ShapeMagnifier.h"
 #include "../Shape/AnnotCursor.h"
 #include "../Tool/SerialEmoji.h"
 #include "../Util.h"
@@ -366,19 +367,44 @@ void AnnotHost::forwardKey(UINT key)
 
 POINT AnnotHost::toImgPos(const POINT& pos) const
 {
-	if (scale == 1.f) return pos;
-	return POINT{ static_cast<LONG>(std::lround(pos.x / scale)), static_cast<LONG>(std::lround(pos.y / scale)) };
+	// 一律走唯一映射：子类覆写 clientToAnnotPt（钉图取景 / 长图 / 图片编辑器）时这里自动跟随。
+	const D2D1_POINT_2F p = clientToAnnotPt(static_cast<float>(pos.x), static_cast<float>(pos.y));
+	return POINT{ static_cast<LONG>(std::lround(p.x)), static_cast<LONG>(std::lround(p.y)) };
 }
 
 D2D1_POINT_2F AnnotHost::annotToClientPt(float ax, float ay) const
 {
-	return D2D1::Point2F(ax * scale, ay * scale);
+	const float s = scale > 0.001f ? scale : 1.f;
+	return D2D1::Point2F(ax * s, ay * s);
 }
 
 D2D1_POINT_2F AnnotHost::clientToAnnotPt(float cx, float cy) const
 {
-	if (scale == 1.f) return D2D1::Point2F(cx, cy);
-	return D2D1::Point2F(cx / scale, cy / scale);
+	const float s = scale > 0.001f ? scale : 1.f;
+	return D2D1::Point2F(cx / s, cy / s);
+}
+
+D2D1::Matrix3x2F AnnotHost::annotToClientMatrix() const
+{
+	// 只从 annotToClientPt 采样，宿主覆写后绘制/命中/文字插入符自动保持同一映射。
+	const D2D1_POINT_2F o = annotToClientPt(0.f, 0.f);
+	const D2D1_POINT_2F ex = annotToClientPt(1.f, 0.f);
+	const D2D1_POINT_2F ey = annotToClientPt(0.f, 1.f);
+	return D2D1::Matrix3x2F(ex.x - o.x, ex.y - o.y, ey.x - o.x, ey.y - o.y, o.x, o.y);
+}
+
+D2D1_RECT_F AnnotHost::annotContentRect() const
+{
+	// 标注坐标 = 底图像素：整张底图就是内容矩形（WinPin 等用这个口径）。
+	if (screenImg) {
+		const D2D1_SIZE_U px = screenImg->GetPixelSize();
+		if (px.width > 0 && px.height > 0)
+			return D2D1::RectF(0.f, 0.f, static_cast<float>(px.width), static_cast<float>(px.height));
+	}
+	// 没有底图：把客户区按同一映射反算回标注空间，不另写 w/scale。
+	const D2D1_POINT_2F a = clientToAnnotPt(0.f, 0.f);
+	const D2D1_POINT_2F b = clientToAnnotPt(static_cast<float>(w), static_cast<float>(h));
+	return D2D1::RectF((std::min)(a.x, b.x), (std::min)(a.y, b.y), (std::max)(a.x, b.x), (std::max)(a.y, b.y));
 }
 
 // 尺寸/角度：给线挂一句自动文字。拖拽过程中就调用，文字会跟着线实时出现；
@@ -615,6 +641,9 @@ std::vector<ShapeBase*> AnnotHost::selectedShapesForTool(const std::wstring& too
 			}
 			else if (auto* a = castAs<ShapeArrow>(s)) {
 				if (!a->isDimension() || want != ToolSub::LineDimension) continue;
+			}
+			else if (castAs<ShapeMagnifier>(s)) {
+				if (want != ToolSub::LineMagnifier) continue;
 			}
 			else continue;
 		}
@@ -1110,6 +1139,7 @@ std::wstring AnnotHost::toolIdOfShape(ShapeBase* s)
 	}
 	if (auto* a = castAs<ShapeArrow>(s)) return a->isDimension() ? L"line" : L"arrow";
 	if (castAs<ShapePen>(s)) return L"pen";
+	if (castAs<ShapeMagnifier>(s)) return L"line";
 	if (auto* t = castAs<ShapeText>(s))
 		return t->isFrame() ? L"line" : L"text";   // 气泡/爆裂属于「标注」组
 	if (castAs<ShapeNumber>(s)) return L"number";
@@ -1943,6 +1973,27 @@ ShapeBase* AnnotHost::probeShapeUnder(float x, float y, ShapeBase* preferFirst)
 		if (cur->hoverDraggerIndex >= 0) return cur;
 	}
 	return nullptr;
+}
+
+ShapeBase* AnnotHost::annotWheelTargetAt(float x, float y)
+{
+	// 已有选中：滚轮始终作用于选中的标注（哪怕鼠标暂时离开它的轮廓），这是原有交互。
+	if (shapeHover && !shapeHover->isUndo && !shapeHover->isViewportFilter()) return shapeHover;
+	if (annotMouseDown || newShape || editingText) return nullptr;
+	// 这些模式下悬停本来就不点选旧标注（录屏落笔 / 按住 Alt 强制绘制），滚轮也不应改它。
+	if (annotSkipHitSelect() || altForceDraw()) return nullptr;
+	// 未选中时只取刚画完、仍属于当前工具的那一枚；不探测其它旧标注，保持「旧的先点选再滚」。
+	ShapeBase* fresh = liveStyleShape();
+	if (!fresh || fresh->isUndo || fresh->isViewportFilter() || fresh->isEphemeral()) return nullptr;
+	if (fresh->backgroundLayer && !boardBackgroundEditing()) return nullptr;
+	// 普通文字目前没有可用的滚轮属性（气泡/爆裂有描边粗细）；不要吞掉它上面原有的默认字号滚轮。
+	if (auto* t = castAs<ShapeText>(fresh); t && !t->isFrame()) return nullptr;
+	const std::wstring tool = getCurToolId();
+	if (textToolIgnoresShape(tool, fresh)) return nullptr;
+	if (dimensionToolActive() && castAs<ShapeRect>(fresh)) return nullptr;
+	// 必须真的悬停在新标注上；指针在别处时继续走原来的默认粗细预览。
+	fresh->mouseMove(x, y);
+	return fresh->hoverDraggerIndex >= 0 ? fresh : nullptr;
 }
 
 void AnnotHost::applyAnnotCursor()

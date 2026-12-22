@@ -112,6 +112,7 @@ private:
 	std::array<Ling::Button*, 4> rackThemeRadios{};
 	std::array<Ling::Node*, 4> rackThemeDots{};
 	Ling::Button* rackDisplayModeDdl{ nullptr };
+	Ling::Button* rackDisplayPositionDdl{ nullptr };
 	int tabIndex{ 0 };
 
 	// 顶部分段胶囊（Tab0 为「标题 + ▾下拉」组合，保留现有胶囊样式）
@@ -200,7 +201,6 @@ private:
 	// 主题色板
 	std::array<Ling::Button*, 4> tbThemeRadios{};   // 单选外圈（实心圆 → 叠白色内圆成圆环）
 	std::array<Ling::Node*, 4> tbThemeDots{};       // 单选中心点（选中态绿色实心圆）
-	Ling::Node* tbCustomStrip{ nullptr };
 	std::array<Ling::Node*, 5> tbCustomSwatches{};  // 自定义色块内圆（外圈为描边色实心圆），5 个色槽
 
 	// —— 软件外观 · 贴图边框 ——

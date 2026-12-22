@@ -93,7 +93,7 @@ SnowAir 分为两个版本，共享同一套使用体验与功能布局：
 
 前往 [SnowAir Releases](https://github.com/CM-idea/SnowAir/releases)，展开 **Assets** 下载 `SnowAir-Lite.exe`，双击即可运行，无需安装。
 
-配置、语言与插件默认在 `%AppData%\SnowAir\`；在 `SnowAir-Lite.exe` 同目录放一个空 `config.json` 即可整包便携，删掉即恢复默认。剪贴板、截图/录屏历史与上次选区属于本机数据，固定放在 `%AppData%\SnowAir\local.json`，不随配置同步；剪贴板历史可在「功能设置 → 其他功能 → 剪切板加密」加密存为同目录的 `local.fow`（DPAPI，绑定本机账户）。
+配置、语言与插件默认在 `%AppData%\SnowAir\`；在 `SnowAir-Lite.exe` 同目录放一个空 `config.json` 即可整包便携，删掉即恢复默认。剪贴板、截图/录屏历史与上次选区属于本机数据，固定放在 `%AppData%\SnowAir\local.json`，不随配置同步；剪贴板历史可在「功能设置 → 快捷浮窗 → 剪切板 → 内容加密」加密存为同目录的 `local.fow`（DPAPI，绑定本机账户）。
 
 运行日志在 `%LocalAppData%\SnowAir\Logs\`（按天一个文件，保留最近 2 天），可从「设置 → 关于 → 运行日志」打开，反馈问题时附上即可。
 
@@ -172,6 +172,4 @@ SnowAir 是本地工具，默认不上传任何截图或文本；联网仅用于
 ## 📄 许可证
 
 SnowAir Lite 以 **Apache License 2.0** 协议开源，全文见 [`LICENSE`](LICENSE)；第三方组件与上游署名见 [`NOTICE`](NOTICE)。
-
-
 

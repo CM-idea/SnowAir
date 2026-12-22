@@ -77,7 +77,9 @@ public:
 		if (!ensureWindow(pxW, pxH)) return;
 		applyImageChrome();
 		setSize((float)pxW / dpi, (float)pxH / dpi);
-		if (img_ && text_ && filesBox_) { text_->hide(); filesBox_->hide(); img_->show(); }
+		if (img_ && text_ && filesBox_ && richBox_) {
+			text_->hide(); filesBox_->hide(); richBox_->hide(); img_->show();
+		}
 		if (img_ && (path_ != path || loadedW_ != pxW || loadedH_ != pxH)) {
 			img_->loadImg(path, (float)pxW, (float)pxH);
 			path_ = path;
@@ -150,7 +152,9 @@ public:
 		int pxW = (int)std::lround(wLogical * dpi);
 		if (!ensureWindow(pxW, minPxH)) return;
 		applyTextChrome();
-		if (img_ && text_ && filesBox_) { img_->hide(); filesBox_->hide(); text_->show(); }
+		if (img_ && text_ && filesBox_ && richBox_) {
+			img_->hide(); filesBox_->hide(); richBox_->hide(); text_->show();
+		}
 		if (!text_) return;
 		// 先按最终宽度排一次版：卡片内边距与 TextBox 的折行宽度必须立刻生效。
 		// 不能等 WM_PAINT 里的异步 layout —— 那时文字已经按旧宽度建好 layout 了，会少一行/多折行。
@@ -216,7 +220,177 @@ public:
 		applyTextChrome();
 		applyFiles(files);
 		setSize(kWidth, hLogical);
-		if (img_ && text_ && filesBox_) { img_->hide(); text_->hide(); filesBox_->show(); }
+		if (img_ && text_ && filesBox_ && richBox_) {
+			img_->hide(); text_->hide(); richBox_->hide(); filesBox_->show();
+		}
+		place(cellScreen, mi);
+		showNoActivate();
+		refresh();
+	}
+
+	// 图文混排：按原始复制顺序纵向排布文字块与图片块（例如 [文字, 图片, 文字]）。
+	// 窗口宽度按内容自适应，但和气泡一样受工作区 / 选定侧可用宽度约束；总高只受工作区限制。
+	void showRich(const std::vector<ShotPreviewPart>& rawParts, const RECT& cellScreen)
+	{
+		std::vector<ShotPreviewPart> parts;
+		for (const auto& p : rawParts) {
+			if (p.image) { if (!p.imagePath.empty()) parts.push_back(p); }
+			else if (!p.text.empty()) parts.push_back(p);
+		}
+		if (parts.empty()) return;
+		if (parts.size() == 1) {
+			const auto& only = parts.front();
+			if (only.image) {
+				int w = only.imageW, h = only.imageH;
+				const auto sz = Util::imageSize(only.imagePath);
+				if (sz.first > 0 && sz.second > 0) { w = sz.first; h = sz.second; }
+				if (w > 0 && h > 0) showImage(only.imagePath, w, h, cellScreen);
+			}
+			else {
+				showText(only.text, cellScreen);
+			}
+			return;
+		}
+		MONITORINFO mi{};
+		if (!workAreaAt(cellScreen, mi)) return;
+		auto* d2d = Ling::D2D::get();
+		if (!d2d || !d2d->dwriteFactory) return;
+		constexpr float kMinWidth = 180.f;
+		constexpr float kWrapWidth = 500.f;
+		constexpr float kMaxWidth = 800.f;
+		constexpr float kPadX = 12.f;
+		constexpr float kPadY = 8.f;
+		constexpr float kGap = 8.f;
+		const float areaWLogical = (float)(mi.rcWork.right - mi.rcWork.left) / dpi;
+		const float areaHLogical = (float)(mi.rcWork.bottom - mi.rcWork.top) / dpi;
+		int sideSpace = 0;
+		preferRight(cellScreen, mi, sideSpace);
+		const float sideWLogical = sideSpace > 0 ? (float)sideSpace / dpi : 1e6f;
+		const float wrapW = (std::max)(kMinWidth,
+			(std::min)({ kWrapWidth, areaWLogical - 32.f, sideWLogical }));
+		const float hardW = (std::max)(wrapW,
+			(std::min)({ kMaxWidth, areaWLogical - 32.f, sideWLogical }));
+		const float maxHLogical = (std::max)(100.f, areaHLogical - 16.f);
+		const float maxContentHpx = (std::max)(80.f * dpi,
+			maxHLogical * dpi - 2.f * kPadY * dpi);
+
+		auto measure = [&](const std::wstring& body, float maxW) {
+			DWRITE_TEXT_METRICS m{};
+			Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+			if (SUCCEEDED(d2d->dwriteFactory->CreateTextLayout(body.c_str(), (UINT32)body.size(),
+				d2d->getTextFormat(L""), (std::max)(1.f, maxW), 20000.f * dpi,
+				layout.GetAddressOf())) && layout) {
+				layout->SetFontSize(SettingTheme::fontBase * dpi, { 0, UINT32_MAX });
+				layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+				layout->GetMetrics(&m);
+			}
+			return m;
+		};
+
+		// 宽度按内容自然宽度（多行取最长）夹在 [kMinWidth, hardW] 内。
+		float natural = 120.f;
+		for (const auto& p : parts) {
+			if (p.image) {
+				int iw = p.imageW, ih = p.imageH;
+				const auto sz = Util::imageSize(p.imagePath);
+				if (sz.first > 0 && sz.second > 0) { iw = sz.first; ih = sz.second; }
+				if (iw > 0) natural = (std::max)(natural, (float)iw);
+			}
+			else {
+				const float nw = measure(p.text, 100000.f * dpi).widthIncludingTrailingWhitespace / dpi;
+				natural = (std::max)(natural, nw);
+			}
+		}
+		const float wLogical = std::clamp(natural + kPadX * 2.f + 2.f, kMinWidth, hardW);
+		const float contentWpx = (std::max)(1.f, (wLogical - kPadX * 2.f) * dpi);
+
+		struct Prepared
+		{
+			bool image{ false };
+			std::wstring text;
+			std::wstring path;
+			int pxW{ 0 };
+			int pxH{ 0 };
+		};
+		std::vector<Prepared> prepared;
+		float usedPx = 0.f;
+		for (const auto& p : parts) {
+			const float gap = prepared.empty() ? 0.f : kGap * dpi;
+			const float remaining = maxContentHpx - usedPx - gap;
+			if (remaining < 8.f * dpi) break;
+			if (p.image) {
+				int iw = p.imageW, ih = p.imageH;
+				const auto sz = Util::imageSize(p.imagePath);
+				if (sz.first > 0 && sz.second > 0) { iw = sz.first; ih = sz.second; }
+				if (iw <= 0 || ih <= 0) continue;
+				int dw = 0, dh = 0;
+				decodedSize(iw, ih, (std::max)(1, (int)contentWpx), (std::max)(1, (int)remaining), dw, dh);
+				if (dw <= 0 || dh <= 0) continue;
+				usedPx += gap + dh;
+				Prepared q;
+				q.image = true;
+				q.path = p.imagePath;
+				q.pxW = dw;
+				q.pxH = dh;
+				prepared.push_back(std::move(q));
+			}
+			else {
+				const std::wstring body = fitClipboardPreview(p.text, contentWpx, remaining,
+					SettingTheme::fontBase, dpi, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+				if (body.empty()) continue;
+				int hPx = (int)std::ceil(measure(body, contentWpx).height) + 1;
+				if (hPx <= 1) continue;
+				if ((float)hPx > remaining) hPx = (std::max)(1, (int)std::floor(remaining));
+				usedPx += gap + hPx;
+				Prepared q;
+				q.text = body;
+				q.pxW = (int)std::lround(contentWpx);
+				q.pxH = hPx;
+				prepared.push_back(std::move(q));
+			}
+		}
+		if (prepared.empty()) return;
+
+		const int pxW = (int)std::lround(wLogical * dpi);
+		const int pxH = (int)std::ceil(usedPx + 2.f * kPadY * dpi) + 2;
+		if (!ensureWindow(pxW, pxH)) return;
+		applyTextChrome();
+		if (img_ && text_ && filesBox_ && richBox_) {
+			img_->hide(); text_->hide(); filesBox_->hide(); richBox_->show();
+		}
+		if (!richBox_) return;
+		richBox_->removeAllChildren();
+		for (size_t i = 0; i < prepared.size(); ++i) {
+			const auto& q = prepared[i];
+			const bool last = (i + 1 == prepared.size());
+			if (q.image) {
+				auto* ib = richBox_->makeChild<Ling::ImageBox>();
+				ib->setWidth((float)q.pxW / dpi);
+				ib->setHeight((float)q.pxH / dpi);
+				ib->setFlexShrink(0.f);
+				if (!last) ib->setMarginBottom(kGap);
+				ib->loadImg(q.path, (float)q.pxW, (float)q.pxH);
+			}
+			else {
+				auto* tb = richBox_->makeChild<Ling::TextBox>();
+				tb->setWidthPercent(100.f);
+				tb->setHeight((float)q.pxH / dpi);
+				tb->setFlexShrink(0.f);
+				if (!last) tb->setMarginBottom(kGap);
+				tb->setPadding(0.f);
+				tb->setBorder(0.f, 0);
+				tb->setBg(0);
+				tb->setFontSize(SettingTheme::fontBase);
+				tb->setColor(bubbleFg());
+				tb->setReadOnly(true);
+				tb->setMouseSelectionEnabled(false);
+				tb->setTextHoverCursor(false);
+				tb->setScrollBarVisible(false);
+				tb->setText(q.text);
+			}
+		}
+		setSize(wLogical, (float)pxH / dpi);
+		layout();
 		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
@@ -264,6 +438,14 @@ protected:
 		filesBox_->setHeightPercent(100.f);
 		filesBox_->setFlexDirection(Ling::FlexDirection::Column);
 		filesBox_->hide();
+
+		// 图文混排预览：文字块与图片块按原始顺序纵向排列（showRich 里动态填充子节点）
+		richBox_ = card_->makeChild<Ling::Node>();
+		richBox_->setWidthPercent(100.f);
+		richBox_->setHeightPercent(100.f);
+		richBox_->setFlexDirection(Ling::FlexDirection::Column);
+		richBox_->setAlignItems(Ling::Align::FlexStart);
+		richBox_->hide();
 	}
 
 private:
@@ -477,6 +659,7 @@ private:
 	Ling::ImageBox* img_{ nullptr };
 	Ling::TextBox* text_{ nullptr };
 	Ling::Node* filesBox_{ nullptr };
+	Ling::Node* richBox_{ nullptr };
 	std::wstring path_;
 	int loadedW_{ 0 };
 	int loadedH_{ 0 };
@@ -506,6 +689,11 @@ void ShotPreview::showText(const std::wstring& text, const RECT& cellScreen)
 void ShotPreview::showFiles(const std::vector<std::wstring>& files, const RECT& cellScreen)
 {
 	if (impl_ && impl_->window) impl_->window->showFiles(files, cellScreen);
+}
+
+void ShotPreview::showRich(const std::vector<ShotPreviewPart>& parts, const RECT& cellScreen)
+{
+	if (impl_ && impl_->window) impl_->window->showRich(parts, cellScreen);
 }
 
 void ShotPreview::hideNow()
@@ -930,6 +1118,63 @@ namespace {
 		return it.text;
 	}
 
+	const Setting::ClipboardItem* HistoryClipItemOf(const Setting::HistoryItem& it)
+	{
+		if (it.source != L"clipboard") return nullptr;
+		auto found = gClipById.find(it.id);
+		return found != gClipById.end() ? found->second : nullptr;
+	}
+
+	bool ClipItemIsRichImage(const Setting::ClipboardItem* c)
+	{
+		if (!c || c->text.empty()) return false;
+		if (!c->imagePath.empty()) return true;
+		for (const auto& p : c->parts)
+			if (p.image && !p.imagePath.empty()) return true;
+		return false;
+	}
+
+	// 历史记录里的剪切板图文卡：取与浮层相同的内容块顺序。
+	// 新数据直接用 parts；老的单图数据按 imageFirst 用 imagePath + text 合成两块。
+	std::vector<ShotPreviewPart> RichPartsOfClipItem(const Setting::ClipboardItem& c)
+	{
+		std::vector<ShotPreviewPart> out;
+		auto addImage = [&](const std::wstring& path, int w, int h) {
+			if (path.empty()) return;
+			std::error_code ec;
+			if (!std::filesystem::exists(path, ec)) return;
+			ShotPreviewPart p;
+			p.image = true;
+			p.imagePath = path;
+			p.imageW = w;
+			p.imageH = h;
+			out.push_back(std::move(p));
+		};
+		auto addText = [&](const std::wstring& text) {
+			if (text.empty()) return;
+			ShotPreviewPart p;
+			p.text = text;
+			out.push_back(std::move(p));
+		};
+		if (!c.parts.empty()) {
+			for (const auto& part : c.parts) {
+				if (part.image) addImage(part.imagePath, part.imageW, part.imageH);
+				else addText(part.text);
+			}
+		}
+		else if (!c.imagePath.empty()) {
+			if (c.imageFirst) {
+				addImage(c.imagePath, c.imageW, c.imageH);
+				addText(c.text);
+			}
+			else {
+				addText(c.text);
+				addImage(c.imagePath, c.imageW, c.imageH);
+			}
+		}
+		return out;
+	}
+
 	// 剪切板条目的类型标签：图片 / 视频 / 文字 / SVG / 文件
 	std::wstring clipTypeTag(const Setting::HistoryItem& it)
 	{
@@ -1345,7 +1590,8 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 		GetCursorPos(&pt);
 		ScreenToClient(win->hwnd, &pt);
 		for (const auto& c : cells) {
-			if (!c.thumb || (c.previewPath.empty() && c.previewText.empty() && c.previewFiles.empty()))
+			if (!c.thumb || (c.previewPath.empty() && c.previewText.empty()
+				&& c.previewFiles.empty() && c.previewRich.empty()))
 				continue;
 			if (c.thumb->isPosIn(pt)) {
 				SetCursor(LoadCursor(nullptr, IDC_HAND));
@@ -1489,6 +1735,14 @@ bool WinSettingHistory::matchFilters(const Setting::HistoryItem& it) const
 			const auto tags = clip ? clipTagsOf(it.id)
 				: Setting::get()->getHistoryTags(it.filePath);
 			// 标签 / 类型标签同样支持拼音首字母（gz → 工作、tp → 图片）
+			if (!hit && clip) {
+				// 图文卡在卡片上有「图片 + 文字」两枚类型标签，按「图片 / tp」也要能搜到。
+				if (ClipItemIsRichImage(HistoryClipItemOf(it))) {
+					const std::wstring imageTag = Lang::get(L"setting.tagImage");
+					hit = searchHit(searchNormalize(imageTag), kw)
+						|| TextInitials::nameHits(imageTag, kw);
+				}
+			}
 			if (!hit && clip) {
 				const std::wstring typeTag = clipTypeTag(it);
 				hit = searchHit(searchNormalize(typeTag), kw) || TextInitials::nameHits(typeTag, kw);
@@ -3101,6 +3355,9 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		const bool clipImageBitmap = clip && !clipFiles && !it.filePath.empty();
 		const bool clipText = clip && !clipFiles && !clipImageBitmap;
 		const std::wstring& clipBody = HistoryTextOf(it);
+		const Setting::ClipboardItem* clipItem = clip ? HistoryClipItemOf(it) : nullptr;
+		// 图文卡（同一次复制里文字 + 图片）：标签和悬停预览都要按组合卡片处理。
+		const bool clipRichImage = ClipItemIsRichImage(clipItem);
 		// 剪切板里的 SVG 代码：当图片处理（卡片渲染预览、贴图也贴成图）
 		const bool clipSvg = clipText && Util::isSvgText(clipBody);
 		const bool clipImageKind = clip && (clipImageBitmap || (clipFiles && clipAllFiles(it.files, true)));
@@ -3164,6 +3421,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		if (clip) {
 			const wchar_t* headGlyph = Icon::Plugin;
 			if (clipSvg) headGlyph = Icon::ImageBackground;
+			else if (clipRichImage) headGlyph = Icon::ImageBackground;
 			else if (clipText) {
 				const auto kind = clipTextKind(clipBody);
 				if (kind == ClipTextKind::Link) headGlyph = Icon::ClipLink;
@@ -3525,7 +3783,9 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		}
 		// 剪切板文字卡：停悬显示全文；剪切板里的文件 / 文件夹停悬显示「图标 + 名字 + 来源」
 		if (clipText) {
-			slot.previewText = HistoryTextOf(it);
+			if (clipRichImage) slot.previewRich = RichPartsOfClipItem(*clipItem);
+			if (!slot.previewRich.empty()) slot.previewText.clear();
+			else slot.previewText = HistoryTextOf(it);
 		}
 		else if (clip && clipFiles && !clipImageKind) {
 			slot.previewFiles = it.files;
@@ -3559,7 +3819,10 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		// 搜索不受影响 —— 关键词本来就先匹配正文，用文字一样能搜到。
 		bool noteItem = false;
 		for (auto& t : tags) if (t.find(L"便签") != std::wstring::npos) { noteItem = true; break; }
-		if (clip && !noteItem) chips.push_back({ clipTypeTag(it), false });
+		if (clip && !noteItem) {
+			if (clipRichImage) chips.push_back({ Lang::get(L"setting.tagImage"), false });
+			chips.push_back({ clipTypeTag(it), false });
+		}
 		for (auto& t : tags) chips.push_back({ t, true });
 		if (chips.empty()) {
 			chips.push_back({ isUserHistoryFile(it)
@@ -3720,7 +3983,8 @@ void WinSettingHistory::updateHover(POINT pos)
 		if (!blocked && c.textScroll && c.textScroll->isPosIn(pos) && c.textScroll->canScroll())
 			overScrollableImage = true;
 		if (previewOn && inside
-			&& (!c.previewPath.empty() || !c.previewText.empty() || !c.previewFiles.empty())
+			&& (!c.previewPath.empty() || !c.previewText.empty() || !c.previewFiles.empty()
+				|| !c.previewRich.empty())
 			&& hoverPreview < 0)
 			hoverPreview = (int)i;
 	}
@@ -3751,6 +4015,11 @@ void WinSettingHistory::showPreview(const CellSlot& slot)
 	// 文件 / 文件夹：图标 + 名字 + 来源（与贴屏文件卡片一致）
 	if (!slot.previewFiles.empty()) {
 		preview_->showFiles(slot.previewFiles, cellRect);
+		return;
+	}
+	// 剪切板图文卡：按原始复制顺序显示 文字 / 图片 / 文字 …（与浮层的整卡预览一致）。
+	if (!slot.previewRich.empty()) {
+		preview_->showRich(slot.previewRich, cellRect);
 		return;
 	}
 	// 文字卡：复用文字气泡样式显示全文

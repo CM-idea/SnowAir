@@ -23,6 +23,7 @@
 #include "ColorText.h"
 #include "Win/WinPin.h"
 #include "ReadBarcode.h"
+#include "ClipboardAlpha.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -321,7 +322,8 @@ bool Util::openClipboardWithRetry(HWND owner, int attempts, DWORD delayMs)
 	return false;
 }
 
-bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
+bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append,
+	bool premultipliedAlpha)
 {
 	if (w <= 0 || h <= 0 || !data) return false;
 	const DWORD rowBytes = (DWORD)w * 4;
@@ -331,7 +333,11 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 	// 大图快速路径：PNG 编码和 24bpp 逐像素转换是导出/复制慢的主因。
 	// 8MP（4K）以上只放一份 32bpp CF_DIB：一次行拷贝即可，现代程序（浏览器 / Office / 聊天工具）
 	// 都能粘；不再生成 PNG 和 24bpp 两份大副本。
-	const bool largeFast = isLargeImage(w, h);
+	// 但这份 32bpp CF_DIB 是 BI_RGB（不是带 alpha 的 V5），很多接收端忽略第 4 字节，
+	// 半透明圆角/投影会被当成黑色。画面真有非不透明像素时改走完整路径：
+	// 保住 PNG / CF_DIBV5 的透明度，24bpp CF_DIB 也按白底铺平（#256）。
+	const bool largeFast = isLargeImage(w, h)
+		&& !ClipboardAlpha::hasTransparency(data, (size_t)w * (size_t)h);
 
 	HGLOBAL hPng{ nullptr };
 	HGLOBAL hDibV5{ nullptr };
@@ -399,7 +405,8 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		// 部分老软件只认最传统的这一种 DIB：注册格式 PNG 它不查，
 		// CF_DIBV5 它不认，32bpp + BI_BITFIELDS 和 top-down 也读不了。系统虽然能从 CF_DIBV5
 		// 合成出 CF_DIB，合成出来的仍是那份带 alpha 的 32 位数据，一样不合它的要求。
-		// 所以显式再放一份最保守的：丢掉 alpha 写成 24 位，行按 4 字节对齐，自下而上排列
+		// 所以显式再放一份最保守的：按白底铺平后写成 24 位，行按 4 字节对齐，自下而上排列。
+		// 不能直接丢 alpha：透明圆角/黑色半透明投影的 RGB 本来就是 0，丢 alpha 后就是实心黑（#256）。
 		DWORD dibRowBytes = ((DWORD)w * 3 + 3) & ~3u;
 		DWORD dibImgBytes = dibRowBytes * (DWORD)h;
 		hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + (SIZE_T)dibImgBytes);
@@ -419,11 +426,10 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append)
 		for (int row = 0; row < h; row++) {
 			auto src = data + (size_t)row * rowBytes;                 //入参是 top-down
 			auto dst = dibPixels + (size_t)(h - 1 - row) * dibRowBytes;
-			for (int col = 0; col < w; col++) {
-				dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];     //BGRA -> BGR
-				src += 4;
-				dst += 3;
-			}
+			ClipboardAlpha::flattenOverWhite(src, w, dst, premultipliedAlpha);
+			// 24bpp 每行 4 字节对齐：行尾填充也写 0，避免 GlobalAlloc 的未初始化内容进剪贴板
+			const DWORD used = (DWORD)w * 3;
+			if (dibRowBytes > used) memset(dst + used, 0, dibRowBytes - used);
 		}
 		GlobalUnlock(hDib);
 	}
@@ -532,20 +538,35 @@ namespace {
 		return out;
 	}
 
-	// 图文卡复制成「富文本」：HTML 里引用图片文件，WPS / Word / QQ 这类程序能一次粘出图文。
-	bool utilBuildClipboardHtml(const std::wstring& text, const std::wstring& imagePath,
-		bool imageFirst, std::string& out)
+	// 图文卡整体复制：按 parts 的真实顺序生成 HTML（text / img / text 可以任意穿插）。
+	bool utilBuildClipboardHtmlFromParts(const std::vector<Util::ClipboardRichPart>& parts,
+		const std::wstring& plainText, std::string& out)
 	{
-		if (text.empty() || imagePath.empty()) return false;
-		const std::string imgUrl = utilFileUrl(imagePath);
-		if (imgUrl.empty()) return false;
+		std::string fragment;
+		fragment += "<div style=\"font-family:'Microsoft YaHei',sans-serif;\">";
+		bool any = false;
+		for (const auto& p : parts) {
+			if (p.image) {
+				if (p.imagePath.empty()) continue;
+				const std::string url = utilFileUrl(p.imagePath);
+				if (url.empty()) continue;
+				fragment += "<img src=\"" + url + "\">";
+				any = true;
+			}
+			else if (!p.text.empty()) {
+				fragment += utilHtmlEscape(utilToUtf8(p.text));
+				any = true;
+			}
+		}
+		if (!any && !plainText.empty()) {
+			fragment += utilHtmlEscape(utilToUtf8(plainText));
+			any = true;
+		}
+		fragment += "</div>";
+		if (!any) return false;
+
 		static const std::string htmlPrefix =
 			"<html><head><meta charset=\"utf-8\"></head><body><!--StartFragment-->";
-		const std::string textDiv =
-			"<div style=\"font-family:'Microsoft YaHei',sans-serif;\">"
-			+ utilHtmlEscape(utilToUtf8(text)) + "</div>";
-		const std::string imgTag = "<img src=\"" + imgUrl + "\">";
-		const std::string fragment = imageFirst ? (imgTag + textDiv) : (textDiv + imgTag);
 		static const std::string htmlSuffix = "<!--EndFragment--></body></html>";
 		static const std::string headerTemplate =
 			"Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
@@ -565,87 +586,74 @@ namespace {
 		return true;
 	}
 
-	std::wstring utilClipboardRichImagePath(const std::wstring& preferred, int w, int h, BYTE* data)
-	{
-		std::error_code ec;
-		if (!preferred.empty() && std::filesystem::exists(preferred, ec)) return preferred;
-		wchar_t tmp[MAX_PATH]{};
-		if (GetTempPathW(MAX_PATH, tmp) == 0) return {};
-		std::filesystem::path dir = std::filesystem::path(tmp) / L"SnowAir";
-		std::filesystem::create_directories(dir, ec);
-		std::filesystem::path file = dir
-			/ (L"clipboard-rich-" + std::to_wstring(GetCurrentProcessId()) + L".png");
-		if (Util::saveToFile(file.wstring(), w, h, data)) return file.wstring();
-		return {};
-	}
 }
 
-// 文字 + 图片同一次复制：图片按常规写入，再补 CF_UNICODETEXT 与 HTML Format 富文本。
-// 只有图片+文字两种二进制格式时，WPS/Word 等会按自己的优先级只取文字；
-// 加一份 HTML（文字 + 引用图片）后，它们能像 WPS 自己复制的那样一次粘出图文。
-// 最后统一标一次「自己写的」，监听端不会把它当成一次新的复制再记一条。
-bool Util::saveTextAndImageToClipboard(const std::wstring& text, const int w, const int h,
-	BYTE* data, const std::wstring& imagePath, bool imageFirst)
+bool Util::saveRichToClipboard(const std::wstring& plainText,
+	const std::vector<ClipboardRichPart>& parts, const int w, const int h, BYTE* data)
 {
-	if (text.empty()) {
-		if (w <= 0 || h <= 0 || !data) return false;
-		saveToClipboard(w, h, data);
-		return true;
-	}
-	if (w > 0 && h > 0 && data) saveToClipboard(w, h, data);
-
-	HGLOBAL hHtml = nullptr;
+	if (plainText.empty() && parts.empty()) return false;
 	if (w > 0 && h > 0 && data) {
-		const std::wstring imgPath = utilClipboardRichImagePath(imagePath, w, h, data);
-		std::string html;
-		if (!imgPath.empty() && utilBuildClipboardHtml(text, imgPath, imageFirst, html)) {
-			hHtml = GlobalAlloc(GMEM_MOVEABLE, html.size() + 1);
-			if (hHtml) {
-				void* p = GlobalLock(hHtml);
-				if (p) {
-					memcpy(p, html.data(), html.size());
-					static_cast<char*>(p)[html.size()] = '\0';
-					GlobalUnlock(hHtml);
-				}
-				else {
-					GlobalFree(hHtml);
-					hHtml = nullptr;
-				}
+		if (!saveToClipboard(w, h, data)) return false;
+	}
+	std::string html;
+	const bool hasHtml = utilBuildClipboardHtmlFromParts(parts, plainText, html);
+	HGLOBAL hHtml = nullptr;
+	if (hasHtml) {
+		hHtml = GlobalAlloc(GMEM_MOVEABLE, html.size() + 1);
+		if (hHtml) {
+			void* p = GlobalLock(hHtml);
+			if (p) {
+				memcpy(p, html.data(), html.size());
+				static_cast<char*>(p)[html.size()] = '\0';
+				GlobalUnlock(hHtml);
+			}
+			else {
+				GlobalFree(hHtml);
+				hHtml = nullptr;
 			}
 		}
 	}
 
+	HGLOBAL hText = nullptr;
+	if (!plainText.empty()) {
+		const size_t bytes = (plainText.size() + 1) * sizeof(wchar_t);
+		hText = GlobalAlloc(GMEM_MOVEABLE, bytes);
+		if (hText) {
+			if (void* p = GlobalLock(hText)) {
+				memcpy(p, plainText.c_str(), bytes);
+				GlobalUnlock(hText);
+			}
+			else {
+				GlobalFree(hText);
+				hText = nullptr;
+			}
+		}
+	}
+	if (!hText && !hHtml) return false;
+
 	if (!Util::openClipboardWithRetry(nullptr)) {
+		if (hText) GlobalFree(hText);
 		if (hHtml) GlobalFree(hHtml);
 		return false;
 	}
-	const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-	HGLOBAL hText = GlobalAlloc(GMEM_MOVEABLE, bytes);
-	if (!hText) {
-		if (hHtml) GlobalFree(hHtml);
-		CloseClipboard();
-		return false;
-	}
-	if (void* p = GlobalLock(hText)) {
-		memcpy(p, text.c_str(), bytes);
-		GlobalUnlock(hText);
-	}
-	else {
+	bool ok = true;
+	if (hText && !SetClipboardData(CF_UNICODETEXT, hText)) {
 		GlobalFree(hText);
-		if (hHtml) GlobalFree(hHtml);
-		CloseClipboard();
-		return false;
+		ok = false;
 	}
-	const bool ok = SetClipboardData(CF_UNICODETEXT, hText) != nullptr;
-	if (!ok) GlobalFree(hText);
 	if (hHtml) {
 		const UINT cfHtml = RegisterClipboardFormatW(L"HTML Format");
-		if (!cfHtml || !SetClipboardData(cfHtml, hHtml)) GlobalFree(hHtml);
+		if (!cfHtml || !SetClipboardData(cfHtml, hHtml)) {
+			GlobalFree(hHtml);
+			ok = false;
+		}
 	}
 	CloseClipboard();
-	if (auto* s = Setting::get()) {
-		s->markOwnClipboardWrite();
-		if (w > 0 && h > 0 && data) s->markOwnClipboardImage(w, h, data);
+	if (ok) {
+		if (auto* s = Setting::get()) {
+			s->markOwnClipboardWrite();
+			if (w > 0 && h > 0 && data) s->markOwnClipboardImage(w, h, data);
+		}
 	}
 	return ok;
 }
@@ -1589,8 +1597,8 @@ bool pngIsAnimated(const std::wstring& path)
 	}
 	return false;
 }
-bool webpIsAnimated(const std::wstring& path)
-{
+	bool webpIsAnimated(const std::wstring& path)
+	{
 	std::ifstream in(path, std::ios::binary);
 	char hdr[12]{};
 	if (!in.read(hdr, 12) || std::memcmp(hdr, "RIFF", 4) != 0 ||
@@ -1611,9 +1619,21 @@ bool webpIsAnimated(const std::wstring& path)
 		if (std::memcmp(fourcc, "VP8 ", 4) == 0 || std::memcmp(fourcc, "VP8L", 4) == 0)
 			return false;
 		in.seekg(static_cast<std::streamoff>(size) + (size & 1), std::ios::cur);
+		}
+		return false;
 	}
-	return false;
-}
+
+	struct AnimCacheEntry
+	{
+		unsigned long long writeTime{ 0 };
+		unsigned long long size{ 0 };
+		bool animated{ false };
+	};
+	// 每次呼出剪贴板 / 刷新历史页都会对上百张截图逐张问「是不是动图」，
+	// 每张都开文件读 PNG 头（本机 110 张约 11ms）是这里的大头。按
+	// 「路径 + 修改时间 + 大小」缓存：文件没变就不再读盘，缓存只记布尔值。
+	std::unordered_map<std::wstring, AnimCacheEntry> g_animCache;
+	std::mutex g_animCacheMutex;
 }
 
 bool Util::isAnimatedImage(const std::wstring& path)
@@ -1621,16 +1641,39 @@ bool Util::isAnimatedImage(const std::wstring& path)
 	if (path.empty()) return false;
 	std::wstring ext = std::filesystem::path(path).extension().wstring();
 	for (auto& c : ext) c = (wchar_t)towlower(c);
+	if (ext == L".apng") return true;
+	if (ext != L".gif" && ext != L".webp" && ext != L".png") return false;
+
+	WIN32_FILE_ATTRIBUTE_DATA fad{};
+	if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+	if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+	const unsigned long long writeTime =
+		(static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32)
+		| fad.ftLastWriteTime.dwLowDateTime;
+	const unsigned long long size =
+		(static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+	{
+		std::lock_guard<std::mutex> lock(g_animCacheMutex);
+		auto found = g_animCache.find(path);
+		if (found != g_animCache.end() && found->second.size == size
+			&& found->second.writeTime == writeTime)
+			return found->second.animated;
+	}
+	bool animated = false;
 	if (ext == L".gif") {
 		std::ifstream in(path, std::ios::binary);
 		char hdr[6]{};
-		return in.read(hdr, 6) &&
+		animated = in.read(hdr, 6) &&
 			(std::memcmp(hdr, "GIF87a", 6) == 0 || std::memcmp(hdr, "GIF89a", 6) == 0);
 	}
-	if (ext == L".apng") return true;
-	if (ext == L".webp") return webpIsAnimated(path);
-	if (ext == L".png") return pngIsAnimated(path);
-	return false;
+	else if (ext == L".webp") animated = webpIsAnimated(path);
+	else if (ext == L".png") animated = pngIsAnimated(path);
+	{
+		std::lock_guard<std::mutex> lock(g_animCacheMutex);
+		if (g_animCache.size() >= 1024) g_animCache.clear();
+		g_animCache[path] = AnimCacheEntry{ writeTime, size, animated };
+	}
+	return animated;
 }
 
 bool Util::isImagePath(const std::wstring& path)
@@ -1914,35 +1957,41 @@ bool Util::isSvgText(const std::wstring& text)
 namespace
 {
 	// 整段恰好是一条链接：前缀是 http(s)/ftp/file，且不含空白（多行正文、句子都不算）。
-	bool looksLikeLinkText(const std::wstring& trimmed)
+	// begin/end 是去掉首尾空白后的范围，直接在原串上判断（长文本不做整段复制）。
+	bool looksLikeLinkText(const std::wstring& text, size_t begin, size_t end)
 	{
-		if (trimmed.empty()) return false;
+		if (end <= begin) return false;
+		const size_t len = end - begin;
 		auto hasPrefix = [&](const wchar_t* prefix)
 		{
-			size_t i = 0;
-			for (; prefix[i]; ++i)
+			for (size_t i = 0; prefix[i]; ++i)
 			{
-				if (i >= trimmed.size()) return false;
-				if (towlower(trimmed[i]) != static_cast<wint_t>(prefix[i])) return false;
+				if (i >= len) return false;
+				if (towlower(text[begin + i]) != static_cast<wint_t>(prefix[i])) return false;
 			}
 			return true;
 		};
 		if (!hasPrefix(L"http://") && !hasPrefix(L"https://")
 			&& !hasPrefix(L"ftp://") && !hasPrefix(L"file://"))
 			return false;
-		for (wchar_t c : trimmed)
-			if (iswspace(c)) return false;
+		for (size_t i = begin; i < end; ++i)
+			if (iswspace(text[i])) return false;
 		return true;
 	}
 }
 
 Util::TextKind Util::clipboardTextKind(const std::wstring& text)
 {
-	const std::wstring trimmed = ColorText::Trim(text);
+	// 不整段复制：几十万字的长文本每复制一条都会走这里，只为判个类型。
+	size_t begin = 0, end = text.size();
+	while (begin < end && ColorText::IsSpace(text[begin])) ++begin;
+	while (end > begin && ColorText::IsSpace(text[end - 1])) --end;
+	const size_t len = end - begin;
+	if (len == 0) return TextKind::Plain;
 	// 色值都很短：长文本没必要跑一遍解析
-	if (!trimmed.empty() && trimmed.size() <= 64 && ColorText::ParseToken(trimmed))
+	if (len <= 64 && ColorText::ParseToken(text.substr(begin, len)))
 		return TextKind::Color;
-	if (looksLikeLinkText(trimmed)) return TextKind::Link;
+	if (looksLikeLinkText(text, begin, end)) return TextKind::Link;
 	return TextKind::Plain;
 }
 

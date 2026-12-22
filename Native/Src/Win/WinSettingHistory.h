@@ -8,6 +8,7 @@
 #include <vector>
 #include "../Setting.h"
 #include "SettingWidgets.h"
+#include "ShotPreview.h"
 
 class Tip;
 class ShotPreviewWindow;   // 停悬大图预览（定义在 WinSettingHistory.cpp）
@@ -99,6 +100,8 @@ private:
 		std::wstring previewPath;
 		int previewW{ 0 }, previewH{ 0 };
 		std::wstring previewText;
+		// 剪切板图文卡（文字 / 图片混排）：按原始顺序的预览块；非空时 showPreview 用 showRich。
+		std::vector<ShotPreviewPart> previewRich;
 		std::vector<std::wstring> previewFiles;
 	};
 	// 当前筛选条件

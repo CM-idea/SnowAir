@@ -258,8 +258,6 @@
     "fnTabBasic": "基本功能",
     "fnTabVideo": "影片錄製",
     "fnTabOutput": "檔案輸出",
-    "fnTabOcr": "辨識",
-    "fnTabTrans": "翻譯",
     "fnTabRecognize": "辨識模型",
     "fnTabOther": "其他功能",
     "toolbarAlign": "工具列對齊",

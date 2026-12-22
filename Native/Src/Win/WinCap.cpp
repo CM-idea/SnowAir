@@ -173,7 +173,8 @@ namespace
 	std::wstring translateCacheKey(const TranslateRequest& req)
 	{
 		return req.provider + L"|" + req.sourceLang + L"|" + req.targetLang + L"|"
-			+ std::to_wstring(Setting::get()->getOcrEngine());
+			+ std::to_wstring(Setting::get()->getOcrEngine())
+			+ (req.lockTarget ? L"|locked" : L"|auto");
 	}
 
 	// 「显示光标」：会话开始那一刻鼠标下面那个**真实窗口**正在用的光标。
@@ -549,8 +550,12 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
     RunLog::info(wfmt(L"capture: creating window %dx%d", (int)ptr->w, (int)ptr->h));
     ptr->enterArg_ = enterArg;   // 一次性命令行入口，随本会话生命周期
     // 初始属性：默认显示光标（每次会话开始时按设置重置）
-    if (auto* s = Setting::get())
+    if (auto* s = Setting::get()) {
         ptr->showCursor = s->getToolDesignInt(ToolKey::ShowCursor, DesignKey::Enabled, 0) != 0;
+        // 截图翻译的目标语言不记忆：每次开始新的截图会话都恢复「自动」。
+        // 用户本次截图里选了语言后 retranslateSelection 不会重置它（这里只在会话初始化走一次）。
+        s->setCapTranslateTargetLang(L"auto");
+    }
     ptr->cutMask = std::make_unique<CutMask>(ptr);
     // 选区挪动 → 通知录制侧把裁剪框一起平移（拖拽/鼠标跟随/方向键/滚轮全走 CutMask 这一处）
     ptr->cutMask->onRectMoved = [p = ptr]() { p->onMaskRectChanged(); };
@@ -1192,6 +1197,8 @@ void WinCap::startDemoRecording()
 std::wstring WinCap::stopDemoRecording(bool deleteFile)
 {
 	if (!demoRecRunning_) return L"";
+	// 先发收工信号：后面的 stop() 还会做收框/清状态，让采集线程并行收尾。
+	if (capVideo) capVideo->requestStop();
 	killTimer(demoRecTickTimerId);
 	stopKeyOverlay();
 	// hideHost=false：停止采集后画布必须留在屏幕上（演示模式不能跟着一起隐藏）
@@ -2390,7 +2397,7 @@ bool WinCap::selectionResizeAllowedWithTool() const
 void WinCap::syncViewportFiltersGeometry()
 {
 	if (!history) return;
-	const auto vp = annotImageRect(this);
+	const auto vp = annotContentRect();
 	if (vp.right - vp.left < 2.f || vp.bottom - vp.top < 2.f) return;
 	for (auto& s : history->shapes) {
 		if (!s || s->isUndo) continue;
@@ -2645,8 +2652,8 @@ BOOL WinCap::setCursor()
 		return TRUE;
 	}
 	if (stage == CapStage::Select) {
-		// 「全屏参考线」开着：十字光标由贯穿全屏的十字细线代替，系统光标不再显示
-		SetCursor(guideLinesOn() ? nullptr : LoadCursor(nullptr, IDC_CROSS));
+		// 「全屏参考线」只是十字光标后面的辅助线：系统十字光标本身始终显示。
+		SetCursor(LoadCursor(nullptr, IDC_CROSS));
 		return TRUE;
 	}
 	if (stage == CapStage::Long && capLong) {
@@ -3680,6 +3687,13 @@ D2D1_POINT_2F WinCap::annotToClientPt(float ax, float ay) const
 	return AnnotHost::annotToClientPt(ax, ay);
 }
 
+D2D1_RECT_F WinCap::annotContentRect() const
+{
+	// 截图标注坐标 = 窗口客户区：选区矩形才是“底图范围”（不是整屏）。
+	if (cutMask && cutMask->hasRect()) return cutMask->maskRect;
+	return AnnotHost::annotContentRect();
+}
+
 D2D1_POINT_2F WinCap::clientToAnnotPt(float cx, float cy) const
 {
 	if (stage == CapStage::Long && capLong && (capLong->isEditMode() || hasAnnotShapes())) {
@@ -3721,23 +3735,15 @@ void WinCap::onWheel(POINT pos, float space)
 			if ((dx != 0 || dy != 0) && nudgeSelectionNow(dx, dy)) return;
 		}
 	}
-	// 刚画完还没二次选中的标注：只让多边形、星形、气泡、爆裂跟随滚轮改属性
-	auto liveWheelShape = [](ShapeBase* s) {
-		if (auto* r = castAs<ShapeRect>(s))
-			return r->kind() == ShapeRect::Polygon || r->kind() == ShapeRect::Star;
-		if (auto* t = castAs<ShapeText>(s)) return t->isFrame();
-		return false;
-	};
-
 	// 长截图：预览区优先；编辑标注时其余走标注滚轮
 	if (stage == CapStage::Long) {
 		if (capLong && capLong->onWheel(pos, space)) return;
 		if (annotLive && capLong && capLong->isEditMode()) {
 			const auto img = toImgPos(pos);
-			if (shapeHover && !shapeHover->isViewportFilter()) {
-				shapeHover->mouseWheel((float)img.x, (float)img.y,
+			if (auto* wheelShape = annotWheelTargetAt((float)img.x, (float)img.y)) {
+				wheelShape->mouseWheel((float)img.x, (float)img.y,
 					dir > 0 ? (short)WHEEL_DELTA : (short)-WHEEL_DELTA);
-				pulseSizePreview();
+				if (wheelShape == shapeHover) pulseSizePreview();
 				return;
 			}
 			if (cutMask && cutMask->hasRect()) {
@@ -3755,22 +3761,15 @@ void WinCap::onWheel(POINT pos, float space)
 
 	if (annotLive) {
 		const auto img = toImgPos(pos);
-		// 还没二次选中、但刚画完的标注：滚轮改它的粗细（角数/边数只走滑条）
-		if (!shapeHover && !editingText) {
-			if (auto* s = liveStyleShape(); s && !s->isViewportFilter() && liveWheelShape(s)) {
-				s->mouseWheel((float)img.x, (float)img.y,
-					dir > 0 ? (short)WHEEL_DELTA : (short)-WHEEL_DELTA);
-				refreshFiltersAbove(s);
-				return;
-			}
-		}
-		// 单选标注：改该标注粗细
-		if (shapeHover && !shapeHover->isViewportFilter()) {
-			shapeHover->mouseWheel((float)img.x, (float)img.y,
+		// 已选中的优先；没有选中时只取刚画完的新标注（并且鼠标要悬停在它上面）。
+		// 新标注统一走自己的 mouseWheel，不再按形状类型挑食：矩形、椭圆、箭头、标注线
+		// 都与多边形/星形一样；未选中的旧标注仍需先点选，不会因为本次修改而可直接滚。
+		if (auto* wheelShape = annotWheelTargetAt((float)img.x, (float)img.y)) {
+			wheelShape->mouseWheel((float)img.x, (float)img.y,
 				dir > 0 ? (short)WHEEL_DELTA : (short)-WHEEL_DELTA);
 			// 改粗/圆角会改像素：上层盖着的模糊/马赛克要重新取样
-			refreshFiltersAbove(shapeHover);
-			pulseSizePreview();
+			refreshFiltersAbove(wheelShape);
+			if (wheelShape == shapeHover) pulseSizePreview();
 			return;
 		}
 		// 视窗外上/下/左/右：微调选区
@@ -4514,7 +4513,7 @@ void WinCap::relayoutTool()
     else if (toolCap) layoutTool(toolCap.get());
 }
 
-void WinCap::layoutTool(ToolbarWindow* tool)
+void WinCap::layoutTool(ToolbarWindow* tool, int alignOverride)
 {
     if (!tool) return;
     if (isMainToolUserPlaced()) {
@@ -4571,7 +4570,9 @@ void WinCap::layoutTool(ToolbarWindow* tool)
 
     // 可视栏横向对齐：按「功能设置 → 其他功能 → 工具栏对齐」贴选区左缘 / 右缘 / 中线
     //（默认左对齐，与左上角信息栏同侧）
-    const int align = Setting::get() ? Setting::get()->getCaptureToolbarAlign() : 0;
+    const int align = (alignOverride >= 0)
+        ? alignOverride
+        : (Setting::get() ? Setting::get()->getCaptureToolbarAlign() : 0);
     int toolX = maskLeftScr - pad;
     if (align == 1) {
         // 右对齐：可视栏右缘贴选区右缘
@@ -4605,7 +4606,7 @@ void WinCap::layoutTool(ToolbarWindow* tool)
     if (tool->x == toolX && tool->y == toolY) return;
     tool->setPosition(toolX, toolY);
     // 落到目标屏后按这块屏的缩放校正一次；尺寸变了就按新宽度重新贴边。
-    if (tool->adoptMonitorDpi()) layoutTool(tool);
+    if (tool->adoptMonitorDpi()) layoutTool(tool, alignOverride);
 }
 
 void WinCap::enterLiveStage()
@@ -5015,20 +5016,10 @@ void WinCap::onGlobalMouseDown(WPARAM msg, POINT screenPt)
 	refresh();
 }
 
-// 「全屏参考线」在框选阶段的开关：只有截图框选（Select）时十字光标会被细线替代。
-// 框选完成后（Adjust）光标是箭头/缩放箭头，线只在拖边/拖角时按需补画，见 paintGuideLines。
-// 长截图、录屏、演示画布各有自己的交互（选区锁定、录制画面、白板），一律不画。
-bool WinCap::guideLinesOn() const
-{
-	auto* s = Setting::get();
-	if (!s || !s->getCaptureGuideLines()) return false;
-	if (demoMode) return false;
-	return stage == CapStage::Select;
-}
-
-// 「全屏参考线」：贯穿整个覆盖窗的十字细线，框选阶段替代十字光标；
-// Adjust 阶段只在拖边/拖角时贴着被拖的边绘制，整体拖动不画。
-// 线宽 0.5 逻辑像素 + 半像素偏移，避免抗锯齿把线糊成 2px。
+// 「全屏参考线」：框选阶段在系统十字光标后画贯穿整个覆盖窗的十字参考线，
+// 十字光标本身始终显示（不再用线代替光标）；Adjust 阶段只在拖边/拖角时
+// 贴着被拖的边绘制，整体拖动不画。长截图、录屏、演示画布一律不画。
+// 线宽 1 逻辑像素 + 半像素偏移，100% 缩放下是清晰的 1px 线。
 void WinCap::paintGuideLines(ID2D1DeviceContext* ctx)
 {
 	if (!ctx) return;
@@ -5098,7 +5089,7 @@ void WinCap::paintGuideLines(ID2D1DeviceContext* ctx)
 		guideBrush_->SetOpacity(0.8f);
 	}
 	const float d = dpi > 0.f ? dpi : 1.f;
-	const float lineW = 0.5f * d;
+	const float lineW = d;
 	if (vertical)
 		ctx->DrawLine(D2D1::Point2F(gx, 0.f), D2D1::Point2F(gx, (float)h), guideBrush_.Get(), lineW);
 	if (horizontal)
@@ -5850,6 +5841,11 @@ std::wstring WinCap::stopRecord(bool userAbort)
 	return capVideo ? capVideo->stop(true, userAbort) : L"";
 }
 
+void WinCap::requestStopRecord()
+{
+	if (capVideo) capVideo->requestStop();
+}
+
 void WinCap::layoutLongTool()
 {
     if (capLong) capLong->layoutTool();
@@ -5871,6 +5867,12 @@ bool WinCap::longCopyToClipboard()
     // 先记下长图选区：截图完成后再按「快速贴屏」时，贴图才会回到这块屏/这个位置。
     rememberLastRegion();
     return capLong->copyToClipboard();
+}
+
+bool WinCap::longPinToScreen()
+{
+    if (!capLong) return false;
+    return capLong->pin();
 }
 
 void WinCap::hollowWin()
@@ -6161,7 +6163,9 @@ namespace {
 		auto sideBySide = [](const Line& ln, const OcrRegion& r) {
 			const float lh = ln.y1 - ln.y0;
 			const float gap = std::max(0.f, std::max(ln.x0 - (r.x + r.w), r.x - ln.x1));
-			return gap <= std::max(2.5f, std::min(lh, r.h) * 0.25f);
+			// 放大后再识别时同行的 "(Recommended)" 等括号片段可能隔 0.3 个行高，0.25 会拆成两行；
+			// 放到 0.4 仍远小于两栏/按钮之间的间距，不会把并排控件并成一句。
+			return gap <= std::max(2.5f, std::min(lh, r.h) * 0.4f);
 		};
 		for (size_t i = 0; i < in.regions.size(); i++) {
 			const auto& r = in.regions[i];
@@ -6273,6 +6277,25 @@ namespace {
 				return false;
 			}
 		};
+		// 编号条目（1) / 1. / (1) …）：整行是一个独立选项/步骤，不应该和上一行并段。
+		// 否则 4 行的终端菜单会被当成一整段送翻，回填时只能按整块折行 —— #250 的「重排」。
+		auto startsWithNumberedItem = [](const std::wstring& t) {
+			size_t k = 0;
+			while (k < t.size() && (t[k] == L' ' || t[k] == L'\t')) ++k;
+			if (k >= t.size()) return false;
+			bool paren = false;
+			if (t[k] == L'(' || t[k] == L'（') { paren = true; ++k; }
+			const size_t digits = k;
+			while (k < t.size() && t[k] >= L'0' && t[k] <= L'9' && k - digits < 3) ++k;
+			if (k == digits) return false;
+			if (paren) return k < t.size() && (t[k] == L')' || t[k] == L'）');
+			if (k >= t.size()) return false;
+			if (t[k] != L')' && t[k] != L'）' && t[k] != L'.' && t[k] != L'．'
+				&& t[k] != L'、' && t[k] != L':' && t[k] != L'：') return false;
+			++k;
+			// 编号标点后面必须是空白或行尾，避免把 "12:30" 这样的时间当条目。
+			return k >= t.size() || t[k] == L' ' || t[k] == L'\t';
+		};
 		{
 			// 文档级"正常行距"：先取所有相邻行的竖直间隙，只用偏小的那一半求中位
 			//（段间距会把整体中位抬高；这里要的是"同一段里折行之间通常隔多远"）。
@@ -6304,6 +6327,7 @@ namespace {
 			// 这一行是不是列表条目的第一行：文本里带圆点，或原图像素上有一颗条目圆点
 			auto isListHead = [&](size_t i) {
 				return startsWithBullet(merged[i].text)
+					|| startsWithNumberedItem(merged[i].text)
 					|| ocr::leadingBulletDotX(px, pxW, pxH, merged[i].x, merged[i].y, merged[i].h) >= 0.f;
 			};
 			// 当前段落是列表条目：圆点占了行首一截，续行会比首行多缩进 1~2 个字宽
@@ -6332,6 +6356,12 @@ namespace {
 					&& !(fontJump && (gap > paraGap || prevLooksLikeHeading))
 					&& merged[i].x >= prev.x - lineH   // 折行起点允许一个字宽内的左偏（检测框抖动）
 					&& !lineStartsItem;
+				// 列表项/编号项的续行通常有悬挂缩进；下一行回到同一左边界，多半是列表结束后的新段落。
+				// （4 行终端菜单里 "Enter choice [1-2]:" 就靠这一条从 "2) Build…" 中拆出来。）
+				if (keepInPara && onList
+					&& merged[i].x < prev.x + lineH * 0.4f
+					&& (beginsWithCapital(merged[i].text) || lineClosesSentence(prev.text)))
+					keepInPara = false;
 				// 段落切分：首行缩进 / 句末收尾 / 新句大写 / 短行回左。
 				// 只对非列表段落启用 —— 列表续行本来靠起点容差合并，这些规则会把条目拆碎。
 				if (keepInPara && !onList) {
@@ -6346,9 +6376,11 @@ namespace {
 					auto breaksNewParagraph = [&]() {
 						if (prevLineShort && prevFlush && indentedStart && overlapRatio >= 0.4f)
 							return true;                        // 上一段已收尾，这一行是缩进起头的新段
-						if (gap <= paraGap) return false;
+						// 句末收尾与行距无关：行距紧的终端菜单/列表行也该各自成段；
+						// 以前先看 gap 再看标点，紧贴的独立行会被并成一段，再整块重排（#250）。
 						if (lineClosesSentence(prev.text) && (flushWithColumn || indentedStart))
 							return true;                        // 上一行句子收尾
+						if (gap <= paraGap) return false;
 						if (beginsWithCapital(merged[i].text) && (flushWithColumn || indentedStart))
 							return true;                        // 新句子以西文大写起头
 						return prevLineShort && merged[i].x <= prev.x + lineH * 0.4f && overlapRatio >= 0.45f;
@@ -6628,6 +6660,10 @@ void WinCap::startOcrInternal(bool translateMode)
 		req.provider = Setting::get()->getTranslateProvider();
 		req.sourceLang = Setting::get()->getTranslateSourceLang();
 		req.targetLang = Setting::get()->getCapTranslateTargetLang();
+		// 「自动」走原来的语言检测 + 自动选方向；用户选了具体语言就锁死目标，
+		// 即使检测出源语与目标相同（中翻中/英译英）也不擅自换到对侧。
+		req.lockTarget = !req.targetLang.empty()
+			&& _wcsicmp(req.targetLang.c_str(), L"auto") != 0;
 		const std::wstring trKey = translateCacheKey(req);
 		// 选区没动 + 识别出来的文字一致 + 服务/方向一致 → 直接复用上次译文：
 		// 识别与翻译请求都省掉（框选没动，结果必然一样）。这种情况不播任何动效，直接出结果。
@@ -6655,6 +6691,12 @@ void WinCap::startOcrInternal(bool translateMode)
 		std::thread([host, sel, cached, cachedResult, ocrPixels, cw, ch, req, trKey, runId]() {
 			// 后台线程里会碰 WinRT（系统 OCR），先初始化 apartment；已初始化会抛，忽略即可
 			try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+			// 关窗时 onClosed 的 releaseIfIdle/release 可能赶在后台任务之前：
+			// 如果任务还没开始，直接放弃并补一次空闲回收。
+			if (!IsWindow(host)) {
+				App::scheduleIdleRelease();
+				return;
+			}
 
 			// 回 UI 线程干活（截图会话可能已经结束 → 用 host 校验；识别缓存只在这边写，避免跨线程）
 			auto toUi = [host, runId](std::function<void(WinCap&)> fn) {
@@ -6667,6 +6709,12 @@ void WinCap::startOcrInternal(bool translateMode)
 
 			const OcrResult raw = cached ? cachedResult
 				: OcrService::instance().recognize(cw, ch, ocrPixels.data());
+			// 识别期间用户可能已经关掉截图：不继续翻译；onClosed 当时可能在等 OCR 的锁而跳过释放，
+			// 这里等任务真正结束后补一次空闲回收。
+			if (!IsWindow(host)) {
+				App::scheduleIdleRelease();
+				return;
+			}
 			const OcrResult merged = splitParagraphsByInk(
 				ocrResultMergedToLines(raw, ocrPixels, cw, ch), ocrPixels, cw, ch);
 
@@ -6709,16 +6757,19 @@ void WinCap::startOcrInternal(bool translateMode)
 					cap.toolOcr->showBanner(msg, true);
 					cap.toolOcr->repaint();
 				});
+				if (!IsWindow(host)) App::scheduleIdleRelease();
 				return;
 			}
 
 			TranslateService::instance().translateSegments(segments, req,
-				[raw, merged, sel, trKey, toUi](const TranslateResult& tr) {
+				[raw, merged, sel, trKey, toUi, host](const TranslateResult& tr) {
 					toUi([raw, merged, sel, trKey, tr](WinCap& cap) {
 						cap.storeOcrCache(raw, sel);
 						cap.storeTranslateCache(merged, sel, trKey, tr);
 						cap.finishOcrTranslate(merged, tr);
 					});
+					// 翻译线程可能在截图关闭后才加载/跑完离线模型：结束时再确认一次。
+					if (!IsWindow(host)) App::scheduleIdleRelease();
 				});
 		}).detach();
 		return;
@@ -6732,7 +6783,8 @@ void WinCap::startOcrInternal(bool translateMode)
 		// 已经有结果了就不再播动效，直接摆出来
 		const OcrResult merged = cachedToMerged(g_ocrCache);
 		makePanel(merged, std::move(pixels), false);
-		if (merged.ok && !merged.text.empty()) {
+		if (Setting::get() && Setting::get()->getOcrAutoCopyResult()
+			&& merged.ok && !merged.text.empty()) {
 			Ling::Util::setTextToClipboard(merged.text);
 		}
 		refresh();
@@ -6753,8 +6805,17 @@ void WinCap::startOcrInternal(bool translateMode)
 	std::thread([host, sel, ocrPixels, cw, ch, runId]() {
 		// 后台线程里会碰 WinRT（系统 OCR 兜底），先初始化 apartment；已初始化会抛，忽略即可
 		try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+		if (!IsWindow(host)) {
+			App::scheduleIdleRelease();
+			return;
+		}
 
 		const OcrResult raw = OcrService::instance().recognize(cw, ch, ocrPixels.data());
+		if (!IsWindow(host)) {
+			// onClosed 时 OCR 还持着引擎锁，releaseIfIdle 被跳过；识别已结束，补收。
+			App::scheduleIdleRelease();
+			return;
+		}
 		const OcrResult merged = splitParagraphsByInk(
 			ocrResultMergedToLines(raw, ocrPixels, cw, ch), ocrPixels, cw, ch);
 
@@ -6766,7 +6827,8 @@ void WinCap::startOcrInternal(bool translateMode)
 				cap->toolOcr->setResult(merged);
 				cap->toolOcr->repaint();
 			}
-			if (merged.ok && !merged.text.empty()) {
+			if (Setting::get() && Setting::get()->getOcrAutoCopyResult()
+				&& merged.ok && !merged.text.empty()) {
 				Ling::Util::setTextToClipboard(merged.text);
 			}
 			cap->refresh();
@@ -6810,8 +6872,10 @@ void WinCap::finishOcrTranslate(const OcrResult& merged, const TranslateResult& 
 		toolOcr->repaint();
 		return;
 	}
-	// 剪贴板先写：它最多重试 ~100ms，夹在"收提示条"和"出结果"之间只会拉长空档
-	Ling::Util::setTextToClipboard(tr.text);
+	// 开启「自动复制结果」时照旧先写剪贴板：它最多重试 ~100ms，夹在"收提示条"和"出结果"
+	// 之间只会拉长空档。关闭时不能在这里抢写：完成动作应把截图本身放进剪贴板。
+	if (Setting::get() && Setting::get()->getOcrAutoCopyResult())
+		Ling::Util::setTextToClipboard(tr.text);
 	// 装译文（重建编辑框）与"收条"在同一次调用里完成，中间不留空档
 	toolOcr->setTranslatedResult(merged, lines);
 	// 部分行失败：结果照常输出（失败行保留原文），单独给出一条提示，避免用户误以为全部翻译成功
@@ -7173,8 +7237,12 @@ void WinCap::saveToFile(bool keepOpen)
 
 void WinCap::copyToClipboard(bool keepOpen)
 {
+    // 「自动复制结果」总开关：开（默认）才在完成时把 OCR / 翻译结果放进剪贴板；
+    // 关掉后完成/回车/双击空白/Ctrl+C 只复制截图本身。结果面板右上角的复制按钮
+    // 走 ToolOcr::copyAll()，不经过这里，所以始终仍然复制结果文字。
+    const bool autoCopyResult = Setting::get() && Setting::get()->getOcrAutoCopyResult();
     // 「以图片复制」：翻译面板开着且开了此项时，复制翻译后的实时画面，而不是文字
-    if (toolOcr && toolOcr->translateMode() && Setting::get()
+    if (autoCopyResult && toolOcr && toolOcr->translateMode() && Setting::get()
         && Setting::get()->getTranslateCopyImage()) {
         std::vector<BYTE> pixels;
         int cw{ 0 }, ch{ 0 };
@@ -7185,7 +7253,7 @@ void WinCap::copyToClipboard(bool keepOpen)
         // 抓图失败时退回原来的文字复制，至少不让「完成」变成没反应
     }
     // 文字识别面板开着时，「复制 / 完成」复制的是识别出来的文字，而不是截图图片
-    if (toolOcr && toolOcr->result().ok && !toolOcr->result().text.empty()) {
+    if (autoCopyResult && toolOcr && toolOcr->result().ok && !toolOcr->result().text.empty()) {
         Ling::Util::setTextToClipboard(toolOcr->result().text);
         if (!keepOpen) close();
         return;
@@ -7290,7 +7358,7 @@ void WinCap::finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool kee
     // 剪贴板优先：默认档和「以图片复制」先把图放进剪贴板，落盘交给后台线程。
     // 只有「保存并复制/剪切文件」必须等文件真正写出来才能放文件到剪贴板。
     if (forceImageClipboard || action == 0 || action == 3) {
-        Util::saveToClipboard(cw, ch, pixels.data());
+        Util::saveToClipboard(cw, ch, pixels.data(), false, true);
         if (saveFile)
             saveImageInBackground(std::move(pixels), cw, ch, useFocusedWindowSaveName());
         commitCaptureTrail();
@@ -7303,7 +7371,7 @@ void WinCap::finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool kee
                                            : Util::saveCompletedCapture(pixels, cw, ch, focusAppName_);
     if (!saved.empty() && copyAsFile) Util::addFileToClipboard(saved);
     else if (!saved.empty() && cutFile) Util::addFileToClipboardCut(saved);
-    else Util::saveToClipboard(cw, ch, pixels.data());
+    else Util::saveToClipboard(cw, ch, pixels.data(), false, true);
     if (!saved.empty()) st->addHistoryFile(saved, cw, ch, L"capture", &pixels);
     commitCaptureTrail();
     if (!keepOpen) close();
@@ -7378,7 +7446,7 @@ void WinCap::closeByUser()
         if (exportSelection(pixels, cw, ch)) {
             // 「仅复制图片」时，ESC/关闭也把图放进剪贴板（不落盘）；其余档照旧静默存盘
             if (s->getCaptureFinishAction() == 3) {
-                Util::saveToClipboard(cw, ch, pixels.data());
+                Util::saveToClipboard(cw, ch, pixels.data(), false, true);
                 savedOk = true;
             }
             else {
@@ -7873,4 +7941,83 @@ void WinCap::compositeCursor(std::vector<BYTE>& pixels, int w, int h, int origin
             d[3] = 255;
         }
     }
+}
+
+// --selftest 用：OCR 行合并 / 分段（#250 的「英译英、只翻两句、整段重排」根因）。
+// 只走纯几何+文本逻辑，px 用全零图（没有图标圆点），不加载 OCR 引擎。
+int RunOcrTextLayoutSelfTest(FILE* log)
+{
+	int fail = 0;
+	auto check = [&](bool ok, const wchar_t* name) {
+		if (!ok) ++fail;
+		if (log) fwprintf(log, L"[%s] %s\n", ok ? L"PASS" : L"FAIL", name);
+	};
+	std::vector<BYTE> zero((size_t)960 * 107 * 4, 0);
+	auto region = [](const wchar_t* text, float x, float y, float w, float h) {
+		OcrRegion r;
+		r.text = text; r.displayText = text;
+		r.x = x; r.y = y; r.w = w; r.h = h;
+		return r;
+	};
+
+	// 1) 放大后轻量/标准模型把同一行拆成基句 + 括号片段：间隔 0.34 行高，要能并回一行。
+	{
+		OcrResult in;
+		in.ok = true;
+		in.regions.push_back(region(L"1) Run using Pre-built Image", 8.f, 27.f, 427.f, 27.f));
+		in.regions.push_back(region(L"(Recommended)", 443.6f, 27.f, 195.f, 25.f));
+		const OcrResult out = ocrResultMergedToLines(in, zero, 960, 107);
+		check(out.regions.size() == 1
+			&& out.regions[0].text == L"1) Run using Pre-built Image (Recommended)"
+			&& out.regions[0].para == 0,
+			L"OCR合并：同行的括号碎片（0.34 行高间隙）并回一行，文字顺序正确");
+	}
+	// 2) 两栏/按钮之间的大间隔（50px）不能被误并。
+	{
+		OcrResult in;
+		in.ok = true;
+		in.regions.push_back(region(L"Left column label", 0.f, 4.f, 100.f, 14.f));
+		in.regions.push_back(region(L"Right column label", 150.f, 4.f, 100.f, 14.f));
+		const OcrResult out = ocrResultMergedToLines(in, zero, 960, 107);
+		check(out.regions.size() == 2, L"OCR合并：间距 50px 的两栏文字保持两行，不并为一句");
+	}
+
+	OcrResult s;
+	s.ok = true;
+	s.regions.push_back(region(L"Please select an option:", 4.f, 0.f, 192.f, 15.f));
+	s.regions.push_back(region(L"1) Run using Pre-built Image (Recommended)", 4.f, 15.f, 337.f, 14.f));
+	s.regions.push_back(region(L"2) Build from Source and Run (For Developers)", 4.f, 29.f, 360.f, 14.f));
+	s.regions.push_back(region(L"Enter choice [1-2]:", 4.f, 43.f, 153.f, 14.f));
+	{
+		const OcrResult out = ocrResultMergedToLines(s, zero, 960, 107);
+		const bool four = out.regions.size() == 4;
+		check(four, L"OCR分段：513×57 终端菜单 4 行在当前算法下仍是 4 行");
+		if (four) {
+			check(out.regions[0].para == 0 && out.regions[1].para == 1
+				&& out.regions[2].para == 2 && out.regions[3].para == 3,
+				L"OCR分段：句末冒号 + 1)/2) 编号条目 + 列表后的大写新行各自成段（不整块重排）");
+		}
+		else check(false, L"OCR分段：513×57 终端菜单行数不为 4（分段断言跳过）");
+	}
+	// 3) 正常英文软折行不能拆开：下一行小写续写应保持同一段。
+	{
+		OcrResult in;
+		in.ok = true;
+		in.regions.push_back(region(L"This is a long wrapped sentence that", 0.f, 0.f, 200.f, 14.f));
+		in.regions.push_back(region(L"continues on the next line.", 0.f, 14.f, 180.f, 14.f));
+		const OcrResult out = ocrResultMergedToLines(in, zero, 960, 107);
+		check(out.regions.size() == 2 && out.regions[0].para == out.regions[1].para,
+			L"OCR分段：普通正文的软折行（小写续行）仍并成同一段，不逐行碎译");
+	}
+	// 4) 编号列表的缩进续行（悬挂缩进）不能被当成新段。
+	{
+		OcrResult in;
+		in.ok = true;
+		in.regions.push_back(region(L"1) This is a numbered item that", 10.f, 0.f, 200.f, 14.f));
+		in.regions.push_back(region(L"wraps onto the next line.", 24.f, 14.f, 180.f, 14.f));
+		const OcrResult out = ocrResultMergedToLines(in, zero, 960, 107);
+		check(out.regions.size() == 2 && out.regions[0].para == out.regions[1].para,
+			L"OCR分段：编号条目的缩进续行仍属同一段，不把一句话拦腰切成两行");
+	}
+	return fail;
 }

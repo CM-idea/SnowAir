@@ -27,6 +27,10 @@ public:
 	static void refreshBorderAppearance();
 	void layoutTools() override;
 	void forwardKey(UINT key) override;
+	// 标注 ↔ 客户区 的唯一映射：与 layout() 绘制取景同一个 cropSourceRect()，
+	// 命中 / 拖拽 / 文字编辑 / 滚轮都走这里，不再用单独的一套 scale 换算。
+	D2D1_POINT_2F annotToClientPt(float ax, float ay) const override;
+	D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const override;
 	void copyToClipboard();
 	void saveToFile();
 	void bindToolChrome();
@@ -71,6 +75,7 @@ private:
 	void applyEmptyToolCursor() override;
 	void restoreWindowState(HWND foregroundBeforeDialog, const RECT& before);
 	void applyWinSize();
+	void adoptMonitorDpi();
 	D2D1_SIZE_U getImgSize() const;
 	void applyScale(float newScale, POINT anchor);
 	void paintScaleTip(ID2D1DeviceContext* ctx);
@@ -117,7 +122,7 @@ private:
 	void setFocusMode(bool on);
 	void rotateImage90(bool clockwise);
 	void mirrorImage(bool horizontal);
-	void applyImageTransform(int quarterTurns, bool flipH); // 烘焙标注 + 变换底图（quarterTurns: +1=顺时针90, -1=逆时针90, 0=不转）
+	void applyImageTransform(int quarterTurns, bool flipH, bool flipV = false); // 烘焙标注 + 变换底图（quarterTurns: +1=顺时针90, -1=逆时针90, 0=不转）
 	void setZoomMode(ZoomMode m);
 	D2D1_RECT_F cropSourceRect(float& f) const;    // 取景源矩形（图像像素）+ 缩放因子
 	int hitResizeEdges(POINT pos) const;           // 命中的边位（0=无）
@@ -155,6 +160,7 @@ private:
 	float clipGeoW{ -1.f }, clipGeoH{ -1.f }, clipGeoRad{ -1.f };    // clipGeo 对应的窗口尺寸/圆角（变了才重建）
 	bool isClosed{ false };
 	bool dpiChanged{ false };
+	float appliedDpi_{ 0.f };
 	bool editing{ false };
 	std::unique_ptr<AnimatedImage::Animation> pinAnimation;
 	size_t pinAnimFrame{ 0 };

@@ -32,7 +32,7 @@ public:
 	// 返回 false 表示导出像素失败（调用方不要关窗，允许用户重试）。
 	bool copyToClipboard();
 	bool saveToFile();
-	void pin();
+	bool pin();
 	bool hasImage() const { return resultH > 0; }
 	void layoutTool();
 	void setToolVisible(bool visible);
@@ -71,10 +71,10 @@ public:
 	bool beginLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
 	bool beginLongPreviewAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
 	void endLongAnnotPaint(ID2D1DeviceContext* ctx, const D2D1_MATRIX_3X2_F& parentXform);
-	// 导出当前长图（含标注、并应用编辑态的首尾裁剪）。outH 回传导出后的真实像素高：
-	// 裁剪生效时它比 resultH（画布高）小，落盘 / 剪贴板 / 贴图都必须用这个高度，
-	// 否则按画布高去读裁剪后的缓冲区会越界，编出来的文件也是坏的。
-	bool exportPixels(std::vector<BYTE>& out, int* outH = nullptr);
+	// 导出当前长图（含标注、并应用编辑态的首尾/左右裁剪）。outH / outW 回传导出后的
+	// 真实像素尺寸：裁剪生效时它们比 resultH / imgW 小，落盘 / 剪贴板 / 贴图都必须用这个
+	// 尺寸，否则按原尺寸读裁剪后的缓冲区会越界，编出来的文件也是坏的。
+	bool exportPixels(std::vector<BYTE>& out, int* outH = nullptr, int* outW = nullptr);
 private:
 	// —— 采集 / 拼接 ——
 	std::vector<BYTE> captureFrame();
@@ -121,25 +121,22 @@ private:
 	void syncToolBtn();
 	// —— 预览 / 交互 ——
 	void paintImgPreview(ID2D1DeviceContext* ctx);
-	// 编辑态：预览图上下两条手柄，用来二次裁剪长图范围（裁掉多余的顶/底）
+	// 编辑态：预览图上下左右四条手柄，用来二次裁剪长图范围（裁掉多余的边/角落）
 	void paintTrimHandles(ID2D1DeviceContext* ctx);
 	// 编辑态裁剪的实时预览：在选区里直接显示裁完之后长什么样
 	void paintTrimLineInSel(ID2D1DeviceContext* ctx);
 	// 主窗口里也能拖裁剪线：命中判定、跟手、拖动时的放大镜
-	int  hitTrimLineInSel(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边
-	void dragTrimToInSel(int handle, float clientY);
+	int  hitTrimLineInSel(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边 / 2 左边 / 3 右边
+	void dragTrimToInSel(int handle, POINT clientPos);
 	void paintTrimMagnifier(ID2D1DeviceContext* ctx);
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimLineBrush_;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimShellBrush_;   // 放大镜外壳（深色底）
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimShadowBrush_;  // 放大镜投影
 	Microsoft::WRL::ComPtr<ID2D1StrokeStyle> trimDashStyle_;        // 主窗口裁剪线用虚线
-	int  hitTrimHandle(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边
+	int  hitTrimHandle(POINT clientPos) const;   // -1 无 / 0 上边 / 1 下边 / 2 左边 / 3 右边
+	float previewImgScaleX() const;               // 预览位图列 / 源图列
 	float previewImgScale() const;               // 预览位图行 / 源图行
-	// 编辑态裁剪后，右侧预览只在保留范围内滚动（被裁掉的部分不再出现在预览里）
-	void clampPreviewPanToTrim();
-	// 把"当前看到的位置"夹进保留范围：右侧绿框不允许拖到已裁掉的区域
-	void clampInspectToTrim();
-	void dragTrimTo(int handle, float clientY);
+	void dragTrimTo(int handle, POINT clientPos);
 	void paintSelViewport(ID2D1DeviceContext* ctx);
 	void paintStartHint(ID2D1DeviceContext* ctx);
 	void paintTooFastHint(ID2D1DeviceContext* ctx); // 滚太快、这一帧拼不上时的临时提示
@@ -263,17 +260,15 @@ private:
 	bool previewFollowBottom{ true };
 	bool previewFollowTop{ false };
 	bool previewHot{ false };
-	// 编辑态的裁剪范围（源像素）：从顶/底各裁掉多少；导出时只保留中间这段
+	// 编辑态的裁剪范围（源像素）：从四边各裁掉多少；导出时只保留中间矩形
 	int trimTop_{ 0 };
 	int trimBottom_{ 0 };
+	int trimLeft_{ 0 };
+	int trimRight_{ 0 };
 	int trimDrag_{ -1 };      // 正在拖的手柄索引
-	bool trimArmed_{ false };    // 在缩略图上拖过一次之后，主窗口才显示/允许拖裁剪线
 	bool trimDragInSel_{ false };// 当前这次拖动发生在主窗口（否则在缩略图）
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimDimBrush_;   // 被裁掉区域的遮罩
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trimGripBrush_;  // 手柄线
-	// 裁剪后的实际高度读数（上下两个手柄都算进去），拖动时实时更新
-	Microsoft::WRL::ComPtr<IDWriteTextLayout> trimLabelLayout_;
-	int trimLabelPx_{ -1 };
 	// 悬停预览触发的临时暂停（独立于用户主动暂停 isPaused）
 	bool previewHold{ false };
 	bool previewPanning{ false };

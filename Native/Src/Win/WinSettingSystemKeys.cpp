@@ -2,6 +2,7 @@
 #include "../Lang.h"
 #include "../Setting.h"
 #include "../CommandKeys.h"
+#include "../Tool/IconCodes.h"
 #include "WinSetting.h"
 #include "WinSettingSystemKeys.h"
 #include "SettingTheme.h"
@@ -68,18 +69,18 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 	SettingUi::sectionHeader(this, Lang::get(L"setting.systemKeys"),
 		Lang::get(L"setting.systemKeysDesc"),
 		Lang::get(L"setting.systemKeysTip"), &titleRow);
-	// 标题行右端：恢复默认（删掉全部改绑 → 逐条回落命令表的默认键位）
+	// 标题行右端：恢复默认（重置图标按钮；删掉全部改绑 → 逐条回落命令表的默认键位）
 	if (titleRow) {
 		auto* spacer = titleRow->makeChild<Ling::Node>();
 		spacer->setFlexGrow(1.f);
 		spacer->setFlexShrink(1.f);
-		restoreBtn = SettingUi::btnOutline(titleRow, Lang::get(L"setting.restoreDefault"), [this]() {
+		restoreBtn = SettingUi::btnIconOutline(titleRow, Icon::Reset, [this]() {
 			if (!CommandKeys::anyCustomBinding()) return;   // 本来就是默认键位
 			this->capture_.end();          // 正在录制键位时先收尾（清掉转圈、恢复热键）
 			CommandKeys::resetBindings();
 			for (auto& row : this->rows) this->refreshRow(row.id);
 			this->syncRestoreState();
-		});
+		}, Lang::get(L"setting.restoreDefault"));
 		restoreBtn->setMarginLeft(SettingTheme::sp3);
 	}
 

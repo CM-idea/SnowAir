@@ -45,8 +45,9 @@ namespace Icon
 	inline constexpr const wchar_t* Eraser = L"\ue606";         // 橡皮擦
 	inline constexpr const wchar_t* Undo = L"\ue63f";           // 撤销
 	// 重做无工具栏按钮；History::redo + Ctrl+Y 仍可用。字库若日后补「重做」可再挂上。
-	inline constexpr const wchar_t* Redo = L"\ue60a";           // 重置（备用）
-	inline constexpr const wchar_t* Refresh = L"\ue60a";        // 刷新（字库里叫「重置 1」）
+	inline constexpr const wchar_t* Reset = L"\ue6a2";          // 重置（恢复默认图标按钮）
+	inline constexpr const wchar_t* Redo = Reset;               // 重置（原 e60a 已从新字库移除）
+	inline constexpr const wchar_t* Refresh = Reset;            // 刷新（无单独字形，沿用重置）
 	inline constexpr const wchar_t* LongShot = L"\ue608";       // 长截图
 	inline constexpr const wchar_t* Video = L"\ue630";          // 录屏
 	inline constexpr const wchar_t* Ocr = L"\ue61d";            // 识别文字
@@ -74,7 +75,14 @@ namespace Icon
 	inline constexpr const wchar_t* Hand = L"\ue614";           // 抓手
 	inline constexpr const wchar_t* Shadow = L"\ue61b";         // 阴影
 	inline constexpr const wchar_t* Html = L"\ue639";           // HTML
-	inline constexpr const wchar_t* Gif = L"\ue688";            // 录制动图（新字库，不再区分 GIF / WebP / APNG）
+	inline constexpr const wchar_t* Gif = L"\ue6a3";            // 录制动图：GIF
+	inline constexpr const wchar_t* Png = L"\ue6a5";            // 录制动图：APNG（用 PNG 字形）
+	inline constexpr const wchar_t* Webp = L"\ue6a6";           // 录制动图：WebP
+	// 录制动图按钮的图标跟随「动图格式」选项：0 GIF / 1 WebP / 2 APNG（PNG）。
+	inline constexpr const wchar_t* GifFormat(int format)
+	{
+		return format == 1 ? Webp : (format == 2 ? Png : Gif);
+	}
 	inline constexpr const wchar_t* Patina = L"\ue63c";         // 包浆
 	inline constexpr const wchar_t* RoundCorner = L"\ue61e";    // 圆角
 	inline constexpr const wchar_t* ArrowBoth = L"\ue61f";      // 双向箭头
@@ -177,6 +185,7 @@ namespace Icon
 	// —— 新字库 5228143 追加（e67c、e67d、e67e、e67f、e686）——
 	inline constexpr const wchar_t* Dimension = L"\ue67c";          // 尺寸
 	inline constexpr const wchar_t* ExplosionCloud = L"\ue67d";     // 爆裂（标注形态）
+	inline constexpr const wchar_t* Magnifier = L"\ue6a7";          // 放大镜（标注形态）
 	inline constexpr const wchar_t* ClipLink = L"\ue67e";           // 链接（剪切板类别）
 	inline constexpr const wchar_t* ClipMusic = L"\ue67f";          // 音乐（剪切板类别）
 	inline constexpr const wchar_t* ClipVideo = L"\ue686";          // 视频（剪切板类别）

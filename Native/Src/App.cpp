@@ -15,6 +15,7 @@
 #include "./Win/WinCap.h"
 #include "./Win/WinPin.h"
 #include "./Win/WinSetting.h"
+#include "./Win/HotkeyToast.h"
 #include "./Win/WinImageEdit.h"
 #include "./Win/ScreenCapture.h"
 #include "./Win/ClipPin.h"
@@ -131,7 +132,7 @@ namespace {
     }
 }
 
-void App::scheduleIdleRelease()
+void App::scheduleIdleRelease(int delayMs)
 {
     auto* lingApp = Ling::App::get();
     if (!lingApp) return;
@@ -139,8 +140,9 @@ void App::scheduleIdleRelease()
     // 用工作线程等一拍再回 UI 线程执行（DispatcherQueue 可以从任意线程投递）。
     const auto dq = lingApp->dq;
     const unsigned myGen = ++g_idleReleaseGen;
-    std::thread([dq, myGen]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kIdleReleaseDelayMs));
+    if (delayMs <= 0) delayMs = kIdleReleaseDelayMs;
+    std::thread([dq, myGen, delayMs]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
         dq.TryEnqueue([myGen]() {
             if (myGen != g_idleReleaseGen.load()) return;   // 期间又贴过：作废
             releaseIdleGraphicsNow();
@@ -229,6 +231,7 @@ void App::dispose()
     WinPin::dispose();
     WinCap::dispose();
     WinSetting::dispose();
+    HotkeyToast::dispose();
     // 标注复制缓冲里的形状可能还挂着设备资源，Ling::dispose 拆设备前先清掉
     AnnotHost::clearShapeClipboard();
     Lang::dispose();

@@ -51,6 +51,7 @@ namespace ToolInitial {
 		{ 2, Icon::Bubble,         L"tool.bubble",      true },   // LineBubble
 		{ 5, Icon::ExplosionCloud, L"tool.burst",       true },   // LineBurst
 		{ 3, Icon::Angle,          L"tool.angleAnnot",  true },   // LineAngle
+		{ 8, Icon::Magnifier,      L"tool.magnifier",   true },   // LineMagnifier
 		{ 1, Icon::WaveLine,       L"tool.waveLine",    true },   // LineWave
 	};
 	inline const std::vector<InitialChoice> kRectForms = {

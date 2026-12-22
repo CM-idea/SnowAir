@@ -5,11 +5,13 @@
 #include "../Tool/ToolSub.h"
 #include "../Tool/IconCodes.h"
 #include "../Tool/ToolbarTheme.h"
+#include "../Tool/DpiUtil.h"
 #include "../History.h"
 #include "../Shape/ShapeBase.h"
 #include "../Shape/ShapeText.h"
 #include "AnnotHost.h"
 #include "WinPin.h"
+#include "ImageTransform.h"
 #include "WinCap.h"
 #include "ClipPin.h"
 #include "PinMenu.h"
@@ -116,7 +118,7 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 	// 每张贴图的不透明度只属于它自己：新贴图一律 100%（不透明），
 	// 不沿用上一张贴图调过的值，也不做全局持久化。
 	opacityPercent = 100;
-	onMoved.add([this]() { if (editing) layoutTools(); refreshOcrPanel(); });
+	onMoved.add([this]() { adoptMonitorDpi(); if (editing) layoutTools(); refreshOcrPanel(); });
 	onDpiChanged.add([this]() {
 		dpiChanged = true;
 		// 图标布局按创建时的 dpi 定格（宽高 32*dpi、字号 18*dpi，见 makeHoverIcon），
@@ -155,10 +157,12 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 			return;
 		}
 		if (editing) {
-			// 编辑态普通滚轮仍归标注（避免与标注交互冲突）
-			if (!shapeHover) return;
+			// 编辑态普通滚轮仍归标注（避免与标注交互冲突）。
+			// 已选中的优先；未选中时只让刚画完的新标注悬停滚轮，其它旧标注仍须先点选（#259）。
 			auto imgPos = toImgPos(pos);
-			shapeHover->mouseWheel((float)imgPos.x, (float)imgPos.y, space > 0 ? (short)WHEEL_DELTA : (short)-WHEEL_DELTA);
+			if (auto* wheelShape = annotWheelTargetAt((float)imgPos.x, (float)imgPos.y))
+				wheelShape->mouseWheel((float)imgPos.x, (float)imgPos.y,
+					space > 0 ? (short)WHEEL_DELTA : (short)-WHEEL_DELTA);
 			return;
 		}
 		// 非编辑态：悬停滚轮按「功能设置 > 基本功能 > 滚动后执行」执行。
@@ -267,10 +271,15 @@ void WinPin::restoreLastClosed()
 		// 用 id + createdAt 做键：同一张图重新贴时会沿用 id 但刷新 createdAt，仍可再次恢复
 		const std::wstring key = it.id + L"@" + std::to_wstring(it.createdAt);
 		if (restoredPinKeys.count(key)) continue;
-		// 这张图现在就贴在桌面上（可能还没关）：不重复贴，留给下一次
+		// 这张图现在就贴在桌面上（可能还没关）：不重复贴，留给下一次。
+		// 被鼠标手势/系统最小化成图标态的贴图不算「正常在桌面上」：它没有任务栏按钮，
+		// ShowWindow(SW_SHOW) 也不会还原，历史恢复必须把它当作待恢复项交给下面的重建/
+		// pulseDuplicate 路径（#258）。
 		bool alreadyOpen = false;
 		for (const auto& p : winPins) {
-			if (p && !p->isClosed && p->pinHistoryId == it.id) { alreadyOpen = true; break; }
+			if (p && !p->isClosed && p->pinHistoryId == it.id && !IsIconic(p->hwnd)) {
+				alreadyOpen = true; break;
+			}
 		}
 		if (alreadyOpen) continue;
 		if (!Util::pinHistoryFile(it.id)) continue;   // 文件丢失 / 解码失败：跳过
@@ -294,7 +303,8 @@ void WinPin::toggleAllHidden()
 		}
 		else {
 			p->hiddenByFocus = false;
-			p->show();
+			if (p->hwnd && IsIconic(p->hwnd)) p->restore();
+			else p->show();
 		}
 	}
 	if (pinsHidden) ClipPin::hideAll();
@@ -329,6 +339,18 @@ void WinPin::applyWinSize()
 	w = static_cast<float>(newW);
 	h = static_cast<float>(newH);
 	SetWindowPos(hwnd, nullptr, 0, 0, newW, newH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+}
+
+void WinPin::adoptMonitorDpi()
+{
+	// 与 ToolbarWindow::adoptMonitorDpi 共用 DpiUtil 的同一套采纳逻辑：
+	// dpi 真变了才重推子节点，同一个 dpi 只处理一次。
+	DpiUtil::adoptWindowMonitorDpi(this, appliedDpi_, [this]() {
+		refreshDpiResources();
+		refresh();
+		if (editing) layoutTools();
+		refreshOcrPanel();
+	});
 }
 
 void WinPin::applyScale(float newScale, POINT anchor)
@@ -573,7 +595,9 @@ WinPin* WinPin::findDuplicate(int w, int h, uint64_t hash)
 		const auto sz = p->getImgSize();
 		if ((int)sz.width != w || (int)sz.height != h) continue;
 		// 已经画上标注的贴图不算「同一张」：用户可能正拿它当画板，
-		// 这时重新贴原图应该另开一张，而不是把他正在编辑的东西抖出来。
+		// 这时重新贴原图应该另开一张，而不是把他正在编辑的东西抖出来（正常可见时）。
+		// 但如果这张贴图已经被最小化、根本看不见：优先把原来那张（含标注）还原，
+		// 否则会新建一张普通贴图而把用户带标注的那张贴图永远留在图标态（#258）。
 		bool annotated = false;
 		if (p->history) {
 			for (auto& s : p->history->shapes) {
@@ -581,7 +605,7 @@ WinPin* WinPin::findDuplicate(int w, int h, uint64_t hash)
 				if (s && !s->isUndo && !s->isEphemeral()) { annotated = true; break; }
 			}
 		}
-		if (annotated) continue;
+		if (annotated && !IsIconic(p->hwnd)) continue;
 		return p.get();
 	}
 	return nullptr;
@@ -593,7 +617,15 @@ void WinPin::pulseDuplicate()
 {
 	if (!hwnd || isClosed) return;
 	hiddenByFocus = false;
-	if (!IsWindowVisible(hwnd)) show();
+	// 被最小化的贴图：IsWindowVisible 仍为 true（窗口只是收进了图标态），SW_SHOW 不会还原。
+	// 必须先 SW_RESTORE，再抬到置顶组最前/抖动，否则重复贴图或从历史记录点「贴屏」都找不回来（#258）。
+	if (IsIconic(hwnd)) {
+		restore();
+		RunLog::info(L"pin: restored from minimized");
+	}
+	else if (!IsWindowVisible(hwnd)) {
+		show();
+	}
 	PinShake::start(shakeState, hwnd, topMost);
 	// 贴图被抬到置顶组最前会把识别浮层压在下面：立刻把浮层抬回来
 	raiseOcrPanel();
@@ -708,6 +740,8 @@ void WinPin::adjustOpacityByWheel(float space)
 void WinPin::onCreated()
 {
 	disableBorderRadius();
+	// 与截图工具栏同一套：窗口落在哪块屏，就按那块屏的 dpi 采纳一次，再建图标/量尺寸。
+	adoptMonitorDpi();
 	// 置顶是这张图的不变量，不是建窗时设一次的属性：之后不论是系统壳层、第三方窗口管理器
 	// 还是本进程别的代码想把它移出置顶带，都会在窗口这里被改回去（见 TopMostGuard.h）。
 	// 菜单「取消置顶」后 want() 返回 false，守护自动让路。
@@ -1136,13 +1170,9 @@ void WinPin::layout()
 	const float hw = sw * 0.5f;
 	const float borderRad = (float)Setting::get()->getPinBorderRadius() * dpi;
 
-	// 取景：Direct = 整图；Crop/缩略图 = 等比 cover 取一块。统一用
-	//   client = f * (img - srcTopLeft)
-	// 这一个变换同时映射底图与标注（标注本就存的是图像坐标）。
-	float f = 1.f;
-	const D2D1_RECT_F src = cropSourceRect(f);
-	const D2D1::Matrix3x2F contentXform = D2D1::Matrix3x2F::Scale(f, f)
-		* D2D1::Matrix3x2F::Translation(-f * src.left, -f * src.top);
+	// 取景映射只有 annotToClientPt() 一份（内部走 cropSourceRect）：
+	// 底图、标注、命中检测、文字插入符全部用同一个变换。
+	const D2D1::Matrix3x2F contentXform = annotToClientMatrix();
 
 	// 画面层不透明度（最外层）：淡「底图 + 标注 + 边框」三者；
 	// 悬停按钮 / 缩放提示留在图层外（不变淡）。
@@ -1196,6 +1226,21 @@ void WinPin::layout()
 	// 识别浮层开着时，控件改由浮层镜像绘制（它压在贴图之上），这里不再重复画
 	if (!thumbnail && !(toolOcr && toolOcr->hwnd)) paintHoverChrome(ctx);
 	canvas->finishPaint();
+}
+
+D2D1_POINT_2F WinPin::annotToClientPt(float ax, float ay) const
+{
+	float f = 1.f;
+	const D2D1_RECT_F src = cropSourceRect(f);
+	return D2D1::Point2F((ax - src.left) * f, (ay - src.top) * f);
+}
+
+D2D1_POINT_2F WinPin::clientToAnnotPt(float cx, float cy) const
+{
+	float f = 1.f;
+	const D2D1_RECT_F src = cropSourceRect(f);
+	if (f < 1e-6f) f = 1.f;
+	return D2D1::Point2F(cx / f + src.left, cy / f + src.top);
 }
 
 D2D1_RECT_F WinPin::cropSourceRect(float& f) const
@@ -1515,7 +1560,11 @@ void WinPin::onKey(UINT key)
 	// 选中标注后：方向键微调位置（客户区像素换算成标注坐标，Shift 加速）
 	if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT) {
 		const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
-		const float d = (float)step / (scale > 0.f ? scale : 1.f);
+		// 客户区像素 → 标注坐标：用唯一映射的单位向量，别直接除 scale（取景倍率可能不同）。
+		const D2D1_POINT_2F unit0 = annotToClientPt(0.f, 0.f);
+		const D2D1_POINT_2F unit1 = annotToClientPt(1.f, 0.f);
+		const float unitPx = unit1.x - unit0.x;
+		const float d = static_cast<float>(step) / (unitPx > 0.001f ? unitPx : 1.f);
 		const float dx = (key == VK_LEFT) ? -d : (key == VK_RIGHT) ? d : 0.f;
 		const float dy = (key == VK_UP) ? -d : (key == VK_DOWN) ? d : 0.f;
 		if (nudgeSelectedAnnot(dx, dy)) return;
@@ -1561,7 +1610,8 @@ void WinPin::copyToClipboard()
 	std::vector<BYTE> pixels;
 	D2D1_SIZE_U size{};
 	if (!getAnnotPixels(pixels, size)) return;
-	Util::saveToClipboard((int)size.width, (int)size.height, pixels.data());
+	// getAnnotPixels 交出来的是 D2D 预乘 BGRA；透明圆角/投影的 24bpp CF_DIB 必须按预乘公式铺白底。
+	Util::saveToClipboard((int)size.width, (int)size.height, pixels.data(), false, true);
 	// 复制不再关闭贴图（用户确认）
 }
 
@@ -1830,11 +1880,11 @@ void WinPin::setOpacityPercent(int percent)
 }
 
 void WinPin::rotateImage90(bool clockwise) { applyImageTransform(clockwise ? 1 : -1, false); }
-void WinPin::mirrorImage(bool horizontal) { applyImageTransform(0, horizontal); }
+void WinPin::mirrorImage(bool horizontal) { applyImageTransform(0, horizontal, !horizontal); }
 
-void WinPin::applyImageTransform(int quarterTurns, bool flipH)
+void WinPin::applyImageTransform(int quarterTurns, bool flipH, bool flipV)
 {
-	if (quarterTurns == 0 && !flipH) return;
+	if (quarterTurns == 0 && !flipH && !flipV) return;
 	stopPinAnimation();
 	if (editing) finishEditing(true);
 	std::vector<BYTE> px;
@@ -1858,11 +1908,10 @@ void WinPin::applyImageTransform(int quarterTurns, bool flipH)
 		W = nW; H = nH;
 	}
 	if (flipH) {
-		for (int y = 0; y < H; ++y) {
-			BYTE* row = &px[(size_t)y * W * 4];
-			for (int x = 0; x < W / 2; ++x)
-				for (int c = 0; c < 4; ++c) std::swap(row[x * 4 + c], row[(W - 1 - x) * 4 + c]);
-		}
+		ImageTransform::flipHorizontal(px, W, H);
+	}
+	if (flipV) {
+		ImageTransform::flipVertical(px, W, H);
 	}
 
 	D2D1_BITMAP_PROPERTIES1 props{};
@@ -2004,7 +2053,16 @@ void WinPin::toggleOcrPanel()
 		// 后台线程会碰 WinRT（系统 OCR），先初始化 apartment；已初始化会抛，忽略即可。
 		// 与截图窗的 OCR 线程同一套前置。
 		try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+		if (!IsWindow(self)) {
+			App::scheduleIdleRelease();
+			return;
+		}
 		OcrResult result = OcrService::instance().recognize(imgW, imgH, px.data());
+		if (!IsWindow(self)) {
+			// onClosed 时本贴图的识别仍持着引擎锁，releaseIfIdle 被跳过；识别已结束，补收。
+			App::scheduleIdleRelease();
+			return;
+		}
 		auto* app = Ling::App::get();
 		if (!app) return;
 		app->dq.TryEnqueue([self, gen, imgW, imgH,

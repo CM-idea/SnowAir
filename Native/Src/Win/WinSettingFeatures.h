@@ -16,10 +16,9 @@ private:
 	void showTab(int index);
 	void buildBasic(Ling::Node* p);
 	void buildRecord(Ling::Node* p);
+	void buildQuickFloat(Ling::Node* p);   // 快捷浮窗：剪切板 / 浮窗尺寸 / 悬停预览设置
 	void buildOutput(Ling::Node* p);
-	void buildOcr(Ling::Node* p);
-	void buildTranslate(Ling::Node* p);
-	void buildRecognize(Ling::Node* p);   // 识别模型：文字识别 + 翻译模型两组
+	void buildRecognize(Ling::Node* p);   // 识别模型：无分组，按统一顺序排列
 	void buildOther(Ling::Node* p);
 	void showTrailDepthDialog(std::function<void(int)> onConfirm, std::function<void()> onCancel);
 	// 「文件保留天数 / 剪切板记录」的「自定义」：输入框内容按与截图回溯相同的规则解释
@@ -35,7 +34,7 @@ private:
 	// 延迟到调度队列再重建：调用点若位于卡片内按钮/下拉自身的回调中，同步 removeAllChildren
 	// 会在事件派发中途销毁正在执行回调的控件（同 WinSettingHistory 筛选下拉的处理）。
 	void deferRebuildTab(int index);
-	// 「恢复默认」的置灰：当前子页各项都还在出厂值 → 灰字且点击不做事（与外观页同款口径）
+	// 「恢复默认」的置灰：当前子页各项都还在出厂值 → 灰色图标且点击不做事（与外观页同款口径）
 	void syncRestoreState();
 
 	// —— 鼠标轨迹 / 单击效果预览 ——
@@ -60,7 +59,7 @@ private:
 	bool ensurePreviewCursorBitmap();
 	ID2D1SolidColorBrush* ensurePreviewBrush();
 private:
-	std::array<Ling::Node*, 5> tabs{};
+	std::array<Ling::Node*, 6> tabs{};
 	SettingUi::SegmentedPillsRef segPills;   // 分段胶囊 Tab（滑动指示）
 	Ling::Button* restoreBtn{ nullptr };
 	int tabIndex{ 0 };

@@ -10,16 +10,27 @@
 #include "../Win/WinPin.h"
 #include "../Win/ClipPin.h"
 #include "../Win/WinImageEdit.h"
+#include "../App.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <thread>
 #include <unordered_map>
 
 namespace {
+
+// 刚安装完成时的介绍展开不受用户设置影响：临时把“悬停模式 + 自动收回 + 启用”
+// 提供给插件读取，让它短暂展开再收回（约 3 秒）。结束后再让插件重读真实设置。
+// Closing 用来让插件从悬停模式切走、收起提示；不用 toggle，因为此时插件自己的
+// 3 秒 peek 可能已经先收起，再 toggle 反而会把它重新打开。
+enum class RackInstallIntroPhase { None, Opening, Closing };
+RackInstallIntroPhase g_rackInstallIntro{ RackInstallIntroPhase::None };
+constexpr int kRackInstallIntroMs = 3000;
 
 void showMenu(void*, const SnowAirMenuItem* items, int count, int x, int y,
               void* pluginUser, SnowAirMenuSelect onSelect)
@@ -900,6 +911,10 @@ int themeDark(void*)
 
 bool configBool(void*, const wchar_t* key, bool def)
 {
+    if (g_rackInstallIntro == RackInstallIntroPhase::Opening && key) {
+        if (_wcsicmp(key, L"rack.enabled") == 0) return true;
+        if (_wcsicmp(key, L"rack.auto_retract") == 0) return true;
+    }
     auto* s = Setting::get();
     return s && key ? s->getRackFlag(key, def) : def;
 }
@@ -911,6 +926,18 @@ void setConfigBool(void*, const wchar_t* key, bool value)
 
 int configInt(void*, const wchar_t* key, int def)
 {
+    if (g_rackInstallIntro == RackInstallIntroPhase::Opening && key) {
+        // 0 = 悬停展开模式：会绕过快捷键/常驻模式下“手动隐藏”的拦截并启用自动收回。
+        if (_wcsicmp(key, L"rack.display_mode") == 0) return 0;
+        // 固定短一点的回首时间；提示到 3 秒时由下面主动收起。
+        if (_wcsicmp(key, L"rack.auto_hide_ms") == 0) return 500;
+    }
+    if (g_rackInstallIntro == RackInstallIntroPhase::Closing && key &&
+        _wcsicmp(key, L"rack.display_mode") == 0) {
+        // 暂时切到快捷键模式：OnConfigChanged 会无条件收起提示，不依赖 peek 与
+        // 定时器的先后顺序；紧接着再重读真实显示方式。
+        return 1;
+    }
     auto* s = Setting::get();
     return s && key ? s->getRackInt(key, def) : def;
 }
@@ -993,13 +1020,6 @@ int rackPreviewPinned(void* user)
     return static_cast<PluginHost*>(user)->rackPreviewPinnedForHost() ? 1 : 0;
 }
 
-std::filesystem::path exeDir()
-{
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    return std::filesystem::path(path).parent_path();
-}
-
 } /* namespace */
 
 /*
@@ -1033,6 +1053,50 @@ extern "C" __declspec(dllexport) int SnowAirEntryAnimated(void*, int index)
     std::wstring path = it.filePath;
     if (path.empty() && !it.files.empty()) path = it.files.front();
     return (!path.empty() && Util::isAnimatedImage(path)) ? 1 : 0;
+}
+
+/*
+ * 可选导出：收藏 / 置顶状态与宿主剪切板共用同一份数据。
+ * flags: bit0 = 收藏（历史 store 的 favorites），bit1 = 置顶
+ *        （剪贴板条目写库里的 pinned，历史/截图条目写本地 pinned 表）。
+ */
+extern "C" __declspec(dllexport) int SnowAirEntryFlags(void*, int index)
+{
+    ensureEntries();
+    if (index < 0 || index >= static_cast<int>(g_entries.size())) return 0;
+    const auto& it = g_entries[static_cast<size_t>(index)];
+    auto* s = Setting::get();
+    if (!s) return 0;
+    int flags = 0;
+    if (s->isFavoriteItem(it)) flags |= 1;
+    if (it.source == L"clipboard") {
+        const auto found = g_clipById.find(it.id);
+        if (found != g_clipById.end() && found->second && found->second->pinned) flags |= 2;
+    } else if (s->isHistoryItemPinned(it)) {
+        flags |= 2;
+    }
+    return flags;
+}
+
+extern "C" __declspec(dllexport) int SnowAirEntrySetFlag(void*, int index, int flag, int on)
+{
+    ensureEntries();
+    if (index < 0 || index >= static_cast<int>(g_entries.size())) return 0;
+    const auto& it = g_entries[static_cast<size_t>(index)];
+    auto* s = Setting::get();
+    if (!s) return 0;
+    const bool value = on != 0;
+    if (flag & 1) s->setItemFavorite(it, value);
+    if (flag & 2) {
+        if (it.source == L"clipboard") {
+            if (!s->setClipboardPinned(it.id, value)) return 0;
+            /* 剪贴板页的 pinned 字段 / 排序已经变了：让下一次 entry_get 重新取。 */
+            clipPageReset();
+        } else {
+            s->setHistoryItemPinned(it, value);
+        }
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) int SnowAirClipboardApplyFilter(void*, int kind,
@@ -1171,16 +1235,36 @@ void PluginHost::init()
         module_ = nullptr;
         return;
     }
-    // Peek only for the first run after a fresh install, never on ordinary
-    // SnowAir starts. The installer may also drop .show-intro explicitly.
+    // 首次加载（手动安装尚未提示过）或安装器放下的 .show-intro 都提示。
+    // 插件库每次新装 / 重装会在 init 前把 rack.install_seen 置回 false，所以
+    // 重装也会提示；更新保持已提示状态，不弹。
     auto* setting = Setting::get();
     const bool firstInstall =
         setting && !setting->getRackFlag(L"rack.install_seen", false);
     const auto intro = PluginPaths::root() / L"rack" / L".show-intro";
     if (firstInstall || std::filesystem::exists(intro, ec)) {
+        // 这是“已经安装好了”的提示，必须展开约 3 秒再收回，不能因为显示方式=
+        // 快捷键切换/常驻显示，或用户改过自动收回时间而被隐藏/常驻。
+        g_rackInstallIntro = RackInstallIntroPhase::Opening;
         if (plugin_->on_setting_changed) plugin_->on_setting_changed(L"rack.intro");
+        g_rackInstallIntro = RackInstallIntroPhase::None;
         if (setting) setting->setRackFlag(L"rack.install_seen", true);
         std::filesystem::remove(intro, ec);
+        // 插件已经把提示所需的临时配置读进自己的 config_。到 3 秒时先让当前展开的
+        // 提示收起，再让它重读真实设置（快捷键切换保持收回，悬停模式照旧按悬停走，
+        // 常驻模式恢复为常驻）。
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kRackInstallIntroMs));
+            if (auto* app = Ling::App::get()) {
+                app->dq.TryEnqueue([]() {
+                    auto& host = PluginHost::instance();
+                    g_rackInstallIntro = RackInstallIntroPhase::Closing;
+                    host.onSettingChanged(L"rack.display_mode");
+                    g_rackInstallIntro = RackInstallIntroPhase::None;
+                    host.onSettingChanged(L"rack.display_mode");
+                });
+            }
+        }).detach();
     } else {
         dbg(L"rack plugin started silently");
     }

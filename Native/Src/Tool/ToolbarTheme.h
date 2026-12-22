@@ -19,6 +19,10 @@ namespace ToolbarTheme
 	inline constexpr float iconGap{ 20.f };
 	// 分隔线本体到两侧按钮本体的间距（线侧 margin = splitterGap - 按钮 hoverInset）
 	inline constexpr float splitterGap{ 12.f };
+	// 工具栏分隔线统一规格（以截图工具栏为标准）：1×18 细竖线，在 42 高的工具栏槽内垂直居中。
+	// 截图栏 / 长截图栏 / 录屏栏 / 图片编辑底栏全部从这里取值，勿再各自写一套。
+	inline constexpr float splitterWidth{ 1.f };
+	inline constexpr float splitterHeight{ 18.f };
 
 	// 属性栏 / 色板：左右各 16，项间距 16
 	inline float propPad{ 12.f };

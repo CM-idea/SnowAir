@@ -105,6 +105,10 @@ public:
 	// 1 = 文本重排（整段可编辑文本框）
 	int getOcrResultMode();
 	void setOcrResultMode(int v);
+	// OCR/翻译有结果后，完成/回车/双击空白/无选区的 Ctrl+C 自动复制结果文字（默认开启）。
+	// 关闭后这些动作只复制截图本身；结果面板右上角的复制按钮不受影响。
+	bool getOcrAutoCopyResult();
+	void setOcrAutoCopyResult(bool on);
 	// 贴图时同时复制 OCR/翻译面板里的文字（默认关闭）
 	bool getPinCopyOcrText();
 	void setPinCopyOcrText(bool on);
@@ -120,7 +124,7 @@ public:
 	void setTranslateSourceLang(const std::wstring& v);
 	std::wstring getTranslateTargetLang();
 	void setTranslateTargetLang(const std::wstring& v);
-	// 截图翻译的目标语言：未选择时走自动方向（UI 显示「选择目标语言」）。
+	// 截图翻译的目标语言：仅本次截图有效、不落盘；每次新截图重置为 auto，由自动方向决定。
 	std::wstring getCapTranslateTargetLang();
 	void setCapTranslateTargetLang(const std::wstring& v);
 	bool getTranslateDictMode();
@@ -139,7 +143,7 @@ public:
 	// 「快捷键提示」：工具栏停悬文字后追加当前键位（"形状" → "形状（1）"）。默认关闭
 	bool getHotkeyTip();
 	void setHotkeyTip(bool on);
-	// 「全屏参考线」：开启后截图时的十字光标换成贯穿全屏的十字细线（0.5px）。默认关闭
+	// 「全屏参考线」：开启后截图框选时在十字光标后面显示贯穿全屏的 1px 十字参考线。默认关闭
 	bool getCaptureGuideLines();
 	void setCaptureGuideLines(bool on);
 
@@ -161,8 +165,11 @@ public:
 	// 全屏窗口时关闭全局热键：检测到其他程序全屏（游戏/视频/演示）时暂停热键，退出后恢复
 	bool getPauseHotkeysFullscreen();
 	void setPauseHotkeysFullscreen(bool on);
-	// 由全屏检测驱动：暂时摘掉 / 重新装回全部全局热键（幂等）
+	// 由全屏检测驱动：暂停 / 恢复其他全局热键（「开关热键」始终保留，可临时打开它们）
 	void setHotkeysSuppressed(bool on);
+	// 热键开关（临时停用其他全局热键）：true 时只保留 toggle_hotkeys 这一条；不落盘，重启恢复
+	bool isHotkeysMuted() const { return hotkeysMuted_; }
+	void toggleHotkeysMuted();
 	bool getPinAutoOcr();
 	void setPinAutoOcr(bool on);
 	bool getPinAutoFit();
@@ -199,10 +206,14 @@ public:
 	// 悬停预览：历史记录 / 剪切板卡片停悬时弹出预览（默认关闭）
 	bool getHoverPreview();
 	void setHoverPreview(bool on);
-	// 记住浮窗尺寸：拖过快捷翻译 / 剪切板的边角后，下次呼出沿用上次的尺寸（默认关闭）
+	// 记住浮窗尺寸：拖过快捷翻译 / 剪切板的边角后，下次呼出沿用上次的尺寸（默认关闭）。
+	// 关闭后不记录也不沿用：旧尺寸立即清空，下次打开恢复默认尺寸。
 	bool getRememberFloatSize();
 	void setRememberFloatSize(bool on);
-	// 记住的浮窗尺寸（逻辑像素）；<= 0 = 没存过。只在上面开关打开时使用。
+	// 快捷浮窗呼出位置：0 默认（鼠标居中）/ 1 中下 ↓ / 2 中上 ↑ / 3 右上 ↗ / 4 右下 ↘
+	int getClipboardFloatPosition();
+	void setClipboardFloatPosition(int v);
+	// 记住的浮窗尺寸（逻辑像素）；<= 0 = 没存过 / 开关关闭。只在上面开关打开时读写。
 	int getClipboardPanelW();
 	int getClipboardPanelH();
 	void setClipboardPanelSize(int w, int h);
@@ -228,8 +239,9 @@ public:
 	// 关闭时焦点窗口截图仍按「手动保存文件名格式」命名。
 	bool getSaveWindowName();
 	void setSaveWindowName(bool on);
-	// 剪切板输出方式：
-	// 0 单击连续 / 1 单击合并 / 2 双击连续 / 3 双击合并。
+	// 剪切板输出设置（两个维度合存在一个值里）：
+	// bit0 输出模式：0 连续 / 1 合并；bit1 双击输出：0 关（单击输出）/ 1 开（双击输出）。
+	// 即 0 单击连续 / 1 单击合并 / 2 双击连续 / 3 双击合并。
 	// 连续 = 图片/文字分两次粘；合并 = 图片/文字一次粘。
 	int getClipboardOutputMode();
 	void setClipboardOutputMode(int v);
@@ -243,13 +255,15 @@ public:
 	void restoreFunctionScreenshotDefaults();
 	// 「功能设置」各子页的「恢复默认」：逐项写回该子页的出厂值（清掉用户覆盖项）
 	void restoreFunctionRecordDefaults();     // 视频录制
+	void restoreFunctionQuickFloatDefaults(); // 快捷浮窗
 	void restoreFunctionOutputDefaults();     // 文件输出
 	void restoreFunctionOcrDefaults();        // 文本识别
 	void restoreFunctionTranslateDefaults(); // 翻译
 	void restoreFunctionOtherDefaults();      // 其他功能（原「其他外观」的开关）
-	// 与上面 6 个 restore 成对：该子页是否仍是出厂值（供「恢复默认」按钮置灰）
+	// 与上面的 restore 成对：该子页是否仍是出厂值（供「恢复默认」按钮置灰）
 	bool functionScreenshotAtDefaults();
 	bool functionRecordAtDefaults();
+	bool functionQuickFloatAtDefaults();
 	bool functionOutputAtDefaults();
 	bool functionOcrAtDefaults();
 	bool functionTranslateAtDefaults();
@@ -477,6 +491,23 @@ public:
 
 	// —— 剪切板历史 ——
 	// 只记录文本与图片；图片落盘到 dataPath\Clipboard，文本直接存索引（不限条数）
+	// 图文卡里的一个内容块：纯文字，或一张图片。按原始复制顺序排列，
+	// 让卡片 / 悬停预览 / 整体复制都按真实顺序还原 [文字、图片、文字] 这类混排内容。
+	struct ClipboardPart {
+		bool image{ false };
+		std::wstring text;
+		std::wstring imagePath;
+		int imageW{ 0 };
+		int imageH{ 0 };
+	};
+	// 采集剪贴板时用的临时结构：图片先以像素形式交给 Setting 落盘。
+	struct ClipboardPartInput {
+		bool image{ false };
+		std::wstring text;
+		int width{ 0 };
+		int height{ 0 };
+		std::vector<BYTE> pixels;
+	};
 	struct ClipboardItem {
 		std::wstring id;
 		std::wstring type;      // "text" / "image" / "files"
@@ -501,11 +532,22 @@ public:
 		// 原始复制里图片在文字前面（true）还是文字在图片前面（false）：
 		// 点卡片整体输出 / 复制成富文本时按这个顺序排。
 		bool imageFirst{ true };
+		// 多个图文块的原始顺序；imagePath/imageW/imageH/imageFirst 仍保存第一张图，
+		// 供旧逻辑、OCR 与老数据兼容。空 = 老的单图 / 纯文字条目。
+		std::vector<ClipboardPart> parts;
 		// 来源进程的 exe 完整路径（仅剪贴板条目；用来在卡片上显示来源应用图标）。
 		// 老数据 / 取不到来源时为空。
 		std::wstring sourceApp;
 		// 置顶：固定在列表最上面（仅剪贴板条目；置顶卡片顶部画绿线）
 		bool pinned{ false };
+		// —— 轻量分页（ClipboardQuery 列表）——
+		// 卡片只画前三行正文：列表页只读 text 的前 N 个字符，真实全文在复制 / 悬停预览时
+		// 才按 id 用 clipboardDbGetText() 补取（text 列可能非常大，不随每页 100 条一起搬进内存）。
+		bool textTruncated{ false };
+		// 全文 UTF-8 字节数：SQLite 在轻量分页里顺带算出，卡片显示大小时不用再扫全文。
+		unsigned long long textBytes{ 0 };
+		// 库里的文字细分类型（0 纯文字 / 1 色值 / 2 链接；-1 = 未读，按已加载的正文现算）
+		int textKind{ -1 };
 	};
 	std::filesystem::path getClipboardDir();
 	std::filesystem::path getPinHistoryDir();
@@ -548,8 +590,13 @@ public:
 	// 自检（--selftest）：搜索 WHERE 子句 + snowair_initials 在临时内存库上跑一遍。
 	// 返回 0 = 通过，非 0 = 失败步骤号（写进自检日志便于定位）
 	static int selfTestClipboardSearchSql();
+	// 自检：HTML 富文本按原始顺序拆块 + parts JSON 往返。返回 0 = 通过，非 0 = 失败步骤号。
+	static int selfTestClipboardRichParts();
 	bool clipboardDbQueryPage(const ClipboardQuery& query, size_t offset, size_t limit,
-		std::vector<ClipboardItem>& out, size_t* rawCount = nullptr);
+		std::vector<ClipboardItem>& out, size_t* rawCount = nullptr,
+		size_t textPreviewChars = 0);
+	// 轻量分页里 text 只有前 N 个字符：按 id 取回完整正文（复制 / 悬停预览用）。
+	bool clipboardDbGetText(const std::wstring& id, std::wstring& out);
 	bool clipboardDbAllIds(std::set<std::wstring>& out);
 	// 所有标签 → 条目数（只读 tags 列，不读正文；标签筛选面板用）
 	bool clipboardDbTagCounts(std::map<std::wstring, int>& out);
@@ -584,10 +631,11 @@ public:
 	bool setClipboardText(const std::wstring& id, const std::wstring& text);
 	void addClipboardImage(int w, int h, const std::vector<BYTE>& bgra,
 		const std::wstring& sourceApp = L"");
-	// 文字 + 图片同一次复制：合成**一条**记录，卡片上带缩略图（点图 / 点字 / 点卡片分别输出）
-	void addClipboardTextWithImage(const std::wstring& text, int w, int h,
-		const std::vector<BYTE>& bgra, const std::wstring& sourceApp = L"",
-		bool imageFirst = true);
+	// 同一次复制里按原始顺序排列的文字 / 多张图片，合成一条图文卡。
+	// text 是 CF_UNICODETEXT 的纯文字全文（搜索与「只复制文字」用）。
+	void addClipboardRich(const std::wstring& text,
+		const std::vector<ClipboardPartInput>& parts,
+		const std::wstring& sourceApp = L"");
 	// 文件列表（资源管理器 / Word / PPT 等复制的文件）：只记路径，可以一次多个
 	void addClipboardFiles(const std::vector<std::wstring>& files,
 		const std::wstring& sourceApp = L"");
@@ -715,6 +763,8 @@ private:
 	void startCaptureDelay();
 	void cancelCaptureDelay();
 	JsonObject featuresObj();
+	// 清掉已记录的快捷翻译 / 剪切板浮窗尺寸；返回是否确实清理了旧记录。
+	bool forgetFloatSizeKeys();
 	JsonObject getToolObj(const std::wstring& tool);
 	std::filesystem::path initDataPath();
 	std::filesystem::path initConfigPath();
@@ -758,4 +808,8 @@ private:
 	UINT_PTR captureDelayTimer{ 0 };
 	// 全屏窗口检测把全局热键临时摘掉了（退出全屏后自动恢复）
 	bool hotkeysSuppressed_{ false };
+	// 在「全屏停用热键」生效期间，用「开关热键」临时打开热键（退出全屏后清掉）
+	bool hotkeysFullscreenOverride_{ false };
+	// 用户用「热键开关」临时停用了其他全局热键（只保留这个开关热键）
+	bool hotkeysMuted_{ false };
 };

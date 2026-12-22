@@ -43,6 +43,9 @@ public:
 	void syncClickOverlay();
 	void startMp4(bool useSpeaker, bool useMic);
 	void startGif();
+	// 先给采集线程发收工信号（幂等）：UI 收框/收工具栏的同时它就结束等拍，不再多抓一帧。
+	// 真正的 join 仍在 stop() 里做（stop() 也会再置一次 isFinish）。
+	void requestStop();
 	// 录制中选区被挪动：把「相对开录时的平移量」交给采集线程，让录出来的画面跟着选区走
 	void syncCaptureMove();
 	// 录屏期间「选区能跨过去的那几块屏」（虚拟桌面坐标）：只有与 targetDesk 所在屏挂在**同一个

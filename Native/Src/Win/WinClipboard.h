@@ -99,7 +99,7 @@ private:
 	// secondShown >= 0：图文卡整体输出时先粘一部分（按原始顺序），
 	// 随后后台再补粘另一部分（secondPart：1 = 文字，2 = 图片）。
 	// 有些接收端一次粘贴只认图片或只认文字，分开两次粘两边都能收到。
-	void BeginPaste(int secondShown = -1, int secondPart = 0);
+	void BeginPaste(int secondShown = -1, std::vector<int> secondParts = {});
 	void PasteShown(int shownIndex);
 	void PasteShownPart(int shownIndex, int part);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
@@ -125,9 +125,17 @@ private:
 	// 可见行的正文实测并回填（含后续行 top 的前缀和修正），返回修正后的卡高。
 	float MeasureVisibleRow(int shownIndex);
 	float CardHeightLogical(const Entry& item, float textContentH) const;
-	// 文字卡附带图片的缩略图尺寸（逻辑像素）：按原图比例装进 100×100 以内，
+	// 图文卡里单张图片的缩略图尺寸（逻辑像素）：按原图比例装进 80×80 以内，
 	// 极端扁 / 窄的图给一个最小边，保证还点得中。
-	D2D1_SIZE_F AttachedThumbSize(const Entry& item) const;
+	D2D1_SIZE_F AttachedThumbSize(int w, int h) const;
+	// 图文卡某一块的文字：老数据只有整段正文可用，优先取按需补全的全文。
+	const std::wstring& PartText(const Entry& item, size_t index) const;
+	bool HasImageParts(const Entry& item) const;
+	// 未实测时按字符宽度粗估整张图文卡的内容高度（逻辑像素）。
+	float EstimatePartsHeight(const Entry& item) const;
+	// 图文卡仍是「图片在左、文字在右」：这些量出左侧缩略图列宽 / 高（逻辑像素）。
+	float PartsImageColumnWidth(const Entry& item) const;
+	float PartsImageColumnHeight(const Entry& item) const;
 	// 按当前窗口尺寸算头部/列表矩形、栏数与栏宽；宽度变化时作废旧的字号测量。
 	void UpdateMetrics();
 	// 只算栏数 / 栏宽 / 卡片正文宽（头部与卡片重排共用同一份）。
@@ -330,14 +338,22 @@ private:
 		// 文字条目附带的一张图（同一次复制里既有文字又有位图）：卡片右侧画缩略图，
 		// 点缩略图只复制图、点正文只复制文字、点卡片其余部分两者一起复制。
 		std::wstring attachedImage;
-		int attachedW{ 0 };
-		int attachedH{ 0 };
-		bool attachedImageFirst{ true };   // 原始复制里图片在文字前面
+		// 图文卡按原始复制顺序排列的内容块（文字 / 图片）；纯文字卡为空。
+		// 新数据直接来自 ClipboardItem::parts；老的单图数据在这里按 imageFirst 合成两块。
+		std::vector<Setting::ClipboardPart> parts;
+		// 老数据（只有 text + imageFirst）的文字块取自可能被轻量分页截断的正文，
+		// 需要显示 / 复制时改用 FullBody。
+		bool partsTextFromBody{ false };
 		// measuredH 是在哪个「卡片内容宽」下量的：栏宽变了就作废，否则会把上一档的
 		// 折行高度带进新的栏宽里（窄栏正文被截掉、宽栏留一大片空）。
 		float measuredW{ -1.f };
+		// 图文卡各块（与 parts 对齐）在 measuredW 下缓存的文字实测高度（逻辑像素，图片块为 0）。
+		std::vector<float> partH;
 
 		const std::wstring& body() const { return clip ? clip->text : item.text; }
+		// 轻量分页只加载了正文前 N 个字符：全文按需从库里补取后缓存在这里。
+		mutable std::wstring fullBody;
+		mutable bool fullBodyLoaded{ false };
 	};
 	std::vector<Entry> items_;
 	// 已加载的剪切板页（deque：Entry.clip 指向的元素地址在追加时保持稳定）。
@@ -362,6 +378,7 @@ private:
 	winrt::event_token clipboardContentToken_{};
 	bool clipboardContentSubscribed_{ false };
 	bool clipboardRefreshQueued_{ false };
+	bool pruneDeferred_{ false };
 
 	struct TagCache
 	{
@@ -371,6 +388,8 @@ private:
 	Entry MakeClipboardEntry(const Setting::ClipboardItem& c, TagCache& tags);
 	Entry MakeHistoryEntry(const Setting::HistoryItem& h,
 		const std::vector<std::wstring>& itemTags, TagCache& tags);
+	// 拿到能复制/预览的完整正文：轻量分页的条目只在第一次需要时按 id 从库里补取全文。
+	const std::wstring& FullBody(const Entry& item) const;
 	TagCache MakeTagCache() const;
 	const std::wstring& SourceTagOf(TagCache& tags, const std::wstring& src) const;
 	void BuildClipboardQuery();
@@ -416,7 +435,7 @@ private:
 	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发
 	int pasteRetries_{ 0 };          // 前台仍是面板时的重试次数（有限次，超时放弃）
 	int pendingSecondShown_{ -1 };    // 第一次粘完、稍后还要补粘另一部分的行号
-	int pendingSecondPart_{ 0 };      // 补粘的是哪部分：1 = 文字，2 = 图片
+	std::vector<int> pendingSecondParts_;   // 第一次粘完后按顺序补粘的块（part 编码，见 CopyItemPart）
 	bool fadeIn_{ true };             // 当前这段动画是淡入还是淡出
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
@@ -495,8 +514,6 @@ private:
 	float tagFilterContentH_{ 0.f };
 	D2D1_RECT_F tagFilterPanelRect_{};
 	int hoverTagFilterRow_{ -1 };
-	int tagFilterScroll_{ 0 };             // 下拉列表滚动（按行）
-	int tagFilterRowCount_{ 0 };          // 可见行数
 	// 筛选胶囊的删除确认（点悬停小 × 后出现）
 	std::wstring tagDeleteName_;
 	D2D1_RECT_F tagDeleteCardRect_{};
@@ -517,13 +534,11 @@ private:
 	std::vector<int> rowRectIndex_;
 	std::vector<D2D1_RECT_F> rowTagRects_;
 	std::vector<int> rowTagOwners_;
-	std::vector<std::wstring> rowTagTexts_;   // 与 rowTagRects_ 对齐：悬停提示用
-	// 文字卡上附带图片的两个可点区域：缩略图（只复制图）与正文（只复制文字）；
-	// 两个都没命中时点卡片按「整体」处理。
-	std::vector<D2D1_RECT_F> rowThumbRects_;
-	std::vector<int> rowThumbOwners_;
-	std::vector<D2D1_RECT_F> rowBodyRects_;
-	std::vector<int> rowBodyOwners_;
+	// 图文卡里每个内容块（文字 / 图片）的命中区：点哪块只输出哪块，
+	// 悬停哪块只预览哪块；都没命中时点 / 停卡片其余部分按「整体」处理。
+	std::vector<D2D1_RECT_F> rowPartRects_;
+	std::vector<int> rowPartOwners_;
+	std::vector<int> rowPartIndices_;
 	// 色值卡里的两行（HEX / RGB）：点哪行就输出哪一行的格式
 	std::vector<D2D1_RECT_F> colorLineRects_;
 	std::vector<std::wstring> colorLineTexts_;
@@ -534,6 +549,8 @@ private:
 	// 停悬预览（大图 / 文字 / 文件；独立窗口，和设置页历史记录共用实现）
 	std::unique_ptr<ShotPreview> hoverPreview_;
 	int hoverPreviewShown_{ -1 };
+	int hoverPreviewPart_{ -1 };   // -1 = 整张卡；>=0 = 图文卡里的块下标
+	int hoverPart_{ -1 };          // 当前鼠标停在该卡的第几块（-1 = 卡片空白 / 纯文字卡）
 	// 双击输出模式下，单击卡片打开的临时预览（shown 下标）；与悬停预览开关无关。
 	int clickPreviewShown_{ -1 };
 	// 单击关闭临时预览后，鼠标还停在同一张卡上时不要立刻被「悬停预览」重新弹出来

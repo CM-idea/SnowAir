@@ -2446,6 +2446,21 @@ Ling::Button* btnOutline(Ling::Node* parent, const std::wstring& text,
 {
     return makeBtn(parent, text, onClick, w, BtnVariant::Outline);
 }
+Ling::Button* btnIconOutline(Ling::Node* parent, const std::wstring& glyph,
+                             std::function<void()> onClick, const std::wstring& tip)
+{
+    auto* b = btnOutline(parent, glyph, std::move(onClick));
+    b->setFontFamily(Icon::Family);
+    b->setFontSize(16.f);
+    b->setWidth(SettingTheme::ctrlH);
+    b->setHeight(SettingTheme::ctrlH);
+    b->setPadding(0.f, 0.f, 0.f, 0.f);
+    b->setFlexShrink(0.f);
+    if (!tip.empty()) {
+        if (auto* ht = helpTip()) ht->bind(b, tip);
+    }
+    return b;
+}
 Ling::Button* btnGhost(Ling::Node* parent, const std::wstring& text,
                        std::function<void()> onClick, float w)
 {

@@ -163,6 +163,31 @@ namespace
 		return ok && elevation.TokenIsElevated != 0;
 	}
 
+	// 进程完整性级别（Low / Medium / High / System）。托盘图标由 Shell_NotifyIcon 注册：
+	// Explorer 跑在 High 而本进程只是 Medium 时会被 UIPI 拒绝 → 能启动但托盘没有图标。
+	// 写进启动日志，以后再遇到「打开没有图标」能一眼看清是不是完整性不匹配。
+	std::wstring processIntegrity()
+	{
+		HANDLE token = nullptr;
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"unknown";
+		DWORD size = 0;
+		GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+		std::vector<BYTE> buf(size);
+		std::wstring result = L"unknown";
+		if (size && GetTokenInformation(token, TokenIntegrityLevel, buf.data(), size, &size)) {
+			const auto* label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+			const DWORD count = *GetSidSubAuthorityCount(label->Label.Sid);
+			const DWORD rid = count ? *GetSidSubAuthority(label->Label.Sid, count - 1) : 0;
+			if (rid == SECURITY_MANDATORY_LOW_RID) result = L"low";
+			else if (rid == SECURITY_MANDATORY_MEDIUM_RID) result = L"medium";
+			else if (rid == SECURITY_MANDATORY_HIGH_RID) result = L"high";
+			else if (rid >= SECURITY_MANDATORY_SYSTEM_RID) result = L"system";
+			else result = wfmt(L"0x%lx", (unsigned long)rid);
+		}
+		CloseHandle(token);
+		return result;
+	}
+
 	std::wstring windowsSummary()
 	{
 		OSVERSIONINFOW vi{};
@@ -337,8 +362,9 @@ namespace RunLog
 				(double)mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0),
 				(double)mem.ullAvailPhys / (1024.0 * 1024.0 * 1024.0)));
 		}
-		info(wfmt(L"session: remote=%d elevated=%d",
-			GetSystemMetrics(SM_REMOTESESSION) ? 1 : 0, processElevated() ? 1 : 0));
+		info(wfmt(L"session: remote=%d elevated=%d integrity=%s",
+			GetSystemMetrics(SM_REMOTESESSION) ? 1 : 0, processElevated() ? 1 : 0,
+			processIntegrity().c_str()));
 		info(L"locale: " + localeSummary());
 
 		const UINT systemDpi = GetDpiForSystem();

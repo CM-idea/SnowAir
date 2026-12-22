@@ -1404,6 +1404,8 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 			saveSessions();
 			refreshHistoryList();
 			});
+		// 页面在翻译途中被关掉/切走时，析构里的 release 可能先跑完；翻译线程真正结束时如果页面已经没了，再收一次。
+		if (weak.expired()) BergamotEngine::release();
 		});
 }
 

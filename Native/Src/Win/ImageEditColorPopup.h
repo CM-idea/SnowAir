@@ -34,6 +34,8 @@ public:
     void setFloatingColor(uint32_t rgba, int percent);
     // 截图浮窗模式下更新气泡箭头位置 / 朝向 / 是否隐藏描边。
     void setFloatingBubble(float arrowX, bool tipDown, bool borderless);
+    // 点选底部预设色后是否顺带收起面板（截图工具栏用：选完色立即回画布，少一层干扰）。
+    void setCloseOnPreset(bool on);
     // 吸色开始/结束通知（用于临时把截图压暗层排除出抓屏）。
     void setPickingChanged(std::function<void(bool)> changed);
     void cancelPicking();

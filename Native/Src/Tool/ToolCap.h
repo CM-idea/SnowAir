@@ -160,8 +160,6 @@ private:
 	static constexpr float toolbarRadius{ ToolbarTheme::borderRadius };
 	static constexpr float hoverRadius{ ToolbarTheme::hoverRadius };
 	static constexpr float hoverInset{ 4.f };
-	static constexpr float spliterW{ 1.f };
-	static constexpr float spliterH{ 18.f };
 	void styleToolbarBtn(Ling::Button* btn);
 	// 槽位按钮图标：默认形态是复合图标（模糊）时叠两层。
 	// 换图标只摘掉自己加的那层，不能 removeAllChildren —— Button 内部还有一个文字子节点。

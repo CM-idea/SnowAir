@@ -17,6 +17,7 @@
 #include "Shape/ShapeWatermark.h"
 #include "Shape/ShapeHighlight.h"
 #include "Shape/ShapeCustom.h"
+#include "Shape/ShapeMagnifier.h"
 
 namespace {
 // 白板"调整背景"的一步操作：本身不画任何东西，只负责在撤销/重做时把尺寸换回去。
@@ -183,6 +184,12 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
             result = shape.get();
             shapes.push_back(std::move(shape));
         }
+        else if (lk == ToolSub::LineMagnifier) {
+            // 放大镜：来源区域 + 独立镜片，直接取底图放大显示
+            auto shape = std::make_unique<ShapeMagnifier>(win);
+            result = shape.get();
+            shapes.push_back(std::move(shape));
+        }
         else if (lk == ToolSub::LineCross || lk == ToolSub::LineCheck) {
             // 叉号 / 对勾：框选出现的标记，单击固定大小、拖拽自定义大小（见 ShapeRect）
             const int mk = (lk == ToolSub::LineCross) ? ShapeRect::Cross : ShapeRect::Check;
@@ -265,29 +272,6 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
     return result;
 }
 
-D2D1_RECT_F annotImageRect(AnnotHost* win)
-{
-	// 嵌入到别的窗口的宿主（图片编辑器画板）自己给出底图范围
-	const auto custom = win->annotContentRect();
-	if (custom.right > custom.left && custom.bottom > custom.top) return custom;
-	if (auto* cap = castAs<WinCap>(win)) {
-		if (cap->cutMask && cap->cutMask->hasRect())
-			return cap->cutMask->maskRect;
-	}
-	// 标注坐标是图像像素：优先用底图自身尺寸，贴图缩放后客户区尺寸不再等于图像尺寸
-	const float sc = win->scale > 0.001f ? win->scale : 1.f;
-	const float annotW = (float)win->w / sc;
-	const float annotH = (float)win->h / sc;
-	if (win->screenImg) {
-		const D2D1_SIZE_U px = win->screenImg->GetPixelSize();
-		if (px.width > 0 && px.height > 0
-			&& std::fabs((float)px.width - annotW) <= 2.f
-			&& std::fabs((float)px.height - annotH) <= 2.f)
-			return D2D1::RectF(0.f, 0.f, (float)px.width, (float)px.height);
-	}
-	return D2D1::RectF(0.f, 0.f, annotW, annotH);
-}
-
 void History::syncViewportFilters(const std::wstring& toolId)
 {
 	std::wstring keep;
@@ -318,7 +302,7 @@ void History::syncViewportFilters(const std::wstring& toolId)
 		return;
 	}
 
-	const auto vp = annotImageRect(win);
+	const auto vp = win->annotContentRect();
 	if (vp.right - vp.left < 2.f || vp.bottom - vp.top < 2.f) return;
 
 	ShapeBase* existing = nullptr;

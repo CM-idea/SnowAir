@@ -594,6 +594,10 @@ Ling::Button* btnPrimary(Ling::Node* parent, const std::wstring& text,
     std::function<void()> onClick, float w = 0.f);
 Ling::Button* btnOutline(Ling::Node* parent, const std::wstring& text,
     std::function<void()> onClick, float w = 0.f);
+// 方形图标按钮（Outline 变体）：高宽同 ctrlH，只显示图标字体里的一个字形。
+// tip 非空时绑定设置页的公共悬停气泡（纯图标按钮没有文字，说明靠它给出）。
+Ling::Button* btnIconOutline(Ling::Node* parent, const std::wstring& glyph,
+    std::function<void()> onClick, const std::wstring& tip = L"");
 Ling::Button* btnGhost(Ling::Node* parent, const std::wstring& text,
     std::function<void()> onClick, float w = 0.f);
 Ling::Button* btnDestructive(Ling::Node* parent, const std::wstring& text,
