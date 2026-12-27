@@ -3,6 +3,7 @@
 #include "ToolbarStore.h"
 #include "IconCodes.h"
 #include "../Setting.h"
+#include "../Win/SettingTheme.h"
 
 namespace ToolbarStore {
 
@@ -170,13 +171,16 @@ namespace ToolbarStore {
 	// 顺序：背景 / 停悬 / 图标 / 选中 / 框选
 	Colors darkPreset()
 	{
-		return { 0x1E1E1FFF, 0x333333FF, 0xE0E0E5FF, 0x34C759FF, 0x34C759FF };
+		// 与软件主题共用 neutral 深色：popover 底 / accent 悬停 / foreground 图标 + 官方绿
+		const auto& p = SettingTheme::kDark;
+		return { p.popover, p.accent, p.foreground, p.accentGreen, p.accentGreen };
 	}
 
 	Colors lightPreset()
 	{
-		// 背景纯白（原来 0xEAEAEA 偏灰）；停悬 #E5E5E5
-		return { 0xFFFFFFFF, 0xE5E5E5FF, 0x515151FF, 0x34C759FF, 0x34C759FF };
+		// 与软件主题共用 neutral 浅色：popover 底 / accent 悬停 / foreground 图标 + 官方绿
+		const auto& p = SettingTheme::kLight;
+		return { p.popover, p.accent, p.foreground, p.accentGreen, p.accentGreen };
 	}
 
 	Colors systemPreset()

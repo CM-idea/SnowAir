@@ -1,7 +1,6 @@
 #include "pch.h"
 #include <climits>
 #include <dwmapi.h>
-#include <commdlg.h>
 // 顺序有讲究：oleacc.h 必须在 UIAutomation*.h 之前，否则 ITextProvider 会重复定义
 #include <oleacc.h>
 #include <UIAutomationClient.h>
@@ -12,8 +11,15 @@
 #include <mutex>
 #include <include/Ling.h>
 #include "CutMask.h"
+#include "WinCap.h"
+#include "ImageTransform.h"
+#include "ShadowBlur.h"
+#include "InfoBarPlacement.h"
 #include "../Setting.h"
 #include "../Tool/DpiUtil.h"
+#include "../Tool/ToolSub.h"
+#include "../Tool/ToolColorPanel.h"
+#include "../Tool/ColorSwatch.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Tool/ToolbarChrome.h"
 #include "../Tool/IconCodes.h"
@@ -652,9 +658,9 @@ namespace {
 		return !out.empty();
 	}
 
-	/** MSAA 机会回退：同样是"提供者自己的命中测试"，不依赖树遍历。现代 Chrome/Edge 是纯 UIA
-	 *  provider，AccessibleObjectFromWindow(OBJID_CLIENT) 直接失败 → 本函数快速返回空；老
-	 *  WebView / 某些第三方浏览器 / Firefox 树异常时，accHitTest 可补 UIA 的不足。 */
+	/** MSAA 备用命中测试：同样使用提供者自身的命中测试，不依赖树遍历。现代 Chrome/Edge 为纯 UIA
+	 *  provider，AccessibleObjectFromWindow(OBJID_CLIENT) 直接失败，本函数会快速返回空；
+	 *  旧版 WebView、部分第三方浏览器或 Firefox 树异常时，accHitTest 可补充 UIA 的不足。 */
 	RECT msaaHitAt(HWND hwnd, POINT pt)
 	{
 		if (!hwnd || !IsWindow(hwnd)) return RECT{ 0, 0, 0, 0 };
@@ -1016,7 +1022,7 @@ namespace {
 			};
 			if (drilledOk && !drilled.empty()) consider(drilled.front(), false);
 			if (!haveLeaf) {
-				// MSAA 机会回退：同样是提供者自己的命中测试，不依赖树遍历；失败即空、零副作用
+				// MSAA 备用命中测试：使用提供者自身的命中测试，不依赖树遍历；失败时返回空结果且无副作用
 				const RECT ma = msaaHitAt(anchor, screen);
 				if (rectValid(ma) && ma.right - ma.left >= 4 && ma.bottom - ma.top >= 4) {
 					leaf = ma;
@@ -1318,7 +1324,6 @@ CutMask::CutMask(Ling::WinBase* win) :win{ win }
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(ToolbarTheme::sliderTrack).getD2DColor(), brushSliderTrack.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(ToolbarTheme::sliderFill).getD2DColor(), brushSliderFill.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(ToolbarTheme::sliderThumb).getD2DColor(), brushSliderThumb.GetAddressOf());
-	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(selShadowColor_).getD2DColor(), brushSelShadow.GetAddressOf());
 }
 
 CutMask::~CutMask()
@@ -1558,6 +1563,20 @@ ComPtr<IDWriteTextLayout> CutMask::makeIconLayout(const wchar_t* code, float slo
 	return out;
 }
 
+void CutMask::setInfoBarAvoidRects(std::vector<D2D1_RECT_F> rects)
+{
+	auto same = [](const D2D1_RECT_F& a, const D2D1_RECT_F& b) {
+		return std::fabs(a.left - b.left) < 0.05f && std::fabs(a.top - b.top) < 0.05f
+			&& std::fabs(a.right - b.right) < 0.05f && std::fabs(a.bottom - b.bottom) < 0.05f;
+	};
+	bool unchanged = rects.size() == infoBarAvoidRects_.size();
+	for (size_t i = 0; unchanged && i < rects.size(); ++i)
+		unchanged = same(rects[i], infoBarAvoidRects_[i]);
+	if (unchanged) return;
+	infoBarAvoidRects_ = std::move(rects);
+	makeLayout();
+}
+
 void CutMask::makeLayout()
 {
 	const float dpiSel = selectionDpi();
@@ -1596,6 +1615,7 @@ void CutMask::makeLayout()
 	const float valueGap = ToolbarTheme::sliderValueGap * selectionDpi(); // 与 PropSlider 滑条↔数值间距一致
 	const float splitGap = ToolbarTheme::infoSplitterGap * selectionDpi();
 	const float swatch = swatchSize * selectionDpi();
+	// 色块与所有信息栏图标共用同一间距规则：前一个控件占满槽位后隔 infoSwatchGap。
 	const float swatchGap = ToolbarTheme::infoSwatchGap * selectionDpi();
 	const bool showRadiusSlider = selRadius_ > 0.f;
 	const bool showSwatch = selShadowW_ > 0;
@@ -1609,22 +1629,12 @@ void CutMask::makeLayout()
 		content += iconGap + iconSlot;
 		if (showSwatch) content += swatchGap + swatch;
 		const float barW = padX + content + padX;
-		// 信息栏默认放在选区/命中元素的上方（框外，不挡内容）
-		layoutRect = D2D1::RectF(maskRect.left, maskRect.top - gap - barH, maskRect.left + barW, maskRect.top - gap);
-		if (layoutRect.top < 0.f) {
-			// 上方放不下（元素贴着屏幕顶部，浏览器标签栏就是这种）：查找元素阶段先挪到
-			// 元素下方，避免一上来就盖住高亮的那个元素；已进入调整阶段时下方是主栏的位置，
-			// 仍按老规则落回内部。两处都放不下才退回内部。
-			const float belowTop = maskRect.bottom + gap;
-			if (hoverPicking_ && belowTop + barH <= (float)win->h) {
-				layoutRect = D2D1::RectF(maskRect.left, belowTop,
-					maskRect.left + barW, belowTop + barH);
-			}
-			else {
-				layoutRect = D2D1::RectF(maskRect.left + paddingMargin, maskRect.top + paddingMargin,
-					maskRect.left + paddingMargin + barW, maskRect.top + paddingMargin + barH);
-			}
-		}
+		// 信息栏默认放在选区/命中元素上方；贴边时依次尝试下方、右侧、左侧，
+		// 同时避开主工具栏/属性栏（infoBarAvoidRects_ 由宿主在布局工具窗后回灌）。
+		// 四边都没有空位（全屏选区等）才退回框内，并尽量躲开工具栏。
+		layoutRect = InfoBarPlacement::resolve(
+			D2D1::RectF(0.f, 0.f, (float)win->w, (float)win->h), maskRect,
+			barW, barH, gap, hoverPicking_, paddingMargin, infoBarAvoidRects_);
 		float x = layoutRect.left + padX + posW + iconGap;
 		const float y = layoutRect.top + (barH - iconSlot) * 0.5f;
 		lockBtnRect = D2D1::RectF(x, y, x + iconSlot, y + iconSlot);
@@ -1733,11 +1743,13 @@ void CutMask::toggleAspectLock()
 void CutMask::toggleSelRadius()
 {
 	if (selRadius_ > 0.f) {
-		lastSelRadius_ = selRadius_;
+		lastSelRadius_ = effectiveSelRadius();
 		selRadius_ = 0.f;
 	}
 	else {
-		selRadius_ = lastSelRadius_ > 0.f ? lastSelRadius_ : 20.f;
+		// 上次的半径可能大于当前小选区能容纳的最大值，启用时先夹回可用范围。
+		selRadius_ = std::min(lastSelRadius_ > 0.f ? lastSelRadius_ : 20.f, maxSelRadius());
+		if (selRadius_ <= 0.f) selRadius_ = maxSelRadius();
 	}
 	saveSelectionStyle();
 	makeLayout();
@@ -1758,13 +1770,37 @@ void CutMask::toggleSelShadow()
 	win->refresh();
 }
 
+float CutMask::maxSelRadius() const
+{
+	if (!hasRect()) return 1.f;
+	const float w = std::max(1.f, maskRect.right - maskRect.left);
+	const float h = std::max(1.f, maskRect.bottom - maskRect.top);
+	// 圆角化后相邻两角不能重叠：最大物理半径 = 短边 / 2。
+	// 滑条/记忆值都是逻辑值，所以再按选区实际 DPI 反算；至少保留 1 可供开关启用，
+	// 真正绘制时 effectiveRadiusPx 仍会按物理短边夹紧。
+	// 保留小数：例如 150% 下 224px 短边最大物理半径 112px，换算为逻辑值约 74.67，
+	// 滑条拉到最右能正好用满 112px，而不是因取整少 1px。
+	return std::max(1.f, DpiUtil::fromPx(std::min(w, h) * 0.5f, selectionDpi()));
+}
+
+float CutMask::effectiveSelRadius() const
+{
+	if (!hasRect() || selRadius_ <= 0.f) return 0.f;
+	return std::min(selRadius_, maxSelRadius());
+}
+
+float CutMask::effectiveRadiusPx(float w, float h) const
+{
+	return clampRadiusToRect(effectiveSelRadius() * selectionDpi(), w, h);
+}
+
 void CutMask::rebuildRadiusValueLayout()
 {
 	radiusValueLayout.Reset();
 	if (selRadius_ <= 0.f) return;
 	auto d2d = Ling::D2D::get();
 	radiusValueLayout = d2d->makeTextLayout(
-		wfmt(L"%d", static_cast<int>(std::round(selRadius_))),
+		wfmt(L"%d", static_cast<int>(std::round(effectiveSelRadius()))),
 		ToolbarTheme::infoFontSize * selectionDpi());
 	if (!radiusValueLayout) return;
 	DWRITE_TEXT_METRICS tm{};
@@ -1783,7 +1819,8 @@ void CutMask::setRadiusFromSliderX(float x)
 	const float len = (radiusSliderRect.right - radiusSliderRect.left) - 2.f * r;
 	if (len <= 0.f) return;
 	const float t = std::clamp((x - (radiusSliderRect.left + r)) / len, 0.f, 1.f);
-	selRadius_ = std::round(1.f + t * 255.f); // 1..256
+	const float maxRadius = maxSelRadius();
+	selRadius_ = maxRadius <= 1.f ? maxRadius : 1.f + t * (maxRadius - 1.f);
 	lastSelRadius_ = selRadius_;
 	rebuildRadiusValueLayout();
 	win->refresh();
@@ -1791,23 +1828,42 @@ void CutMask::setRadiusFromSliderX(float x)
 
 void CutMask::pickShadowColor()
 {
-	Ling::Color cur(selShadowColor_);
-	static COLORREF custom[16]{};
-	COLORREF cr = RGB(cur.r, cur.g, cur.b);
-	CHOOSECOLORW cc{};
-	cc.lStructSize = sizeof(cc);
-	cc.hwndOwner = win ? win->hwnd : nullptr;
-	cc.lpCustColors = custom;
-	cc.rgbResult = cr;
-	cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-	if (!ChooseColorW(&cc)) return;
-	const uint8_t a = cur.a ? cur.a : 64;
-	selShadowColor_ = (uint32_t(GetRValue(cc.rgbResult)) << 24)
-		| (uint32_t(GetGValue(cc.rgbResult)) << 16)
-		| (uint32_t(GetBValue(cc.rgbResult)) << 8)
-		| uint32_t(a);
-	saveSelectionStyle();
-	win->refresh();
+	auto* cap = castAs<WinCap>(win);
+	if (!cap || !cap->toolSub) return;
+	// 再点同一色块 = 收起；投影色板与标注工具共用同一个自绘取色窗。
+	if (cap->toolSub->externalColorPanelOpen()) {
+		cap->toolSub->closeExternalColorPanel();
+		return;
+	}
+	if (shadowSwatchRect.right <= shadowSwatchRect.left || layoutRect.right <= layoutRect.left) return;
+	const Ling::Color cur(selShadowColor_);
+	ToolColorPanel::ExternalRequest req;
+	req.rgba = selShadowColor_;
+	req.percent = std::clamp((int)std::lround(cur.a * 100.f / 255.f), 10, 100);
+	req.minPercent = 10;
+	req.maxPercent = 100;
+	req.anchorCenterX = (float)win->x + (shadowSwatchRect.left + shadowSwatchRect.right) * 0.5f;
+	req.refTop = (float)win->y + layoutRect.top;
+	req.refBottom = (float)win->y + layoutRect.bottom;
+	req.preferBelow = true;
+	const RECT swatchScreen{
+		(LONG)std::lround(win->x + shadowSwatchRect.left), (LONG)std::lround(win->y + shadowSwatchRect.top),
+		(LONG)std::lround(win->x + shadowSwatchRect.right), (LONG)std::lround(win->y + shadowSwatchRect.bottom)
+	};
+	req.clickInsideBars = [swatchScreen](POINT pt) { return PtInRect(&swatchScreen, pt) != FALSE; };
+	req.onApply = [this](uint32_t rgba, int) {
+		selShadowColor_ = rgba;   // 取色窗回的已是 Ling::Color 的 RRGGBBAA
+		if (win) win->refresh();
+	};
+	req.onDismiss = [this]() {
+		saveSelectionStyle();
+		if (win) win->refresh();
+	};
+	const RECT parentScreen{
+		(LONG)std::lround((float)win->x + layoutRect.left), (LONG)std::lround((float)win->y + layoutRect.top),
+		(LONG)std::lround((float)win->x + layoutRect.right), (LONG)std::lround((float)win->y + layoutRect.bottom)
+	};
+	cap->toolSub->openExternalColorPanel(std::move(req), ToolbarChrome::workAreaNear(parentScreen));
 }
 
 void CutMask::loadSelectionStyle()
@@ -1821,9 +1877,10 @@ void CutMask::loadSelectionStyle()
 	auto* s = Setting::get();
 	if (!s) return;
 	const int radius = s->getToolLastInt(kSelStyleTool, kSelRadiusKey, -1);
-	if (radius >= 0) selRadius_ = (float)std::clamp(radius, 0, 256);
+	// 不按固定 256 截断历史值：实际上限取决于当前选区，由 effectiveSelRadius 动态夹紧。
+	if (radius >= 0) selRadius_ = (float)radius;
 	const int lastRadius = s->getToolLastInt(kSelStyleTool, kSelRadiusLastKey, -1);
-	if (lastRadius > 0) lastSelRadius_ = (float)std::clamp(lastRadius, 1, 256);
+	if (lastRadius > 0) lastSelRadius_ = (float)lastRadius;
 	else if (selRadius_ > 0.f) lastSelRadius_ = selRadius_;
 	const int shadow = s->getToolLastInt(kSelStyleTool, kSelShadowKey, -1);
 	if (shadow >= 0) {
@@ -1839,7 +1896,7 @@ void CutMask::saveSelectionStyle() const
 	if (!rememberSelectionStyle()) return;
 	auto* s = Setting::get();
 	if (!s) return;
-	s->setToolLastInt(kSelStyleTool, kSelRadiusKey, (int)std::lround(selRadius_));
+	s->setToolLastInt(kSelStyleTool, kSelRadiusKey, (int)std::lround(effectiveSelRadius()));
 	s->setToolLastInt(kSelStyleTool, kSelRadiusLastKey, (int)std::lround(lastSelRadius_));
 	s->setToolLastInt(kSelStyleTool, kSelShadowKey, selShadowW_);
 	s->setToolLastInt(kSelStyleTool, kSelShadowColorKey, static_cast<int>(selShadowColor_));
@@ -2407,7 +2464,7 @@ void CutMask::paintDim(ID2D1DeviceContext* ctx) const
 	if (FAILED(factory->CreateRectangleGeometry(D2D1::RectF(0.f, 0.f, ww, hh), fullGeo.GetAddressOf())))
 		return;
 
-	const float rad = clampRadiusToRect(selRadius_ * selectionDpi(), holeW, holeH);
+	const float rad = effectiveRadiusPx(holeW, holeH);
 	if (rad > 0.5f) {
 		ComPtr<ID2D1RoundedRectangleGeometry> rr;
 		if (FAILED(factory->CreateRoundedRectangleGeometry(
@@ -2434,12 +2491,40 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 {
 	// 拖边/平移中不画；抬手后 endAdjust 清掉 adjustHit
 	if (selShadowW_ <= 0 || adjustHit != MaskHit::None) return;
-	// maskRect 已是物理像素；使用描边环 + 二次衰减，避免实心叠层发灰、边缘生硬
-	const float sw = (float)selShadowW_;
 	const float w = maskRect.right - maskRect.left;
 	const float h = maskRect.bottom - maskRect.top;
-	const float rad = clampRadiusToRect(selRadius_ * selectionDpi(), w, h);
-	const float dy = 1.5f; // 轻微下移，更像投影
+	const float rad = effectiveRadiusPx(w, h);
+	const float dy = ShadowBlur::offsetY(selShadowW_);
+
+	// 预览与导出共用同一个连续的柔化阴影位图；缓存按内容尺寸/圆角/宽度/颜色失效，
+	// 拖动选区位置不重算，拖边时本来就不画（调整结束后一次重建）。
+	const int ix = (int)std::floor(maskRect.left);
+	const int iy = (int)std::floor(maskRect.top);
+	const int contentW = std::max(1, (int)std::ceil(maskRect.right) - ix);
+	const int contentH = std::max(1, (int)std::ceil(maskRect.bottom) - iy);
+	const int pad = ShadowBlur::padding(selShadowW_);
+	auto* d2d = Ling::D2D::get();
+	if (!selShadowBitmap_ || selShadowCacheW_ != contentW || selShadowCacheH_ != contentH
+		|| selShadowCacheStrength_ != selShadowW_ || std::fabs(selShadowCacheRadius_ - rad) > 0.01f
+		|| selShadowCacheColor_ != selShadowColor_) {
+		selShadowBitmap_.Reset();
+		Ling::Color base(selShadowColor_);
+		auto pixels = ShadowBlur::make(contentW, contentH, pad, rad, dy, selShadowW_,
+			base.r, base.g, base.b, base.a);
+		if (pixels.width <= 0 || pixels.height <= 0) return;
+		D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+			D2D1_BITMAP_OPTIONS_NONE,
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+			96.f, 96.f);
+		d2d->deviceContext->CreateBitmap(D2D1::SizeU((UINT32)pixels.width, (UINT32)pixels.height),
+			pixels.bgra.data(), (UINT32)pixels.width * 4u, &props, selShadowBitmap_.GetAddressOf());
+		if (!selShadowBitmap_) return;
+		selShadowCacheW_ = contentW;
+		selShadowCacheH_ = contentH;
+		selShadowCacheStrength_ = selShadowW_;
+		selShadowCacheRadius_ = rad;
+		selShadowCacheColor_ = selShadowColor_;
+	}
 
 	auto factory = Ling::D2D::get()->d2dFactory;
 	ComPtr<ID2D1RectangleGeometry> outerGeo;
@@ -2447,8 +2532,7 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 	ComPtr<ID2D1PathGeometry> clipGeo;
 	ComPtr<ID2D1GeometrySink> sink;
 	const D2D1_RECT_F extent{
-		maskRect.left - sw * 2.5f, maskRect.top - sw * 2.5f + dy,
-		maskRect.right + sw * 2.5f, maskRect.bottom + sw * 2.5f + dy
+		maskRect.left - pad, maskRect.top - pad, maskRect.right + pad, maskRect.bottom + pad
 	};
 	if (FAILED(factory->CreateRectangleGeometry(extent, outerGeo.GetAddressOf()))) return;
 	if (rad > 0.5f) {
@@ -2469,26 +2553,10 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 	const auto oldAA = ctx->GetAntialiasMode();
 	ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
-	Ling::Color base(selShadowColor_);
-	const float baseA = std::max(0.08f, base.a / 255.f);
-	const float stroke = 1.25f;
-	for (int i = 1; i <= selShadowW_; ++i) {
-		const float t = (float)i / (float)std::max(1, selShadowW_);
-		// 越靠外越淡；二次衰减比线性叠实心更柔
-		const float a = baseA * (1.f - t) * (1.f - t) * 0.9f;
-		if (a < 0.012f) continue;
-		brushSelShadow->SetColor(D2D1::ColorF(base.r / 255.f, base.g / 255.f, base.b / 255.f, a));
-		const float d = (float)i;
-		const D2D1_RECT_F r{
-			maskRect.left - d, maskRect.top - d + dy,
-			maskRect.right + d, maskRect.bottom + d + dy
-		};
-		const float rr = rad > 0.5f ? rad + d * 0.25f : 0.f;
-		if (rr > 0.5f)
-			ctx->DrawRoundedRectangle(D2D1::RoundedRect(r, rr, rr), brushSelShadow.Get(), stroke);
-		else
-			ctx->DrawRectangle(r, brushSelShadow.Get(), stroke);
-	}
+	ctx->DrawBitmap(selShadowBitmap_.Get(),
+		D2D1::RectF((float)(ix - pad), (float)(iy - pad),
+			(float)(ix - pad + (int)selShadowBitmap_->GetPixelSize().width),
+			(float)(iy - pad + (int)selShadowBitmap_->GetPixelSize().height)));
 	ctx->PopLayer();
 	ctx->SetAntialiasMode(oldAA);
 }
@@ -2514,7 +2582,9 @@ void CutMask::paintInfoIcons(ID2D1DeviceContext* ctx)
 		if (len > 0.f) {
 			const float cy = radiusSliderRect.top + h * 0.5f;
 			const float trackTop = cy - th * 0.5f;
-			const float ratio = std::clamp((selRadius_ - 1.f) / 255.f, 0.f, 1.f);
+			const float maxRadius = maxSelRadius();
+			const float ratio = maxRadius <= 1.f ? 1.f
+				: std::clamp((effectiveSelRadius() - 1.f) / (maxRadius - 1.f), 0.f, 1.f);
 			const float cx = radiusSliderRect.left + r + ratio * len;
 			const float trackL = radiusSliderRect.left + r;
 			ctx->FillRoundedRectangle(
@@ -2534,13 +2604,15 @@ void CutMask::paintInfoIcons(ID2D1DeviceContext* ctx)
 	}
 
 	if (selShadowW_ > 0 && shadowSwatchRect.right > shadowSwatchRect.left) {
-		// 色块用实色展示（alpha 另用于阴影羽化，色块上看不清）
+		// 与截图工具栏颜色触发块共用同一绘制：棋盘格透明显色、按真实 alpha 叠色、
+		// 18px/2px 圆角，仅 RGB 为白色时才描边。投影的 alpha 也在这里真实展示。
 		Ling::Color c(selShadowColor_);
-		brushSelShadow->SetColor(D2D1::ColorF(c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f));
-		const float rr = 2.f * selectionDpi();
-		ctx->FillRoundedRectangle(D2D1::RoundedRect(shadowSwatchRect, rr, rr), brushSelShadow.Get());
-		brushIcon->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.35f));
-		ctx->DrawRoundedRectangle(D2D1::RoundedRect(shadowSwatchRect, rr, rr), brushIcon.Get(), 1.f * selectionDpi());
+		const bool white = (selShadowColor_ & 0xFFFFFF00u) == 0xFFFFFF00u;
+		const Ling::Color outline(white ? 0xA8A8A8FFu : 0u);
+		PaintColorSwatch(ctx, shadowSwatchRect.left, shadowSwatchRect.top,
+			shadowSwatchRect.right - shadowSwatchRect.left,
+			shadowSwatchRect.bottom - shadowSwatchRect.top, selectionDpi(), c,
+			white ? 1.f : 0.f, outline, ToolbarTheme::swatchRadius);
 	}
 }
 
@@ -2715,7 +2787,7 @@ void CutMask::paintBorder(ID2D1DeviceContext* ctx, bool outside)
 	if (box.right - box.left < 1.f || box.bottom - box.top < 1.f) box = maskRect;
 	const float ww = box.right - box.left, hh = box.bottom - box.top;
 	if (ww <= 0.f || hh <= 0.f) return;
-	const float rad = clampRadiusToRect(selRadius_ * selectionDpi(), ww, hh);
+	const float rad = effectiveRadiusPx(ww, hh);
 	if (rad > 0.5f)
 		ctx->DrawRoundedRectangle(D2D1::RoundedRect(box, rad, rad), brushBorder.Get(), strokeWidth);
 	else
@@ -2833,17 +2905,22 @@ void CutMask::paintLabel(ID2D1DeviceContext* ctx)
 	paintInfoIcons(ctx);
 }
 
-bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) const
+bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch,
+	ImageTransform::PixelRect* exportedContent) const
 {
 	if (cw <= 0 || ch <= 0 || pixels.empty()) return false;
+	if (exportedContent) *exportedContent = { 0, 0, cw, ch, 0.f };
 	if (selRadius_ <= 0.f && selShadowW_ <= 0) return true;
 
 	auto d2d = Ling::D2D::get();
 	auto ctx = d2d->deviceContext.Get();
-	const int pad = selShadowW_ > 0 ? selShadowW_ * 2 : 0;
+	const int pad = ShadowBlur::padding(selShadowW_);
 	const int outW = cw + pad * 2;
 	const int outH = ch + pad * 2;
-	const float rad = clampRadiusToRect(selRadius_, (float)cw, (float)ch);
+	// 与预览/描边完全同一口径：逻辑半径按选区 DPI 换成物理像素，再按底图短边夹紧。
+	const float rad = effectiveRadiusPx((float)cw, (float)ch);
+	const int contentRight = pad + cw;
+	const int contentBottom = pad + ch;
 
 	D2D1_BITMAP_PROPERTIES1 srcProp{
 		.pixelFormat{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -2876,45 +2953,21 @@ bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) co
 	};
 
 	if (selShadowW_ > 0) {
-		ComPtr<ID2D1SolidColorBrush> sh;
-		ctx->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.25f), sh.GetAddressOf());
-		auto factory = d2d->d2dFactory;
-		ComPtr<ID2D1RectangleGeometry> outerGeo;
-		ComPtr<ID2D1Geometry> holeGeo;
-		ComPtr<ID2D1PathGeometry> clipGeo;
-		ComPtr<ID2D1GeometrySink> sink;
-		factory->CreateRectangleGeometry(D2D1::RectF(0.f, 0.f, (float)outW, (float)outH), outerGeo.GetAddressOf());
-		if (rad > 0.5f) {
-			ComPtr<ID2D1RoundedRectangleGeometry> rr;
-			factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(hole, rad, rad), rr.GetAddressOf());
-			holeGeo = rr;
-		}
-		else {
-			ComPtr<ID2D1RectangleGeometry> rect;
-			factory->CreateRectangleGeometry(hole, rect.GetAddressOf());
-			holeGeo = rect;
-		}
-		factory->CreatePathGeometry(clipGeo.GetAddressOf());
-		clipGeo->Open(sink.GetAddressOf());
-		outerGeo->CombineWithGeometry(holeGeo.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
-		sink->Close();
-		ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
+		// 与选区预览同一套连续柔化算法，不再叠 10 圈细描边。
+		// 宽度参数仍沿用 0–64 / 默认 10；pad=2×宽度给渐变尾部留下透明余量。
 		Ling::Color base(selShadowColor_);
-		const float baseA = std::max(0.08f, base.a / 255.f);
-		const float dy = 1.5f;
-		ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-		for (int i = 1; i <= selShadowW_; ++i) {
-			const float t = (float)i / (float)std::max(1, selShadowW_);
-			const float a = baseA * (1.f - t) * (1.f - t) * 0.9f;
-			if (a < 0.012f) continue;
-			sh->SetColor(D2D1::ColorF(base.r / 255.f, base.g / 255.f, base.b / 255.f, a));
-			const float d = (float)i;
-			const D2D1_RECT_F r{ hole.left - d, hole.top - d + dy, hole.right + d, hole.bottom + d + dy };
-			const float rr = rad > 0.5f ? rad + d * 0.25f : 0.f;
-			if (rr > 0.5f) ctx->DrawRoundedRectangle(D2D1::RoundedRect(r, rr, rr), sh.Get(), 1.25f);
-			else ctx->DrawRectangle(r, sh.Get(), 1.25f);
+		const float dy = ShadowBlur::offsetY(selShadowW_);
+		auto shadow = ShadowBlur::make((int)cw, (int)ch, pad, rad, dy, selShadowW_,
+			base.r, base.g, base.b, base.a);
+		ComPtr<ID2D1Bitmap1> shadowBmp;
+		if (!shadow.bgra.empty()) {
+			D2D1_BITMAP_PROPERTIES1 shadowProps = srcProp;
+			shadowProps.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+			ctx->CreateBitmap(D2D1::SizeU((UINT32)shadow.width, (UINT32)shadow.height),
+				shadow.bgra.data(), (UINT32)shadow.width * 4u, &shadowProps, shadowBmp.GetAddressOf());
 		}
-		ctx->PopLayer();
+		if (shadowBmp)
+			ctx->DrawBitmap(shadowBmp.Get(), D2D1::RectF(0.f, 0.f, (float)outW, (float)outH));
 	}
 
 	if (rad > 0.5f) {
@@ -2950,5 +3003,8 @@ bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) co
 	cpuBmp->Unmap();
 	cw = outW;
 	ch = outH;
+	if (exportedContent)
+		*exportedContent = { pad, pad, contentRight, contentBottom, rad,
+			selShadowW_, selShadowColor_ };
 	return true;
 }

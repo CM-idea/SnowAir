@@ -31,6 +31,7 @@ namespace Icon
 	inline constexpr const wchar_t* Pause = L"\ue645";          // 暂停
 	inline constexpr const wchar_t* ScrollStart = L"\ue678";    // 开始滚动（长截图）
 	inline constexpr const wchar_t* ScrollPause = L"\ue679";    // 暂停滚动（长截图）
+	inline constexpr const wchar_t* Offset = L"\ue6a8";        // 偏移（长截图：上下移动截图选框补截顶部/底部）
 	inline constexpr const wchar_t* Audio = L"\ue644";          // 音频（系统声）
 	inline constexpr const wchar_t* Rect = L"\ue632";           // 矩形
 	inline constexpr const wchar_t* Ellipse = L"\ue605";        // 椭圆
@@ -98,6 +99,7 @@ namespace Icon
 	inline constexpr const wchar_t* Translate = L"\ue631";      // 翻译
 	inline constexpr const wchar_t* SoftPen = L"\ue64f";        // 软笔（字库码位 0xE64F）
 	inline constexpr const wchar_t* Cursor = L"\ue634";         // 光标
+	inline constexpr const wchar_t* Click = L"\ue6a9";          // 点击（单击确认颜色提示图标）
 	inline constexpr const wchar_t* Logo = L"\ue636";           // LOGO
 	inline constexpr const wchar_t* CornerMidBR = L"\ue60b";    // 中下右
 	inline constexpr const wchar_t* Dash = L"\ue60c";           // 虚线

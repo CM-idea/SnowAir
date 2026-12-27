@@ -6,6 +6,7 @@
 #include "../App.h"
 #include "../History.h"
 #include "../Tool/ToolSub.h"
+#include "../Tool/DpiUtil.h"
 #include "../Tool/ToolbarChrome.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Shape/ShapeBase.h"
@@ -15,11 +16,10 @@
 
 namespace {
     // 图片编辑器的属性栏/颜色面板跟随软件主题（而不是截图工具栏自己的外观设置）：
-    // 浅色气泡底用 #E5E5E5，悬停再深一档；深色沿用工具栏深色色板。
+    // 与工具栏主题共用同一套 neutral 预设（浅色 / 深色）与官方绿。
     ToolbarStore::Colors editorToolbarPalette()
     {
-        if (SettingTheme::isDark()) return ToolbarStore::darkPreset();
-        return ToolbarStore::Colors{ 0xE5E5E5FF, 0xD9D9D9FF, 0x18181BFF, 0x34C759FF, 0x34C759FF };
+        return SettingTheme::isDark() ? ToolbarStore::darkPreset() : ToolbarStore::lightPreset();
     }
 
     void applyEditorToolbarPalette()
@@ -75,6 +75,9 @@ D2D1_POINT_2F ImageEditAnnotHost::clientToAnnotPt(float cx, float cy) const
 
 D2D1_RECT_F ImageEditAnnotHost::annotContentRect() const
 {
+    if (importedContentRect_.right > importedContentRect_.left
+        && importedContentRect_.bottom > importedContentRect_.top)
+        return importedContentRect_;
     return editor_ ? editor_->annotArtRect() : D2D1::RectF(0.f, 0.f, -1.f, -1.f);
 }
 
@@ -89,7 +92,7 @@ void ImageEditAnnotHost::activateTool(const std::wstring& id)
     // 切到别的工具：先收掉正在文字编辑的插入符（空文字会一并删掉）
     if (id != L"text") finishTextEditOnToolSwitch();
     // 先对齐 DPI：属性栏窗口在 ensureHistory 里才创建，构造时读 win->dpi
-    if (editor_) dpi = (editor_->dpi > 0.f) ? editor_->dpi : 1.f;
+    if (editor_) dpi = DpiUtil::normalized(editor_->dpi);
     // 属性栏窗口创建时 initChrome 会调 ToolbarTheme::refresh()，这里先锁成软件主题色板，
     // 否则气泡底色又会被工具栏自己的外观设置（常常是深色）覆盖
     ToolbarTheme::setOverride(editorToolbarPalette());
@@ -118,7 +121,7 @@ void ImageEditAnnotHost::activateTool(const std::wstring& id)
         es.iconHover = ImageEditTheme::fg;
         es.active = ImageEditTheme::accent;
         es.panelBg = ImageEditTheme::windowBg;
-        // 整行滑条：深轨(#232323) + 稍亮的本体(#434343)；设计稿里本体就是"已滑过的部分"
+        // 整行滑条：深轨 + 表示当前值的亮色部分
         es.sliderTrack = ImageEditTheme::inputBg;
         es.sliderFill = ImageEditTheme::pillBg;
         es.sliderLabel = ImageEditTheme::sideLabel;
@@ -274,6 +277,15 @@ void ImageEditAnnotHost::adoptShapes(std::vector<std::unique_ptr<ShapeBase>> sha
         s->translateBy(imageRect.left, imageRect.top);
         history->shapes.push_back(std::move(s));
     }
+    // 编辑器是新的会话：导入的水印视图范围跟随画板，并把原样式载入右栏，
+    // 否则第一次点水印会用默认文字覆盖导入的可编辑水印。
+    const auto content = annotContentRect();
+    for (auto& s : history->shapes) {
+        if (auto* wm = castAs<ShapeWatermark>(s.get())) {
+            wm->setViewport(content);
+            wm->syncToolFromShape();
+        }
+    }
     onHistoryChanged();
     if (editor_) editor_->refresh();
 }
@@ -303,7 +315,7 @@ bool ImageEditAnnotHost::hitAnnotAtClient(POINT clientPos)
     if (anchorModeActive() && !hasMultiSelection() && shapeHover && shapeHover->anchorEditable()) {
         const auto b = shapeHover->bounds();
         if (b.right > b.left && b.bottom > b.top) {
-            const float pad = 24.f * (dpi > 0.f ? dpi : 1.f);
+            const float pad = DpiUtil::px(24.f, dpi);
             if (x >= b.left - pad && x <= b.right + pad && y >= b.top - pad && y <= b.bottom + pad)
                 return true;
         }
@@ -424,6 +436,13 @@ void ImageEditAnnotHost::clearContentBitmap()
 
 void ImageEditAnnotHost::shiftCoordinates(float dx, float dy)
 {
+    if (importedContentRect_.right > importedContentRect_.left
+        && importedContentRect_.bottom > importedContentRect_.top) {
+        importedContentRect_.left += dx;
+        importedContentRect_.right += dx;
+        importedContentRect_.top += dy;
+        importedContentRect_.bottom += dy;
+    }
     if (!history) return;
     for (auto& s : history->shapes) {
         if (!s || s->isUndo || s->isViewportFilter()) continue;
@@ -437,7 +456,7 @@ void ImageEditAnnotHost::shiftCoordinates(float dx, float dy)
 void ImageEditAnnotHost::paintOnScreen(ID2D1DeviceContext* ctx)
 {
     if (!ctx || !history) return;
-    if (editor_ && editor_->dpi > 0.f) dpi = editor_->dpi;
+    if (editor_) dpi = DpiUtil::normalized(editor_->dpi);
     paintAnnotPublic(ctx);
 }
 
@@ -479,7 +498,7 @@ bool ImageEditAnnotHost::queryMainBarAnchor(MainBarAnchor& out) const
     out.w = (float)(bar.right - bar.left);
     out.h = (float)(bar.bottom - bar.top);
     out.btnCenterX = btnCenterX;
-    out.dpi = (editor_->dpi > 0.f) ? editor_->dpi : 1.f;
+    out.dpi = editor_ ? DpiUtil::normalized(editor_->dpi) : 1.f;
     return true;
 }
 

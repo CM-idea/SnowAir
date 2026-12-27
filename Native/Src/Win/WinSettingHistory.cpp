@@ -28,6 +28,132 @@ namespace {
 	// 让排版代价只和可视高度有关、与正文总长度无关。
 	std::wstring fitClipboardPreview(const std::wstring& text, float maxW, float maxH,
 		float fontSize, float dpi, DWRITE_WORD_WRAPPING wrapping);
+
+	// 悬停预览的「这是代码吗」判断：只看排版用途的启发式，不改剪贴板内容本身。
+	// 典型代码有 ASCII 结构标点（{} ; = : () []）、缩进或语言关键字；纯中文自然段
+	// 即使包含冒号 / 括号也不会被误判成代码。
+	bool looksLikeCode(const std::wstring& text)
+	{
+		if (text.empty()) return false;
+		const size_t n = (std::min)(text.size(), static_cast<size_t>(4096));
+		std::wstring low;
+		low.reserve(n);
+		int braces = 0, semis = 0, colons = 0, equals = 0, parens = 0, brackets = 0;
+		int cjk = 0, newlines = 0, indentedLines = 0, leading = 0;
+		bool atLineStart = true;
+		for (size_t i = 0; i < n; ++i) {
+			wchar_t c = text[i];
+			if (c == L'\r') continue;
+			if (c == L'\n') {
+				++newlines;
+				atLineStart = true;
+				leading = 0;
+				low.push_back(L'\n');
+				continue;
+			}
+			if (atLineStart && (c == L' ' || c == L'\t')) { ++leading; continue; }
+			if (atLineStart) { if (leading > 0) ++indentedLines; atLineStart = false; }
+			wchar_t lc = c;
+			if (lc >= L'A' && lc <= L'Z') lc = static_cast<wchar_t>(lc - L'A' + L'a');
+			low.push_back(lc);
+			if ((c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)) ++cjk;
+			switch (c) {
+			case L'{': case L'}': ++braces; break;
+			case L';': ++semis; break;
+			case L':': ++colons; break;
+			case L'=': ++equals; break;
+			case L'(': case L')': ++parens; break;
+			case L'[': case L']': ++brackets; break;
+			}
+		}
+		const int structural = braces + semis + colons + equals + parens + brackets;
+		// 大量中文、几乎没有编程标点：按自然语言处理。
+		if (cjk > 12 && structural < 10) return false;
+		static const wchar_t* const keywords[] = {
+			L"function ", L"const ", L"let ", L"var ", L"def ", L"class ", L"import ",
+			L"return ", L"#include", L"public ", L"private ", L"protected ", L"void ",
+			L"if (", L"for (", L"while (", L"switch (", L"select ", L"insert into",
+			L"update ", L"delete from", L"<?xml", L"<!doctype", L"<div", L"<span", L"</",
+			L"/>", L"=>", L"->", L"::"
+		};
+		bool keyword = false;
+		for (const wchar_t* k : keywords) {
+			if (low.find(k) != std::wstring::npos) { keyword = true; break; }
+		}
+		if (keyword && (newlines > 0 || braces > 0 || semis > 0 || parens > 0)) return true;
+		if (braces >= 2 && semis > 0 && (newlines > 0 || colons > 0 || equals > 0)) return true;
+		if (braces >= 2 && colons > 0 && newlines > 0) return true;   // 格式化 JSON / CSS
+		if (braces >= 2 && equals > 0) return true;
+		if (semis >= 2 && equals > 0 && (parens > 0 || newlines > 0)) return true;
+		if (newlines >= 2 && indentedLines >= 2
+			&& (semis > 0 || equals > 0 || parens > 0 || colons >= 2)) return true;
+		if (!low.empty() && (low[0] == L'{' || low[0] == L'['))
+			if (colons > 0 || (brackets > 0 && newlines > 0)) return true;
+		// 没有关键字的短代码 / 配置：结构标点密度足够高也算。
+		if (structural >= 8 && structural * 16 >= static_cast<int>(n)) return true;
+		return false;
+	}
+
+	// 代码悬停预览的左侧行号栏：独立画布，用次要文字色绘制，不混进正文、不共用正文颜色。
+	class CodeLineNumberCanvas : public Ling::Canvas
+	{
+	public:
+		struct Line { float top{ 0.f }; int number{ 1 }; };
+		explicit CodeLineNumberCanvas(Ling::WinBase* win) : Ling::Canvas(win) {}
+
+		void setLines(std::vector<Line> lines, float fontPx, float rightPadPx, uint32_t color)
+		{
+			lines_ = std::move(lines);
+			fontPx_ = fontPx;
+			rightPadPx_ = rightPadPx;
+			color_ = color;
+			paintNumbers();
+		}
+		void clearLines()
+		{
+			if (lines_.empty()) return;
+			lines_.clear();
+			paintNumbers();
+		}
+
+		void layout() override
+		{
+			Ling::Canvas::layout();
+			paintNumbers();
+		}
+
+	private:
+		void paintNumbers()
+		{
+			ID2D1DeviceContext* ctx = startPaint();
+			if (!ctx) return;
+			ctx->Clear(0);
+			if (!lines_.empty() && fontPx_ > 0.f)
+			{
+				Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+				if (SUCCEEDED(ctx->CreateSolidColorBrush(
+					Ling::Color(color_).getD2DColor(), brush.GetAddressOf())) && brush)
+				{
+					for (const Line& line : lines_)
+					{
+						Microsoft::WRL::ComPtr<IDWriteTextLayout> layout =
+							Ling::D2D::makeTextLayout(std::to_wstring(line.number), fontPx_);
+						if (!layout) continue;
+						DWRITE_TEXT_METRICS m{};
+						if (FAILED(layout->GetMetrics(&m))) continue;
+						const float x = (std::max)(0.f, w - rightPadPx_ - m.width);
+						ctx->DrawTextLayout(D2D1::Point2F(x, line.top), layout.Get(), brush.Get());
+					}
+				}
+			}
+			finishPaint();
+		}
+
+		std::vector<Line> lines_;
+		float fontPx_{ 0.f };
+		float rightPadPx_{ 0.f };
+		uint32_t color_{ 0xFF737373u };
+	};
 }
 
 // 停悬预览：独立置顶小窗（不抢焦点）。
@@ -80,6 +206,7 @@ public:
 		if (img_ && text_ && filesBox_ && richBox_) {
 			text_->hide(); filesBox_->hide(); richBox_->hide(); img_->show();
 		}
+		if (codeGutter_) codeGutter_->hide();
 		if (img_ && (path_ != path || loadedW_ != pxW || loadedH_ != pxH)) {
 			img_->loadImg(path, (float)pxW, (float)pxH);
 			path_ = path;
@@ -122,13 +249,26 @@ public:
 		const float maxHLogical = (std::max)(100.f, areaHLogical - 16.f);
 		const int maxPxH = (int)std::lround(maxHLogical * dpi);
 		const int minPxH = (int)std::lround(100.f * dpi);
+		const bool code = looksLikeCode(text);
 		// 正文可能任意长（一条几千行的剪贴板记录）：这个气泡只有一屏高，而且预览窗对鼠标
 		// 透明、滚轮根本到不了它 —— 超出工作区的部分本来就看不到。所以先按「常规折行宽 ×
 		// 工作区高」取一次可见前缀，后面的自然宽度、高度、逐步加宽都只排这一小段
 		// （见 fitClipboardPreview：代价只与可视高度有关，与正文总长度无关）。
-		const std::wstring body = fitClipboardPreview(text, wrapW * dpi, maxHLogical * dpi,
+		const float fitWrapW = (std::max)(40.f, wrapW - (code ? 44.f : 0.f));
+		const std::wstring body = fitClipboardPreview(text, fitWrapW * dpi, maxHLogical * dpi,
 			SettingTheme::fontBase, dpi, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
 		if (body.empty()) return;
+		// 代码类文本在悬停预览左侧留出行号栏（独立画布、次要文字色，不混进正文）。
+		// 普通自然段 / 普通文本没有行号，保留原始换行与缩进。
+		float gutterW = 0.f;
+		int gutterDigits = 1;
+		if (code) {
+			int lineCount = 1;
+			for (wchar_t c : body) if (c == L'\n') ++lineCount;
+			for (int v = lineCount; v >= 10; v /= 10) ++gutterDigits;
+			// 行号右对齐后与正文留出 16px 空白（右内边距即间距），行号栏本身再留一点左边距。
+			gutterW = static_cast<float>(gutterDigits) * SettingTheme::fontBase * 0.62f + 20.f;
+		}
 		// 量正文：maxW 传极大值得到「完全不折行」的自然宽度；传 TextBox 的真实宽度得到
 		// 该宽度下的排版高度。字体 / 字号 × dpi / 折行方式都和预览里的 TextBox 一致。
 		auto measure = [&](float maxW) {
@@ -147,7 +287,8 @@ public:
 		};
 		// 1) 宽度：按正文的自然宽度定（多行取最长那行），夹进 [kMinWidth, 常规折行宽]。
 		//    多给 2px：DWrite 量的是字形宽度，Yoga 会把折行宽度吸附到整像素，差 1px 就会多折一行。
-		const float naturalW = measure(100000.f * dpi).widthIncludingTrailingWhitespace;
+		const float naturalW = measure(100000.f * dpi).widthIncludingTrailingWhitespace
+			+ gutterW * dpi;
 		float wLogical = std::clamp(naturalW / dpi + kPadX * 2.f + 2.f, kMinWidth, wrapW);
 		int pxW = (int)std::lround(wLogical * dpi);
 		if (!ensureWindow(pxW, minPxH)) return;
@@ -156,6 +297,24 @@ public:
 			img_->hide(); filesBox_->hide(); richBox_->hide(); text_->show();
 		}
 		if (!text_) return;
+		if (codeGutter_) {
+			if (code) {
+				codeGutter_->setWidth(gutterW);
+				codeGutter_->setHeightPercent(100.f);
+				codeGutter_->show();
+				// 行号栏在原 flow 里占固定宽度，正文吃余下宽度。
+				text_->setWidthPercent(0.f);
+				text_->setFlexGrow(1.f);
+				text_->setFlexShrink(1.f);
+			}
+			else {
+				codeGutter_->hide();
+				codeGutter_->clearLines();
+				text_->setWidthPercent(100.f);
+				text_->setFlexGrow(0.f);
+				text_->setFlexShrink(0.f);
+			}
+		}
 		// 先按最终宽度排一次版：卡片内边距与 TextBox 的折行宽度必须立刻生效。
 		// 不能等 WM_PAINT 里的异步 layout —— 那时文字已经按旧宽度建好 layout 了，会少一行/多折行。
 		setSize(wLogical, 100.f);
@@ -190,6 +349,35 @@ public:
 			layout();
 		}
 		pxW = (int)std::lround(wLogical * dpi);
+		if (code && codeGutter_ && d2d) {
+			// 行号位置来自正文同一份排版：软折行不重新编号，只在新段落首行显示行号。
+			std::vector<CodeLineNumberCanvas::Line> lines;
+			Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+			const float innerW = (std::max)(1.f, text_->w);
+			if (SUCCEEDED(d2d->dwriteFactory->CreateTextLayout(body.c_str(), (UINT32)body.size(),
+				d2d->getTextFormat(L""), innerW, 20000.f * dpi, layout.GetAddressOf())) && layout) {
+				layout->SetFontSize(SettingTheme::fontBase * dpi, { 0, UINT32_MAX });
+				layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+				DWRITE_LINE_METRICS metrics[512]{};
+				UINT32 count = 0;
+				if (SUCCEEDED(layout->GetLineMetrics(metrics, 512, &count))) {
+					float top = 0.f;
+					int number = 1;
+					for (UINT32 i = 0; i < count && i < 512; ++i) {
+						// newlineLength > 0：上一行以硬换行结束，下一视觉行才开一个新编号；
+						// 软折行（newlineLength == 0）沿用同一行号。
+						if (i > 0 && metrics[i - 1].newlineLength > 0) ++number;
+						lines.push_back({ top, number });
+						top += metrics[i].height;
+					}
+				}
+			}
+			codeGutter_->setLines(std::move(lines), SettingTheme::fontBase * dpi, 16.f * dpi,
+				SettingTheme::faintForeground);
+		}
+		else if (codeGutter_) {
+			codeGutter_->clearLines();
+		}
 		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
@@ -223,6 +411,7 @@ public:
 		if (img_ && text_ && filesBox_ && richBox_) {
 			img_->hide(); text_->hide(); richBox_->hide(); filesBox_->show();
 		}
+		if (codeGutter_) codeGutter_->hide();
 		place(cellScreen, mi);
 		showNoActivate();
 		refresh();
@@ -358,6 +547,7 @@ public:
 		if (img_ && text_ && filesBox_ && richBox_) {
 			img_->hide(); text_->hide(); filesBox_->hide(); richBox_->show();
 		}
+		if (codeGutter_) codeGutter_->hide();
 		if (!richBox_) return;
 		richBox_->removeAllChildren();
 		for (size_t i = 0; i < prepared.size(); ++i) {
@@ -411,10 +601,18 @@ protected:
 		card_ = body->makeChild<Ling::Node>();
 		card_->setWidthPercent(100.f);
 		card_->setHeightPercent(100.f);
+		card_->setFlexDirection(Ling::FlexDirection::Row);
 
 		img_ = card_->makeChild<Ling::ImageBox>();
 		img_->setWidthPercent(100.f);
 		img_->setHeightPercent(100.f);
+
+		// 代码行号栏（只有代码文本预览才显示）。独立画布绘制，用次要文字色，
+		// 不和正文挤在同一个 TextBox 里，也不共用正文颜色。
+		codeGutter_ = card_->makeChild<CodeLineNumberCanvas>();
+		codeGutter_->setHeightPercent(100.f);
+		codeGutter_->setFlexShrink(0.f);
+		codeGutter_->hide();
 
 		text_ = card_->makeChild<Ling::TextBox>();
 		text_->setWidthPercent(100.f);
@@ -658,6 +856,7 @@ private:
 	Ling::Node* card_{ nullptr };
 	Ling::ImageBox* img_{ nullptr };
 	Ling::TextBox* text_{ nullptr };
+	CodeLineNumberCanvas* codeGutter_{ nullptr };
 	Ling::Node* filesBox_{ nullptr };
 	Ling::Node* richBox_{ nullptr };
 	std::wstring path_;
@@ -702,9 +901,9 @@ void ShotPreview::hideNow()
 }
 
 namespace {
-	// 网格布局常量（3 列、每批 3 行 = 9 个）
+	// 网格布局常量（3 列；每次向下续载 50 个，尽量填满视口同时保留滚动触发余量）
 	constexpr int kCols = 3;
-	constexpr int kBatch = 9;
+	constexpr int kBatch = 50;
 	constexpr float kGap = 10.f;
 	constexpr float kPad = 8.f;
 	constexpr float kThumbH = 104.f;
@@ -978,6 +1177,29 @@ namespace {
 		float fontSize, float dpi, DWRITE_WORD_WRAPPING wrapping)
 	{
 		if (text.empty() || maxW <= 1.f || maxH <= 1.f) return {};
+		// 显示用规范化：CRLF / CR 统一为 LF，制表符按 4 列展开（保留代码缩进）。
+		// 不再把换行压成空格 —— 卡片和悬停预览都要保留原来的断行结构。
+		std::wstring norm;
+		norm.reserve(text.size());
+		int column = 0;
+		for (size_t i = 0; i < text.size(); ++i) {
+			wchar_t c = text[i];
+			if (c == L'\r') {
+				if (i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+				c = L'\n';
+			}
+			if (c == L'\t') {
+				const int spaces = 4 - column % 4;
+				norm.append(static_cast<size_t>(spaces), L' ');
+				column += spaces;
+				continue;
+			}
+			norm.push_back(c);
+			if (c == L'\n') column = 0;
+			else ++column;
+		}
+		while (!norm.empty() && norm.back() == L'\n') norm.pop_back();
+		if (norm.empty()) return {};
 		auto fits = [&](const std::wstring& s) {
 			if (s.empty()) return true;
 			// 字体 / 字号与卡片里的 Text 完全一致（Text::makeLayout 用的也是 baseTextFormat）
@@ -997,30 +1219,26 @@ namespace {
 			// 卡片就会莫名其妙只显示一两行。
 			return m.height <= maxH && m.width <= maxW + 1.f;
 		};
-		// 取前 n 个字符交给排版（换行 / 制表压成空格：卡片按宽度折行，保留原换行只会多出空行）。
+		// 取前 n 个字符交给排版（保留换行；宽度不够时由 DWrite 在行内软折行）。
 		// 没取完时补省略号，并且把省略号一起算进排版，免得「刚好排满」再多顶出一行。
 		auto build = [&](size_t n) {
-			std::wstring s;
-			s.reserve((std::min)(n, text.size()) + 1);
-			for (size_t i = 0; i < text.size() && s.size() < n; ++i) {
-				const wchar_t c = text[i];
-				s.push_back((c == L'\r' || c == L'\n' || c == L'\t') ? L' ' : c);
-			}
-			if (s.size() < text.size()) {
-				// 别把代理对劈成两半，也别让省略号跟在一串空格后面
-				if (!s.empty() && s.back() >= 0xD800 && s.back() <= 0xDBFF) s.pop_back();
-				while (!s.empty() && s.back() == L' ') s.pop_back();
-				s += L'…';
-			}
+			if (n >= norm.size()) return norm;
+			std::wstring s = norm.substr(0, n);
+			// 别把代理对劈成两半，也别让省略号跟在一串空白后面
+			if (!s.empty() && s.back() >= 0xD800 && s.back() <= 0xDBFF) s.pop_back();
+			while (!s.empty() && (s.back() == L' ' || s.back() == L'\t'
+				|| s.back() == L'\n' || s.back() == L'\r'))
+				s.pop_back();
+			s += L'…';
 			return s;
 		};
 		// 指数放大找「装不下」的上界（第二趟从这一档二分收敛）
 		size_t lo = 0, hi = 32;
-		while (hi < text.size() && fits(build(hi))) { lo = hi; hi *= 2; }
-		if (hi >= text.size()) {
-			auto all = build(text.size());
+		while (hi < norm.size() && fits(build(hi))) { lo = hi; hi *= 2; }
+		if (hi >= norm.size()) {
+			auto all = build(norm.size());
 			if (fits(all)) return all;   // 全文都排得下：原样交给 Text，一个字符都不少
-			hi = text.size();
+			hi = norm.size();
 		}
 		while (hi > lo + 1) {
 			const size_t mid = lo + (hi - lo) / 2;
@@ -1030,7 +1248,7 @@ namespace {
 		// 一个字符都排不下（开头就是一整段没有断点的超长串，横向就溢出了）：
 		// 宁可先画开头这几十个字符、让控件横向裁掉，也别给一张空卡片。
 		// 高度最多几行，离 16384px 的表面上限很远。
-		if (lo == 0) return build((std::min)(text.size(), (size_t)32));
+		if (lo == 0) return build((std::min)(norm.size(), (size_t)32));
 		return build(lo);
 	}
 
@@ -1343,13 +1561,25 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 
 	// 网格滚动区（内容溢出时只滚它）
 	gridScroll = makeChild<Ling::ScrollerBox>();
-	gridScroll->setWidthPercent(100.f);
 	gridScroll->setFlexGrow(1.f);
 	gridScroll->setFlexShrink(1.f);
-	gridScroll->setScrollBarVisible(false);   // 不显示滚动条（滚轮仍可滚）
+	// 页面本身有左右内边距；滚动区向右伸进右侧内边距，让滑块贴到卡片右缘，与整页滚动条对齐。
+	// 宽度保持 auto：在纵向 stretch 下由 flex 用「可用宽度 - 负 margin」算出跨过内边距的宽度。
+	gridScroll->setMarginRight(-SettingTheme::contentPadX);
+	// 内容超过一屏时在网格右侧显示滑块，作为“下面还有内容”的可见提示。
+	gridScroll->setScrollBarVisible(true);
+	// 用细滑块并在上下端留白，避免贴边；向卡片右侧内边距伸出，与整页滚动条处在同一竖线。
+	gridScroll->setScrollBarWidth(4.f);
+	gridScroll->setScrollBarInset(10.f, 10.f);
+	gridScroll->setScrollBarColors(Ling::Color(SettingTheme::contentBorder),
+		Ling::Color(SettingTheme::contentBorderHover));
+	// 滚动区仍是中间网格，但滑块轨道与拖拽行程覆盖整张历史内容页，和全局热键的整页滑块同高。
+	gridScroll->setScrollBarSpansParent(true);
 	// ScrollerBox::setChild 会把子节点挂到它的 content 上（滚动内容），下面直接往 gridScroll 里加。
 	gridScroll->content->setFlexDirection(Ling::FlexDirection::Column);
 	gridScroll->content->setWidthPercent(100.f);
+	// 滚动区多占用的右侧内边距由内容让回来，网格列宽和右对齐位置保持原样。
+	gridScroll->content->setPadding(0.f, 0.f, SettingTheme::contentPadX, 0.f);
 
 	gridHost = gridScroll->makeChild<Ling::Node>();
 	gridHost->setFlexDirection(Ling::FlexDirection::Column);
@@ -1402,7 +1632,11 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 	blacklistScroll->setFlexGrow(1.f);
 	blacklistScroll->setFlexShrink(1.f);
 	blacklistScroll->setMarginTop(SettingTheme::blockGap);
-	blacklistScroll->setScrollBarVisible(false);
+	blacklistScroll->setScrollBarVisible(true);
+	blacklistScroll->setScrollBarWidth(4.f);
+	blacklistScroll->setScrollBarInset(10.f, 10.f);
+	blacklistScroll->setScrollBarColors(Ling::Color(SettingTheme::contentBorder),
+		Ling::Color(SettingTheme::contentBorderHover));
 	blacklistScroll->content->setFlexDirection(Ling::FlexDirection::Column);
 	blacklistScroll->content->setWidthPercent(100.f);
 
@@ -1829,13 +2063,13 @@ void WinSettingHistory::rebuildFilterPanel()
 	if (tip) tip->hide();     // 已经挂着的停悬提示先收掉
 	// 气泡内所有配色跟随软件主题（不使用截图工具栏主题）
 	const uint32_t tFg = SettingTheme::textPrimary;
-	// 停悬底色：比常态（分隔线色）深一档，两种主题各自取值
-	const uint32_t tHover = SettingTheme::isDark() ? 0x3A3A3AFF : 0xE5E5E5FF;
+	// 停悬底色：neutral --accent
+	const uint32_t tHover = SettingTheme::accent;
 	const uint32_t tActive = SettingTheme::brand;   // 标签选中态
 	const uint32_t fgFaint = (tFg & 0xFFFFFF00u) | 0x66u;
 	// 日历格：今天 = 次级底 + 主文字；选中 = 主色底 + 主色前景（深/浅主题各自成立）
-	// 当前日期（含当前月/当前年）的默认底色：暗色与分隔线同色，浅色用 #F5F4F4
-	const uint32_t todayBg = SettingTheme::isDark() ? SettingTheme::border : 0xF5F4F4FF;
+	// 当前日期（含当前月/当前年）的默认底色：neutral --accent
+	const uint32_t todayBg = SettingTheme::accent;
 	const uint32_t todayFg = SettingTheme::textPrimary;
 	const uint32_t selBg = SettingTheme::primary;
 	const uint32_t selFg = SettingTheme::primaryForeground;
@@ -1951,8 +2185,8 @@ void WinSettingHistory::rebuildFilterPanel()
 		// 日历展开时取消/确认也让位，别又冒出来
 		toggle(sec->rangeBtns, range && !*calOpen);
 		if (sec->pick) {
-			// 选中态：比停悬再深一档的底 + 正常文字色（不再变绿）
-			const uint32_t pickedBg = SettingTheme::isDark() ? 0x4A4A4AFF : 0xE5E5E5FF;
+			// 选中态：比停悬再强一档的 neutral 底 + 正常文字色（不再变绿）
+			const uint32_t pickedBg = SettingTheme::contentBorderHover;
 			sec->pick->setBg(range ? pickedBg : 0);
 			sec->pick->setColor(tFg);
 			sec->pick->setHoverColor(tFg);
@@ -2031,9 +2265,8 @@ void WinSettingHistory::rebuildFilterPanel()
 		dateRow->setWidthPercent(100.f);
 		dateRow->setMarginBottom(8.f);
 
-		// 日期选择框：用按钮做外观（文字天然水平居中），点一下展开日历；
-		// 暗色与分隔线同色，浅色用更浅一档的输入面
-		const uint32_t dateBoxBg = SettingTheme::isDark() ? SettingTheme::border : 0xF5F4F4FF;
+		// 日期选择框：用按钮做外观（文字天然水平居中），点一下展开日历；底色 = neutral secondary
+		const uint32_t dateBoxBg = SettingTheme::secondary;
 		auto mkDateBox = [&](const std::wstring& value, const std::wstring& hint) {
 			auto* b = dateRow->makeChild<Ling::Button>();
 			b->setHeight(SettingTheme::ctrlH);
@@ -2531,9 +2764,8 @@ void WinSettingHistory::rebuildFilterPanel()
 	listSec->setFlexShrink(1.f);
 	sec->list = listSec;
 
-	// 搜索框（文件名 / 标签）：暗色与分隔线同色，浅色用更浅一档的输入面
-	const bool dark = SettingTheme::isDark();
-	const uint32_t searchBg = dark ? SettingTheme::border : 0xF5F4F4FF;
+	// 搜索框（文件名 / 标签）：底色 = neutral secondary
+	const uint32_t searchBg = SettingTheme::secondary;
 	auto* search = listSec->makeChild<Ling::TextBox>();
 	search->setHeight(30.f);
 	search->setWidthPercent(100.f);
@@ -2613,9 +2845,9 @@ void WinSettingHistory::rebuildFilterPanel()
 	tagScroll->content->setWidthPercent(100.f);
 
 	auto tagBtns = std::make_shared<std::vector<std::pair<Ling::Button*, std::wstring>>>();
-	// 标签底色：暗色与分隔线同色，浅色用 #F5F4F4；停悬统一加深一档
-	const uint32_t tagIdleBg = dark ? SettingTheme::border : 0xF5F4F4FF;
-	const uint32_t tagHoverBg = dark ? 0x3A3A3AFF : 0xE5E5E5FF;
+	// 标签底色 = neutral secondary；停悬 = 比常态强一档
+	const uint32_t tagIdleBg = SettingTheme::secondary;
+	const uint32_t tagHoverBg = SettingTheme::contentBorderHover;
 	// 标签文字：常态用次级色，停悬才变实色；选中用主题绿
 	const uint32_t tagIdleFg = SettingTheme::textSecondary;
 	auto syncTagBtns = [this, tagBtns, tFg, tActive, tagIdleFg, tagIdleBg, tagHoverBg]() {
@@ -2816,8 +3048,8 @@ void WinSettingHistory::setBlacklistBtnActive(bool on)
 	if (!blacklistBtn) return;
 	if (on) {
 		// 与「初始属性」按钮相同的选中态：浅灰实心胶囊，不保留描边。
-		const uint32_t selBg = 0xE5E5E5FFu;
-		const uint32_t selFg = SettingTheme::isDark() ? 0x171717FFu : SettingTheme::textPrimary;
+		const uint32_t selBg = SettingTheme::isDark() ? SettingTheme::primary : SettingTheme::border;
+		const uint32_t selFg = SettingTheme::isDark() ? SettingTheme::primaryForeground : SettingTheme::textPrimary;
 		blacklistBtn->setBorder(0.f, 0);
 		blacklistBtn->setBg(selBg);
 		blacklistBtn->setHoverBg(selBg);
@@ -3229,7 +3461,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			ResetClipboardPaging();
 		}
 	}
-	// 先保证已加载的剪切板行数够这次要渲染的条数（首屏 100，滚动时按页补）
+	// 先保证已加载的剪切板行数够这次要渲染的条数（每页 50，滚动时按页补）
 	if (ClipboardListIncluded()) {
 		if (clipStore_.empty() && !clipPaged_) LoadClipboardPage();
 		while (clipPaged_ && clipHasMore_ && clipStore_.size() < static_cast<size_t>(shownCount)) {
@@ -3467,7 +3699,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			favBtn->setColor(favorite ? kFavoriteGold : SettingTheme::textMuted);
 			favBtn->setHoverColor(favorite ? 0xFFC24BFFu : SettingTheme::textPrimary);
 			favBtn->setBg(SettingTheme::secondary);   // 与标签 chip 一致的默认底色
-			favBtn->setHoverBg(SettingTheme::accent);
+			favBtn->setHoverBg(SettingTheme::contentBorderHover);   // accent 与 secondary 同色，悬停会看不见
 			favBtn->setSize(20.f, 20.f);
 			favBtn->setPadding(0.f, 0.f, 0.f, 0.f);
 			favBtn->setBorderRadius(4.f);
@@ -3493,8 +3725,10 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		// 顶部多一行，内容区相应减高：整张卡高度保持一致
 		thumbHost->setHeight(kThumbH - kHeaderH - kHeaderGap);
 		thumbHost->setFlexShrink(0.f);
-		// 缩略图底跟随主题：浅色用浅灰，深色保留深色画布。
-		thumbHost->setBg(SettingTheme::isDark() ? 0x111111FFu : SettingTheme::secondary);
+		// 缩略图底跟随主题：深色用最深 neutral950 #0A0A0A（比卡片 #171717 更深），
+		// 浅色沿用 neutral100 #F5F5F5。
+		const uint32_t thumbBg = SettingTheme::isDark() ? SettingTheme::neutral950 : SettingTheme::secondary;
+		thumbHost->setBg(thumbBg);
 		thumbHost->setBorderRadius(SettingTheme::radiusMd);
 		thumbHost->setPositionType(Ling::Position::Relative);
 
@@ -3613,7 +3847,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 				bodyBox->setColor(SettingTheme::textPrimary);
 				bodyBox->setFontSize(SettingTheme::fontSm);
 				bodyBox->setBody(clipBody);
-				const uint32_t maskColor = SettingTheme::isDark() ? 0x111111FFu : SettingTheme::secondary;
+				const uint32_t maskColor = thumbBg;
 				auto* mask = thumbHost->makeChild<Ling::Node>();
 				mask->setPositionType(Ling::Position::Absolute);
 				mask->setPosition(Ling::Edge::Left, 0.f);
@@ -3849,7 +4083,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 			chip->setColor(SettingTheme::textTertiary);
 			chip->setHoverColor(SettingTheme::textPrimary);
 			chip->setBg(SettingTheme::secondary);
-			chip->setHoverBg(SettingTheme::accent);
+			chip->setHoverBg(SettingTheme::contentBorderHover);
 			chip->setHeight(16.f);
 			chip->setPadding(4.f, 0.f, 4.f, 1.f);
 			chip->setBorderRadius(4.f);
@@ -3870,7 +4104,7 @@ void WinSettingHistory::refreshGrid(bool forceRescan)
 		addTag->setColor(SettingTheme::textTertiary);
 		addTag->setHoverColor(SettingTheme::textPrimary);
 		addTag->setBg(SettingTheme::secondary);
-		addTag->setHoverBg(SettingTheme::accent);
+		addTag->setHoverBg(SettingTheme::contentBorderHover);
 		addTag->setWidth(16.f);
 		addTag->setHeight(16.f);
 		addTag->setBorderRadius(4.f);
@@ -4045,7 +4279,7 @@ void WinSettingHistory::hidePreview()
 	previewIndex_ = -1;
 }
 
-// 「复制成功」提示：在当前被复制的那张缩略图**正中**放一个小胶囊徽章（#0FDC78 底），
+// 「复制成功」提示：在当前被复制的那张缩略图**正中**放一个小胶囊徽章（官方绿底），
 // 不全盖住图
 void WinSettingHistory::showCopyToast(Ling::Node* thumbHost)
 {
@@ -4067,7 +4301,7 @@ void WinSettingHistory::showCopyToast(Ling::Node* thumbHost)
 	badge->setText(Lang::get(L"about.copySuccess"));
 	badge->setFontSize(SettingTheme::fontSm);
 	badge->setColor(0xFFFFFFFF);
-	badge->setBg(0x0FDC78FF);        // #0FDC78
+	badge->setBg(SettingTheme::accentGreen);
 	badge->setPadding(10.f, 5.f, 10.f, 5.f);
 	badge->setBorderRadius(SettingTheme::radiusFull);
 	badge->setJustifyContent(Ling::Justify::Center);

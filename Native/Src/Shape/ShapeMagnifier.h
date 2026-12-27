@@ -40,18 +40,29 @@ public:
 	std::vector<float> editSnapshot() const override;
 	void applyEditSnapshot(const std::vector<float>& state) override;
 	float zoomTimes() const;
+	// 镜片从来源区域拖出约一半后，双击镜片在「渐变连接 / 两条直线切线 / 一条边缘直线」间循环切换；
+	// 同心或基本重叠时不响应，避免误触。返回 true 表示本次双击由放大镜接管。
+	bool toggleLinkMode(float x, float y);
 
 private:
 	enum class DragMode { None, Create, MoveZoom, MoveBoth, ResizeOrigin, ResizeZoom, DragCornerDot };
+	enum class LinkMode { Gradient, Tangents, EdgeLine };
 	bool hasOrigin() const { return originRect.right > originRect.left && originRect.bottom > originRect.top; }
 	bool hasZoom() const { return zoomRect.right > zoomRect.left && zoomRect.bottom > zoomRect.top; }
 	bool zoomCoversOrigin() const;
+	bool zoomPulledOut() const;   // 镜片已从来源区域拖出约一半（两者重叠不超过来源面积的一半）
 	bool hitRounded(const D2D1_RECT_F& r, float x, float y, float pad) const;
 	bool hitOrigin(const float x, const float y, const float pad) const;
 	void effectiveRadii(const D2D1_RECT_F& r, float out[4]) const;
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry> roundedGeo(const D2D1_RECT_F& r, float pad = 0.f,
 		bool useCornerRadii = false, bool followOriginRadii = false) const;
-	void paintGradientLink(ID2D1DeviceContext* ctx, const D2D1_COLOR_F& color);
+	void paintGradientLink(ID2D1DeviceContext* ctx, const D2D1_COLOR_F& color,
+		ID2D1PathGeometry* originGeo, ID2D1PathGeometry* zoomGeo,
+		const float oRadii[4], const float zRadii[4]);
+	void paintTangentLines(ID2D1DeviceContext* ctx,
+		const float oRadii[4], const float zRadii[4]);
+	void paintEdgeLine(ID2D1DeviceContext* ctx,
+		const float oRadii[4], const float zRadii[4]);
 	void initZoomFromOrigin();
 	void resetDrag() { dragMode_ = DragMode::None; }
 
@@ -72,6 +83,7 @@ private:
 	int dotSlot_{ 0 };
 	float dotPressX_{ 0.f }, dotPressY_{ 0.f };
 	float dotStart_[4]{ 0.f, 0.f, 0.f, 0.f };
+	LinkMode linkMode_{ LinkMode::Gradient };
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushPaint;
 	Microsoft::WRL::ComPtr<ID2D1StrokeStyle> strokeStyle;

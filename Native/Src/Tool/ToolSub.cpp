@@ -22,6 +22,7 @@
 #include "IconCodes.h"
 #include "ToolbarChrome.h"
 #include "ToolbarTheme.h"
+#include "DpiUtil.h"
 #include "PropSlider.h"
 #include "SerialEmoji.h"
 #include "SystemFonts.h"
@@ -501,8 +502,8 @@ void ToolSub::onCreated()
 		// 跟手预览：半透明卡片贴在鼠标上（body 坐标 = 窗口物理像素 / dpi）
 		if (snapGhost) {
 			if (firstMove) snapGhost->show();
-			snapGhost->setPosition(Ling::Edge::Left, ((float)pos.x - toPx(kSnapCellW) * 0.5f) / dpi);
-			snapGhost->setPosition(Ling::Edge::Top, ((float)pos.y - toPx(kSnapCellH) * 0.5f) / dpi);
+			snapGhost->setPosition(Ling::Edge::Left, DpiUtil::fromPx((float)pos.x - toPx(kSnapCellW) * 0.5f, dpi));
+			snapGhost->setPosition(Ling::Edge::Top, DpiUtil::fromPx((float)pos.y - toPx(kSnapCellH) * 0.5f, dpi));
 		}
 		refresh();   // 每帧刷新，保证预览跟手、插入光标位置实时更新
 	});
@@ -537,6 +538,8 @@ void ToolSub::onCreated()
 void ToolSub::beginTool(const std::wstring& id, const wchar_t* titleKey)
 {
 	endTextInputMode();
+	// 「颜色跟随」：换工具前把上一个工具实际在用的颜色写回初始颜色
+	flushInitialColorLink();
 	// 切工具要重建内容。先把属性栏藏起来，等 updatePosition 用新宽度/新锚点算好箭头再显示；
 	// 否则窗口会先按旧 arrowX 和新尺寸画一帧 —— 箭头会短暂指着上一件工具，闪一下才归位。
 	// isVisible 保持 true：宿主在 layoutTools 之前还会用 chromeVisible() 判断属性栏是否开着，
@@ -726,9 +729,43 @@ void ToolSub::beginTool(const std::wstring& id, const wchar_t* titleKey)
 	float designVal = 0.f;
 	if (rememberedToolValue(id.c_str(), cfg->key, cfg->key, sliderMin, sliderMax, designVal))
 		sliderVal = designVal;
-	auto cit = colorIndexMem.find(id);
-	selectColorIndex = (cit != colorIndexMem.end() && cit->second < colors.size()) ? cit->second : 0;
-	colors[customColorIndex] = sessionCustomColor;
+	// 「颜色跟随」开着时，各工具统一用「初始颜色」开局（不吃本会话按工具记的颜色）
+	const bool colorLink = Setting::get() && Setting::get()->getToolColorLink();
+	auto cit = colorLink ? colorIndexMem.end() : colorIndexMem.find(id);
+	if (cit != colorIndexMem.end() && cit->second < colors.size()) {
+		selectColorIndex = cit->second;
+		colors[customColorIndex] = sessionCustomColor;
+	}
+	else {
+		// 本次截图里还没用过这个工具 → 用「初始属性 > 初始颜色」
+		applyInitialColor();
+	}
+}
+
+// 「初始属性 > 初始颜色」：色板里有同色预设就选中它，否则写进自定义色位再选中。
+// 这样属性栏色块显示的就是初始颜色本身，点开面板也能看到它被选中。
+void ToolSub::applyInitialColor()
+{
+	auto* s = Setting::get();
+	const UINT32 init = s ? s->getToolInitColor() : colors[customColorIndex];
+	for (size_t i = 0; i < colors.size(); ++i) {
+		if (i == (size_t)customColorIndex) continue;   // 自定义色位是"当前色"容器，不参与匹配
+		if (colors[i] == init) { selectColorIndex = (UINT)i; return; }
+	}
+	sessionCustomColor = init;
+	colors[customColorIndex] = init;
+	selectColorIndex = (UINT)customColorIndex;
+}
+
+// 「颜色跟随」：截图中改过色后把色值写回初始颜色。
+// 只跟色值不跟透明度（% 由初始颜色行的输入框单独设定），且值没变时不重复落盘。
+void ToolSub::flushInitialColorLink()
+{
+	if (curToolId.empty() || !hasTools || selectColorIndex >= colors.size()) return;
+	auto* s = Setting::get();
+	if (!s || !s->getToolColorLink()) return;
+	const UINT32 next = (colors[selectColorIndex] & 0xFFFFFF00u) | (s->getToolInitColor() & 0xFFu);
+	if (next != s->getToolInitColor()) s->setToolInitColor(next);
 }
 
 float ToolSub::rememberedSlider(const std::wstring& key, float def, float mn, float mx) const
@@ -1308,6 +1345,7 @@ void ToolSub::initEmbedPatinaSizeSlider()
 {
 	patinaWmSize = std::clamp(patinaWmSize, 8, 80);
 	auto onChange = [this](float val) {
+		if (syncingOpenControls_) return;
 		patinaWmSize = std::clamp((int)std::lround(val), 8, 80);
 		win->onToolStyleChanged();
 		};
@@ -1322,6 +1360,7 @@ void ToolSub::initEmbedWmAngleSlider()
 {
 	watermarkAngle = std::clamp(watermarkAngle, 0.f, 360.f);
 	auto onChange = [this](float val) {
+		if (syncingOpenControls_) return;
 		watermarkAngle = std::clamp(val, 0.f, 360.f);
 		win->onToolStyleChanged();
 		};
@@ -2419,12 +2458,12 @@ void ToolSub::showWatermarkTools()
 
 	auto measureWmW = [this, wmInputMinW, wmInputMaxW](const std::wstring& text) -> float {
 		const std::wstring sample = text.empty() ? L"请输入文字..." : text;
-		auto layout = Ling::D2D::get()->makeTextLayout(sample, 12.f * dpi);
+		auto layout = Ling::D2D::get()->makeTextLayout(sample, DpiUtil::px(12.f, dpi));
 		float tw = 0.f;
 		if (layout) {
 			DWRITE_TEXT_METRICS m{};
 			layout->GetMetrics(&m);
-			tw = m.widthIncludingTrailingWhitespace / dpi;
+			tw = DpiUtil::fromPx(m.widthIncludingTrailingWhitespace, dpi);
 		}
 		// 右栏嵌入：输入框不能超出 202 宽的行
 		const float cap = embedded() ? std::max(wmInputMinW, embedW_ - 4.f) : wmInputMaxW;
@@ -2689,9 +2728,9 @@ void ToolSub::showBoardTools()
 		b->setAlignItems(Ling::Align::Center);
 		b->setJustifyContent(Ling::Justify::Center);
 		bindTip(b, tipText);
-		b->onClick.add([this, cap, color, custom](Ling::Button*) {
+		b->onClick.add([this, cap, color, custom, b](Ling::Button*) {
 			if (!cap) return;
-			if (custom) cap->demoBoardPickColor();
+			if (custom) cap->demoBoardPickColor(b);
 			else cap->demoBoardSetColor(color);
 			refreshBoardState();
 		});
@@ -2798,6 +2837,7 @@ void ToolSub::refreshDemoRecState()
 	auto* cap = castAs<WinCap>(win);
 	if (!cap) return;
 	const bool running = cap->demoRecRunning();
+	const bool finishing = cap->demoRecFinishing();
 	const bool paused = cap->demoRecPaused();
 	const bool gif = cap->demoRecGifMode();
 
@@ -2810,6 +2850,7 @@ void ToolSub::refreshDemoRecState()
 	if (recPlayBtn) {
 		recPlayBtn->setText((running && !paused) ? Icon::Pause : Icon::Play);
 		applyToggleStyle(recPlayBtn, running && !paused);
+		setDisabled(recPlayBtn, finishing);
 	}
 	if (recTimerLabel) {
 		const int sec = running ? cap->demoRecElapsed() : 0;
@@ -2818,17 +2859,17 @@ void ToolSub::refreshDemoRecState()
 	// 音频 / 麦克风：动图模式与录制中都不可改（GIF 无音轨）
 	if (recAudioBtn) {
 		applyToggleStyle(recAudioBtn, cap->demoRecAudioOn());
-		setDisabled(recAudioBtn, running || gif);
+		setDisabled(recAudioBtn, running || finishing || gif);
 	}
 	if (recMicBtn) {
 		applyToggleStyle(recMicBtn, cap->demoRecMicOn());
-		setDisabled(recMicBtn, running || gif);
+		setDisabled(recMicBtn, running || finishing || gif);
 	}
 	// 动图：开录后锁定
 	if (recGifBtn) {
 		recGifBtn->setText(Icon::GifFormat(Setting::get()->getGifFormat()));
 		applyToggleStyle(recGifBtn, gif);
-		setDisabled(recGifBtn, running);
+		setDisabled(recGifBtn, running || finishing);
 	}
 	// 未录制时另存为/取消/完成没有意义，置灰（点击仍由 WinCap 拦下）
 	const bool idle = !running;
@@ -3006,7 +3047,7 @@ void ToolSub::refreshDemoSnapshot()
 	}
 
 	const float needW = ToolbarTheme::propPad * 2.f + contentW + ToolbarTheme::shadowPad * 2.f;
-	setSize(needW, getDesiredHeight() / dpi);
+	setSize(needW, DpiUtil::fromPx(getDesiredHeight(), dpi));
 	updateSnapshotButtons();
 	// 宽度随数量变化，重新贴回快照按钮下方
 	if (isVisible) updatePosition(workAreaRect());
@@ -3169,9 +3210,9 @@ int ToolSub::snapSlotAt(POINT pos) const
 	if (!cap || !snapCanvas || !snapScroll) return -1;
 	const int n = cap->demoSnapshotCount();
 	if (n <= 0) return 0;
-	const float d = dpi > 0.f ? dpi : 1.f;
-	const float lx = ((float)pos.x - snapCanvas->x) / d;
-	const float ly = ((float)pos.y - snapCanvas->y + snapScroll->getScrollY()) / d;
+	const float d = DpiUtil::normalized(dpi);
+	const float lx = DpiUtil::fromPx((float)pos.x - snapCanvas->x, d);
+	const float ly = DpiUtil::fromPx((float)pos.y - snapCanvas->y + snapScroll->getScrollY(), d);
 	const int totalRows = (n + kSnapCols - 1) / kSnapCols;
 	int row = (int)std::floor(ly / (kSnapCellH + kSnapGap));
 	row = std::clamp(row, 0, totalRows - 1);
@@ -3251,7 +3292,7 @@ void ToolSub::refreshBoardState()
 float ToolSub::setShapeSliderVal(const std::wstring& tool, float px)
 {
 	if (tool == L"number" && numberStyle == NumberEmoji) {
-		auto logical = std::clamp(px / dpi, 20.f, 240.f);
+		auto logical = std::clamp(DpiUtil::fromPx(px, dpi), 20.f, 240.f);
 		rememberSlider(L"numberEmoji", logical);
 		if (curToolId == tool) {
 			sliderVal = logical;
@@ -3262,11 +3303,11 @@ float ToolSub::setShapeSliderVal(const std::wstring& tool, float px)
 				suppressSliderStyleNotify = false;
 			}
 		}
-		return logical * dpi;
+		return DpiUtil::px(logical, dpi);
 	}
 	auto cfg = findSliderCfg(tool);
 	if (!cfg) return px;
-	auto logical = std::clamp(px / dpi, cfg->min, cfg->max);
+	auto logical = std::clamp(DpiUtil::fromPx(px, dpi), cfg->min, cfg->max);
 	rememberSlider(tool, logical);
 	if (curToolId == tool) {
 		sliderVal = logical;
@@ -3277,7 +3318,7 @@ float ToolSub::setShapeSliderVal(const std::wstring& tool, float px)
 			suppressSliderStyleNotify = false;
 		}
 	}
-	return logical * dpi;
+	return DpiUtil::px(logical, dpi);
 }
 
 void ToolSub::drawChrome(ID2D1DeviceContext* ctx)
@@ -3286,7 +3327,7 @@ void ToolSub::drawChrome(ID2D1DeviceContext* ctx)
 		// 平底板：只画圆角底，不带边框/尖角（图片编辑器右栏嵌入同此）
 		ToolbarChrome::paintRoundBar(ctx,
 			D2D1::RectF(0.f, 0.f, std::floor(w), std::floor(h)),
-			ToolbarTheme::borderRadius * dpi, brushBg.Get(), 0.f);
+			DpiUtil::px(ToolbarTheme::borderRadius, dpi), brushBg.Get(), 0.f);
 		return;
 	}
 	ToolbarChrome::paintPropBubble(ctx, w, h, dpi, brushBg.Get(), arrowX, tipDown_,
@@ -3323,15 +3364,15 @@ void ToolSub::syncEmbedHeight()
 	for (auto& c : contentNode->children) {
 		if (!c || !c->visual.IsVisible()) continue;
 		// 子节点 y/h 是物理像素，且已含父容器的 padding / 自己的 margin
-		bottom = std::max(bottom, c->y + c->h + c->getMarginBottom() * dpi);
+		bottom = std::max(bottom, c->y + c->h + DpiUtil::px(c->getMarginBottom(), dpi));
 	}
 	if (bottom <= 0.f) return;
 	const float want = contentNode->y + bottom
-		+ contentNode->getPaddingBottom() * dpi
-		+ ToolbarTheme::shadowPad * dpi;
+		+ DpiUtil::px(contentNode->getPaddingBottom(), dpi)
+		+ DpiUtil::px(ToolbarTheme::shadowPad, dpi);
 	if (std::fabs(want - h) < 1.5f) return;
 	embedResizing_ = true;
-	setSize(embedW_, want / dpi);
+	setSize(embedW_, DpiUtil::fromPx(want, dpi));
 	embedResizing_ = false;
 }
 
@@ -3341,7 +3382,7 @@ void ToolSub::applyTipDirection(bool tipDown)
 		// 固定平底板：没有尖角，上下内边距对称
 		tipDown_ = true;
 		if (contentNode) {
-			const float pad = ToolbarTheme::shadowPad * dpi;
+			const float pad = DpiUtil::px(ToolbarTheme::shadowPad, dpi);
 			contentNode->setPosition(Ling::Edge::Top, pad);
 			contentNode->setPosition(Ling::Edge::Bottom, pad);
 		}
@@ -3421,8 +3462,7 @@ void ToolSub::initFontTrigger()
 	fontTrigger->setPadding(0.f);
 	fontTrigger->setJustifyContent(Ling::Justify::Start);
 	fontTrigger->setAlignItems(Ling::Align::Center);
-	// 与水印输入框（stylePropInput）同一套外观：浅底、无描边、6 圆角、12 号字；
-	// 悬停比常态亮一档（与【文件格式下拉】的触发框一致），展开期间常亮
+	// 无描边、6 圆角、12 号字；默认不给底色，悬停才浮出背景，展开期间常亮
 	setFontTriggerActive(false);
 	fontTrigger->setBorder(0.f, 0);
 	fontTrigger->setBorderRadius(6.f);
@@ -3543,11 +3583,11 @@ void ToolSub::initFontTrigger()
 void ToolSub::setFontTriggerActive(bool on)
 {
 	if (!fontTrigger) return;
-	const UINT32 fieldBg = embedded() ? embedStyle_.sliderTrack : ToolbarTheme::hoverBg;
-	// 悬停 / 展开常亮：比输入框底色亮一档（与下拉选项的悬停同色）
+	// 悬停 / 展开常亮：与下拉选项的悬停同色。
+	// 常态不给底色（0 = 完全透明），背景只在悬停或展开时才出现。
 	const UINT32 fieldHover = embedded()
 		? (embedStyle_.menuHover ? embedStyle_.menuHover : ToolbarTheme::hoverBg) : ToolbarTheme::hoverBg;
-	fontTrigger->setBg(Ling::Color(on ? fieldHover : fieldBg));
+	fontTrigger->setBg(Ling::Color(on ? fieldHover : 0u));
 	fontTrigger->setHoverBg(Ling::Color(fieldHover));
 }
 
@@ -3555,12 +3595,17 @@ void ToolSub::updateFontTrigger()
 {
 	if (!fontTrigger) return;
 	const bool mixed = multiStyleActive_ && multiMixed_.font;
-	const std::wstring family = textFontFamily.empty() ? SystemFonts::defaultFamily() : textFontFamily;
+	const bool isDefault = textFontFamily.empty();   // 未指定 = 默认字体（微软雅黑）
+	const std::wstring family = isDefault ? SystemFonts::defaultFamily() : textFontFamily;
 	if (fontFieldBox && !embedFontPopup_) {
 		// 展开期间这一行是搜索框：不要用当前字体覆盖用户的输入
 		fontFieldBox->setText(mixed ? L"\u2014" : SystemFonts::displayOf(family));
+		// 默认字体沿用占位灰（与翻译目标语言「选择目标语言」预留文字同色），
+		// 表示"未指定、用默认"；用户明确选过字体才用正常色。右栏嵌入态用自己那套弱色。
+		const UINT32 weak = embedded() ? embedStyle_.sliderUnit : ToolbarTheme::iconDisabled;
+		const UINT32 normal = embedded() ? embedStyle_.sliderText : ToolbarTheme::iconNormal;
 		fontFieldBox->setColor(Ling::Color(mixed ? Icon::ColorDisabled
-			: (embedded() ? embedStyle_.sliderText : ToolbarTheme::iconNormal)));
+			: (isDefault ? weak : normal)));
 	}
 }
 
@@ -3575,7 +3620,8 @@ void ToolSub::initTranslateLangTrigger()
 	translateLangTrigger->setPadding(0.f);
 	translateLangTrigger->setBorder(0.f, 0);
 	translateLangTrigger->setBorderRadius(6.f);
-	translateLangTrigger->setBg(Ling::Color(ToolbarTheme::hoverBg));
+	// 与字体下拉一致：默认无底色，悬停才浮出背景
+	translateLangTrigger->setBg(Ling::Color(0u));
 	translateLangTrigger->setHoverBg(Ling::Color(ToolbarTheme::hoverBg));
 	translateLangTrigger->setFlexDirection(Ling::FlexDirection::Row);
 	translateLangTrigger->setAlignItems(Ling::Align::Center);
@@ -3861,9 +3907,9 @@ void ToolSub::setFontFieldSearch(bool on)
 void ToolSub::setFontArrowExpanded(bool on)
 {
 	if (!fontArrow_) return;
-	const float dpi = (fontArrow_->win && fontArrow_->win->dpi > 0.f) ? fontArrow_->win->dpi : 1.f;
-	const float wPx = fontArrow_->w > 0.f ? fontArrow_->w : kFontArrowW * dpi;
-	const float hPx = fontArrow_->h > 0.f ? fontArrow_->h : kFontFieldH * dpi;
+	const float dpi = fontArrow_->win ? DpiUtil::normalized(fontArrow_->win->dpi) : 1.f;
+	const float wPx = fontArrow_->w > 0.f ? fontArrow_->w : DpiUtil::px(kFontArrowW, dpi);
+	const float hPx = fontArrow_->h > 0.f ? fontArrow_->h : DpiUtil::px(kFontFieldH, dpi);
 	fontArrow_->visual.CenterPoint({ wPx * 0.5f, hPx * 0.5f, 0.f });
 	fontArrow_->visual.Scale({ 1.f, on ? -1.f : 1.f, 1.f });
 	fontArrow_->win->refresh();
@@ -3976,7 +4022,7 @@ void ToolSub::openStrokeColorPanel(float screenCenterX, float screenBottom, cons
 	if (!colorPanel) return;
 	closeFontPanel();
 	// 同一个描边色块再次点击 = 收起颜色面板
-	if (colorPanel->isOpen() && colorPanelForStroke_) {
+	if (colorPanel->isOpen() && !colorPanel->isExternal() && colorPanelForStroke_) {
 		closeColorPanel();
 		return;
 	}
@@ -3992,7 +4038,7 @@ void ToolSub::openStrokeColorPanel(float screenCenterX, float screenBottom, cons
 RECT ToolSub::bodyRectForChildPopup(const RECT& parent, bool parentAbove) const
 {
 	RECT r = parent;
-	const int caret = static_cast<int>(std::lround(ToolbarTheme::caretSize * dpi));
+	const int caret = static_cast<int>(std::lround(DpiUtil::px(ToolbarTheme::caretSize, dpi)));
 	if (parentAbove) r.bottom -= caret;
 	else r.top += caret;
 	return r;
@@ -4044,7 +4090,7 @@ void ToolSub::toggleColorPanel(bool stroke)
 	if (!colorPanel) return;
 	closeFontPanel();
 	closeNestedPanel();
-	if (colorPanel->isOpen() && colorPanelForStroke_ == stroke) {
+	if (colorPanel->isOpen() && !colorPanel->isExternal() && colorPanelForStroke_ == stroke) {
 		closeColorPanel();
 		return;
 	}
@@ -4095,6 +4141,21 @@ void ToolSub::closeColorPanelForDrawing()
 bool ToolSub::colorPanelIsOpen() const
 {
 	return colorPanel && colorPanel->isOpen();
+}
+
+bool ToolSub::openExternalColorPanel(ToolColorPanel::ExternalRequest request, const RECT& workArea)
+{
+	return colorPanel && colorPanel->openExternal(std::move(request), workArea);
+}
+
+bool ToolSub::externalColorPanelOpen() const
+{
+	return colorPanel && colorPanel->isOpen() && colorPanel->isExternal();
+}
+
+void ToolSub::closeExternalColorPanel()
+{
+	if (externalColorPanelOpen()) colorPanel->closePanel();
 }
 
 bool ToolSub::colorPanelClickInsideBars(POINT screenPos) const
@@ -4839,11 +4900,42 @@ void ToolSub::refreshStyleToggles()
 	refreshArrowHeadBtns();
 	refreshNumberStyleBtns();
 	refreshNestedTrigger();
-	syncSidesSlider();   // 二次选中标注 / 样式回退后，边数/角数滑条跟着当前状态
 	refreshMarkerOpacityStyle();
-	syncMarkerOpacitySlider();   // 荧光笔透明度滑条跟着当前状态
 	updateFontTrigger();
 	updateDashAvailability();
+	// 全局同步：主滑条、二级气泡滑条（文字描边/圆角/透明度/边数/水印…）、右栏嵌入滑条
+	syncOpenStyleControls();
+}
+
+void ToolSub::syncOpenStyleControls()
+{
+	if (syncingOpenControls_) return;
+	syncingOpenControls_ = true;
+	// 主滑条（含右栏整行滑轨的亮色本体）
+	if (slider && curToolId != L"opacity") {
+		slider->setValue(sliderVal);
+		if (sliderFill) syncEmbedSliderFill(slider, sliderFill);
+	}
+	updateSliderValueLabel();
+	syncSidesSlider();
+	syncMarkerOpacitySlider();
+	syncCornerSlider();
+	// 右栏包浆 / 水印的独立滑轨
+	if (patinaSizeSlider_) {
+		patinaSizeSlider_->setValue((float)patinaWmSize);
+		syncEmbedSliderFill(patinaSizeSlider_, patinaSizeFill_);
+	}
+	if (wmAngleSlider_) {
+		wmAngleSlider_->setValue(watermarkAngle);
+		syncEmbedSliderFill(wmAngleSlider_, wmAngleFill_);
+	}
+	// 二级属性气泡当前开着的滑条：值来源由气泡创建滑条时登记，统一回刷，
+	// 不需要在这里按 Kind 列举控件（新增气泡无需再同步改这里）
+	if (nestedPanel && nestedPanel->isOpen())
+		nestedPanel->syncFromOwner();
+	updateColorTriggerSwatch();
+	updateTextStrokeControls();
+	syncingOpenControls_ = false;
 }
 
 void ToolSub::refreshNestedTrigger()
@@ -4933,39 +5025,6 @@ void ToolSub::selectStrokeColorByValue(UINT32 rgba)
 		nestedPanel->refreshTextStrokeSwatch();
 }
 
-void ToolSub::onColorPicked(size_t index)
-{
-	if (index >= colors.size()) return;
-	const bool forStroke = colorPanelForStroke_;
-	if (index == customColorIndex) {
-		if (!pickCustomColor()) return;
-	}
-	else if (index == (forStroke ? strokeColorIndex : selectColorIndex)) {
-		closeColorPanel();
-		return;
-	}
-	if (forStroke) {
-		strokeColorIndex = static_cast<UINT>(index);
-		if (nestedPanel && nestedPanel->kind() == ToolNestedPanel::Kind::TextStroke)
-			nestedPanel->refreshTextStrokeSwatch();
-		if (embedded()) updateEmbedStrokeColorRow();   // 右栏描边颜色行同步色号/色块
-	}
-	else {
-		selectColorIndex = static_cast<UINT>(index);
-		if (!curToolId.empty())
-			colorIndexMem[curToolId] = selectColorIndex;
-		updateColorTriggerSwatch();
-	}
-	if (index == customColorIndex) {
-		if (colorPanel && colorPanel->isOpen())
-			colorPanel->refreshSelection();
-	}
-	else {
-		closeColorPanel();
-	}
-	win->onToolStyleChanged();
-}
-
 void ToolSub::getColorTriggerAnchor(float& screenCenterX, float& screenBottom) const
 {
 	if (colorPanelForStroke_ && colorAnchorCX_ >= 0.f) {
@@ -4985,29 +5044,6 @@ void ToolSub::getColorTriggerAnchor(float& screenCenterX, float& screenBottom) c
 		screenCenterX = (pr.left + pr.right) * 0.5f;
 		screenBottom = (float)pr.bottom;
 	}
-}
-
-bool ToolSub::pickCustomColor()
-{
-	Ling::Color cur{ colors[customColorIndex] };
-	COLORREF rgb = RGB(cur.r, cur.g, cur.b);
-	static COLORREF custColors[16]{};
-	CHOOSECOLOR cc{};
-	cc.lStructSize = sizeof(cc);
-	cc.hwndOwner = hwnd;
-	cc.lpCustColors = custColors;
-	cc.rgbResult = rgb;
-	cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-	if (!ChooseColorW(&cc)) return false;
-	auto r = GetRValue(cc.rgbResult);
-	auto g = GetGValue(cc.rgbResult);
-	auto b = GetBValue(cc.rgbResult);
-	colors[customColorIndex] = (static_cast<UINT32>(r) << 24)
-		| (static_cast<UINT32>(g) << 16)
-		| (static_cast<UINT32>(b) << 8)
-		| 0xFFu;
-	sessionCustomColor = colors[customColorIndex];
-	return true;
 }
 
 void ToolSub::styleToolbarBtn(Ling::Button* btn)
@@ -5651,12 +5687,12 @@ void ToolSub::stepNumber(int delta)
 float ToolSub::measureNumberInputW(const std::wstring& text) const
 {
 	const std::wstring sample = text.empty() ? L"1" : text;
-	auto layout = Ling::D2D::get()->makeTextLayout(sample, 12.f * dpi);
+		auto layout = Ling::D2D::get()->makeTextLayout(sample, DpiUtil::px(12.f, dpi));
 	float tw = 0.f;
 	if (layout) {
 		DWRITE_TEXT_METRICS m{};
 		layout->GetMetrics(&m);
-		tw = m.widthIncludingTrailingWhitespace / dpi;
+		tw = DpiUtil::fromPx(m.widthIncludingTrailingWhitespace, dpi);
 	}
 	return std::clamp(tw + 16.f, 34.f, 160.f);
 }
@@ -5727,7 +5763,7 @@ void ToolSub::applyNumberInputEdited()
 		if (auto* num = castAs<ShapeNumber>(win->shapeHover)) {
 			num->setDisplayLabel(text);
 			selectedNumberLabel_ = num->displayLabel();
-			// 右栏的数字框是固定 98 宽（设计稿），不跟着内容改宽
+			// 右栏的数字框固定 98 宽，不跟着内容改宽
 			if (!embedded()) {
 				numberInput->setWidth(measureNumberInputW(selectedNumberLabel_));
 				sizeExtraW = measureNumberInputW(selectedNumberLabel_) + 8.f;
@@ -6001,6 +6037,7 @@ void ToolSub::loadStrokeSlider(const std::wstring& toolId)
 void ToolSub::initSlider()
 {
 	auto onChange = [this](float val) {
+		if (syncingOpenControls_) return;
 		// 多选且粗细/字号不一致：滑条置灰、拖动不生效（回到共同值，数值显示"—"）
 		if (multiStyleActive_ && multiMixed_.size) {
 			if (!resettingMultiSlider_) {
@@ -6026,8 +6063,6 @@ void ToolSub::initSlider()
 	if (embedded()) {
 		// 右栏：整行滑轨（深轨 + 亮色本体），左侧标签 + 右侧数值
 		Ling::Label* valueLabel{ nullptr };
-		// 形状的这条是「线宽」（设计稿），其它工具沿用各自提示文案
-		// 形状 / 标注 的这条都是「线宽」（设计稿），其它工具沿用各自提示文案
 		const std::wstring tipKey = (curToolId == L"rect" || curToolId == L"arrow" || curToolId == L"line")
 			? L"imageEdit.lineWidth" : getSliderTipKey();
 		slider = mountEmbedSlider(sliderMin, sliderMax, sliderVal, onChange,
@@ -6048,7 +6083,6 @@ Ling::Slider* ToolSub::mountEmbedSlider(float minV, float maxV, float val,
 	Ling::Label** outValue, Ling::Node** outFill, Ling::Label** outLabel, Ling::Node** outRow)
 {
 	const auto& st = embedStyle_;
-	// 整行 202 = 滑轨 150 + 间距 10 + 数值栏 42（设计稿 Group 86 实测）
 	const float rowW = std::max(120.f, embedW_ - 4.f);
 	const float rowH = 28.f;
 	constexpr float railW{ 150.f };
@@ -6624,7 +6658,7 @@ std::wstring ToolSub::getSliderTipKey() const
 
 float ToolSub::toPx(float logical) const
 {
-	return std::floor(logical * dpi);
+	return std::floor(DpiUtil::px(logical, dpi));
 }
 
 float ToolSub::getDesiredHeight()
@@ -6642,7 +6676,7 @@ void ToolSub::setFlatPopup(bool on)
 	if (flatPopup_ == on) return;
 	flatPopup_ = on;
 	if (contentNode) {
-		const float pad = ToolbarTheme::shadowPad * dpi;
+		const float pad = DpiUtil::px(ToolbarTheme::shadowPad, dpi);
 		contentNode->setPosition(Ling::Edge::Top, pad);
 		contentNode->setPosition(Ling::Edge::Bottom, pad);
 	}
@@ -6787,7 +6821,7 @@ void ToolSub::initSize(int btnCount, bool withColors, bool centerOnBtn, float ex
 		+ toPx(sizeExtraW)
 		+ toPx(PropSlider::rowLogicW() * ((hasSidesSliderBar || hasMarkerOpacityBar) ? 2.f : 1.f))
 		+ toPx(ToolbarTheme::shadowPad) * 2.f;
-	setSize(pxW / dpi, getDesiredHeight() / dpi);
+	setSize(DpiUtil::fromPx(pxW, dpi), DpiUtil::fromPx(getDesiredHeight(), dpi));
 }
 
 void ToolSub::refreshSize()
@@ -6843,8 +6877,9 @@ UINT32 ToolSub::getSelectedColorDisplayValue() const
 {
 	const UINT32 c = colors[selectColorIndex];
 	const int pct = std::clamp(embedColorOpacity(), 0, 100);
-	const UINT32 a = (UINT32)std::lround(255.f * pct / 100.f);
-	return (c & 0xFFFFFF00u) | (a & 0xFFu);
+	// 色板颜色自身也带透明度（「初始属性 > 初始颜色」的 %），色块要按最终落笔的 alpha 显示
+	const float a = (float)(c & 0xFFu) / 255.f * (float)pct / 100.f;
+	return (c & 0xFFFFFF00u) | ((UINT32)std::lround(255.f * a) & 0xFFu);
 }
 
 D2D1_COLOR_F ToolSub::getTextStrokeColor() const
@@ -6868,17 +6903,22 @@ UINT32 ToolSub::getTextStrokeColorDisplayValue() const
 
 float ToolSub::getTextStrokeWidthPx() const
 {
-	return textStrokeWidth * dpi;
+	return DpiUtil::px(textStrokeWidth, dpi);
 }
 
 void ToolSub::setTextStrokeWidthPx(float px)
 {
-	textStrokeWidth = std::clamp(px / dpi, 1.f, 12.f);
+	textStrokeWidth = std::clamp(DpiUtil::fromPx(px, dpi), 1.f, 33.f);
 }
 
 float ToolSub::getSliderVal() const
 {
-	return sliderVal * dpi;
+	return DpiUtil::px(sliderVal, dpi);
+}
+
+float ToolSub::getSliderLogicalVal() const
+{
+	return sliderVal;
 }
 
 bool ToolSub::hasContent()
@@ -6891,6 +6931,7 @@ void ToolSub::hideTools()
 	endTextInputMode();
 	pendingShow_ = false;
 	flushRememberedSize();   // 收栏也把当前工具的粗细/字号落盘
+	flushInitialColorLink(); // 「颜色跟随」：收栏前把这次用的颜色写回初始颜色
 	// 收属性栏：先把"展示选中标注属性"期间的工具状态还原
 	endShapeStylePreview();
 	hasTools = false;
@@ -6920,7 +6961,10 @@ void ToolSub::hideTools()
 		win->setSizePreviewHold(false);
 	}
 	closeFontPanel();
-	closeColorPanel();
+	// 选区投影色板的宿主是信息栏，不属于标注工具属性栏：
+	// 鼠标抬起触发 toolbar 重排/隐藏工具时不能顺带把它关掉。普通工具色板仍照常收起；
+	// 投影色板自己有点画布、点工具/空白处、切换色块和会话结束的收起路径。
+	if (!colorPanel || !colorPanel->isExternal()) closeColorPanel();
 	closeNestedPanel();
 	sliderFill = nullptr;
 	sidesFill = nullptr;

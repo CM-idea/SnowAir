@@ -438,6 +438,7 @@
     "tooFast": "滾得太快啦，慢一點",
     "pause": "暫停",
     "edit": "編輯",
+    "offset": "偏移",
     "reachedBottom": "已觸底，抓圖停止",
     "tooLong": "已到最大長度，抓圖停止"
   },

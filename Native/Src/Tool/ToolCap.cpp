@@ -802,7 +802,7 @@ void ToolCap::attachToPin(WinPin* pin, const std::wstring& initialTool)
 
 float ToolCap::getBtnCenterX() const
 {
-	// 按设计格（btnSize / splitterSlotW）算中心，不能累加 btn->w：后者不含 margin，越往后越偏
+	// 按槽位宽度算中心；btn->w 不含 margin，不能靠累加按钮宽度。
 	float result{ (ToolbarTheme::shadowPad + contentLeadWidth()) * dpi };
 	const std::wstring& anchor = anchorId.empty() ? curId : anchorId;
 	const auto vis = visibleSlots();

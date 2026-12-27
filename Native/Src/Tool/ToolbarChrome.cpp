@@ -56,7 +56,35 @@ D2D1_RECT_F insetRect(const D2D1_RECT_F& bar, float inset)
 	return { bar.left + inset, bar.top + inset, bar.right - inset, bar.bottom - inset };
 }
 
-// 在 2× 位图上抗锯齿绘制，再立方插值贴回 → 边缘柔和且无投影
+// chrome 超采样专用的离屏 context：从同一个 ID2D1Device 再开一份，缓存复用，
+// device 重建后按 owner 失效重建（与 Canvas::ensureSwapChain 同样的做法）。
+ID2D1DeviceContext* offscreenChromeCtx()
+{
+	auto* d2d = Ling::D2D::get();
+	if (!d2d || !d2d->d2dDevice) return nullptr;
+	static ComPtr<ID2D1Device> owner;
+	static ComPtr<ID2D1DeviceContext> off;
+	if (!off || owner.Get() != d2d->d2dDevice.Get()) {
+		off.Reset();
+		owner = d2d->d2dDevice;
+		if (FAILED(d2d->d2dDevice->CreateDeviceContext(
+			D2D1_DEVICE_CONTEXT_OPTIONS_NONE, off.GetAddressOf()))) {
+			owner.Reset();
+			return nullptr;
+		}
+	}
+	return off.Get();
+}
+
+// 在 2× 位图上抗锯齿绘制，再立方插值贴回 → 边缘柔和且无投影。
+//
+// 关键：离屏绘制必须在该独立 context 上完成 BeginDraw/EndDraw，不能在主画布的绘制批次中调用 SetTarget。
+// 主画布（WinCap）使用 swap chain 后端，整帧的底图、标注、选区和信息栏都在同一个
+// ID2D1DeviceContext 的 BeginDraw/EndDraw 批次内绘制；中途切换目标会中断正在累积的帧。
+// blitSoft 位于批次尾部，目标被切换时信息栏背景（超采样位图）和放大镜窗口会间歇性消失；
+// 标注移动会每帧 refresh，因此表现为明显闪烁，且批次内 PushLayer 与动态资源越多（如放大镜）越容易触发。
+// 隔离后主画布帧内不再调用 SetTarget，chrome 的 AA、PrimitiveBlend、transform 和 layer 状态
+// 也不会污染主 context，主画布只增加一条 DrawBitmap。
 void blitSoft(ID2D1DeviceContext* ctx, const D2D1_RECT_F& dest,
 	const std::function<void(ID2D1DeviceContext*, float /*scale*/)>& paint)
 {
@@ -67,31 +95,31 @@ void blitSoft(ID2D1DeviceContext* ctx, const D2D1_RECT_F& dest,
 	const UINT th = (UINT)std::ceil(dh * kSuperSample);
 	if (tw == 0 || th == 0) return;
 
+	auto* off = offscreenChromeCtx();
+	if (!off) { paint(ctx, 1.f); return; }
+
 	D2D1_BITMAP_PROPERTIES1 props{};
 	props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
 	props.dpiX = 96.f;
 	props.dpiY = 96.f;
 	props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
 	ComPtr<ID2D1Bitmap1> bmp;
-	if (FAILED(ctx->CreateBitmap(D2D1::SizeU(tw, th), nullptr, 0, &props, bmp.GetAddressOf()))) {
+	if (FAILED(off->CreateBitmap(D2D1::SizeU(tw, th), nullptr, 0, &props, bmp.GetAddressOf()))) {
 		paint(ctx, 1.f);
 		return;
 	}
 
-	ComPtr<ID2D1Image> prevTarget;
-	ctx->GetTarget(prevTarget.GetAddressOf());
-	D2D1_MATRIX_3X2_F prevXf{};
-	ctx->GetTransform(&prevXf);
+	off->SetTarget(bmp.Get());
+	off->SetTransform(D2D1::Matrix3x2F::Identity());
+	off->BeginDraw();
+	enableSmooth(off);
+	off->Clear(D2D1::ColorF(0, 0.f));
+	paint(off, kSuperSample);
+	const HRESULT hr = off->EndDraw();
+	// 解绑 target 后这张位图才能作为源被主画布 DrawBitmap 读取。
+	off->SetTarget(nullptr);
+	if (FAILED(hr)) { paint(ctx, 1.f); return; }
 
-	ctx->SetTarget(bmp.Get());
-	ctx->SetTransform(D2D1::Matrix3x2F::Identity());
-	enableSmooth(ctx);
-	ctx->Clear(D2D1::ColorF(0, 0.f));
-	paint(ctx, kSuperSample);
-
-	ctx->SetTarget(prevTarget.Get());
-	ctx->SetTransform(prevXf);
-	enableSmooth(ctx);
 	ctx->DrawBitmap(bmp.Get(), dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }
 

@@ -25,41 +25,27 @@
 #include "SettingTheme.h"
 #include "SettingWidgets.h"
 
-// 关于页（逐项对齐 design/about-page.html 已确认的版本）：
-//   ① 配图 520×176，水平居中，顶部被卡片裁掉 14px，下沿压住标题 39px（图在字上面）
-//   ② SnowAir 大字 56px / 600
-//   ③ 版本号 + Lite beta 胶囊（高 22 / 字号 11.5 / 间距 9）
-//   ④ 口号 13.5px 实色
-//   ⑤ 按钮组 margin-top:auto → 顶到卡片底部；按钮高 36 / 圆角 8 / 间距 10
-//   ⑥ 分隔线 + 导入配置 / 导出配置 / 打开配置目录 + © 城迷 · Liuyiran · 更新日志 + 用户交流（右下角）
-// 页面高度恒等于卡片高度（WinSetting::loadPage 里直接挂 cardNode），
-// 这样 ⑤ 的 auto 边距才有可分配空间，底部信息才会贴卡片底。
-// 配图压字的实现：图片行高只占 176-39，图本身 176 向下溢出；再 bringToFront 提到标题之上。
-
 namespace {
 
-// 配图展示尺寸（逻辑像素）：宽 524，高度按原图 1045:384 的比例算 → ≈192.5。
-// 宽高比跟原图一致，ImageBox 就会正好按宽度铺满、不再缩到 479。
 constexpr float kArtW{ 524.f };
 constexpr float kArtH{ kArtW * 384.f / 1045.f };
-// 设计稿里配图的 margin-top 是 -44（内容区上内边距 30），即顶部被卡片裁掉 14px
 constexpr float kArtTopClip{ 14.f };
-// 标题被配图压住的深度：设计稿里配图下沿 162、标题起点 123 → 39。
-// 实机里图片底部带一圈透明留白，所以取值要更大，标题上沿才会真正落到图纸上。
-// 每个 +1 = 标题上移 1px（压得更深）。
 constexpr float kArtOverlap{ 62.f };
 
-// 用户交流气泡：左边二维码 88×88，右边两段文字（标题 + 说明、标题 + 群号）。
-// 文本列宽/块高按内容实测（见 showCommunityTip），四周留白由 HoverTip 统一按 12 算。
 constexpr float kCommunityQr{ 88.f };
 constexpr float kCommunityGap{ 12.f };       // 二维码与文字的间距
-constexpr float kCommunityTextWMax{ 240.f }; // 文本列宽兜底（实测失败时用）
-constexpr const wchar_t* kCommunityDesc{ L"欢迎加入频道反馈问题和建议。" };
+constexpr float kCommunityTextWMax{ 280.f }; // 文本列宽最大值（布局测量失败时使用）
+constexpr const wchar_t* kCommunityTitle{ L"加入用户交流QQ群" };
+constexpr const wchar_t* kCommunityDesc{ L"欢迎加入群内反馈问题和建议。" };
+constexpr const wchar_t* kCommunityChannelTitle{ L"腾讯频道" };
+constexpr const wchar_t* kCommunityChannelLabel{ L"频道号：PD38100859" };
+constexpr const wchar_t* kCommunityChannelUrl{ L"https://pd.qq.com/s/7iwjfy7m9x" };
+constexpr const wchar_t* kCommunityGroupUrl{ L"https://qm.qq.com/q/H4CwxbnSQU" };
 constexpr float kCommunityTitleH{ 18.f };
-constexpr float kCommunityNumberH{ 16.f };
+constexpr float kCommunityLinkH{ 16.f };
 constexpr float kCommunityTitleGap{ 2.f };   // 标题与它下面那行
 constexpr float kCommunitySectionGap{ 14.f }; // 两段之间
-constexpr float kCommunityBodySize{ 12.f };  // 正文（说明句 / 群号）字号
+constexpr float kCommunityBodySize{ 12.f };  // 正文（说明句 / 频道链接）字号
 
 // 内嵌的图片是 RCDATA，而 Ling::Image 只认文件路径（内部会整块读进内存再解码）。
 // 所以先落到 %TEMP%，加载完立刻删掉 —— 不在用户配置目录里留垃圾。
@@ -335,10 +321,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		});
 	}
 
-	// ① 配图不参与排版：绝对定位、最后创建（后加的子节点画在上面），位置在 layout() 里算。
-	//    标题用 marginTop 让出图的高度，上沿落进图纸里 → 「图压字」。
-
-	// ② SnowAir 大字
 	auto* titleRow = centerRow(this);
 	titleRow->setMarginTop(kArtH - kArtTopClip - kArtOverlap - SettingTheme::contentPadY);
 	auto* title = titleRow->makeChild<Ling::Label>();
@@ -348,15 +330,13 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	title->setFontWeight(600);
 	title->setColor(SettingTheme::textPrimary);
 
-	// ③ 版本号 + 版本标记
 	auto* metaRow = centerRow(this);
 	metaRow->setMarginTop(18.f);
 	const auto ver = Util::getAppVersion();
 	badge(metaRow, wfmt(L"v%d.%d.%d", ver[0], ver[1], ver[2]), false);
-	auto* edition = badge(metaRow, L"Lite beta", true);
+	auto* edition = badge(metaRow, L"Lite", true);
 	edition->setMarginLeft(9.f);
 
-	// ④ 口号
 	auto* sloganRow = centerRow(this);
 	sloganRow->setMarginTop(16.f);
 	auto* slogan = sloganRow->makeChild<Ling::Label>();
@@ -364,7 +344,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 	slogan->setFontSize(13.5f);
 	slogan->setColor(SettingTheme::textPrimary);
 
-	// ⑤ 按钮组：图标 + 文字；margin-top:auto 让整组沉到卡片底部
 	auto* actions = centerRow(this);
 	YGNodeStyleSetMarginAuto(actions->node, YGEdgeTop);
 
@@ -399,7 +378,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 			nullptr, nullptr, SW_SHOWNORMAL);
 	});
 
-	// ⑤-2 检查结果状态行：● 已是最新版本 · 刚刚检查
 	auto* statusRow = centerRow(this);
 	statusRow->setMarginTop(18.f);
 
@@ -430,7 +408,7 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		Setting::get()->getUpdateCheckFreq(),
 		[](int idx, const std::wstring&) {
 			Setting::get()->setUpdateCheckFreq(idx);
-			if (idx != 3) Update::checkLater();   // 改频率后若已到期就立刻补查一次
+			if (idx != 3) Update::checkLater();   // 改频率后：过了10点且到期就立刻补查，否则等10点
 		}, true);
 	freqDdl->setWidth(64.f);
 	freqDdl->setHeight(20.f);
@@ -459,8 +437,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		else renderCheckResult();
 	});
 
-	// ⑥ 分隔线 + 底部信息（导入配置 / 导出配置 / 打开配置目录 / 版权 / 更新日志）
-	// 上下各 18：状态行上方 18、下方到分隔线也是 18，视觉上对称
 	SettingUi::separator(this, 18.f, 16.f);
 
 	auto* dirRow = makeChild<Ling::Node>();
@@ -477,7 +453,6 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		btn->setHeight(22.f);
 		btn->setBorderRadius(SettingTheme::radiusInner);      // 6：轻量圆角，贴合小字号
 		btn->setPadding(6.f, 0.f, 6.f, 0.f);
-		// 第一个按钮左缘与下面「© 城迷 · Liuyiran」对齐；其余紧挨着，读起来是「导入配置 导出配置 打开配置目录」一组
 		btn->setMarginLeft(first ? -6.f : 2.f);
 		btn->setFlexDirection(Ling::FlexDirection::Row);
 		btn->setJustifyContent(Ling::Justify::Center);
@@ -672,8 +647,7 @@ WinSettingAbout::WinSettingAbout(Ling::WinBase* parent) : Ling::Node(parent)
 		if (communityTip_) communityTip_->hideFor(b);
 	});
 
-	// ⑦ 配图：最后创建 → z 序最上层（后加的子节点叠在前面的上面），因此压住标题而不是被压。
-	//    位置（居中 + 顶到 -14px）在 layout() 里算，绝对定位不占排版空间。
+	// 配图最后创建，叠在标题上方。
 	artHost_ = makeChild<Ling::Node>();
 	artHost_->setPositionType(Ling::Position::Absolute);
 	artHost_->setSize(kArtW, kArtH);
@@ -745,39 +719,65 @@ bool WinSettingAbout::cursorOverAuthor() const
 	return authorBtn_->isPosIn(cur);
 }
 
-// 用户交流：二维码 + 群名 + 群号（去掉原来的说明句 / 扫码标题）
+// 用户交流：可点击的 QQ 群二维码 + 入群说明 + 可点击的腾讯频道链接。
 void WinSettingAbout::showCommunityTip(Ling::Button* btn)
 {
 	if (!btn || !win) return;
 	if (!communityTip_) communityTip_ = std::make_unique<SettingUi::HoverTip>(win);
 
-	const std::wstring group = L"用户交流群";
-	// 文本列宽按说明句实测、块高按文字实测（说明句是两行），气泡紧贴内容
+	// 文本列宽按说明句与频道链接的较长者实测，气泡紧贴内容。
 	float textW = kCommunityTextWMax, textH = 0.f;
-	if (auto lay = Ling::D2D::makeTextLayout(kCommunityDesc, kCommunityBodySize * win->dpi)) {
-		DWRITE_TEXT_METRICS m{};
-		if (SUCCEEDED(lay->GetMetrics(&m))) {
-			textW = std::ceil(m.width / win->dpi) + 1.f;
-			textH = m.height / win->dpi;
+	auto measure = [this](const std::wstring& text, float& outW, float& outH) {
+		outW = outH = 0.f;
+		if (auto lay = Ling::D2D::makeTextLayout(text, kCommunityBodySize * win->dpi)) {
+			DWRITE_TEXT_METRICS m{};
+			if (SUCCEEDED(lay->GetMetrics(&m))) {
+				outW = std::ceil(m.width / win->dpi) + 1.f;
+				outH = m.height / win->dpi;
+			}
 		}
-	}
-	// 块高 = 标题 + 2 + 说明 + 14 + 群名 + 2 + 群号；和二维码取大者
+	};
+	float descW = 0.f, linkW = 0.f, linkH = 0.f;
+	measure(kCommunityDesc, descW, textH);
+	measure(kCommunityChannelLabel, linkW, linkH);
+	if (descW > 0.f || linkW > 0.f) textW = (std::max)(descW, linkW);
+	if (textH <= 0.f) textH = linkH > 0.f ? linkH : 16.f;
+	if (textW <= 0.f) textW = kCommunityTextWMax;
+	// 块高 = 标题 + 2 + 说明 + 14 + 频道标题 + 2 + 频道链接；和二维码取大者
 	const float blockH = kCommunityTitleH + kCommunityTitleGap + textH + kCommunitySectionGap
-		+ kCommunityTitleH + kCommunityTitleGap + kCommunityNumberH;
+		+ kCommunityTitleH + kCommunityTitleGap + kCommunityLinkH;
 	const float contentH = (std::max)(kCommunityQr, blockH);
-	communityTip_->showCustom(btn, kCommunityQr + kCommunityGap + textW, contentH, [this, group](Ling::Node* content) {
+	communityTip_->showCustom(btn, kCommunityQr + kCommunityGap + textW, contentH, [this](Ling::Node* content) {
 		// 气泡配色跟着主题反着来：深色主题给浅底 + 黑码，浅色主题给深底 + 白码
 		const bool dark = SettingTheme::isDark();
-		const uint32_t textMain = dark ? 0x262626FFu : 0xFFFFFFFFu;
-		const uint32_t textSub = dark ? 0x6A6A6AFFu : 0xB5B5B5FFu;
+		const uint32_t textMain = SettingTheme::primaryForeground;
+		const uint32_t textSub = dark ? SettingTheme::chart2 : SettingTheme::chart1;
 
 		auto* row = content->makeChild<Ling::Node>();
 		row->setFlexDirection(Ling::FlexDirection::Row);
 		row->setAlignItems(Ling::Align::FlexStart);   // 文字列与二维码顶部对齐
 
-		auto* qr = row->makeChild<Ling::ImageBox>();
+		// 二维码本身也是链接：用透明 Button 包住 ImageBox，保留手型光标与点击。
+		auto* qrBtn = row->makeChild<Ling::Button>();
+		qrBtn->setSize(kCommunityQr, kCommunityQr);
+		qrBtn->setFlexShrink(0.f);
+		qrBtn->setText(L"");
+		qrBtn->setBg(0);
+		qrBtn->setHoverBg(0);
+		qrBtn->setBorder(0.f, 0);
+		qrBtn->setPadding(0.f, 0.f, 0.f, 0.f);
+		// Button 自带一个空 Text 子节点；必须横向排版，否则默认纵向会把二维码往下挤，
+		// 造成上方留白过大、下边几乎贴住气泡。此处的占位与直接使用 ImageBox 保持一致。
+		qrBtn->setFlexDirection(Ling::FlexDirection::Row);
+		qrBtn->setJustifyContent(Ling::Justify::Center);
+		qrBtn->setAlignItems(Ling::Align::Center);
+		qrBtn->onClick.add([this](Ling::Button*) {
+			// 气泡此刻在光标下，必须先收起，否则会压在新打开的页面/浏览器前。
+			if (communityTip_) communityTip_->hideTip();
+			ShellExecuteW(nullptr, L"open", kCommunityGroupUrl, nullptr, nullptr, SW_SHOWNORMAL);
+		});
+		auto* qr = qrBtn->makeChild<Ling::ImageBox>();
 		qr->setSize(kCommunityQr, kCommunityQr);
-		qr->setFlexShrink(0.f);
 		if (const auto path = writeResToTemp(dark ? L"qrcode_black" : L"qrcode_white",
 			dark ? L"SnowAir-qrcode-black.png" : L"SnowAir-qrcode-white.png"); !path.empty()) {
 			qr->loadImg(path, kCommunityQr * win->dpi, kCommunityQr * win->dpi);
@@ -793,7 +793,7 @@ void WinSettingAbout::showCommunityTip(Ling::Button* btn)
 
 		// 文字颜色跟着气泡底色走：深色主题是浅底深字，浅色主题是深底浅字
 		auto* title = col->makeChild<Ling::Label>();
-		title->setText(L"扫码加入腾讯频道");
+		title->setText(kCommunityTitle);
 		title->setFontSize(13.f);
 		title->setFontWeight(600);
 		title->setColor(textMain);
@@ -805,34 +805,39 @@ void WinSettingAbout::showCommunityTip(Ling::Button* btn)
 		desc->setColor(textSub);
 		desc->setMarginTop(kCommunityTitleGap);
 
-		auto* groupTitle = col->makeChild<Ling::Label>();
-		groupTitle->setText(group);
-		groupTitle->setFontSize(13.f);
-		groupTitle->setFontWeight(600);
-		groupTitle->setColor(textMain);
-		groupTitle->setMarginTop(kCommunitySectionGap);
-		groupTitle->setFlexShrink(0.f);
+		// 第二组展示腾讯频道：标题说明入口，正文为可点击链接。
+		auto* channelTitle = col->makeChild<Ling::Label>();
+		channelTitle->setText(kCommunityChannelTitle);
+		channelTitle->setFontSize(13.f);
+		channelTitle->setFontWeight(600);
+		channelTitle->setColor(textMain);
+		channelTitle->setMarginTop(kCommunitySectionGap);
+		channelTitle->setFlexShrink(0.f);
 
-		auto* number = col->makeChild<Ling::Button>();
-		number->setBg(0);
-		number->setBorder(0.f, 0);
-		number->setHoverBg(0);
-		number->setPadding(0.f, 0.f, 0.f, 0.f);
-		number->setMarginTop(kCommunityTitleGap);
-		number->setFlexDirection(Ling::FlexDirection::Row);
-		number->setAlignItems(Ling::Align::Center);
-		number->setJustifyContent(Ling::Justify::Start);
-
-		auto* numberText = number->makeChild<Ling::Label>();
-		numberText->setText(L"191023631");
-		numberText->setFontSize(kCommunityBodySize);
-		numberText->setColor(textSub);
-		number->onEnter.add([numberText](Ling::Button*) { numberText->setColor(SettingTheme::brand); });
-		number->onLeave.add([numberText, textSub](Ling::Button*) { numberText->setColor(textSub); });
-		number->onClick.add([this](Ling::Button*) {
-			// 点群号：气泡此刻在光标下，必须无条件收，否则会压在新开的页面前
+		// 链接是可点击正文行：悬停高亮，点击打开对应地址。
+		auto* channel = col->makeChild<Ling::Button>();
+		channel->setText(L"");
+		channel->setBg(0);
+		channel->setBorder(0.f, 0);
+		channel->setHoverBg(0);
+		channel->setPadding(0.f, 0.f, 0.f, 0.f);
+		channel->setMarginTop(kCommunityTitleGap);
+		channel->setFlexDirection(Ling::FlexDirection::Row);
+		channel->setAlignItems(Ling::Align::Center);
+		channel->setJustifyContent(Ling::Justify::Start);
+		auto* channelUrl = channel->makeChild<Ling::Label>();
+		channelUrl->setText(kCommunityChannelLabel);
+		channelUrl->setFontSize(kCommunityBodySize);
+		channelUrl->setColor(textSub);
+		channel->onEnter.add([channelUrl](Ling::Button*) {
+			channelUrl->setColor(SettingTheme::brand);
+		});
+		channel->onLeave.add([channelUrl, textSub](Ling::Button*) {
+			channelUrl->setColor(textSub);
+		});
+		channel->onClick.add([this](Ling::Button*) {
 			if (communityTip_) communityTip_->hideTip();
-			ShellExecuteW(nullptr, L"open", L"https://qm.qq.com/q/XtZoOTO1KU", nullptr, nullptr, SW_SHOWNORMAL);
+			ShellExecuteW(nullptr, L"open", kCommunityChannelUrl, nullptr, nullptr, SW_SHOWNORMAL);
 		});
 	});
 }
@@ -841,7 +846,6 @@ void WinSettingAbout::layout()
 {
 	Ling::Node::layout();
 	if (!artHost_) return;
-	// 水平居中；顶部再上移 14px 被卡片圆角裁掉（视觉上像图从卡片顶边伸出来）
 	const float left = std::round((w - kArtW) * 0.5f);
 	artHost_->visual.Offset({ left, -kArtTopClip, 0.f });
 }

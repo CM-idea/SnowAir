@@ -32,7 +32,8 @@ void ShapePatina::setViewport(const D2D1_RECT_F& vp)
 void ShapePatina::applyStyle()
 {
 	if (!win->toolSub) return;
-	const int ns = (int)std::round(win->toolSub->getSliderVal() / std::max(0.01f, win->dpi));
+	// 强度就是滑条逻辑值本身；不再先乘工具栏 DPI、再除宿主 DPI。
+	const int ns = (int)std::lround(win->toolSub->getSliderLogicalVal());
 	const bool ng = win->toolSub->isPatinaGreen;
 	const bool nw = win->toolSub->isPatinaWatermark;
 	const int np = win->toolSub->patinaPlan;
@@ -49,15 +50,17 @@ void ShapePatina::applyStyle()
 
 void ShapePatina::rebuild()
 {
-	dirty = false;
-	bitmap.Reset();
 	const int left = (int)std::floor(rect.left);
 	const int top = (int)std::floor(rect.top);
 	const int right = (int)std::ceil(rect.right);
 	const int bottom = (int)std::ceil(rect.bottom);
 	// 取样源：会话底图；演示画布选中快照时是快照的冻结画面
 	ID2D1Bitmap* src = win->annotSampleBitmap();
+	// 条件还没齐（视口空 / 底图未就绪）就保留脏标记，等下一次帧外事件再烘；
+	// 不能先清脏，否则重烘会被永久跳过。
 	if (right - left < 2 || bottom - top < 2 || !src) return;
+	dirty = false;
+	bitmap.Reset();
 
 	const UINT32 bw = (UINT32)(right - left);
 	const UINT32 bh = (UINT32)(bottom - top);
@@ -72,6 +75,13 @@ void ShapePatina::rebuild()
 	ComPtr<ID2D1Bitmap1> target;
 	if (FAILED(ctx->CreateBitmap(D2D1::SizeU(bw, bh), nullptr, 0, &targetProps, target.GetAddressOf())))
 		return;
+	// 用的是全局共享的 deviceContext（同时也是各窗口的画刷/位图资源工厂）：
+	// 切 target 前先记下它的目标/变换，结束恢复成原值，不能一律 SetTarget(nullptr)。
+	// 这样即使调用方当时正挂着某个目标，也不会被这次离屏烘焙改掉。
+	ComPtr<ID2D1Image> prevTarget;
+	D2D1_MATRIX_3X2_F prevXform{};
+	ctx->GetTarget(prevTarget.GetAddressOf());
+	ctx->GetTransform(&prevXform);
 	ctx->SetTarget(target.Get());
 	ctx->SetTransform(D2D1::Matrix3x2F::Translation(-(float)left, -(float)top));
 	ctx->BeginDraw();
@@ -94,8 +104,8 @@ void ShapePatina::rebuild()
 		if (!cur->isUndo && !cur->isViewportFilter()) cur->paint(ctx);
 	}
 	ctx->EndDraw();
-	ctx->SetTransform(D2D1::Matrix3x2F::Identity());
-	ctx->SetTarget(nullptr);
+	ctx->SetTransform(prevXform);
+	ctx->SetTarget(prevTarget.Get());
 
 	D2D1_BITMAP_PROPERTIES1 cpuProps{
 		.pixelFormat{ target->GetPixelFormat() },
@@ -131,7 +141,8 @@ void ShapePatina::rebuild()
 
 void ShapePatina::paint(ID2D1DeviceContext* ctx)
 {
-	if (dirty) rebuild();
+	// 不在这里重烘：paint 处于帧的 BeginDraw 批次内，rebuild 要切 target + 回读像素，
+	// 会打断同一批次后续绘制（信息栏 blitSoft）。重烘统一由帧外的 rebuildEffect() 触发。
 	if (bitmap) {
 		ctx->DrawBitmap(bitmap.Get(), rect);
 		return;

@@ -6,6 +6,8 @@
 #include <fstream>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <unordered_set>
 // 快速贴屏要读「资源管理器当前选中项」（Shell COM）与「前台窗口里拖选的文字」（UIA）
 #include <servprov.h>
@@ -15,6 +17,7 @@
 #include <oleacc.h>
 #include <UIAutomationClient.h>
 #include "Setting.h"
+#include "ClipboardPaging.h"
 #include "RunLog.h"
 #include "Security/FowStore.h"
 #include "Ocr/PluginPaths.h"
@@ -633,20 +636,22 @@ namespace {
     }
 
     DWORD g_lastClipSeq{ 0 };
-    bool g_oleReady{ false };
     constexpr UINT_PTR kClipPollTimer{ 1 };
     constexpr UINT_PTR kClipDebounceTimer{ 2 };
     constexpr UINT kClipPollMs{ 1000 };
     // 剪贴板与输入法、设计软件共用：延迟读取，事件和轮询走同一条路径，
     // 不在通知或轮询里直接 OpenClipboard。
     constexpr UINT kClipDebounceMs{ 300 };
-
-    // 在 UI 线程初始化 OLE，复用 Ling 已创建的 STA。
-    bool ensureOle()
+    // 仅测试用：设置 SNOWAIR_CLIP_PROBE=1 时写 clip-probe 行，用于对比 UI 线程读取 / STA 线程读取的延迟。
+    bool clipProbeEnabled()
     {
-        if (!g_oleReady) g_oleReady = SUCCEEDED(OleInitialize(nullptr));
-        return g_oleReady;
+        static const bool on = [] {
+            wchar_t buf[8]{};
+            return GetEnvironmentVariableW(L"SNOWAIR_CLIP_PROBE", buf, 8) > 0;
+        }();
+        return on;
     }
+    ULONGLONG g_clipProbeNotifyTick{ 0 };
 
     // OLE 数据对象：读取期间不长期独占系统剪贴板。
     bool oleGetData(IDataObject* obj, CLIPFORMAT format, DWORD tymed, STGMEDIUM& stm)
@@ -1542,7 +1547,6 @@ namespace {
     // 通过 OLE 数据对象读取，避免在读取期间独占系统剪贴板。
     bool readClipboardOle(ClipboardSnapshot& out)
     {
-        if (!ensureOle()) return false;
         Microsoft::WRL::ComPtr<IDataObject> obj;
         if (FAILED(OleGetClipboard(obj.GetAddressOf())) || !obj) return false;
 
@@ -1621,8 +1625,9 @@ namespace {
         return out.hasFiles || out.hasText || out.hasImage;
     }
 
-    // 采集流程：WM_CLIPBOARDUPDATE -> 300ms 去抖 -> 单次 OLE 读取 -> 序号校验 -> 写历史。
-    // OLE 在 UI 线程执行，复用 Ling 已初始化的 STA。
+    // 采集流程：WM_CLIPBOARDUPDATE -> 300ms 去抖 -> 固定 STA 工作线程 OLE 读取/解码
+    // -> 序号校验 -> 回 UI 线程写历史。OLE 与剪贴板数据对象只在工作线程使用，
+    // 剪贴板所有者（浏览器/微信/办公软件）暂时不响应时只阻塞工作线程，不阻塞 UI。
     // 来源窗口身份要在「通知到达的那一刻」就取好：拖延 300ms 再问 GetClipboardOwner，
     // 窗口可能已销毁/前台已切换，黑名单就会认错来源。前台窗口和剪贴板所有者都收：
     // 前台是复制动作发生的地方，所有者则在后台窗口写剪贴板（浏览器 / 办公软件）时补位。
@@ -1661,20 +1666,45 @@ namespace {
         add(GetClipboardOwner());
     }
 
-    void captureClipboardNow()
+    struct ClipboardReadRequest {
+        DWORD seq{ 0 };
+        ClipboardSource source;
+        ULONGLONG notifyTick{ 0 };
+        ULONGLONG submitTick{ 0 };
+    };
+    struct ClipboardReadResult {
+        DWORD seq{ 0 };
+        ClipboardSnapshot snap;
+        ClipboardSource source;
+        bool read{ false };
+        ULONGLONG notifyTick{ 0 };
+        ULONGLONG submitTick{ 0 };
+        ULONGLONG readStartTick{ 0 };
+        ULONGLONG readEndTick{ 0 };
+    };
+
+    // 单槽任务邮箱：工作线程正忙时只保留最新一次请求，旧的被覆盖，避免积压后补录旧剪贴板。
+    std::mutex g_clipWorkerMutex;
+    std::condition_variable g_clipWorkerCv;
+    std::thread g_clipWorkerThread;
+    ClipboardReadRequest g_clipWorkerRequest;
+    bool g_clipWorkerHasRequest{ false };
+    bool g_clipWorkerStop{ false };
+    DWORD g_clipRequestedSeq{ 0 };   // 仅 UI 线程读写：已交给工作线程/等待入库的序号
+
+    void applyClipboardCapture(ClipboardReadResult result)
     {
         auto* s = Setting::get();
         if (!s || !g_clipWnd) return;
-        const DWORD seq = GetClipboardSequenceNumber();
-        if (seq == g_lastClipSeq) return;
-
-        ClipboardSnapshot snap;
-        const bool read = readClipboardOle(snap);
+        if (result.seq != g_clipRequestedSeq) return;   // 已有更新的请求，旧结果作废
+        const ULONGLONG tApplyStart = GetTickCount64();
         // 读取期间内容又变了：本次快照作废，交给下一次通知。
-        if (GetClipboardSequenceNumber() != seq) return;
-        g_lastClipSeq = seq;
-        if (!read) return;
+        if (GetClipboardSequenceNumber() != result.seq) return;
+        g_lastClipSeq = result.seq;
+        if (!result.read) return;
 
+        ClipboardSnapshot& snap = result.snap;
+        ClipboardSource& source = result.source;
         // 本软件自己刚放到剪贴板上的图（完成截图 / 长截图 / 贴图复制等）：这类图已经跟着
         // 落盘文件进了历史，不能再在剪贴板历史里重复记一条。这里按像素指纹认，
         // 不只看序列号 —— 第三方程序（输入法 / 剪贴板工具）重写剪贴板会让序列号变化。
@@ -1684,16 +1714,14 @@ namespace {
 
         // 来源窗口在剪切板黑名单里：这次复制不写入历史。
         // 标题和任务管理器里的进程名任一命中都算：标题会随内容变化，进程名是稳定的。
-        if (!g_clipSourceTaken) takeClipboardSourceSnapshot();   // 轮询路径兜底
-        const bool blocked = std::any_of(g_clipSource.windows.begin(), g_clipSource.windows.end(),
+        const bool blocked = std::any_of(source.windows.begin(), source.windows.end(),
             [s](const Util::WindowIdentity& w) {
                 return s->isWindowBlacklisted(w.title, w.process, w.description);
             });
-        g_clipSourceTaken = false;
         if (blocked) return;
 
         if (snap.hasFiles) {
-            s->addClipboardFiles(snap.files, g_clipSource.imagePath);
+            s->addClipboardFiles(snap.files, source.imagePath);
         }
         // 文字与图片同时存在（Office 表格、网页、聊天工具常见）：合成**一条**记录，
         // 卡片上带缩略图 —— 点缩略图复制图、点正文复制文字、点卡片其余部分两者一起复制。
@@ -1715,22 +1743,124 @@ namespace {
                 if (snap.imageFirst) { parts.push_back(std::move(img)); parts.push_back(std::move(txt)); }
                 else { parts.push_back(std::move(txt)); parts.push_back(std::move(img)); }
             }
-            s->addClipboardRich(snap.text, parts, g_clipSource.imagePath);
+            s->addClipboardRich(snap.text, parts, source.imagePath);
         }
         else {
-            if (snap.hasText) s->addClipboardText(snap.text, true, g_clipSource.imagePath);
+            if (snap.hasText) s->addClipboardText(snap.text, true, source.imagePath);
             const bool ownImage = snap.hasImage && s->isOwnClipboardImage(snap.width, snap.height, snap.pixels);
             if (snap.hasImage && !ownImage && snap.width >= 16 && snap.height >= 16)
-                s->addClipboardImage(snap.width, snap.height, snap.pixels, g_clipSource.imagePath);
+                s->addClipboardImage(snap.width, snap.height, snap.pixels, source.imagePath);
         }
         // 新内容已写入历史（同内容会挪到最前）：通知开着的剪切板浮层即时重载列表。
         // 面板自己的复制 / 改标签 / 置顶 / 删除也会写库，但界面已经局部更新过，不在这里通知。
         s->clipboardContentAdded();
+        const ULONGLONG tApplyEnd = GetTickCount64();
+        if (clipProbeEnabled()) {
+            const wchar_t* kind = snap.hasFiles ? L"files"
+                : (snap.hasText && snap.hasImage ? L"rich" : (snap.hasImage ? L"image" : L"text"));
+            RunLog::info(wfmt(L"clip-probe: path=sta seq=%lu kind=%s textLen=%llu imageW=%d imageH=%d "
+                L"notifyToSubmitMs=%llu queueWaitMs=%llu readMs=%llu handoffMs=%llu writeMs=%llu totalMs=%llu",
+                (unsigned long)result.seq, kind,
+                (unsigned long long)snap.text.size(), snap.width, snap.height,
+                (unsigned long long)(result.submitTick - result.notifyTick),
+                (unsigned long long)(result.readStartTick - result.submitTick),
+                (unsigned long long)(result.readEndTick - result.readStartTick),
+                (unsigned long long)(tApplyStart - result.readEndTick),
+                (unsigned long long)(tApplyEnd - tApplyStart),
+                (unsigned long long)(tApplyEnd - result.notifyTick)));
+        }
+    }
+
+    void clipboardOleWorkerLoop()
+    {
+        const HRESULT oleHr = OleInitialize(nullptr);
+        if (FAILED(oleHr)) {
+            RunLog::warn(wfmt(L"clipboard: STA worker OleInitialize failed hr=0x%08X",
+                static_cast<unsigned int>(oleHr)));
+        }
+        for (;;) {
+            ClipboardReadRequest req;
+            {
+                std::unique_lock<std::mutex> lock(g_clipWorkerMutex);
+                g_clipWorkerCv.wait(lock, [] {
+                    return g_clipWorkerStop || g_clipWorkerHasRequest;
+                });
+                if (g_clipWorkerStop) break;
+                req = std::move(g_clipWorkerRequest);
+                g_clipWorkerHasRequest = false;
+            }
+            ClipboardReadResult result;
+            result.seq = req.seq;
+            result.source = std::move(req.source);
+            result.notifyTick = req.notifyTick;
+            result.submitTick = req.submitTick;
+            result.readStartTick = GetTickCount64();
+            if (SUCCEEDED(oleHr)) result.read = readClipboardOle(result.snap);
+            result.readEndTick = GetTickCount64();
+            // 只有纯数据回 UI；OLE 接口/数据对象不跨线程释放，全部在进入循环前已释放。
+            if (auto* app = Ling::App::get())
+                app->dq.TryEnqueue([r = std::move(result)]() mutable {
+                    applyClipboardCapture(std::move(r));
+                });
+        }
+        if (SUCCEEDED(oleHr)) OleUninitialize();
+    }
+
+    void startClipboardOleWorker()
+    {
+        if (g_clipWorkerThread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(g_clipWorkerMutex);
+            g_clipWorkerStop = false;
+            g_clipWorkerHasRequest = false;
+            g_clipWorkerRequest = ClipboardReadRequest{};
+        }
+        g_clipRequestedSeq = 0;
+        g_clipSourceTaken = false;
+        g_clipWorkerThread = std::thread(clipboardOleWorkerLoop);
+    }
+
+    void stopClipboardOleWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_clipWorkerMutex);
+            g_clipWorkerStop = true;
+            g_clipWorkerHasRequest = false;
+            g_clipWorkerRequest = ClipboardReadRequest{};
+        }
+        g_clipWorkerCv.notify_all();
+        if (g_clipWorkerThread.joinable()) g_clipWorkerThread.join();
+        g_clipRequestedSeq = 0;
+        g_clipSourceTaken = false;
+    }
+
+    // 300ms 去抖结束：只把序号和已经取好的来源快照交给 STA 工作线程，然后立即返回。
+    void requestClipboardCapture()
+    {
+        auto* s = Setting::get();
+        if (!s || !g_clipWnd || !g_clipWorkerThread.joinable()) return;
+        const DWORD seq = GetClipboardSequenceNumber();
+        if (seq == 0 || seq == g_lastClipSeq || seq == g_clipRequestedSeq) return;
+		if (!g_clipSourceTaken) takeClipboardSourceSnapshot();   // 轮询路径的后备处理
+        ClipboardReadRequest req;
+        req.seq = seq;
+        req.source = std::move(g_clipSource);
+        req.notifyTick = g_clipProbeNotifyTick;
+        req.submitTick = GetTickCount64();
+        g_clipSourceTaken = false;
+        g_clipRequestedSeq = seq;
+        {
+            std::lock_guard<std::mutex> lock(g_clipWorkerMutex);
+            g_clipWorkerRequest = std::move(req);
+            g_clipWorkerHasRequest = true;
+        }
+        g_clipWorkerCv.notify_one();
     }
 
     LRESULT CALLBACK clipboardWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == WM_CLIPBOARDUPDATE) {
+            if (clipProbeEnabled()) g_clipProbeNotifyTick = GetTickCount64();
             // 先把来源窗口定下来（此刻前台/所有者还是复制它的那个软件），再延迟读取。
             takeClipboardSourceSnapshot();
             SetTimer(hwnd, kClipDebounceTimer, kClipDebounceMs, nullptr);
@@ -1738,12 +1868,14 @@ namespace {
         }
         if (msg == WM_TIMER && wp == kClipDebounceTimer) {
             KillTimer(hwnd, kClipDebounceTimer);
-            captureClipboardNow();
+            requestClipboardCapture();
             return 0;
         }
         if (msg == WM_TIMER && wp == kClipPollTimer) {
             // 轮询只发现变化，读取仍走延迟路径。
-            if (GetClipboardSequenceNumber() != g_lastClipSeq) {
+            const DWORD currentSeq = GetClipboardSequenceNumber();
+            if (currentSeq != g_lastClipSeq && currentSeq != g_clipRequestedSeq) {
+                if (clipProbeEnabled()) g_clipProbeNotifyTick = GetTickCount64();
                 takeClipboardSourceSnapshot();
                 SetTimer(hwnd, kClipDebounceTimer, kClipDebounceMs, nullptr);
             }
@@ -1769,6 +1901,7 @@ namespace {
             SetTimer(g_clipWnd, kClipPollTimer, kClipPollMs, nullptr);
             // 启动时不读当前剪贴板，只记序列号
             g_lastClipSeq = GetClipboardSequenceNumber();
+            startClipboardOleWorker();
         }
     }
 
@@ -1782,10 +1915,7 @@ namespace {
             g_clipWnd = nullptr;
             UnregisterClassW(kClipWndClass, GetModuleHandleW(nullptr));
         }
-        if (g_oleReady) {
-            OleUninitialize();
-            g_oleReady = false;
-        }
+        stopClipboardOleWorker();
     }
 }
 
@@ -3181,6 +3311,23 @@ void Setting::clearToolDesign()
 }
 bool Setting::getRememberToolStyle() { return featBool(L"rememberToolStyle", false); }
 void Setting::setRememberToolStyle(bool on) { setFeatBool(L"rememberToolStyle", on); }
+// 「初始颜色」：默认值与截图属性栏色板首色（ToolSub::colors[0]）保持一致。
+// 存成 Number：0xFF272CFF 这类值超出 int 正数范围，按 double 存/取才不会丢位。
+UINT32 Setting::getToolInitColor()
+{
+	auto f = featuresObj();
+	if (!f.HasKey(L"toolInitColor")
+		|| f.GetNamedValue(L"toolInitColor").ValueType() != JsonValueType::Number)
+		return 0xFF272CFFu;
+	return static_cast<UINT32>(f.GetNamedValue(L"toolInitColor").GetNumber());
+}
+void Setting::setToolInitColor(UINT32 rgba)
+{
+	featuresObj().SetNamedValue(L"toolInitColor", JsonValue::CreateNumberValue(static_cast<double>(rgba)));
+	save();
+}
+bool Setting::getToolColorLink() { return featBool(L"toolColorLink", false); }
+void Setting::setToolColorLink(bool on) { setFeatBool(L"toolColorLink", on); }
 namespace {
 	JsonObject toolLastRoot(JsonObject& features)
 	{
@@ -3241,6 +3388,18 @@ bool Setting::forgetFloatSizeKeys()
 }
 int Setting::getClipboardFloatPosition() { return std::clamp(featInt(L"clipboardFloatPosition", 0), 0, 4); }
 void Setting::setClipboardFloatPosition(int v) { setFeatInt(L"clipboardFloatPosition", std::clamp(v, 0, 4)); }
+int Setting::getClipboardFloatPageSize()
+{
+	const int v = featInt(L"clipboardFloatPageSize", ClipboardPaging::kDefaultPageSize);
+	if (v < 0 || v > ClipboardPaging::kMaxPageSize) return ClipboardPaging::kUnlimitedPageSize;
+	return (std::max)(v, ClipboardPaging::kMinPageSize);
+}
+void Setting::setClipboardFloatPageSize(int v)
+{
+	if (v < 0 || v > ClipboardPaging::kMaxPageSize) v = ClipboardPaging::kUnlimitedPageSize;
+	else v = (std::max)(v, ClipboardPaging::kMinPageSize);
+	setFeatInt(L"clipboardFloatPageSize", v);
+}
 int Setting::getClipboardPanelW() { return getRememberFloatSize() ? featInt(L"clipboardPanelW", 0) : 0; }
 int Setting::getClipboardPanelH() { return getRememberFloatSize() ? featInt(L"clipboardPanelH", 0) : 0; }
 void Setting::setClipboardPanelSize(int w, int h)
@@ -3327,10 +3486,10 @@ void Setting::restoreFunctionRecordDefaults()
 	setVideoEncoder(0);
 	setEncodeSpeed(1);
 	setHwAccel(true);
+	setSoftwareEncoderThreads(0);
 	setHideToolbarInRecord(true);
 	setKeyOverlayPos(kKeyOverlayNone);
 	setSelFollowMouse(false);
-	setRecordToolbarPeek(false);
 	setRecordDefaultPierce(false);
 	setMouseTrailEffect(kMouseTrailNone);
 	setMouseClickEffect(kMouseClickNone);
@@ -3346,6 +3505,7 @@ void Setting::restoreFunctionQuickFloatDefaults()
 {
 	setRememberFloatSize(false);
 	setClipboardFloatPosition(0);
+	setClipboardFloatPageSize(ClipboardPaging::kDefaultPageSize);
 	setClipboardRetentionDays(-1);
 	setClipboardOutputMode(0);
 	setHoverPreview(false);
@@ -3421,8 +3581,9 @@ bool Setting::functionRecordAtDefaults()
 	return getVideoQuality() == 4 && getVideoFps() == 0 && getGifQuality() == 1
 		&& getGifFps() == 1 && getGifFormat() == 0 && getRecordMic() == 0
 		&& getVideoEncoder() == 0 && getEncodeSpeed() == 1 && getHwAccel()
+		&& getSoftwareEncoderThreads() == 0
 		&& getHideToolbarInRecord() && getKeyOverlayPos() == kKeyOverlayNone && !getSelFollowMouse()
-		&& !getRecordToolbarPeek() && !getRecordDefaultPierce()
+		&& !getRecordDefaultPierce()
 		&& getMouseTrailEffect() == kMouseTrailNone
 		&& getMouseClickEffect() == kMouseClickNone
 		&& getMouseHighlightColor() == 0x0FDC78FF;
@@ -3432,6 +3593,7 @@ bool Setting::functionQuickFloatAtDefaults()
 {
 	return !getRememberFloatSize() && getClipboardRetentionDays() == -1
 		&& getClipboardFloatPosition() == 0
+		&& getClipboardFloatPageSize() == ClipboardPaging::kDefaultPageSize
 		&& getClipboardOutputMode() == 0 && !getHoverPreview();
 }
 
@@ -3482,10 +3644,10 @@ int Setting::getEncodeSpeed() { return featInt(L"encodeSpeed", 1); }
 void Setting::setEncodeSpeed(int v) { setFeatInt(L"encodeSpeed", v); }
 bool Setting::getHwAccel()
 {
-	// 编码器默认改成硬件（AMD AMF / NVENC）。微软软编（Microsoft H.264 Encoder MFT）
-	// 在「质量模式」下会把擦掉旧内容的残差省掉，快速拖动窗口时整屏残影，
-	// 参考实现（OBS / SnowShot）用的也都是硬件编码器的恒定 QP。
-	// 老配置（包括以前显式关掉的）一次性迁移到硬件编码；之后用户仍可在设置里关掉。
+	// 默认启用硬件编码（AMD AMF / NVENC）。微软软件编码器（Microsoft H.264 Encoder MFT）
+	// 在质量模式下会省略擦除旧内容所需的残差，快速拖动窗口时产生整屏残影；
+	// 硬件编码器使用恒定 QP 可避免这一问题。
+	// 旧配置（包括此前显式关闭硬件编码的配置）一次性迁移为启用，之后仍可在设置中关闭。
 	if (!featBool(L"recHwAccelDefault", false))
 	{
 		setFeatBool(L"recHwAccelDefault", true);
@@ -3494,6 +3656,16 @@ bool Setting::getHwAccel()
 	return featBool(L"hwAccel", true);
 }
 void Setting::setHwAccel(bool on) { setFeatBool(L"hwAccel", on); }
+int Setting::getSoftwareEncoderThreads()
+{
+	const int v = featInt(L"softwareEncoderThreads", 0);
+	return v >= 1 && v <= kMaxSoftwareEncoderThreads ? v : 0;
+}
+void Setting::setSoftwareEncoderThreads(int v)
+{
+	setFeatInt(L"softwareEncoderThreads",
+		v >= 1 && v <= kMaxSoftwareEncoderThreads ? v : 0);
+}
 bool Setting::getHideToolbarInRecord() { return featBool(L"hideToolbarInRecord", true); }
 void Setting::setHideToolbarInRecord(bool on) { setFeatBool(L"hideToolbarInRecord", on); }
 int Setting::getKeyOverlayPos()
@@ -3509,8 +3681,6 @@ void Setting::setKeyOverlayPos(int pos)
 }
 bool Setting::getSelFollowMouse() { return featBool(L"selFollowMouse", false); }
 void Setting::setSelFollowMouse(bool on) { setFeatBool(L"selFollowMouse", on); }
-bool Setting::getRecordToolbarPeek() { return featBool(L"recordToolbarPeek", false); }
-void Setting::setRecordToolbarPeek(bool on) { setFeatBool(L"recordToolbarPeek", on); }
 bool Setting::getRecordDefaultPierce() { return featBool(L"recordDefaultPierce", false); }
 void Setting::setRecordDefaultPierce(bool on) { setFeatBool(L"recordDefaultPierce", on); }
 int Setting::getMouseTrailEffect()
@@ -3643,6 +3813,18 @@ namespace {
         }
         return hasWin ? key : 0;
     }
+
+    // PrintScreen 不能走 RegisterHotKey：Windows 11 上对 VK_SNAPSHOT 的注册可能返回成功，
+    // 但按键会被系统截图入口优先处理，窗口收不到 WM_HOTKEY。始终交给低级键盘钩子，
+    // 它能在系统处理该键之前拿到 VK_SNAPSHOT 并消费掉。
+    bool chordUsesPrintScreen(const std::wstring& chord)
+    {
+        std::wstring lower = chord;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        for (auto& part : Ling::Util::splitStr(lower, L'+'))
+            if (!part.empty() && Ling::Util::strToKey(part) == VK_SNAPSHOT) return true;
+        return false;
+    }
 }
 
 void Setting::applyHotkeys()
@@ -3666,7 +3848,8 @@ void Setting::applyHotkeys()
         // 带 Win 的组合整条交给钩子：RegisterHotKey 吞不掉 Win 键本身（松手会弹开始菜单），
         // 只吞抬起又会留下"Win 一直按着"的残留状态。钩子里按延迟 Win 的方式处理（见 HotkeyHook）。
         if (const UINT wk = chordWinMainKey(chord)) winHotkeyKeys.push_back(wk);
-        else if (lingApp->regHotKey(chord, hk.msgId)) {
+        // PrintScreen 在 Win11 上 RegisterHotKey 会“成功但不触发”，也必须走键盘钩子。
+        else if (!chordUsesPrintScreen(chord) && lingApp->regHotKey(chord, hk.msgId)) {
             maskChords.push_back(chord);
             continue;
         }
@@ -4768,6 +4951,10 @@ static JsonObject historyItemToJson(const Setting::HistoryItem& it)
     o.SetNamedValue(L"source", JsonValue::CreateStringValue(it.source));
     o.SetNamedValue(L"width", JsonValue::CreateNumberValue(it.width));
     o.SetNamedValue(L"height", JsonValue::CreateNumberValue(it.height));
+    if (it.hasPinPosition) {
+        o.SetNamedValue(L"pinX", JsonValue::CreateNumberValue(it.pinX));
+        o.SetNamedValue(L"pinY", JsonValue::CreateNumberValue(it.pinY));
+    }
     if (it.durationSec > 0) o.SetNamedValue(L"dur", JsonValue::CreateNumberValue(it.durationSec));
     o.SetNamedValue(L"createdAt", JsonValue::CreateNumberValue(static_cast<double>(it.createdAt)));
     if (!it.searchTags.empty()) {
@@ -4787,6 +4974,11 @@ static Setting::HistoryItem historyItemFromJson(const JsonObject& o)
     it.source = o.GetNamedString(L"source", L"capture").c_str();
     it.width = static_cast<int>(o.GetNamedNumber(L"width", 0));
     it.height = static_cast<int>(o.GetNamedNumber(L"height", 0));
+    if (o.HasKey(L"pinX") && o.HasKey(L"pinY")) {
+        it.pinX = static_cast<int>(o.GetNamedNumber(L"pinX", 0));
+        it.pinY = static_cast<int>(o.GetNamedNumber(L"pinY", 0));
+        it.hasPinPosition = true;
+    }
     it.durationSec = static_cast<int>(o.GetNamedNumber(L"dur", 0));
     it.createdAt = static_cast<long long>(o.GetNamedNumber(L"createdAt", 0));
     if (o.HasKey(L"searchTags") && o.GetNamedValue(L"searchTags").ValueType() == JsonValueType::Array) {
@@ -5400,6 +5592,50 @@ std::wstring Setting::addPinHistory(const std::wstring& sourcePath, int width, i
         if (!done) ClipboardOcr::instance().enqueue(it.id, filePath, false, true);
     }
     return it.id;
+}
+
+void Setting::setPinHistoryPosition(const std::wstring& id, int x, int y)
+{
+    if (id.empty()) return;
+    auto store = loadHistoryStore();
+    if (!store.HasKey(L"items") || store.GetNamedValue(L"items").ValueType() != JsonValueType::Array)
+        return;
+    JsonArray out;
+    bool changed = false;
+    for (const auto& v : store.GetNamedArray(L"items")) {
+        if (v.ValueType() != JsonValueType::Object) {
+            out.Append(v);
+            continue;
+        }
+        auto o = v.GetObjectW();
+        if (std::wstring{ o.GetNamedString(L"id", L"") } == id
+            && std::wstring{ o.GetNamedString(L"source", L"") } == L"pin") {
+            const bool same = o.HasKey(L"pinX") && o.HasKey(L"pinY")
+                && static_cast<int>(o.GetNamedNumber(L"pinX", 0)) == x
+                && static_cast<int>(o.GetNamedNumber(L"pinY", 0)) == y;
+            if (same) return;
+            o.SetNamedValue(L"pinX", JsonValue::CreateNumberValue(x));
+            o.SetNamedValue(L"pinY", JsonValue::CreateNumberValue(y));
+            changed = true;
+        }
+        out.Append(o);
+    }
+    if (!changed) return;
+    store.SetNamedValue(L"items", out);
+    saveHistoryStore(store);
+    historyUiCacheDirty_ = true;
+}
+
+bool Setting::getPinHistoryPosition(const std::wstring& id, int& x, int& y)
+{
+    if (id.empty()) return false;
+    for (const auto& it : getHistoryItems()) {
+        if (it.id != id || it.source != L"pin" || !it.hasPinPosition) continue;
+        x = it.pinX;
+        y = it.pinY;
+        return true;
+    }
+    return false;
 }
 
 void Setting::clearPinHistory()

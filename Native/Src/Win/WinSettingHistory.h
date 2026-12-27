@@ -75,7 +75,7 @@ private:
 	// 有筛选气泡 / 统一 Modal 打开时，下层卡片不应再响应点击
 	bool overlayOpen() const { return filterPanel != nullptr || dismissingClick
 		|| SettingUi::Modal::isOpenFor(win); }
-	// 「复制成功」提示：铺在当前被复制的缩略图上（#0FDC78 底 + 居中文字），短暂停留
+	// 「复制成功」提示：铺在当前被复制的缩略图上（轻雪官方绿底 + 居中文字），短暂停留
 	void showCopyToast(Ling::Node* thumbHost);
 	void hideCopyToast();
 	// 停悬大图预览：停在有图的卡片上弹出，移开立即收起
@@ -152,7 +152,7 @@ private:
 	std::vector<InstalledApp> installedApps;
 
 	// —— 分屏渲染状态 ——
-	int shownCount{ 9 };                    // 目标渲染条数（只会随滚动增大）
+	int shownCount{ 50 };                   // 目标渲染条数（只会随滚动增大）
 	bool forceGridRebuild{ false };         // 下一次 refreshGrid 强制重建格子（标签改动等）
 	bool fillScheduled{ false };
 	float lastScrollY{ -1.f };

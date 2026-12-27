@@ -23,32 +23,6 @@ namespace {
         return key == L"PrintScreen" || key == L"ScrollLock" || key == L"Pause";
     }
 
-    // 全局热键的「保留键」分两类，处理方式不同：
-    //   System：Windows 保留（任务切换 / 锁定 / 任务管理器…），注册不会成功 → 直接拒绝并说明原因；
-    //   Common：编辑 / 保存类通用组合，注册后会对所有程序的同名快捷键生效 → 先警告、由用户决定。
-    enum class ShortcutReserved { None, System, Common };
-    ShortcutReserved reservedKindOf(const std::wstring& shortcut)
-    {
-        static const std::vector<std::wstring> system{
-            L"Ctrl+Alt+Delete", L"Ctrl+Shift+Esc", L"Ctrl+Esc",
-            L"Alt+Tab", L"Alt+Esc", L"Alt+F4",
-            L"Win+L", L"Win+D", L"Win+E", L"Win+R", L"Win+Tab",
-        };
-        static const std::vector<std::wstring> common{
-            L"Ctrl+C", L"Ctrl+V", L"Ctrl+X", L"Ctrl+Z", L"Ctrl+Y", L"Ctrl+A", L"Ctrl+S",
-        };
-        // 录制按固定顺序（Win 最前）写；旧配置或手改过的写法可能顺序不同，
-        // 与上面这两张固定表比较前先规范化，否则换个写法就绕过保留键判定。
-        const std::wstring chord = CommandKeys::canonicalChord(shortcut);
-        auto listed = [&chord](const std::vector<std::wstring>& table) {
-            for (const auto& s : table) if (_wcsicmp(s.c_str(), chord.c_str()) == 0) return true;
-            return false;
-        };
-        if (listed(system)) return ShortcutReserved::System;
-        if (listed(common)) return ShortcutReserved::Common;
-        return ShortcutReserved::None;
-    }
-
     // 组合键规范化比较：拆成"修饰键位 + 主键"，与键名大小写、修饰键书写顺序无关。
     // 用于冲突判定 —— "Shift+Ctrl+A" 与 "Ctrl+Shift+A" 是同一把键，不能当成两条绑上去。
     bool sameChord(const std::wstring& a, const std::wstring& b)
@@ -114,8 +88,8 @@ namespace {
 
     // 快捷键按钮配色：
     //   常态 = 白底 + 1px 描边 + 深色文字（文字色最终由 applyShortcutLabel 决定）
-    //   录制中（点了按钮在等按键）= #0FDC78 底 + 白字/白转圈，去掉描边，且悬停不产生任何变化
-    constexpr uint32_t kHotkeyCaptureBg{ 0x0FDC78FF };
+    //   录制中（点了按钮在等按键）= 官方绿底 + 白字/白转圈，去掉描边，且悬停不产生任何变化
+    constexpr uint32_t kHotkeyCaptureBg{ SettingTheme::brandGreen };
     constexpr uint32_t kHotkeyCaptureFg{ 0xFFFFFFFF };
     void styleHotkeyBtn(Ling::Button* btn, bool capturing)
     {
@@ -450,18 +424,21 @@ void WinSettingHotkeys::onBtnClick(Ling::Button* btn)
 void WinSettingHotkeys::commitChord(const std::wstring& id, const std::vector<std::wstring>& keys)
 {
     const std::wstring chord = KeyCapture::joinKeys(keys);
+    const auto notice = CommandKeys::shortcutNotice(chord);
+    const std::wstring noticeName = notice.descriptionKey
+        ? Lang::get(notice.descriptionKey) : std::wstring{};
     // Windows 保留的组合：注册无法成功，直接说明原因（不再静默丢弃）
-    if (reservedKindOf(chord) == ShortcutReserved::System) {
+    if (notice.kind == CommandKeys::ShortcutNoticeKind::WindowsReserved) {
         SettingUi::ConfirmDialog::ask(win,
             KeyCapture::fillMessage(L"shortcut.reservedSystem", chord, L""),
             [](bool) {}, Lang::get(L"setting.confirm"), L"", true);
         return;
     }
-    // 通用编辑 / 保存键：可以设置，但会对所有程序的同名快捷键生效 → 先警告，由用户决定
-    if (reservedKindOf(chord) == ShortcutReserved::Common) {
+    // 常用系统快捷键：允许设置，但会覆盖各程序里的同名操作 → 先警告，由用户决定。
+    if (notice.kind == CommandKeys::ShortcutNoticeKind::Common) {
         auto weakThis = getWeakThis();
         SettingUi::ConfirmDialog::ask(win,
-            KeyCapture::fillMessage(L"shortcut.reservedCommon", chord, L""),
+            KeyCapture::fillMessage(L"shortcut.reservedCommon", chord, noticeName),
             [this, weakThis, id, keys](bool yes) {
                 if (!weakThis.lock() || !yes) return;
                 this->applyShortcut(id, keys);

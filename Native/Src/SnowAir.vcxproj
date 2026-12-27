@@ -284,8 +284,29 @@
     <ClCompile Include="Translate\DictLookup.cpp" />
     <ClCompile Include="Translate\DictPopup.cpp" />
     <ClCompile Include="Translate\FreeWebTranslate.cpp" />
+    <ClCompile Include="Translate\FastTextModel.cpp" />
     <ClCompile Include="Translate\TranslateModelManager.cpp" />
     <ClCompile Include="Translate\TranslateService.cpp" />
+    <ClCompile Include="Translate\FastText\fasttext_inference.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Translate\FastText\fasttext_ngram.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Translate\FastText\fasttext_utf8.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Translate\FastText\model_data.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Translate\FastText\model_labels.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Tray.cpp" />
     <ClCompile Include="TrayIcon.cpp" />
     <ClCompile Include="Update.cpp" />
@@ -553,14 +574,14 @@
     <!-- 关于页彩蛋：悬停作者行时气泡里的二维码，源图在仓库根目录 images/。
          深色主题的气泡是浅底，浅色主题的气泡是深底，所以两种配色各打一张。
          源图不在时跳过拷贝（Res/ 下已有打包好的副本），免得整个构建因为缺图失败。 -->
-    <Copy SourceFiles="$(ProjectDir)..\..\images\黑色二维码.png"
+    <Copy SourceFiles="$(ProjectDir)..\..\images\QQ群暗色.png"
           DestinationFiles="$(ProjectDir)Res\QRCodeBlack.png"
           SkipUnchangedFiles="true"
-          Condition="Exists('$(ProjectDir)..\..\images\黑色二维码.png')" />
-    <Copy SourceFiles="$(ProjectDir)..\..\images\白色二维码.png"
+          Condition="Exists('$(ProjectDir)..\..\images\QQ群暗色.png')" />
+    <Copy SourceFiles="$(ProjectDir)..\..\images\QQ群.png"
           DestinationFiles="$(ProjectDir)Res\QRCodeWhite.png"
           SkipUnchangedFiles="true"
-          Condition="Exists('$(ProjectDir)..\..\images\白色二维码.png')" />
+          Condition="Exists('$(ProjectDir)..\..\images\QQ群.png')" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />

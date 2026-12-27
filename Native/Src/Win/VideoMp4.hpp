@@ -13,6 +13,7 @@
 #include <memory>
 #include <functional>
 #include "../compat/CComPtr.h"
+#include "../RunLog.h"
 #include "RecorderClock.h"
 #include "MediaWriter.h"
 #include "ScreenCapture.h"   // 竖屏旋转映射（与截图共用同一份实现）
@@ -23,6 +24,7 @@
 #include <codecapi.h>
 #include <mfidl.h>
 #include <mfapi.h>
+#include <mftransform.h>
 #include <mfreadwrite.h>
 #include <dshow.h>
 #include <effects.h>
@@ -956,10 +958,10 @@ struct DESKTOPCAPTUREPARAMS
     int Qu = -1;
     int vbrm = 0;
     int vbrq = 0;
-    // 恒定 QP（0 = 不干预，交给码控）。MinQP / MaxQP 取同一个值就是 CQP，
-    // 与参考实现的画质口径一致（x264 crf / NVENC constqp / AMF cqp 都是这条路线）。
-    // 靠「质量模式」让硬件 MFT 自己分配比特时，拖动窗口这种大量块需要重画的画面
-    // 会被省比特，旧内容的擦除残差编不出来，就留在参考帧里形成残影。
+    // 恒定 QP（0 = 不干预，交给码控）。MinQP / MaxQP 取同一个值即为 CQP。
+    // x264 使用 CRF，NVENC 使用 constqp，AMF 使用 cqp，通过固定量化参数控制画质。
+    // 质量模式由编码器自行分配比特率，拖动窗口时大量块需要重画，编码器会降低比特数，
+    // 旧内容的残差无法编码，留在参考帧中形成残影。
     int QP = 0;
     int BR = 4000;
     // 输出分辨率上限（高度像素；0 = 按选区原生分辨率直出）。超过时按比例缩到该高度
@@ -989,6 +991,11 @@ struct DESKTOPCAPTUREPARAMS
     MouseFxDraw::Frame mouseFx;
     // 是否允许 SinkWriter 使用硬件 MFT（编码器）。关掉即只走软件编码
     bool HwTransforms = true;
+    // SinkWriter 建好视频链路后，从实际编码 MFT 的硬件 URL 属性判定。
+    // 不能拿“枚举到了硬件编码器”当“SinkWriter 已经用了硬件编码器”：硬件不可用时
+    // SinkWriter 会回退微软软编，只有看最终插入链路的 MFT 才能正确配置线程数。
+    // 采集线程写入、UI 线程在点保存时读取：必须原子，用于预估收尾耗时与提示时机。
+    std::atomic<bool> UsingHwEncoder{ false };
     RECT rx = { 0,0,0,0 };
     // 录制中选区被挪动：UI 线程报告「期望的裁剪区左上角（桌面坐标）」，采集线程据此平移裁剪框；
     // 落到别的显示器上就换采集目标（同适配器内无缝切，换不过去保持原屏）。
@@ -1015,9 +1022,10 @@ struct DESKTOPCAPTUREPARAMS
 
     unsigned long long StartMS = 0; // 0, none
     unsigned long long EndMS = 0; // 0, none
-    bool MustEnd = false;
+    // UI 线程写、采集线程读：停止信号必须是原子量，不能依赖后续 stop() 中的 join 作为同步保障。
+    std::atomic<bool> MustEnd{ false };
     // 用户主动取消（✕ / Esc / 退出）：这段录制本来就要丢弃，收尾阶段再失败也不必弹框
-    bool UserAbort = false;
+    std::atomic<bool> UserAbort{ false };
     // UI 线程写、采集线程读：必须是原子量，否则暂停/恢复在采集循环里可能读不到最新值。
     std::atomic<bool> Pause{ false };
 
@@ -1317,12 +1325,49 @@ inline void scaleBGRABox(const BYTE* src, int sw, int sh, BYTE* dst, int dw, int
     }
 }
 
+// 从 SinkWriter 实际插入的视频变换链路里找编码器 MFT。微软文档要求硬件 MFT
+// 在自身属性存储上提供 MFT_ENUM_HARDWARE_URL_Attribute，因此它比“枚举到过某个
+// 硬件 MFT”或靠 ICodecAPI 猜类型可靠；软硬编的参数必须按这个结果分流。
+inline bool SinkWriterUsesHardwareEncoder(IMFSinkWriter* writer, DWORD streamIndex)
+{
+    if (!writer) return false;
+    IMFSinkWriterEx* ex = nullptr;
+    if (FAILED(writer->QueryInterface(__uuidof(IMFSinkWriterEx), (void**)&ex)) || !ex)
+        return false;
+
+    bool hardware = false;
+    for (DWORD i = 0;; ++i)
+    {
+        GUID category{};
+        IMFTransform* transform = nullptr;
+        if (FAILED(ex->GetTransformForStream(streamIndex, i, &category, &transform)) || !transform)
+            break;
+        if (category == MFT_CATEGORY_VIDEO_ENCODER)
+        {
+            IMFAttributes* attrs = nullptr;
+            if (SUCCEEDED(transform->GetAttributes(&attrs)) && attrs)
+            {
+                UINT32 chars = 0;
+                if (SUCCEEDED(attrs->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &chars))
+                    && chars > 0)
+                    hardware = true;
+                attrs->Release();
+            }
+        }
+        transform->Release();
+        if (hardware) break;
+    }
+    ex->Release();
+    return hardware;
+}
+
 inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 {
     HRESULT hr = S_OK;
     // 每次尝试都从零计帧：换适配器 / 换编码器 / 换 GDI 兜底时重来一遍，
     // 上一次尝试写进去的帧数不能带到这一次（否则"一帧没写成"的判断会失灵）
     dp.framesWritten = 0;
+    dp.UsingHwEncoder = false;
     struct AUDIOIN
     {
     private:
@@ -1417,7 +1462,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         {
             UINT64 up, uq;
 #ifdef _WIN32
-            // 参考 OBS 的做法：把音频采集线程交给 MMCSS 的 Audio 类别，
+            // 把音频采集线程交给 MMCSS 的 Audio 类别，
             // 4K 编码把 CPU 吃满时，系统仍会优先调度音频线程，避免长时间录制时掉样。
             DWORD mmTaskIndex = 0;
             HANDLE mmTask = AvSetMmThreadCharacteristicsW(L"Audio", &mmTaskIndex);
@@ -1799,11 +1844,26 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         hr = pSinkWriter->SetInputMediaType(OutVideoStreamIndex, pMediaTypeVideoIn, NULL);
         if (FAILED(hr)) return -10;
 
+        // SinkWriter 允许硬编失败时回退软件编码，只有看实际链路才知道软/硬编。
+        // 配置参数前先确认，避免把硬件档位和线程策略套到微软软编上。
+        dp.UsingHwEncoder = SinkWriterUsesHardwareEncoder(pSinkWriter, OutVideoStreamIndex);
+
         CComPtr<ICodecAPI> ca;
         hr = pSinkWriter->GetServiceForStream(OutVideoStreamIndex, GUID_NULL, __uuidof(ICodecAPI), (void**)&ca);
         if (ca)
         {
+            // 根据已确认的编码器类型配置参数，不通过 ICodecAPI 探测反推硬件编码或软件编码。
+            // 软件编码（微软 H.264 MFT）采用实时优先：Qu=0（QualityVsSpeed 最快档）。
+            // 软件 worker 线程数由用户设置（0=不限制，由 MFT 自动选择）；硬件编码不套此设置。
             int thr2 = dp.NumThreads;
+            int qu = dp.Qu;
+            if (!dp.UsingHwEncoder)
+            {
+                qu = 0;
+            }
+            else {
+                thr2 = 0;
+            }
             if (thr2)
             {
                 VARIANT v = {};
@@ -1811,7 +1871,6 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 v.ulVal = thr2;
                 ca->SetValue(&CODECAPI_AVEncNumWorkerThreads, &v);
             }
-            int qu = dp.Qu;
             if (qu >= 0 && qu <= 100)
             {
                 VARIANT v = {};
@@ -1819,6 +1878,10 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 v.ulVal = qu;
                 ca->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
             }
+            RunLog::info(wfmt(L"record: encoder hwReq=%d hw=%d qu=%d threads=%d qp=%d fps=%d w=%d h=%d",
+                dp.HwTransforms ? 1 : 0, dp.UsingHwEncoder ? 1 : 0,
+                qu, thr2, dp.QP, dp.fps, (int)dp.rx.right - (int)dp.rx.left,
+                (int)dp.rx.bottom - (int)dp.rx.top));
 
             if (dp.vbrm > 0)
             {
@@ -1860,9 +1923,10 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 }
             }
 
-            // 「编码质量」档 = 恒定 QP：MinQP 与 MaxQP 取同一个值就是 CQP，量化步长被钉死，
-            // 拖动窗口时每个块都必须把残差编出来，旧位置的内容不会留在参考帧里形成残影。
-            // 参考实现都是这个口径：x264 用 CRF、NVENC 用 constqp、AMF 用 cqp(qp_i/qp_p)。
+            // 「编码质量」档使用恒定 QP：MinQP 与 MaxQP 取同一个值即为 CQP，量化步长固定，
+            // 拖动窗口时每个块都必须编码残差，旧位置的内容不会留在参考帧中形成残影。
+            // 不同编码器使用固定量化参数控制画质：x264 使用 CRF，NVENC 使用 constqp，
+            // AMF 使用 cqp(qp_i/qp_p)。
             if (dp.QP > 0)
             {
                 VARIANT vqp = {};
@@ -1877,7 +1941,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                     // 微软软编（Microsoft H.264 Encoder MFT）：质量模式会把「擦掉旧内容」的残差
                     // 省掉，拖动窗口时留下一片残影 —— 换成按码率给足的 UnconstrainedVBR，
                     // 平均码率 3 倍余量、VBV 缓冲 1 秒，峰值沿用上面的 8 倍保险丝。
-                    if (!dp.HwTransforms)
+                    if (!dp.UsingHwEncoder)
                     {
                         VARIANT vrc = {};
                         vrc.vt = VT_UI4;
@@ -1993,10 +2057,14 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             if (a->hEv) SetEvent(a->hEv);
         }
     };
+    ULONGLONG captureStartMs = GetTickCount64();
+    ULONGLONG lastCaptureStatsMs = captureStartMs;
+    unsigned long long captureLoops = 0;
     for (;;)
     {
         if (dp.MustEnd)
             break;
+        ++captureLoops;
 
         // 暂停状态在本轮开头取一次。暂停期间循环仍会排空音频队列（样本不写），
         // 恢复后重新对齐节拍，避免把暂停那段墙钟时间算进视频时间线。
@@ -2730,6 +2798,17 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         if (dp.EndMS > 0 && rvx >= dp.EndMS)
             break;
 
+        // 每 5 秒一条采集探针：录屏中 CPU 升高时用来区分采集/跟随与编码瓶颈
+        const ULONGLONG statsNow = GetTickCount64();
+        if (statsNow - lastCaptureStatsMs >= 5000)
+        {
+            lastCaptureStatsMs = statsNow;
+            RunLog::info(wfmt(L"record: capture stats frames=%llu loops=%llu gdi=%d follow=%d elapsed=%llums",
+                dp.framesWritten, captureLoops, cap.gdiMode ? 1 : 0,
+                dp.followOn.load(std::memory_order_relaxed) ? 1 : 0,
+                statsNow - captureStartMs));
+        }
+
         if (dp.Framer && hrf == S_OK)
             break;
     }
@@ -2745,6 +2824,8 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     MouseFxDraw::dispose();
 
     videoPool.Stop();
+    RunLog::info(wfmt(L"record: capture stop frames=%llu mustEnd=%d loopMs=%llu",
+        dp.framesWritten, dp.MustEnd ? 1 : 0, GetTickCount64() - captureStartMs));
     if (pSinkWriter)
     {
         // 一帧视频都没有时不要走 Finalize：MP4 sink 会等视频流的第一帧来交错音频，

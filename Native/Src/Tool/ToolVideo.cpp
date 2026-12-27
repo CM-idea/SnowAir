@@ -14,6 +14,8 @@
 #include "ToolbarStore.h"
 #include "../Setting.h"
 #include "../RunLog.h"
+#include "../TrayIcon.h"
+#include "../Win/HotkeyToast.h"
 
 namespace {
 	// 录屏栏运行时 id ↔ 设置页（ToolbarStore kind=1）id：设置页里穿透/录制/音频/麦克风/
@@ -416,15 +418,46 @@ void ToolVideo::onDragUp(POINT, bool)
 	adoptMonitorDpi();
 	peekEdge_ = PeekEdge::None;
 	peekHidden_ = false;
-	// 「贴边隐藏」只认**手动拖动**：松手时工具栏边缘贴住屏幕的上/下沿（8px 内）才缩进。
-	// 判定用整块屏幕 rcMonitor —— 工作区会被任务栏挤出一条缝，容易"看着贴边其实差几十像素"。
-	// 只要拖离边缘，就清掉贴边状态，本次录制内不再自动隐藏（拖回边缘可重新触发）。
-	if (Setting::get()->getRecordToolbarPeek() && dragMoved_) {
+	// 拖回选框默认位置附近时磁吸到默认位置，并恢复跟随选框的默认摆放状态。
+	bool snappedDefault = false;
+	if (dragMoved_) {
+		int defaultX = 0, defaultY = 0;
+		if (win->computeToolbarDefaultPosition(this, defaultX, defaultY)) {
+			const int radius = (int)std::lround(defaultSnapRadiusPx * dpi);
+			if (std::abs(x - defaultX) <= radius && std::abs(y - defaultY) <= radius) {
+				if (x != defaultX || y != defaultY) setPosition(defaultX, defaultY);
+				snappedDefault = true;
+			}
+		}
+	}
+	if (snappedDefault) {
+		win->clearMainToolUserPlaced();
+		win->layoutTools();
+	}
+	// 与基本功能 → 演示组「工具栏贴边」共用设置。录屏仍只认**手动拖动**：
+	// 松手时工具栏边缘贴住当前屏幕的上/下沿（8px 内）才触发，自动布局不会误收。
+	// 吸附边缘按演示模式的规则落在工作区内并留出气泡间距；自动隐藏沿用 peek 状态。
+	const int edgeBehavior = Setting::get()->getDemoEdgeBehavior();
+	if (!snappedDefault && edgeBehavior != 2 && dragMoved_) {
 		MONITORINFO mi{ sizeof(MONITORINFO) };
 		if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
 			const int th = (int)(8.f * dpi + 0.5f);
-			if (y <= mi.rcMonitor.top + th) peekEdge_ = PeekEdge::Top;
-			else if (y + (int)h >= mi.rcMonitor.bottom - th) peekEdge_ = PeekEdge::Bottom;
+			PeekEdge edge = PeekEdge::None;
+			if (y <= mi.rcMonitor.top + th) edge = PeekEdge::Top;
+			else if (y + (int)h >= mi.rcMonitor.bottom - th) edge = PeekEdge::Bottom;
+			if (edge != PeekEdge::None && edgeBehavior == 0) {
+				const RECT wa = ToolbarChrome::workAreaNear(RECT{ x, y, x + (int)w, y + (int)h });
+				const int barW = (int)w, barH = (int)h;
+				const int maxX = (std::max)((int)wa.left, (int)wa.right - barW);
+				const int nx = std::clamp(x, (int)wa.left, maxX);
+				const int gap = (int)(12.f * dpi + 0.5f);
+				const int ny = edge == PeekEdge::Top ? wa.top + gap : wa.bottom - barH - gap;
+				setPosition(nx, ny);
+				win->layoutTools();
+			}
+			else if (edge != PeekEdge::None && edgeBehavior == 1) {
+				peekEdge_ = edge;
+			}
 		}
 	}
 	killTimer(peekTimerId);
@@ -476,8 +509,8 @@ void ToolVideo::peekReveal()
 void ToolVideo::schedulePeekCollapse()
 {
 	if (peekEdge_ == PeekEdge::None || peekHidden_ || draggingBar) return;
-	// 设置里中途关掉「贴边隐藏」：不再自动缩回（下次手动拖动时才清掉 peekEdge_）
-	if (!Setting::get()->getRecordToolbarPeek()) return;
+	// 设置里中途切到「吸附边缘 / 无」：不再自动缩回（下次手动拖动时才清掉 peekEdge_）
+	if (Setting::get()->getDemoEdgeBehavior() != 1) return;
 	setTimer(peekHideDelayMs, peekTimerId);
 }
 
@@ -682,7 +715,8 @@ void ToolVideo::onTimerCB(UINT id)
 {
 	if (id == peekTimerId) {
 		killTimer(peekTimerId);
-		if (peekEdge_ != PeekEdge::None && !peekHidden_ && !draggingBar) peekCollapse();
+		if (peekEdge_ != PeekEdge::None && !peekHidden_ && !draggingBar
+			&& Setting::get()->getDemoEdgeBehavior() == 1) peekCollapse();
 		return;
 	}
 	if (id != tickTimerId) return;
@@ -701,47 +735,77 @@ void ToolVideo::onTimerCB(UINT id)
 
 void ToolVideo::beginRecordFinish()
 {
+	if (!isRecording) return;
+	isRecording = false;   // 异步收尾期间防止重复点 ✓ / ✕
 	hide();
 	killTimer(tickTimerId);
 	// 先把收工信号发给采集线程（它还在等下一拍/编最后一帧）：和 UI 收框并行，
 	// 少等一拍也少编一帧，点击 ✓ 到剪贴板就绪的窗口能明显缩短。
 	win->requestStopRecord();
-	// 收尾这几十~几百毫秒里给一个“还在忙”的提示（此时工具栏已经收起），别让人以为已经好了。
+	// 收尾期间给一个“还在忙”的提示（此时工具栏已经收起），别让人以为已经好了。
 	SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-	// 先把屏幕上的选框/遮罩收掉：stopRecord() 要等编码收尾，那几百毫秒不该让用户干等
+	// 先把屏幕上的选框/遮罩收掉：编码收尾在后台进行，不该让用户干等
 	win->hideRecordOverlay();
 }
 
 void ToolVideo::saveFile()
 {
 	if (!isRecording) return;
+	const int dur = totalSeconds;
+	const bool isGif = selectIndex == 1;
+	WinCap* w = win;
+	const bool showSaveProgress = w->shouldShowRecordSaveProgress(dur);
 	beginRecordFinish();
-	auto srcPath = win->stopRecord();
-	if (srcPath.empty()) {
+	RecordSaveToast::showSaving(showSaveProgress);
+	const ULONGLONG perfStart = GetTickCount64();
+	// 收尾与保存对话框都在回调里回到 UI 线程执行；点 ✓ 的这一拍
+	// 只发停止信号，不等待编码器/落盘线程，托盘菜单始终可响应。
+	w->stopRecordAsync([w, dur, isGif, perfStart](const RecordFinishResult& r) {
+		const ULONGLONG afterStop = GetTickCount64();
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-		win->close();
-		return;
-	}
-	// 「功能设置 → 输出 → 视频」：文件名默认给「视频文件名格式」的末段，目录用「录屏文件路径」。
-	// 扩展名按实际临时文件取（录屏 mp4 / 动图 gif 或 apng→png）
-	auto* st = Setting::get();
-	std::wstring ext = std::filesystem::path(srcPath).extension().wstring();
-	if (!ext.empty() && ext[0] == L'.') ext.erase(0, 1);
-	if (ext.empty()) ext = selectIndex == 1 ? L"gif" : L"mp4";
-	std::wstring defName = Util::previewFileName(
-		st->getVideoRecordFormat(), Setting::defaultVideoRecordFormat(), L"");
-	if (auto slash = defName.find_last_of(L'/'); slash != std::wstring::npos) defName = defName.substr(slash + 1);
-	auto tarPath = Util::getSaveFilePath(nullptr, ext, defName, Util::lastSaveDir(true));
-	if (!tarPath.empty() && CopyFile(srcPath.data(), tarPath.data(), false)) {
-		Util::rememberSaveDir(true, tarPath);
-		addRecordHistory(tarPath, totalSeconds);
-	}
-	DeleteFile(srcPath.data());
-	SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-	win->close();
+		if (r.path.empty()) {
+			RecordSaveToast::hideSaving();
+			w->close();
+			return;
+		}
+		// 「功能设置 → 输出 → 视频」：文件名默认给「视频文件名格式」的末段，目录用「录屏文件路径」。
+		// 扩展名按实际临时文件取（录屏 mp4 / 动图 gif 或 apng→png）
+		auto* st = Setting::get();
+		std::wstring ext = std::filesystem::path(r.path).extension().wstring();
+		if (!ext.empty() && ext[0] == L'.') ext.erase(0, 1);
+		if (ext.empty()) ext = isGif ? L"gif" : L"mp4";
+		std::wstring defName = Util::previewFileName(
+			st->getVideoRecordFormat(), Setting::defaultVideoRecordFormat(), L"");
+		if (auto slash = defName.find_last_of(L'/'); slash != std::wstring::npos) defName = defName.substr(slash + 1);
+		const ULONGLONG dialogStart = GetTickCount64();
+		auto tarPath = Util::getSaveFilePath(nullptr, ext, defName, Util::lastSaveDir(true));
+		const ULONGLONG dialogDone = GetTickCount64();
+		const bool copied = !tarPath.empty() && CopyFile(r.path.c_str(), tarPath.c_str(), false);
+		const ULONGLONG copyDone = GetTickCount64();
+		if (copied) {
+			Util::rememberSaveDir(true, tarPath);
+			addRecordHistory(w, tarPath, dur);
+		}
+		const ULONGLONG historyDone = GetTickCount64();
+		RunLog::info(wfmt(L"record: finish(save) wait=%llums dialog=%llums copy=%llums history=%llums totalAfterWait=%llums saved=%d",
+			(unsigned long long)(afterStop - perfStart),
+			(unsigned long long)(dialogDone - dialogStart),
+			(unsigned long long)(copyDone - dialogDone),
+			(unsigned long long)(historyDone - copyDone),
+			(unsigned long long)(historyDone - afterStop), copied ? 1 : 0));
+		DeleteFile(r.path.c_str());
+		if (copied) {
+			RecordSaveToast::completeSaving();   // 整块提示短暂变绿后自动消失
+			TrayIcon::flashSuccess();
+		}
+		else {
+			RecordSaveToast::hideSaving();   // 取消保存或复制失败：直接收起
+		}
+		w->close();
+	});
 }
 
-void ToolVideo::addRecordHistory(const std::wstring& path, int durationSec)
+void ToolVideo::addRecordHistory(WinCap* win, const std::wstring& path, int durationSec)
 {
 	if (path.empty()) return;
 	int vw = 0, vh = 0;
@@ -772,27 +836,40 @@ bool ToolVideo::onSaveKey(bool toClipboard)
 
 void ToolVideo::finishRecord(bool toClipboard)
 {
+	if (!isRecording) return;
+	const int dur = totalSeconds;
+	WinCap* w = win;
+	const bool showSaveProgress = w->shouldShowRecordSaveProgress(dur);
 	beginRecordFinish();
+	if (toClipboard) RecordSaveToast::showSaving(showSaveProgress);
 	const ULONGLONG perfStart = GetTickCount64();
 	// 取消（✕）= 放弃这次录制（userAbort）：收尾阶段的失败不再弹「录屏失败」
-	auto srcPath = toClipboard ? win->stopRecord() : win->stopRecord(true);
-	const ULONGLONG afterStop = GetTickCount64();
-	if (toClipboard) {
-		if (!srcPath.empty()) {
-			// 剪贴板里要贴的是落在「录屏文件路径」里的成片，不是临时目录里的半成品
-			auto tarPath = Util::commitRecordedFile(srcPath);
-			Util::addFileToClipboard(tarPath.empty() ? srcPath : tarPath);
-			const ULONGLONG afterClip = GetTickCount64();
-			// 登记进历史，否则历史页只能按目录扫描把它当「其他」里的用户文件
-			if (!tarPath.empty()) addRecordHistory(tarPath, totalSeconds);
-			RunLog::info(wfmt(L"record: finish(copy) stopWait=%llums clipReady=%llums history=%llums total=%llums",
-				afterStop - perfStart, afterClip - afterStop, GetTickCount64() - afterClip,
-				GetTickCount64() - perfStart));
+	w->stopRecordAsync([w, toClipboard, dur, perfStart](const RecordFinishResult& r) {
+		const ULONGLONG afterStop = GetTickCount64();
+		if (toClipboard) {
+			if (!r.path.empty()) {
+				// 剪贴板里要贴的是落在「录屏文件路径」里的成片，不是临时目录里的半成品
+				auto tarPath = Util::commitRecordedFile(r.path);
+				Util::addFileToClipboard(tarPath.empty() ? r.path : tarPath);
+				const ULONGLONG afterClip = GetTickCount64();
+				// 登记进历史，否则历史页只能按目录扫描把它当「其他」里的用户文件
+				if (!tarPath.empty()) addRecordHistory(w, tarPath, dur);
+				RunLog::info(wfmt(L"record: finish(copy) wait=%llums clipReady=%llums history=%llums total=%llums",
+					afterStop - perfStart, afterClip - afterStop, GetTickCount64() - afterClip,
+					GetTickCount64() - perfStart));
+				RecordSaveToast::completeSaving();
+				TrayIcon::flashSuccess();
+			}
+			else {
+				RecordSaveToast::hideSaving();
+			}
 		}
-	}
-	else {
-		if (!srcPath.empty()) DeleteFile(srcPath.data());
-	}
-	SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-	win->close();
+		else {
+			RunLog::info(wfmt(L"record: finish(abort) wait=%llums",
+				afterStop - perfStart));
+			if (!r.path.empty()) DeleteFile(r.path.c_str());
+		}
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+		w->close();
+	}, !toClipboard);
 }

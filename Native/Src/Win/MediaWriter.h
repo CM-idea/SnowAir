@@ -16,6 +16,8 @@
 #include <thread>
 #include <vector>
 #include "../compat/CComPtr.h"
+#include "../RunLog.h"
+#include "../TextFmt.h"
 
 // 固定数量的视频帧缓冲。生产者 Acquire 一帧，writer 写完后 Release；
 // 池空时生产者等待，形成有界背压。
@@ -137,10 +139,13 @@ public:
         audioStream_ = audioStream;
         videoPool_ = videoPool;
         closing_ = false;
+        discardQueued_ = false;
+        aborted_ = false;
         failed_ = false;
         finalHr_ = S_OK;
         queue_.clear();
         queuedBytes_ = 0;
+        droppedVideo_ = 0;
         started_ = true;
         thread_ = std::thread([this]() { ThreadMain(); });
         return true;
@@ -161,6 +166,8 @@ public:
         return failed_.load(std::memory_order_acquire);
     }
 
+    // 正常收尾：关闭入队口、排空在途 sample 后 Finalize。
+    // 只在后台收尾线程中调用，UI 线程不参与等待（见 CapVideo::stopAsync）。
     bool Finish()
     {
         {
@@ -172,6 +179,8 @@ public:
         cv_.notify_all();
         if (thread_.joinable())
             thread_.join();
+        RunLog::info(wfmt(L"record: writer finish dropped=%llu failed=%d hr=0x%08X",
+            droppedVideo_, failed_.load() ? 1 : 0, (unsigned)finalHr_));
         return !failed_ && SUCCEEDED(finalHr_);
     }
 
@@ -180,6 +189,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closing_ = true;
+            discardQueued_ = true;
+            aborted_ = true;
         }
         cv_.notify_all();
         if (thread_.joinable())
@@ -260,17 +271,17 @@ private:
             if (SUCCEEDED(comHr)) CoUninitialize();
             return;
         }
+        ULONGLONG lastStatsMs = GetTickCount64();
         for (;;)
         {
             Packet packet;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this]() { return closing_ || failed_ || !queue_.empty(); });
-                if (queue_.empty())
-                {
-                    if (closing_ || failed_) break;
-                    continue;
-                }
+                cv_.wait(lock, [this]() {
+                    return closing_ || failed_ || discardQueued_ || !queue_.empty();
+                });
+                if (discardQueued_ || (queue_.empty() && (closing_ || failed_))) break;
+                if (queue_.empty()) continue;
                 packet = queue_.front();
                 queue_.pop_front();
                 queuedBytes_ = packet.bytes > queuedBytes_ ? 0 : queuedBytes_ - packet.bytes;
@@ -294,10 +305,32 @@ private:
                 failed_.store(true, std::memory_order_release);
                 break;
             }
+
+            // 每 5 秒一条落盘探针：慢编码时能直接看出是队列积压还是 WriteSample 本身慢
+            const ULONGLONG now = GetTickCount64();
+            if (now - lastStatsMs >= 5000)
+            {
+                lastStatsMs = now;
+                size_t q = 0;
+                uint64_t dropped = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    q = queue_.size();
+                    // droppedVideo_ 由采集线程在 Enqueue 的锁内递增；这里也必须在锁内读。
+                    dropped = droppedVideo_;
+                }
+                RunLog::info(wfmt(L"record: writer stats queue=%llu dropped=%llu",
+                    (unsigned long long)q, (unsigned long long)dropped));
+            }
         }
 
-        if (!failed_.load(std::memory_order_acquire) && sink)
+        const ULONGLONG finalizeStart = GetTickCount64();
+        // Abort 表示本次录制作废（例如未写入任何帧）。MP4 sink 缺少视频流首帧时，
+        // Finalize 会无限期等待；此时必须跳过 Finalize，否则 stop() 中的 join 会阻塞 UI 线程。
+        if (!failed_.load(std::memory_order_acquire) && !aborted_ && sink)
             finalHr_ = sink->Finalize();
+        RunLog::info(wfmt(L"record: writer finalize %llums hr=0x%08X aborted=%d",
+            GetTickCount64() - finalizeStart, (unsigned)finalHr_, aborted_ ? 1 : 0));
 
         if (videoPool_)
         {
@@ -327,6 +360,8 @@ private:
     size_t queuedBytes_ = 0;
     uint64_t droppedVideo_ = 0;
     bool closing_ = false;
+    bool discardQueued_ = false;
+    std::atomic<bool> aborted_{ false };
     bool started_ = false;
     std::atomic<bool> failed_{ false };
     HRESULT finalHr_ = S_OK;

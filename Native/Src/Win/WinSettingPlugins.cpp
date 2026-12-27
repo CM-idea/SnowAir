@@ -13,6 +13,7 @@
 #include "SettingTheme.h"
 #include "../Ocr/OcrModelManager.h"
 #include "../Ocr/OcrRuntimeManager.h"
+#include "../Ocr/OcrBadge.h"
 #include "../Ocr/OcrPackVariant.h"
 #include "../Ocr/LwPpOcrEngine.h"
 #include "../Ocr/PluginPaths.h"
@@ -581,13 +582,11 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.dlBtn->setPadding(0.f, 0.f, 0.f, 0.f);
 	ui.dlBtn->setBorderRadius(SettingTheme::radiusLg);
 	ui.dlBtn->setBorder(0.f, 0);
-	// 配色随主题：浅色=#F5F4F4 底 + 黑图标；深色=#222222 底 + 白图标。
-	// 悬停色取同值 → 没有任何额外的停悬效果
-	const bool darkDl = SettingTheme::isDark();
-	ui.dlBtn->setBg(darkDl ? 0x222222FF : 0xF5F4F4FF);
-	ui.dlBtn->setHoverBg(darkDl ? 0x222222FF : 0xF5F4F4FF);
-	ui.dlBtn->setColor(darkDl ? 0xFFFFFFFF : 0x000000FF);
-	ui.dlBtn->setHoverColor(darkDl ? 0xFFFFFFFF : 0x000000FF);
+	// 配色随主题：neutral secondary 底 + foreground 图标；悬停色取同值
+	ui.dlBtn->setBg(SettingTheme::secondary);
+	ui.dlBtn->setHoverBg(SettingTheme::secondary);
+	ui.dlBtn->setColor(SettingTheme::foreground);
+	ui.dlBtn->setHoverColor(SettingTheme::foreground);
 	ui.dlBtn->setFlexDirection(Ling::FlexDirection::Row);
 	ui.dlBtn->setJustifyContent(Ling::Justify::Center);
 	ui.dlBtn->setAlignItems(Ling::Align::Center);
@@ -603,11 +602,12 @@ WinSettingPlugins::PackUi WinSettingPlugins::makePack(Ling::Node* parent,
 	ui.delBtn->setPadding(0.f, 0.f, 0.f, 0.f);
 	ui.delBtn->setBorderRadius(SettingTheme::radiusLg);
 	ui.delBtn->setBorder(0.f, 0);
-	// 删除按钮：红底（20% 红）+ 红图标，与其它按钮一致不做停悬变化
-	ui.delBtn->setBg(0xFF383C33);          // #FF383C @ 20%
-	ui.delBtn->setHoverBg(0xFF383C33);
-	ui.delBtn->setColor(0xFF383CFF);       // #FF383C
-	ui.delBtn->setHoverColor(0xFF383CFF);
+	// 删除按钮：destructive 20% 底 + destructive 图标，与其它按钮一致不做停悬变化
+	const uint32_t delTint = (SettingTheme::destructive & 0xFFFFFF00u) | 0x33u;
+	ui.delBtn->setBg(delTint);
+	ui.delBtn->setHoverBg(delTint);
+	ui.delBtn->setColor(SettingTheme::destructive);
+	ui.delBtn->setHoverColor(SettingTheme::destructive);
 	ui.delBtn->setFlexDirection(Ling::FlexDirection::Row);
 	ui.delBtn->setJustifyContent(Ling::Justify::Center);
 	ui.delBtn->setAlignItems(Ling::Align::Center);
@@ -638,7 +638,7 @@ void WinSettingPlugins::setBadges(Ling::Node* row, const std::vector<std::wstrin
 		badge->setText(labels[i]);
 		badge->setFontSize(SettingTheme::fontXs);
 		badge->setColor(SettingTheme::success);
-		badge->setBg(0x5EC3222A);            // rgba(94,195,34,0.16)
+		badge->setBg((SettingTheme::accentGreen & 0xFFFFFF00u) | 0x2Au);   // 官方绿 16%
 		badge->setBorderRadius(SettingTheme::radiusSm);
 		badge->setPadding(7.f, 2.f, 7.f, 2.f);
 		badge->setFlexShrink(0.f);
@@ -652,16 +652,31 @@ void WinSettingPlugins::refreshStatus()
 	// —— 离线文字识别：徽章列出**所有已安装档位**（与下拉当前选择无关）——
 	// 交互定义同离线翻译：切换到尚未下载的档位时，已安装的另一档位提示不能消失。
 	const OcrPackVariant ocrVariant = OcrPack::clampVariant(ocrVariantIdx);
-	std::vector<std::wstring> ocrBadges;
-	for (int i = 0; i < OcrPack::kCount; ++i) {
-		const auto v = OcrPack::clampVariant(i);
-		const bool installed = OcrModelManager::instance().isInstalled(v)
-			&& OcrRuntimeManager::instance().isInstalled(v);
+	auto& runtimeManager = OcrRuntimeManager::instance();
+	const bool runtimeInstalled = runtimeManager.isInstalled(ocrVariant);
+	const bool runtimeOutdated = runtimeManager.hasOutdated(ocrVariant);
+	std::vector<std::wstring> ocrTiers;
+	for (const OcrPackVariant v : { OcrPackVariant::Small, OcrPackVariant::Tiny }) {
+		auto& modelManager = OcrModelManager::instance();
+		const bool modelInstalled = modelManager.isInstalled(v);
 		// 已装但发布号落后时 isInstalled 为 false；徽章不能因此消失，仍要显示"已安装"
-		const bool outdated = OcrModelManager::instance().hasOutdated(v)
-			|| OcrRuntimeManager::instance().hasOutdated(v);
-		if (installed || outdated)
-			ocrBadges.push_back(OcrPack::label(v));
+		const bool modelOutdated = modelManager.hasOutdated(v);
+		// 运行时是两档共用的；只有缺运行时的档位不算已安装档位，不因运行时落后误标另一档。
+		if (OcrBadge::visible(modelInstalled, modelOutdated, runtimeInstalled, runtimeOutdated)) {
+			// 档位勋章保留模型代际，不能只写“标准/轻量”；英文档位名用上游的 Tiny/Small。
+			std::wstring tier = L"PP-OCRv6 " + Lang::get(v == OcrPackVariant::Small
+				? L"setting.plugOcrSmall" : L"setting.plugOcrTiny");
+			ocrTiers.push_back(OcrBadge::tier(tier, Lang::get(L"setting.plugOcrUpdatePrefix"), modelOutdated));
+		}
+	}
+	std::vector<std::wstring> ocrBadges;
+	if (!ocrTiers.empty()) {
+		// 运行时是两档共用的，只显示一次；版本取实际安装记录，旧版更新前也如实显示。
+		// 更新提示展示可升级到的目标版本；状态词放最前，先表明状态，再表明组件和版本。
+		ocrBadges.push_back(OcrBadge::runtime(
+			Lang::get(L"setting.plugOcrRuntime"), Lang::get(L"setting.plugOcrUpdatePrefix"),
+			runtimeManager.availableVersion(), runtimeManager.installedVersion(), runtimeOutdated));
+		ocrBadges.insert(ocrBadges.end(), ocrTiers.begin(), ocrTiers.end());
 	}
 	setBadges(ocrBadgeRow, ocrBadges);
 	const bool ocrOk = OcrModelManager::instance().isInstalled(ocrVariant)
@@ -670,17 +685,23 @@ void WinSettingPlugins::refreshStatus()
 	// —— 离线翻译：徽章列出**所有已安装语言包**（与下拉当前选择无关）——
 	// 交互定义：切换到其他（未安装）语言时，已安装语言包的提示不能消失。
 	auto& trMgr = TranslateModelManager::instance();
+	const std::wstring trPackId = kTranslatePacks[trPackIdx].id;
+	const bool trDllOk = trMgr.isDllInstalled();
+	const bool trLidOk = trMgr.isLidModelInstalled();
+	const bool trPackOk = trDllOk && trMgr.isPackInstalled(trPackId);
+	// 旧版语言包缺少共享语种识别模型：视为可更新，而不是要求用户删除重下整个语言包。
+	const bool trUpdate = trPackOk && !trLidOk;
+	const bool trOk = trPackOk && trLidOk;
 	std::vector<std::wstring> trBadges;
 	for (const auto& id : trMgr.installedPacks()) {
 		std::wstring label = id;
 		for (int i = 0; i < kTranslatePackCount; i++)
 			if (id == kTranslatePacks[i].id) { label = Lang::get(kTranslatePacks[i].labelKey); break; }
+		if (id == trPackId && trUpdate) label = Lang::get(L"setting.plugOcrUpdatePrefix") + label;
 		trBadges.push_back(label);
 	}
 	setBadges(trBadgeRow, trBadges);
 	// 当前下拉选中项是否已装（决定显示下载还是删除）
-	const std::wstring trPackId = kTranslatePacks[trPackIdx].id;
-	const bool trOk = trMgr.isDllInstalled() && trMgr.isPackInstalled(trPackId);
 
 	// —— 悬停状态（下载/删除按钮本身由 updateHover 控制显隐）——
 	if (cards.size() >= 3) {
@@ -714,7 +735,7 @@ void WinSettingPlugins::refreshStatus()
 			}
 		}
 		cards[CardOcr].installed = ocrOk;
-		cards[CardTr].installed = trOk;
+		cards[CardTr].installed = trOk || trUpdate;
 		cards[CardRack].installed = rackOk;
 		cards[CardRack].offer = !rackOk && !cards[CardRack].busy;
 		// 离线识别：已装但发布号落后 → 删除钮位置改成绿色刷新钮，点击直接更新
@@ -741,7 +762,26 @@ void WinSettingPlugins::refreshStatus()
 			}
 		}
 		cards[CardOcr].offer = !ocrOk && !ocrUpdate && !cards[CardOcr].busy;
-		cards[CardTr].offer = !trOk && !cards[CardTr].busy;
+		cards[CardTr].update = trUpdate;
+		if (auto* del = cards[CardTr].delBtn) {
+			del->setFontFamily(Icon::Family);
+			del->setFontSize(18.f);
+			if (trUpdate) {
+				del->setText(Icon::Refresh);
+				del->setBg(0x34C75933);
+				del->setHoverBg(0x34C75933);
+				del->setColor(0x34C759FF);
+				del->setHoverColor(0x34C759FF);
+			}
+			else {
+				del->setText(Icon::Remove);
+				del->setBg(0xFF383C33);
+				del->setHoverBg(0xFF383C33);
+				del->setColor(0xFF383CFF);
+				del->setHoverColor(0xFF383CFF);
+			}
+		}
+		cards[CardTr].offer = !trOk && !trUpdate && !cards[CardTr].busy;
 		for (auto& c : cards) {
 			// 下载中按钮常驻显示进度，不在这里隐藏
 			if (!c.offer && c.dlBtn && !c.busy) c.dlBtn->setVisible(false);
@@ -866,7 +906,11 @@ void WinSettingPlugins::build()
 		}
 	}
 	tr.dlBtn->onClick.add([this](Ling::Button*) { this->startTrDownload(); });
-	tr.delBtn->onClick.add([this](Ling::Button*) { this->deleteCard(CardTr); });
+	tr.delBtn->onClick.add([this](Ling::Button*) {
+		// 有更新时这个位置是绿色刷新钮：点击直接补齐缺失的共享语种识别模型；否则仍是删除
+		if (cards.size() > CardTr && cards[CardTr].update) this->startTrDownload();
+		else this->deleteCard(CardTr);
+	});
 	cards.push_back({ tr.card, tr.dlBtn, tr.delBtn, false, false, false });
 
 	// —— SnowAir 晾衣架（Beta）：可从插件库下载/更新，安装后由 PluginHost 常驻加载 ——

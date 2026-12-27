@@ -6,6 +6,7 @@
 #include <winrt/Windows.Web.Http.Headers.h>
 #include <winrt/Windows.System.Threading.h>
 #include "Update.h"
+#include "UpdateSchedule.h"
 #include "Setting.h"
 #include "Util.h"
 #include "Plugin/PluginHost.h"
@@ -17,14 +18,41 @@ namespace {
 	using namespace winrt::Windows::Web::Http::Filters;
 	using winrt::Windows::System::Threading::ThreadPoolTimer;
 
-	//今天是第几天（1970-01-01 以来的天数）。一天最多查一次，就靠这个数记账
-	long long today()
+	// 跨越本地检查时间点的一次性定时器。句柄和代号只在 UI 线程读写，回调只把检查送回 UI 线程。
+	ThreadPoolTimer g_updateCheckTimer{ nullptr };
+	uint64_t g_updateCheckTimerGeneration = 0;
+
+	void cancelUpdateCheckTimer()
 	{
-		auto day = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
-		return day.time_since_epoch().count();
+		++g_updateCheckTimerGeneration;
+		if (g_updateCheckTimer) {
+			g_updateCheckTimer.Cancel();
+			g_updateCheckTimer = nullptr;
+		}
 	}
 
-	// ── 每日静默检查（GitHub releases）──────────────────────────────────
+	void scheduleNextUpdateCheck(const SYSTEMTIME& local)
+	{
+		cancelUpdateCheckTimer();
+		const uint64_t generation = g_updateCheckTimerGeneration;
+		const auto delay = std::chrono::milliseconds(UpdateSchedule::msUntilNextCheck(local));
+		try {
+			g_updateCheckTimer = ThreadPoolTimer::CreateTimer([generation](const ThreadPoolTimer&) {
+				if (auto* app = Ling::App::get()) {
+					app->dq.TryEnqueue([generation]() {
+						if (generation != g_updateCheckTimerGeneration) return;
+						g_updateCheckTimer = nullptr;
+						Update::checkLater();
+					});
+				}
+			}, delay);
+		}
+		catch (...) {
+			g_updateCheckTimer = nullptr;
+		}
+	}
+
+	// ── 静默检查（GitHub releases）──────────────────────────────────────
 	// 只判断有没有新版本，不下载；结果缓存起来给「关于」页显示。
 	// 只在 UI 线程读写
 	std::wstring g_pendingVersion;
@@ -168,21 +196,32 @@ void Update::checkRackUpdate(bool)
 void Update::checkLater()
 {
 	// 按用户设置的频率查：一天 / 一周 / 一月 / 从不；记账在配置里，跨进程有效。
+	// 本地上午 10 点开始新周期：10 点前只等定时器；10 点后到期就立即查。
 	// 失败也不反复重试，等下一个周期。
 	const int freq = Setting::get()->getUpdateCheckFreq();
-	if (freq == 3) return;   // 从不
-	const long long day = today();
+	if (freq == 3) {
+		cancelUpdateCheckTimer();
+		return;
+	}
+	SYSTEMTIME local{};
+	GetLocalTime(&local);
+	if (local.wHour < UpdateSchedule::checkHour) {
+		scheduleNextUpdateCheck(local);
+		return;
+	}
+	const long long day = UpdateSchedule::cycleDay(local);
 	const long long last = Setting::get()->getUpdateCheckDay();
 	const long long interval = (freq == 0) ? 1 : (freq == 1) ? 7 : 30;
-	if (last == 0 || day - last >= interval) {
+	if (UpdateSchedule::due(last, day, static_cast<int>(interval))) {
 		Setting::get()->setUpdateCheckDay(day);
 		checkGithubLatest();
 	}
 	// 晾衣架有独立版本号，与主程序共用「一天/一周/一月/从不」频率，但单独记账。
 	// 这样主程序今天已经查过，也仍会按周期补查插件。
 	const int rackLast = Setting::get()->getRackInt(L"rack.updateCheckDay", 0);
-	if (rackLast == 0 || day - rackLast >= interval) {
+	if (UpdateSchedule::due(rackLast, day, static_cast<int>(interval))) {
 		Setting::get()->setRackInt(L"rack.updateCheckDay", (int)day);
 		checkRackUpdate(false);
 	}
+	scheduleNextUpdateCheck(local);
 }

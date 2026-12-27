@@ -111,6 +111,7 @@ namespace
 		// 进 / 出编辑态都是它（编辑态下工具条换成绘图工具，那颗按钮本身不在了，这里仍要能退出）
 		{ L"cmd_scroll_edit",     kGrpCapture, L"cmdkey.scrollEdit",     Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_capture_back",    kGrpCapture, L"cmdkey.captureBack",    Scope::Session, Scene::Capture, kCapture, true, false, L"," },
+		{ L"cmd_scroll_offset",   kGrpCapture, L"cmdkey.scrollOffset",   Scope::Session, Scene::Capture, kCapture, true, false, L"" },
 		{ L"cmd_capture_forward", kGrpCapture, L"cmdkey.captureForward", Scope::Session, Scene::Capture, kCapture, true, false, L"." },
 
 		// ——— 录屏：录屏会话里的控制 ———
@@ -402,6 +403,59 @@ std::wstring canonicalChord(const std::wstring& chord)
 	if (mods & MOD_SHIFT) add(L"Shift");
 	if (!mainKey.empty()) add(mainKey);
 	return out;
+}
+
+ShortcutNotice shortcutNotice(const std::wstring& chord)
+{
+	if (chord.empty()) return {};
+	struct Entry {
+		const wchar_t* chord;
+		const wchar_t* descriptionKey;
+		bool windowsReserved;
+	};
+	static const Entry kEntries[] = {
+		// 只列非常常规、跨软件高频使用的组合键；低频或只属于个别软件的
+		// 快捷键不提示，避免把设置页变成噪声源。
+		{ L"Ctrl+A", L"shortcut.common.selectAll", false },
+		{ L"Ctrl+C", L"shortcut.common.copy", false },
+		{ L"Ctrl+V", L"shortcut.common.paste", false },
+		{ L"Ctrl+X", L"shortcut.common.cut", false },
+		{ L"Ctrl+Z", L"shortcut.common.undo", false },
+		{ L"Ctrl+Y", L"shortcut.common.redo", false },
+		{ L"Ctrl+Shift+Z", L"shortcut.common.redo", false },
+		{ L"Ctrl+S", L"shortcut.common.save", false },
+		{ L"Ctrl+Shift+S", L"shortcut.common.saveAs", false },
+		{ L"Ctrl+F", L"shortcut.common.find", false },
+		{ L"Ctrl+P", L"shortcut.common.print", false },
+		{ L"Ctrl+B", L"shortcut.common.bold", false },
+		{ L"Ctrl+I", L"shortcut.common.italic", false },
+		{ L"Ctrl+U", L"shortcut.common.underline", false },
+		{ L"Ctrl+N", L"shortcut.common.new", false },
+		{ L"Ctrl+O", L"shortcut.common.open", false },
+		{ L"Ctrl+W", L"shortcut.common.close", false },
+		{ L"Ctrl+T", L"shortcut.common.newTab", false },
+		{ L"Ctrl+Tab", L"shortcut.common.switchTab", false },
+		{ L"Ctrl+Shift+Tab", L"shortcut.common.switchTab", false },
+		{ L"Ctrl+R", L"shortcut.common.refresh", false },
+		// Windows 自己占用的系统键：不能可靠注册为全局热键，但仍列中文案供系统按键页提示。
+		{ L"Ctrl+Shift+Esc", L"shortcut.common.taskManager", true },
+		{ L"Ctrl+Alt+Delete", L"shortcut.common.security", true },
+		{ L"Alt+Tab", L"shortcut.common.switchWindow", true },
+		{ L"Alt+F4", L"shortcut.common.closeWindow", true },
+		{ L"Win+L", L"shortcut.common.lock", true },
+		{ L"Win+D", L"shortcut.common.desktop", true },
+		{ L"Win+E", L"shortcut.common.explorer", true },
+		{ L"Win+R", L"shortcut.common.run", true },
+		{ L"Win+Tab", L"shortcut.common.taskView", true },
+	};
+	const std::wstring canonical = canonicalChord(chord);
+	for (const auto& e : kEntries) {
+		if (_wcsicmp(e.chord, canonical.c_str()) != 0) continue;
+		return { e.windowsReserved ? ShortcutNoticeKind::WindowsReserved : ShortcutNoticeKind::Common,
+			e.descriptionKey };
+	}
+
+	return {};
 }
 
 bool validChord(const std::wstring& chord)

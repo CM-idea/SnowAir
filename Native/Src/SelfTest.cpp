@@ -2,6 +2,7 @@
 #include "SelfTest.h"
 #include "Setting.h"
 #include "Util.h"
+#include "CommandKeys.h"
 #include "BlacklistMatch.h"
 #include "ConfigMerge.h"
 #include "TextInitials.h"
@@ -18,7 +19,15 @@
 #include "Ocr/OcrGeometry.h"
 #include "Win/LongCrop.h"
 #include "Win/ClipboardPlacement.h"
+#include "Win/InfoBarPlacement.h"
+#include "Win/KeyCapture.h"
 #include "Win/ImageTransform.h"
+#include "Tool/DpiUtil.h"
+#include "Win/ShadowBlur.h"
+#include "Win/PinShadow.h"
+#include "UpdateSchedule.h"
+#include "Ocr/OcrBadge.h"
+#include "ClipboardPaging.h"
 #include <cstdio>
 
 namespace
@@ -872,7 +881,22 @@ int RunSelfTest()
 		check(TranslateLangs::detect(en) == L"en", L"翻译检测：明显英语仍识别为 en");
 		check(TranslateLangs::detect(L"Please select an option:") == L"en",
 			L"翻译检测：Please…an 不再被德语 an 抵消成 auto（#250）");
-		check(TranslateLangs::detectLegacy(es) == L"en", L"翻译检测：离线旧兜底仍把拉丁当 en");
+		// 离线模型没有服务端 auto，本地也要把常见拉丁语种认出来；否则 auto→en 时会把
+		// 德语等当成英文，再触发 en→en 自动换向，最后把「德语→英语」翻成中文。
+		const std::wstring deSms = L"Vielen Dank für diese Information. Ihre zeitnahe Antwort wird sehr geschätzt. Es tut mir leid zu hören, dass Sie Probleme beim Empfang von SMS-Nachrichten hatten.\n"
+			L"Bevor wir mit der dauerhaften Löschung des Kontos fortfahren, können wir zunächst helfen, indem wir die SMS-Zwei-Faktor-Authentifizierung (2FA) deaktivieren, damit Sie leichter wieder Zugriff erhalten können.";
+		const bool hasOfflineLid = FastTextModel::ensureLoaded();
+		if (hasOfflineLid) {
+			check(TranslateLangs::detectOffline(de) == L"de", L"离线语种：Guten Morgen… 识别为德语");
+			check(TranslateLangs::detectOffline(es) == L"es", L"离线语种：Hola, ¿cómo estás? 识别为西语");
+			check(TranslateLangs::detectOffline(fr) == L"fr", L"离线语种：Bonjour… 识别为法语");
+			check(TranslateLangs::detectOffline(pt) == L"pt", L"离线语种：Olá, como vai você? 识别为葡语");
+			check(TranslateLangs::detectOffline(L"Hola, como estas?") == L"es", L"离线语种：无重音西语也能认出");
+			check(TranslateLangs::detectOffline(L"Ola, como vai voce?") == L"pt", L"离线语种：无重音葡语也能认出");
+			check(TranslateLangs::detectOffline(deSms) == L"de", L"离线语种：德语短信整段不被判成英语");
+			check(TranslateLangs::detectOffline(en) == L"en" && TranslateLangs::detectOffline(L"Hello") == L"en",
+				L"离线语种：明显英语仍识别为 en");
+		}
 
 		std::wstring src = L"auto", tgt = L"zh-CN";
 		TranslateLangs::resolveDirection(src, tgt, es);
@@ -898,9 +922,16 @@ int RunSelfTest()
 		TranslateLangs::resolveDirection(src, tgt, L"Hello");
 		check(src == L"en" && tgt == L"zh-CN", L"翻译方向：简短英语问候仍自动换向中文");
 
-		src = L"auto"; tgt = L"en";
-		TranslateLangs::resolveDirection(src, tgt, es, true);
-		check(src == L"en", L"翻译方向：离线模式保留旧兜底");
+		if (hasOfflineLid) {
+			src = L"auto"; tgt = L"en";
+			TranslateLangs::resolveDirection(src, tgt, es, true);
+			check(src == L"es" && tgt == L"en", L"翻译方向：离线模式识别出西语，目标 en 不换向");
+
+			src = L"auto"; tgt = L"en";
+			TranslateLangs::resolveDirection(src, tgt, deSms, true, true);
+			check(src == L"de" && tgt == L"en",
+				L"翻译方向：离线 自动→英语 德语识别为 de，保持目标英语（不再误翻成中文）");
+		}
 
 		// 截图翻译用户明确选了目标语言：严格保留所选目标，哪怕源语与目标同名。
 		src = L"auto"; tgt = L"en";
@@ -1047,6 +1078,279 @@ int RunSelfTest()
 		ImageTransform::flipVertical(px, 1, 3);
 		check(px == std::vector<BYTE>{ 9, 10, 11, 12,  5, 6, 7, 8,  1, 2, 3, 4 },
 			L"贴图垂直翻转：上下两行互换，奇数行保持原地");
+	}
+
+	// —— DPI 逻辑↔物理像素：全项目只走 DpiUtil 这一套 ——
+	{
+		const float dpi = 1.5f;
+		const float physical = DpiUtil::px(17.f, dpi);
+		check(std::fabs(physical - 25.5f) < 0.001f
+			&& std::fabs(DpiUtil::fromPx(physical, dpi) - 17.f) < 0.001f,
+			L"DPI 换算：17 逻辑像素在 150% 下为 25.5 物理像素且可逆");
+		const float wide = DpiUtil::px(17.f, 2.f);
+		check(std::fabs(DpiUtil::fromPx(wide, 2.f) - 17.f) < 0.001f
+			&& std::fabs(DpiUtil::fromPx(48.f, 0.f) - 48.f) < 0.001f
+			&& DpiUtil::normalized(-1.f) == 1.f,
+			L"DPI 换算：200% 往返一致，损坏的 DPI 统一按 100% 处理");
+	}
+
+	// —— 选区投影：连续柔化，不是一圈圈硬描边 ——
+	{
+		const auto shadow = ShadowBlur::make(40, 30, 20, 8.f, 1.5f, 10, 0, 0, 0, 64);
+		bool smooth = shadow.width == 80 && shadow.height == 70 && !shadow.bgra.empty();
+		if (smooth) {
+			const int midY = 35;
+			auto alphaAt = [&](int x) { return shadow.bgra[((size_t)midY * shadow.width + x) * 4 + 3]; };
+			const int core = alphaAt(35);
+			int prev = 256;
+			for (int x = 60; x < 78; ++x) {
+				const int a = alphaAt(x);
+				if (a > prev) smooth = false;
+				prev = a;
+			}
+			smooth = smooth && core >= 60 && core <= 64 && alphaAt(78) <= 2;
+			const auto none = ShadowBlur::make(40, 30, 20, 8.f, 1.5f, 0, 0, 0, 0, 64);
+			smooth = smooth && none.bgra.empty();
+		}
+		check(smooth, L"选区投影：实心圆角蒙版经连续柔化，向外平滑衰减、关闭时无图");
+	}
+
+	// —— 贴图重烘焙：去掉源阴影，按贴图更大的圆角重新裁内容并补回同配方阴影 ——
+	{
+		const int sw = 24, sh = 20;
+		std::vector<BYTE> square((size_t)sw * sh * 4u, 255);
+		ImageTransform::PixelRect src{ 0, 0, sw, sh, 0.f, 4, 0x00000040u };
+		const auto rebuilt = PinShadow::rebuild(square, sw, sh, src, 6.f);
+		bool ok = rebuilt.width == 40 && rebuilt.height == 36 && rebuilt.pad == 8
+			&& rebuilt.radius == 6.f && rebuilt.pixels.size() == (size_t)40 * 36 * 4u;
+		if (ok) {
+			auto alpha = [&](int x, int y) { return rebuilt.pixels[((size_t)y * rebuilt.width + x) * 4u + 3u]; };
+			// 外接方块的左上角落在圆角外：只能看到新阴影，不能再露出不透明的直角。
+			ok = alpha(8, 8) < 128 && alpha(28, 26) > 250;
+		}
+		// 无源阴影时仍要把直角内容裁成贴图圆角（只裁轮廓，不凭空加阴影）。
+		ImageTransform::PixelRect noShadow{ 0, 0, sw, sh, 0.f, 0, 0 };
+		const auto clipped = PinShadow::rebuild(square, sw, sh, noShadow, 6.f);
+		if (ok && clipped.width == sw && clipped.height == sh) {
+			const size_t corner = (size_t)3, center = ((size_t)10 * sw + 12) * 4u + 3u;
+			ok = clipped.pixels[corner] < 64 && clipped.pixels[center] == 255;
+		}
+		else ok = false;
+		// 本来就不需要放大圆角时，方块仍保持不透明（对照，证明不是把内容无条件切角）。
+		const auto squareKept = PinShadow::rebuild(square, sw, sh, src, 0.f);
+		ok = ok && squareKept.width == 40 && squareKept.pixels[((size_t)8 * 40 + 8) * 4u + 3u] == 255;
+		check(ok, L"贴图重烘焙：裁掉源阴影后按更大圆角重建，圆角外不露直角且可不再加阴影");
+	}
+
+	// —— 贴图内容范围：导出阴影的透明边不是可编辑底图内容 ——
+	{
+		const int w = 12, h = 10;
+		std::vector<BYTE> px((size_t)w * h * 4, 0);
+		for (int y = 0; y < h; ++y) {
+			for (int x = 0; x < w; ++x) {
+				BYTE a = 0;
+				if (x >= 4 && x < 9 && y >= 2 && y < 8) a = 255;      // 实际截图内容
+				else if (x >= 1 && x < 11 && y >= 1 && y < 9) a = 57; // 半透明阴影（<50%）
+				px[(static_cast<size_t>(y) * w + x) * 4 + 3] = a;
+			}
+		}
+		const auto r = ImageTransform::opaqueContentRect(px.data(), w, h);
+		check(r.left == 4 && r.top == 2 && r.right == 9 && r.bottom == 8
+			&& r.width() == 5 && r.height() == 6,
+			L"钉图内容范围：忽略低透明阴影边，只保留不透明截图区域");
+
+		std::vector<BYTE> translucent((size_t)w * h * 4, 127);
+		const auto fallback = ImageTransform::opaqueContentRect(translucent.data(), w, h);
+		check(fallback.left == 0 && fallback.top == 0 && fallback.right == w && fallback.bottom == h,
+			L"钉图内容范围：没有不透明像素的图退回整张位图");
+		translucent[(3 * w + 7) * 4 + 3] = 128;
+		const auto one = ImageTransform::opaqueContentRect(translucent.data(), w, h);
+		check(one.left == 7 && one.top == 3 && one.right == 8 && one.bottom == 4,
+			L"钉图内容范围：50% alpha 边界按像素准确取闭开区间");
+
+		// 只用 alpha 轮廓模拟圆角矩形的上边直段：首行从 x=3 开始、中间行铺到 x=0。
+		// 扫描结果的外接框仍是整张内容，内缩 3 对应的保守蒙版半径为 6。
+		const int rw = 14, rh = 12;
+		std::vector<BYTE> rounded((size_t)rw * rh * 4, 0);
+		for (int y = 0; y < rh; ++y) {
+			for (int x = 0; x < rw; ++x) {
+				const int inset = (y < 3 || y >= rh - 3) ? 3 : 0;
+				if (x >= inset && x < rw - inset)
+					rounded[(static_cast<size_t>(y) * rw + x) * 4 + 3] = 255;
+			}
+		}
+		const auto rr = ImageTransform::opaqueContentRect(rounded.data(), rw, rh);
+		check(rr.left == 0 && rr.top == 0 && rr.right == rw && rr.bottom == rh
+			&& rr.cornerRadius == 6.f,
+			L"钉图内容范围：从 alpha 外沿得到保守透明圆角蒙版");
+
+		// 回归用户现场：0.1.35 日志 pin: created 568x224，配置 selection.shadow=10。
+		// 导出在四边各加 shadow*2=20 的透明阴影边，可编辑内容应为中间 528x184。
+		const int pinW = 568, pinH = 224, pad = 20;
+		std::vector<BYTE> pinPixels((size_t)pinW * pinH * 4, 0);
+		for (int y = pad; y < pinH - pad; ++y)
+			for (int x = pad; x < pinW - pad; ++x)
+				pinPixels[(static_cast<size_t>(y) * pinW + x) * 4 + 3] = 255;
+		for (int y = 0; y < pinH; ++y)
+			for (int x = 0; x < pinW; ++x) {
+				const bool inside = x >= pad && x < pinW - pad && y >= pad && y < pinH - pad;
+				if (!inside && x >= 2 && x < pinW - 2 && y >= 2 && y < pinH - 2)
+					pinPixels[(static_cast<size_t>(y) * pinW + x) * 4 + 3] = 57;
+			}
+		const auto pinRect = ImageTransform::opaqueContentRect(pinPixels.data(), pinW, pinH);
+		check(pinRect.left == pad && pinRect.top == pad
+			&& pinRect.right == pinW - pad && pinRect.bottom == pinH - pad,
+			L"钉图内容范围：568x224 阴影 10 的钉图只把中间 528x184 当水印范围");
+	}
+
+	// —— 常用系统快捷键提示：两套热键设置页共用的分类表 ——
+	{
+		auto notice = [](const wchar_t* chord) {
+			return CommandKeys::shortcutNotice(chord);
+		};
+		auto isCommon = [&](const wchar_t* chord, const wchar_t* desc) {
+			const auto n = notice(chord);
+			return n.kind == CommandKeys::ShortcutNoticeKind::Common
+				&& n.descriptionKey && wcscmp(n.descriptionKey, desc) == 0;
+		};
+		auto isReserved = [&](const wchar_t* chord) {
+			return notice(chord).kind == CommandKeys::ShortcutNoticeKind::WindowsReserved;
+		};
+		check(isCommon(L"Ctrl+A", L"shortcut.common.selectAll"), L"快捷键提示：Ctrl+A 识别为全选");
+		check(isCommon(L"Ctrl+C", L"shortcut.common.copy")
+			&& isCommon(L"Ctrl+V", L"shortcut.common.paste")
+			&& isCommon(L"Ctrl+X", L"shortcut.common.cut"), L"快捷键提示：Ctrl+C/V/X 均识别");
+		check(isCommon(L"Ctrl+Shift+Z", L"shortcut.common.redo"),
+			L"快捷键提示：修饰键顺序不影响常用快捷键识别");
+		check(isReserved(L"Ctrl+Shift+Esc") && isReserved(L"Alt+F4") && isReserved(L"Win+R"),
+			L"快捷键提示：Windows 系统保留键单独分类");
+		check(notice(L"F1").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"F2").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"F5").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"PrintScreen").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"Alt+A").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"Ctrl+Q").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"Win+V").kind == CommandKeys::ShortcutNoticeKind::None
+			&& notice(L"Ctrl+Alt+A").kind == CommandKeys::ShortcutNoticeKind::None,
+			L"快捷键提示：单键与低频组合不误报");
+		check(KeyCapture::keyToStr(VK_SNAPSHOT) == L"PrintScreen"
+			&& Ling::Util::strToKey(L"printscreen") == VK_SNAPSHOT,
+			L"全局热键：PrintScreen 录制名称与解析往返一致");
+	}
+
+	// —— 选区信息栏自适应避让 ——
+	{
+		using InfoBarPlacement::overlaps;
+		const D2D1_RECT_F bounds = D2D1::RectF(0.f, 0.f, 1000.f, 800.f);
+		const D2D1_RECT_F target = D2D1::RectF(100.f, 100.f, 300.f, 200.f);
+		const auto normal = InfoBarPlacement::resolve(bounds, target, 180.f, 36.f, 4.f,
+			false, 3.f, {});
+		check(normal.left == 100.f && normal.bottom <= target.top
+			&& !overlaps(normal, target), L"信息栏：默认贴在选区上方且不遮挡选区");
+
+		const D2D1_RECT_F topTarget = D2D1::RectF(0.f, 0.f, 500.f, 600.f);
+		const D2D1_RECT_F toolbar = D2D1::RectF(0.f, 604.f, 800.f, 650.f);
+		const auto top = InfoBarPlacement::resolve(bounds, topTarget, 150.f, 36.f, 4.f,
+			false, 3.f, { toolbar });
+		check(!overlaps(top, topTarget) && !overlaps(top, toolbar),
+			L"信息栏：贴顶选区避开选区并绕开下方工具栏");
+		const auto below = InfoBarPlacement::resolve(bounds, topTarget, 150.f, 36.f, 4.f,
+			true, 3.f, { toolbar });
+		check(!overlaps(below, topTarget) && !overlaps(below, toolbar),
+			L"信息栏：查找元素阶段下方被占用时继续尝试侧边");
+
+		const D2D1_RECT_F rightTarget = D2D1::RectF(820.f, 80.f, 990.f, 180.f);
+		const auto right = InfoBarPlacement::resolve(bounds, rightTarget, 180.f, 36.f, 4.f,
+			false, 3.f, {});
+		check(right.right <= bounds.right && right.left >= bounds.left
+			&& right.top >= bounds.top && right.bottom <= bounds.bottom
+			&& !overlaps(right, rightTarget), L"信息栏：靠右选区自动夹回屏幕内且不遮挡选区");
+
+		const D2D1_RECT_F full = bounds;
+		const auto fallback = InfoBarPlacement::resolve(bounds, full, 180.f, 36.f, 4.f,
+			false, 3.f, {});
+		check(fallback.left == 3.f && fallback.top == 3.f,
+			L"信息栏：全屏四边都无空位时按原规则框内兜底");
+	}
+
+	// —— 更新检查：以本地上午 10 点换日 ——
+	{
+		check(UpdateSchedule::civilDay(1970, 1, 1) == 0, L"更新检查：1970-01-01 的日期序号为 0");
+		check(UpdateSchedule::civilDay(2000, 1, 1) == 10957, L"更新检查：跨世纪日期序号正确");
+		check(UpdateSchedule::civilDay(2026, 12, 24) == 20811, L"更新检查：2026-12-24 日期序号正确");
+
+		const auto localTime = [](WORD year, WORD month, WORD day, WORD hour, WORD minute, WORD second, WORD ms) {
+			SYSTEMTIME t{};
+			t.wYear = year; t.wMonth = month; t.wDay = day;
+			t.wHour = hour; t.wMinute = minute; t.wSecond = second; t.wMilliseconds = ms;
+			return t;
+		};
+		const SYSTEMTIME beforeCheck = localTime(2026, 12, 24, 9, 59, 59, 500);
+		const SYSTEMTIME checkTime = localTime(2026, 12, 24, 10, 0, 0, 0);
+		const SYSTEMTIME justAfterCheck = localTime(2026, 12, 24, 10, 0, 0, 1);
+		const SYSTEMTIME night = localTime(2026, 12, 24, 23, 59, 59, 999);
+		const long long beforeCycle = UpdateSchedule::cycleDay(beforeCheck);
+		const long long newCycle = UpdateSchedule::cycleDay(checkTime);
+		check(beforeCycle == UpdateSchedule::civilDay(2026, 12, 23),
+			L"更新检查：09:59 仍属于前一天开始的周期");
+		check(newCycle == UpdateSchedule::civilDay(2026, 12, 24) && newCycle == beforeCycle + 1,
+			L"更新检查：10:00 整进入新周期");
+		check(!UpdateSchedule::due(beforeCycle, beforeCycle, 1)
+			&& UpdateSchedule::due(beforeCycle, newCycle, 1),
+			L"更新检查：每天在次日上午 10 点到期，10 点前不提前查");
+		check(!UpdateSchedule::due(20811, 20817, 7) && UpdateSchedule::due(20811, 20818, 7),
+			L"更新检查：每周满 7 天到期");
+		check(!UpdateSchedule::due(20811, 20840, 30) && UpdateSchedule::due(20811, 20841, 30),
+			L"更新检查：每月满 30 天到期");
+		check(UpdateSchedule::due(0, beforeCycle, 30), L"更新检查：首次启动视为从未查过");
+		check(UpdateSchedule::msUntilNextCheck(beforeCheck) == 500ull,
+			L"更新检查：09:59:59.500 等到上午 10 点只差 500ms");
+		check(UpdateSchedule::msUntilNextCheck(checkTime) == 24ull * 60 * 60 * 1000,
+			L"更新检查：10:00 整启动立即检查，下一次等待为次日 10 点");
+		check(UpdateSchedule::msUntilNextCheck(justAfterCheck) == 24ull * 60 * 60 * 1000 - 1,
+			L"更新检查：10:00:00.001 启动立即检查，定时器指向次日 10 点");
+		check(UpdateSchedule::msUntilNextCheck(night) == 10ull * 60 * 60 * 1000 + 1,
+			L"更新检查：23:59:59.999 启动立即检查，定时器指向次日 10 点");
+	}
+
+	// —— OCR 勋章：版本与更新标记 ——
+	{
+		check(OcrBadge::runtime(L"运行时", L"可更新：", L"1.4.0", L"1.4.0", false)
+			== L"运行时 v1.4.0", L"OCR 勋章：正常状态显示已安装的运行时版本");
+		check(OcrBadge::runtime(L"运行时", L"可更新：", L"1.4.0", L"1.3.0", true)
+			== L"可更新：运行时 v1.4.0", L"OCR 勋章：运行时更新时前置状态词并显示目标版本");
+		check(OcrBadge::runtime(L"Runtime", L"New ", L"1.4.0", L"1.3.0", true)
+			== L"New Runtime v1.4.0", L"OCR 勋章：英文更新状态在前并显示目标版本");
+		check(OcrBadge::tier(L"PP-OCRv6 标准", L"可更新：", false) == L"PP-OCRv6 标准"
+			&& OcrBadge::tier(L"PP-OCRv6 Tiny", L"New ", true) == L"New PP-OCRv6 Tiny",
+			L"OCR 勋章：只有落后的模型档位带更新标记");
+		check(OcrBadge::visible(true, false, false, true)
+			&& !OcrBadge::visible(false, false, false, true)
+			&& !OcrBadge::visible(false, false, true, false),
+			L"OCR 勋章：共用运行时落后时不误标未安装的模型档位");
+	}
+
+	// —— 快捷剪贴板分页条数 ——
+	{
+		int value = 0;
+		check(ClipboardPaging::kDefaultPageSize == 100
+			&& ClipboardPaging::parsePageSize(L"10", value) == ClipboardPaging::ParseResult::Limited && value == 10,
+			L"剪贴板分页：默认 100，自定义下限 10 有效");
+		check(ClipboardPaging::parsePageSize(L"3333", value) == ClipboardPaging::ParseResult::Limited && value == 3333,
+			L"剪贴板分页：自定义上限 3333 有效");
+		check(ClipboardPaging::parsePageSize(L"3334", value) == ClipboardPaging::ParseResult::Unlimited && value == -1,
+			L"剪贴板分页：超过 3333 按不限制处理");
+		check(ClipboardPaging::parsePageSize(L"999999999999999999999999999999", value)
+			== ClipboardPaging::ParseResult::Unlimited && value == -1,
+			L"剪贴板分页：超长数字不会溢出并按不限制处理");
+		check(ClipboardPaging::parsePageSize(L"9", value) == ClipboardPaging::ParseResult::Invalid
+			&& ClipboardPaging::parsePageSize(L"0", value) == ClipboardPaging::ParseResult::Invalid
+			&& ClipboardPaging::parsePageSize(L"", value) == ClipboardPaging::ParseResult::Invalid
+			&& ClipboardPaging::parsePageSize(L"12x", value) == ClipboardPaging::ParseResult::Invalid
+			&& ClipboardPaging::parsePageSize(L"-10", value) == ClipboardPaging::ParseResult::Invalid,
+			L"剪贴板分页：0、低于 10、空值和非整数不生效");
+		check(Setting::kClipboardPageSize == 50 && ClipboardPaging::kDefaultPageSize == 100,
+			L"历史分页：每页 50，独立于快捷浮窗默认 100");
 	}
 
 	if (g_log)

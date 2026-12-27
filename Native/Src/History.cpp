@@ -326,6 +326,9 @@ void History::syncViewportFilters(const std::wstring& toolId)
 		}
 	}
 	if (auto* f = castAs<ShapeWatermark>(existing)) {
+		// 从贴图/图片编辑器重新打开水印工具时，属性栏先载入「已保存的水印」，
+		// 再由 applyStyle 写回；不能用新会话的默认空文字把旧水印覆盖掉。
+		f->syncToolFromShape();
 		f->setViewport(vp);
 		f->applyStyle();
 	}

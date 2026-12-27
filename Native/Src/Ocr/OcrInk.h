@@ -81,9 +81,21 @@ namespace ocr {
 			const float cy = (top + bottom) * 0.5f - y0;
 			if (dotW > lh * 0.5f || dotH > lh * 0.55f) continue;          // 太宽/太高：是字或图标
 			if (cy < lh * 0.18f || cy > lh * 0.85f) continue;             // 不在行中部：不是条目圆点
+			// 圆点必须紧挨正文左沿（最多约一个大字宽）。离得太远的「小点」多半是左边
+			// 相邻控件/胶囊按钮的描边或前一段的标点；搜索窗放宽到 2 个行高只为扫描方便。
+			if ((float)fx - (float)rr > lh * 1.3f) continue;
+			// 条目圆点必须是这一行的**第一个**墨迹簇。后面的小点通常是编号的句点（"1." /
+			// "2."）或字母标点（"i."），不是列表圆点 —— 否则 OCR 把行首编号漏掉时，会误补
+			// 一个「•」变成「1. • …」，还要把原编号留在图上。
+			if (g > 0) continue;
 			// 与正文之间要隔着明显空白：圆点与文字之间的空当远大于普通字距
 			const int nextLeft = (g + 1 < groups.size()) ? groups[g + 1].left : x1;
-			if ((float)(nextLeft - rr - 1) < std::max(2.f, lh * 0.18f)) continue;
+			const float gapAfter = (float)(nextLeft - rr - 1);
+			if (gapAfter < std::max(2.f, lh * 0.18f)) continue;
+			// 也不能远到和正文无关：搜索窗向前看 2 个行高，容易把左边相邻胶囊按钮/前一个
+			// 控件的边缘当成「圆点」（实测彩色胶囊按钮被补了一个 •）。真实条目圆点与正文
+			// 之间的空当通常不到一个大字宽。
+			if (gapAfter > lh * 1.6f) continue;
 			return (float)l;
 		}
 		return -1.f;

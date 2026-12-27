@@ -6,6 +6,7 @@
 #include "SingleInstance.h"
 #include "Lang.h"
 #include "Setting.h"
+#include "Util.h"
 #include "Win/WinSetting.h"
 #pragma comment(lib, "version.lib")
 
@@ -37,7 +38,17 @@ namespace {
 		switch (msg) {
 		case kOpenSettingsMsg:
 			// 同类实例的第二次启动：弹出设置中心
-			WinSetting::init();
+			// 它可能在另一个实例的窗口过程里直接建窗、排版、创建 Composition 文字表面；
+			// GPU 设备已被系统重置时这里同样会抛 winrt::hresult_error，不能让它穿过纯 Win32 回调。
+			try {
+				WinSetting::init();
+			}
+			catch (winrt::hresult_error const& e) {
+				Ling::WinBase::reportMessageException(e.code(), msg);
+			}
+			catch (...) {
+				Ling::WinBase::reportMessageException(E_FAIL, msg);
+			}
 			return 0;
 		case kQuitMsg:
 			// 同类别的更新实例要求让位：优雅退出
@@ -193,11 +204,9 @@ namespace {
 					out.msgWnd = w;
 					// 实例窗口标题就是代号（SnowAir / SnowAir.Lite）：比文件名可靠，
 					// 开发构建叫 SnowAir.exe 也能认出它是 Lite 版。
-					wchar_t title[64]{};
-					if (GetWindowTextW(w, title, 64) > 0) {
-						if (_wcsicmp(title, L"SnowAir.Lite") == 0) { titled = true; titleLite = true; }
-						else if (_wcsicmp(title, L"SnowAir") == 0) { titled = true; titleLite = false; }
-					}
+					const std::wstring title = Util::windowTitle(w, 100);
+					if (_wcsicmp(title.c_str(), L"SnowAir.Lite") == 0) { titled = true; titleLite = true; }
+					else if (_wcsicmp(title.c_str(), L"SnowAir") == 0) { titled = true; titleLite = false; }
 				}
 			}
 			// 只把屏幕上一大块窗口（截图遮罩/设置窗）算作正忙，晾衣架条与隐藏消息窗不算

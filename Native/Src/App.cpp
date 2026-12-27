@@ -116,14 +116,14 @@ namespace {
     {
         // 期间又贴上了新的贴图 / 贴屏：这次不收了
         if (WinPin::hasWindow() || ClipPin::hasAny()) return;
-        // 还有别的 Ling 窗口（截图 / 设置 / 工具条 / 菜单）开着：图形设备不能拆
+        // 仍有其他 Ling 窗口（截图 / 设置 / 工具条 / 菜单）存在：暂不销毁图形设备
         auto* lingApp = Ling::App::get();
         if (!lingApp || !lingApp->windows.empty()) return;
         // 识别 / 翻译引擎常驻几十到几百 MB，只有贴图和截图会用，这里一并还回去。
         // 识别可能还有贴图的后台任务在跑：不阻塞 UI（下次收工点再还）。
         LwPpOcrEngine::releaseIfIdle();
         BergamotEngine::release();
-        // 标注复制缓冲里的形状可能还挂着设备资源，拆设备前先清掉
+        // 标注复制缓冲中的形状可能仍持有设备资源，释放设备前先清理
         AnnotHost::clearShapeClipboard();
         // 图形设备（D3D/D2D + 它内部的显存 / 内存分配池）：一个窗口都没有了就没有用处
         Ling::D2D::dispose();
@@ -181,6 +181,114 @@ namespace {
 }
 
 
+namespace {
+    // ---- GPU 设备丢失（DXGI_ERROR_DEVICE_REMOVED 等）----
+    // 驱动重置、显卡驱动升级、TDR 之后，进程里原来的 D3D/DXGI 设备已经失效；D2D 资源、各窗口的
+    // CompositionGraphicsDevice / swap chain、Ling 的 Text 文字表面全部挂在那个设备上。
+    // 这种失效只能整机重建（只重建单个 surface 仍会一直返回 0x887A0005）：先关闭所有 Ling 窗口，
+    // 等对象析构完再放掉 D2D，下一次绘制时 Ling::D2D::get() 会用全新的硬件设备重建全部资源。
+    std::atomic<bool> g_gfxRecovering{ false };
+
+    bool isDeviceLostHresult(HRESULT hr) noexcept
+    {
+        switch (static_cast<unsigned int>(hr)) {
+        case 0x887A0005u:   // DXGI_ERROR_DEVICE_REMOVED
+        case 0x887A0006u:   // DXGI_ERROR_DEVICE_HUNG
+        case 0x887A0007u:   // DXGI_ERROR_DEVICE_RESET
+        case 0x887A0020u:   // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+        case 0x8899000Cu:   // D2DERR_RECREATE_TARGET
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // 等窗口 onDestroy 里排队的 reset 回调先跑完（对象析构后才会从 Ling::App::windows 注销）。
+    // settle 自身也排在它们之后；偶尔需要一两拍让多层对象收尾，所以带次数上限地重试。
+    void settleGraphicsRecovery(std::shared_ptr<int> tries)
+    {
+        auto* la = Ling::App::get();
+        if (!la) {
+            g_gfxRecovering.store(false);
+            return;
+        }
+        if (!la->windows.empty()) {
+            if (*tries < 100) {
+                ++*tries;
+                const auto dq = la->dq;
+                std::thread([dq, tries]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    dq.TryEnqueue([tries]() { settleGraphicsRecovery(tries); });
+                }).detach();
+                return;
+            }
+            RunLog::error(wfmt(L"graphics: recovery left %llu window objects alive; D2D not disposed",
+                static_cast<unsigned long long>(la->windows.size())));
+            g_gfxRecovering.store(false);
+            return;
+        }
+        // 标注复制缓存是进程级静态对象，可能仍持有旧设备的位图与画刷；释放设备前先清理（同空闲回收）。
+        AnnotHost::clearShapeClipboard();
+        Ling::D2D::dispose();
+        g_gfxRecovering.store(false);
+        RunLog::warn(L"graphics: recovery complete; the next paint will build a new D3D/D2D device");
+    }
+
+    void beginGraphicsRecovery()
+    {
+        auto* la = Ling::App::get();
+        if (!la) {
+            g_gfxRecovering.store(false);
+            return;
+        }
+        // 只快照 HWND 再按逆序 DestroyWindow：关闭父窗/子窗的 onDestroy 可能立刻释放其它窗口对象，
+        // 不能在这里持有或继续解引用 WinBase*。
+        std::vector<HWND> hwnds;
+        hwnds.reserve(la->windows.size());
+        for (auto* w : la->windows)
+            if (w && w->hwnd && IsWindow(w->hwnd)) hwnds.push_back(w->hwnd);
+        RunLog::warn(wfmt(L"graphics: GPU device lost; closing %llu windows to rebuild graphics resources",
+            static_cast<unsigned long long>(hwnds.size())));
+        for (auto it = hwnds.rbegin(); it != hwnds.rend(); ++it) {
+            if (IsWindow(*it)) DestroyWindow(*it);
+        }
+        auto tries = std::make_shared<int>(0);
+        if (!la->dq.TryEnqueue([tries]() { settleGraphicsRecovery(tries); })) {
+            RunLog::error(L"graphics: unable to queue graphics recovery on the UI thread");
+            g_gfxRecovering.store(false);
+        }
+    }
+
+    void onGraphicsMessageException(HRESULT hr, UINT msg)
+    {
+        HRESULT removedReason = S_OK;
+        if (auto* d = Ling::D2D::getNoDevice(); d && d->d3dDevice)
+            removedReason = d->d3dDevice->GetDeviceRemovedReason();
+        // GetDeviceRemovedReason 是原始失效原因（例如 DEVICE_HUNG / DEVICE_RESET），而窗口过程捕获到的
+        // HRESULT 往往是后续 API 的 DEVICE_REMOVED；两个都记，方便区分最初触发原因。
+        if (msg == UINT(-1)) {
+            RunLog::warn(wfmt(L"graphics: CreateDrawingSurface threw HRESULT 0x%08X (deviceRemovedReason=0x%08X)",
+                static_cast<unsigned int>(hr), static_cast<unsigned int>(removedReason)));
+        }
+        else {
+            RunLog::warn(wfmt(L"graphics: window message 0x%04X threw HRESULT 0x%08X (deviceRemovedReason=0x%08X)",
+                static_cast<unsigned int>(msg), static_cast<unsigned int>(hr), static_cast<unsigned int>(removedReason)));
+        }
+        if (!isDeviceLostHresult(hr) && !isDeviceLostHresult(removedReason)) return;
+        if (g_gfxRecovering.exchange(true)) return;                                      // 同一轮恢复只排一次
+        auto* la = Ling::App::get();
+        if (!la) {
+            g_gfxRecovering.store(false);
+            return;
+        }
+        if (!la->dq.TryEnqueue([]() { beginGraphicsRecovery(); })) {
+            RunLog::error(L"graphics: unable to queue graphics recovery on the UI thread");
+            g_gfxRecovering.store(false);
+        }
+    }
+}
+
+
 App::~App()
 {
     PluginHost::instance().shutdown();
@@ -190,6 +298,8 @@ void App::init()
 {
     auto ptr = new App();
     app.reset(ptr);
+    // GPU 设备被重置后 Composition/D2D 会抛出 winrt::hresult_error；由 Ling 的窗口过程捕获并交由这里恢复。
+    Ling::WinBase::setMessageExceptionHandler(&onGraphicsMessageException);
     // 启动阶段只挂托盘待命：托盘图标走 Ling::D2D::getNoDevice()，只建 D2D 工厂与字体，不建 D3D 设备。
     // 但启动流程里若有人真的用到了图形设备，那一刻还没有任何窗口，用完也就没人回收 —— 于是"什么都没操作"
     // 也要常驻二十几 MB，一直到第一次截图/设置窗口关闭（窗口数归零）才降下来。这里等启动流程走完补一刀：
@@ -223,8 +333,8 @@ void App::init()
 
 void App::dispose()
 {
-    // 托盘单例的析构还会去碰 Ling 的事件表、菜单窗口和图标缓存，必须赶在它们之前拆；
-    // 留到静态析构时，图标缓存（TrayIcon 里的 g_cache）可能已被先一步销毁 → 退出时崩溃
+    // 托盘单例的析构还会访问 Ling 的事件表、菜单窗口和图标缓存，必须在其之前完成销毁；
+    // 若留到静态析构阶段，图标缓存（TrayIcon 中的 g_cache）可能已被提前销毁，导致退出时崩溃。
     Tray::dispose();
     // 窗口对象是文件级静态变量，交给静态析构就晚了（那时 CoUninitialize 已经跑完），
     // 所以趁这里把还开着的窗口先放掉
@@ -232,7 +342,7 @@ void App::dispose()
     WinCap::dispose();
     WinSetting::dispose();
     HotkeyToast::dispose();
-    // 标注复制缓冲里的形状可能还挂着设备资源，Ling::dispose 拆设备前先清掉
+    // 标注复制缓冲中的形状可能仍持有设备资源，Ling::dispose 释放设备前先清理
     AnnotHost::clearShapeClipboard();
     Lang::dispose();
     Setting::dispose();
@@ -246,7 +356,7 @@ App* App::get()
 
 namespace {
     // 重启用的命令行：沿用当前参数，去掉提权 / 等待标记，再补上 --wait-pid=<本进程>，
-    // 让新实例先等本进程退干净再去抢单实例（窗口销毁在进程退出之后，直接抢会输）。
+    // 新实例等待本进程完全退出后再创建单实例；窗口销毁晚于进程退出，过早创建会失败。
     std::wstring relaunchParams(bool elevated)
     {
         std::wstring params;
@@ -304,7 +414,7 @@ void App::createBitmapFromBGRA(int w, int h, const std::vector<BYTE>& data, ID2D
 void App::takeScreenShot(int x, int y, int w, int h, ID2D1Bitmap1** img)
 {
     // GDI 抓屏（BitBlt+GetDIBits）与建位图分开：前者可放工作线程（见 WinCap::init），
-    // 这里保留同步实现供兜底路径使用。截图走 ScreenCapture（HDR 屏优先生效），失败回退 GDI。
+    // 这里保留同步实现作为备用路径。截图走 ScreenCapture（HDR 屏优先生效），失败时回退到 GDI。
     auto data = ScreenCapture::captureOrGdi(x, y, w, h);
     createBitmapFromBGRA(w, h, data, img);
 }

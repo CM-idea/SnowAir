@@ -110,7 +110,7 @@ TranslateResult TranslateService::translateOnce(const TranslateRequest& req)
 			return r;
 		}
 		// 离线模型没有 auto 输入：调用方（含直接调 translateOnce 的路径）可能仍传 auto，
-		// 这里按离线旧规则补成具体语种；在线请求原样保留 auto。
+		// 这里按离线本地检测补成具体语种；在线请求原样保留 auto。
 		TranslateRequest eff = req;
 		eff.sourceLang = src;
 		eff.targetLang = tgt;
@@ -175,8 +175,9 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 	}
 
 	std::thread([segments, base, cb]() {
-		// 离线模型只有具体语种的方向，没有 auto 输入：只有「用户明确选离线」时才沿用旧的
-		// 拉丁字母→en 兜底；在线服务必须保留 auto，让服务端自己识别西语/法语/德语等（#261）。
+		// 离线模型只有具体语种的方向，没有 auto 输入：用户选离线时用本地词表识别拉丁语种
+		// （德/法/西/葡/意/荷/波/捷，识别不出才回退 en）；在线服务必须保留 auto，
+		// 让服务端自己识别西语/法语/德语等（#261）。
 		const bool preferOffline = _wcsicmp(
 			resolveProvider(base.provider).c_str(), TranslateProvider::Offline) == 0;
 		// 先按**整段文本**定"整块"方向（比分段各自判更准）：源是 auto 就检测补上；
@@ -234,7 +235,7 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 			// 也要检测一下该行是否已经是目标语，避免把同语种行交给会"换向"的旧逻辑。
 			const bool needDetect = srcAuto || base.lockTarget;
 			const std::wstring detected = needDetect
-				? (preferOffline ? TranslateLangs::detectLegacy(segments[i])
+				? (preferOffline ? TranslateLangs::detectOffline(segments[i])
 					: TranslateLangs::detect(segments[i]))
 				: std::wstring();
 			// 已是目标语的行原样保留，不送翻译。
@@ -258,7 +259,13 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 			if (srcAuto) {
 				// 即使整段被粗判成英语，逐行仍以各行自己的结果为准；认不出的拉丁语种
 				// 保持 auto，不能继承整段的 en（否则一张截图里夹一行西语又会被当成英语）。
-				plan.sourceLang = detected.empty() ? L"auto" : detected;
+				// 离线模型不接受 auto 输入：整段已判定的语种作为可靠回退。某一行只有专名或
+				// 数字而未能匹配词表时，不应将该行恢复为 auto，否则离线翻译方向会失效。
+				if (!detected.empty()) plan.sourceLang = detected;
+				else if (preferOffline && !req.sourceLang.empty()
+					&& _wcsicmp(req.sourceLang.c_str(), L"auto") != 0)
+					plan.sourceLang = req.sourceLang;
+				else plan.sourceLang = L"auto";
 				if (!detected.empty() && !hasHan
 					&& _wcsicmp(detected.c_str(), req.targetLang.c_str()) == 0) {
 					plan.action = LineAction::Keep;

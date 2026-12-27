@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "../Win/SettingTheme.h"
 
 // 工具栏布局存储 + 主题色板。
 // 纯 C++ 数据层，不依赖 Ling UI：设置页编辑器写入，运行时工具栏后续消费。
@@ -28,11 +29,11 @@ namespace ToolbarStore {
 	// 色槽顺序：背景 / 停悬 / 图标 / 选中 / 框选
 	// （停悬图标与常态图标不再细分，统一为同一个"图标"色）
 	struct Colors {
-		uint32_t primary{ 0x1E1E1FFF };    // 背景
-		uint32_t hover{ 0x333333FF };      // 停悬
-		uint32_t icon{ 0xE0E0E5FF };       // 图标（常态/停悬同一色）
-		uint32_t accent{ 0x34C759FF };     // 选中
-		uint32_t selection{ 0x34C759FF };  // 框选
+		uint32_t primary{ SettingTheme::kDark.popover };    // 背景（neutral popover）
+		uint32_t hover{ SettingTheme::kDark.accent };       // 停悬（neutral accent）
+		uint32_t icon{ SettingTheme::kDark.foreground };    // 图标（neutral foreground）
+		uint32_t accent{ SettingTheme::brandGreen };        // 选中（官方绿）
+		uint32_t selection{ SettingTheme::brandGreen };     // 框选（官方绿）
 	};
 	enum class Mode { System = 0, Dark = 1, Light = 2, Custom = 3 };
 

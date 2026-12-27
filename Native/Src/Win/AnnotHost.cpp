@@ -205,21 +205,30 @@ void AnnotHost::invalidatePatinaAbove(ShapeBase* changed)
 			if (s.get() == changed) past = true;
 			continue;
 		}
-		if (auto* p = castAs<ShapePatina>(s.get())) p->invalidate();
+		if (auto* p = castAs<ShapePatina>(s.get())) p->rebuildEffect();
 	}
 }
 
 void AnnotHost::clearPatinaSkip()
 {
-	if (!patinaSkipShape_) return;
+	ShapeBase* skipped = patinaSkipShape_;
 	patinaSkipShape_ = nullptr;
-	if (!history) return;
+	if (!skipped || !history) return;
+	bool found = false;
 	for (auto& s : history->shapes) {
-		if (auto* p = castAs<ShapePatina>(s.get())) p->invalidate();
+		if (s.get() == skipped) { found = true; break; }
+	}
+	bool past = !found;
+	for (auto& s : history->shapes) {
+		if (!past) {
+			if (s.get() == skipped) past = true;
+			continue;
+		}
+		if (auto* p = castAs<ShapePatina>(s.get())) p->rebuildEffect();
 	}
 }
 
-void AnnotHost::refreshFiltersAbove(ShapeBase* changed)
+void AnnotHost::refreshFiltersAbove(ShapeBase* changed, bool includePatina)
 {
 	if (!history) return;
 	// changed 已不在列表里（被删/被撤销）→ 找不到"它上面"是谁，直接全部重算
@@ -238,9 +247,11 @@ void AnnotHost::refreshFiltersAbove(ShapeBase* changed)
 			continue;
 		}
 		if (cur == changed || cur->isUndo) continue;
+		// 两种滤镜都在帧外立即重烘：离屏取样会切 D2D target 并回读像素，
+		// 不能留到 paint 的 BeginDraw 批次里做（见 invalidatePatinaAbove 上方注释）。
 		if (auto* m = castAs<ShapeMosaic>(cur)) m->rebuildEffect();
-		// 包浆把前面的标注烘进位图：下面的标注变了就要重烘（只标脏，下一帧 paint 做）
-		else if (auto* p = castAs<ShapePatina>(cur)) p->invalidate();
+		else if (includePatina)
+			if (auto* p = castAs<ShapePatina>(cur)) p->rebuildEffect();
 	}
 }
 
@@ -1412,7 +1423,7 @@ void AnnotHost::paintSelectionChrome(ID2D1DeviceContext* ctx)
 	if (ShapeBase::rectEmpty(groupBox_)) syncGroupBoxFromSelection();
 	if (ShapeBase::rectEmpty(groupBox_)) return;
 	if (!brushGroupStroke) {
-		ctx->CreateSolidColorBrush(D2D1::ColorF(0x34C759u), brushGroupStroke.GetAddressOf());
+		ctx->CreateSolidColorBrush(D2D1::ColorF(annotSelectionAccent() >> 8), brushGroupStroke.GetAddressOf());
 	}
 	if (!brushGroupHandleFill) {
 		ctx->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFFFFu), brushGroupHandleFill.GetAddressOf());
@@ -1432,7 +1443,7 @@ void AnnotHost::paintSelectionChrome(ID2D1DeviceContext* ctx)
 		}
 	}
 	if (!brushGroupStroke) return;
-	brushGroupStroke->SetColor(D2D1::ColorF(0x34C759u));
+	brushGroupStroke->SetColor(D2D1::ColorF(annotSelectionAccent() >> 8));
 	const float cx = (groupBox_.left + groupBox_.right) * 0.5f;
 	const float cy = (groupBox_.top + groupBox_.bottom) * 0.5f;
 	D2D1_MATRIX_3X2_F old{};
@@ -1464,7 +1475,7 @@ void AnnotHost::paintMarquee(ID2D1DeviceContext* ctx)
 	// 画出来就是一个绿点，看起来像“单击空白也画了个点”。
 	if (!ctx || !marqueeActive_ || !hasDragged || ShapeBase::rectEmpty(marqueeRect_)) return;
 	if (!brushGroupStroke) {
-		ctx->CreateSolidColorBrush(D2D1::ColorF(0x34C759u), brushGroupStroke.GetAddressOf());
+		ctx->CreateSolidColorBrush(D2D1::ColorF(annotSelectionAccent() >> 8), brushGroupStroke.GetAddressOf());
 	}
 	if (!groupDashStyle) {
 		float dashes[] = { 4.f, 3.f };
@@ -1478,7 +1489,7 @@ void AnnotHost::paintMarquee(ID2D1DeviceContext* ctx)
 	}
 	if (!brushGroupStroke) return;
 	// 批量拖选框与标注选中框统一：1px 主题绿虚线，不加蓝色底/蓝边
-	brushGroupStroke->SetColor(D2D1::ColorF(0x34C759u));
+	brushGroupStroke->SetColor(D2D1::ColorF(annotSelectionAccent() >> 8));
 	ctx->DrawRectangle(marqueeRect_, brushGroupStroke.Get(), 1.f * dpi, groupDashStyle.Get());
 }
 
@@ -1626,7 +1637,7 @@ void AnnotHost::paintLinkHints(ID2D1DeviceContext* ctx)
 	auto d2d = Ling::D2D::get();
 	if (!brushLinkBtnFill) {
 		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), brushLinkBtnFill.GetAddressOf());
-		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0x34C759), brushLinkBtnBorder.GetAddressOf());
+		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(annotSelectionAccent() >> 8), brushLinkBtnBorder.GetAddressOf());
 		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 64.f / 255.f), brushLinkBtnShadow.GetAddressOf());
 	}
 
@@ -1847,6 +1858,24 @@ void AnnotHost::pasteTextFromClipboard()
 	}
 	if (clean.empty()) return;
 	editingText->insertText(clean);
+	if (editingText && editingText->isEditingNow()) positionImeWindow();
+}
+
+void AnnotHost::copySelectedTextToClipboard(bool cut)
+{
+	if (!editingText || !editingText->isEditingNow()) return;
+	const std::wstring sel = editingText->selectedText();
+	if (sel.empty()) return;   // 没有选中内容：和一般输入框一样，Ctrl+C/X 不动剪贴板
+	// 内部文字用 \n 分行，落到 CF_UNICODETEXT 要按 Windows 约定换成 \r\n，
+	// 否则粘到外部程序会挤成一行；粘回来时 pasteTextFromClipboard 会再把 \r 去掉。
+	std::wstring crlf;
+	crlf.reserve(sel.size() + 8);
+	for (wchar_t c : sel) {
+		if (c == L'\n') crlf.push_back(L'\r');
+		crlf.push_back(c);
+	}
+	Ling::Util::setTextToClipboard(crlf);
+	if (cut) editingText->eraseSelectedText();
 	if (editingText && editingText->isEditingNow()) positionImeWindow();
 }
 
@@ -2762,6 +2791,9 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			else if (auto* c = castAs<ShapeCustom>(shapeHover)) {
 				if (c->toggleStraightAt(dx, dy, dpi)) return true;
 			}
+			else if (auto* m = castAs<ShapeMagnifier>(shapeHover)) {
+				if (m->toggleLinkMode(dx, dy)) return true;
+			}
 		}
 		if (auto* hit = hitShapeAt(dx, dy)) {
 			if (auto* txt = castAs<ShapeText>(hit)) {
@@ -2782,6 +2814,10 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			else if (auto* c = castAs<ShapeCustom>(hit)) {
 				shapeHover = c;
 				if (c->toggleStraightAt(dx, dy, dpi)) return true;
+			}
+			else if (auto* m = castAs<ShapeMagnifier>(hit)) {
+				shapeHover = m;
+				if (m->toggleLinkMode(dx, dy)) return true;
 			}
 		}
 		if (annotDoubleClick()) return true;
@@ -2986,10 +3022,11 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 					if (auto* a = castAs<ShapeArrow>(shapeHover)) a->resetFree();
 					else if (auto* l = castAs<ShapeLine>(shapeHover)) l->resetFree();
 					shapeHover = hit;
-					// 记录候选：抬手且确认是点选而非拖动后，再载入属性。
-					styleLoadCandidate = hit;
 					refresh();
 				}
+				// 记录候选：抬手且确认是点选而非拖动后，再载入属性。
+				// 已选中的形状再点一下也照常载入（保证属性栏始终跟着当前选中的标注走）。
+				styleLoadCandidate = hit;
 				// 记录编辑前几何：本次若拖动/缩放/旋转，抬手时作为独立一步进撤销栈
 				editStepTarget = hit;
 				editStepBefore = hit->editSnapshot();
@@ -3135,9 +3172,9 @@ void AnnotHost::annotMove(POINT pos)
 		if (shapeHover) {
 			if (pos.x != annotPressPos.x || pos.y != annotPressPos.y) hasDragged = true;
 			applyLockedAnnotDrag();
-			// 第一次拖动：把压着它的包浆标脏，并让 rebuild 暂时跳过这个标注，
+			// 第一次拖动：把压着它的包浆帧外重烘一次，并让 rebuild 暂时跳过这个标注，
 			// 之后每帧由 paintShapes 把它画到包浆之上（位置实时跟手）。
-			// 只在第一次标脏：位图里已经排除了这个标注，后续移动不需要重烘。
+			// 只在第一次重烘：位图里已经排除了这个标注，后续移动不需要重烘。
 			if (patinaSkipShape_ != shapeHover) {
 				patinaSkipShape_ = shapeHover;
 				invalidatePatinaAbove(shapeHover);
@@ -3176,7 +3213,13 @@ void AnnotHost::annotMove(POINT pos)
 
 void AnnotHost::annotUp(POINT pos, BOOL isRight)
 {
-	clearPatinaSkip();
+	// 拖拽时被包浆跳过的标注，松手后要按最终几何重新烘进去。放到函数退出时统一做：
+	// 本函数有不少早退分支，手工在每个 return 前重烘既易漏又会和
+	// refreshFiltersAbove 重复。refreshFiltersAbove 这里只处理马赛克，包浆交给 guard。
+	struct PatinaResetGuard {
+		AnnotHost* self;
+		~PatinaResetGuard() { if (self && self->patinaSkipShape_) self->clearPatinaSkip(); }
+	} patinaResetGuard{ this };
 	if (isRight) return;
 	// 绘制中按在锚点上：抬手时可能是一次单击（在起点上 = 收笔闭合），也可能是刚拖完
 	if (pendingPen && annotMouseDown) {
@@ -3293,7 +3336,7 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 			history->addEditStep(editTarget, editBefore, after);
 	}
 	// 抬手后按最终几何再采样一次（拖拽中已经跟手重算，这里收个尾更稳）
-	refreshFiltersAbove(shapeHover);
+	refreshFiltersAbove(shapeHover, false);
 
 	// 尺寸：自带文字（拖拽中已经挂上，这里只兜底刷新；用户改过的文字不会被覆盖）
 	if (justCreated) {
@@ -3343,6 +3386,10 @@ void AnnotHost::annotKey(UINT key)
 		// 不会落到命令表里被当成"截图工具"的 Ctrl+A。
 		const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		if (ctrl && key == 'A') editingText->selectAllText();
+		// 编辑态的剪贴板快捷键要和一般输入框一致：Ctrl+C 复制 / Ctrl+X 剪切 / Ctrl+V 粘贴，
+		// 且都优先于命令表，不会被当成「复制标注 / 粘贴形状」。
+		else if (ctrl && key == 'C') copySelectedTextToClipboard(false);
+		else if (ctrl && key == 'X') copySelectedTextToClipboard(true);
 		// 编辑文字时 Ctrl+V = 粘贴文字（不是粘贴标注）；没有编辑框时 Ctrl+V 仍走粘贴形状
 		else if (ctrl && key == 'V') pasteTextFromClipboard();
 		else if (key == VK_ESCAPE) editingText->finishEdit();

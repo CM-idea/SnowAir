@@ -13,7 +13,7 @@
 
 namespace OcrPackFetch {
 
-	// GitHub 直链 + 加速镜像（国内节点常整片挂掉，多挂几个，最后回落到直链）
+	// GitHub 直链及多个加速镜像：部分网络环境下镜像可能整体不可用，依次尝试后回退到直链。
 	inline std::vector<std::wstring> githubMirrors(const std::wstring& url)
 	{
 		const wchar_t* prefixes[] = {

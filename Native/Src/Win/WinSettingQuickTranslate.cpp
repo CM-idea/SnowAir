@@ -23,27 +23,78 @@ namespace {
 	constexpr float kGapSidebar{ 16.f };       // 历史侧栏与主面板的间距（中间那条缝）
 	constexpr float kToggleBox{ 36.f };        // 展开/折叠按钮的尺寸（与顶栏等高）
 	constexpr UINT kAnimTimerId{ 0x4151 };     // 侧栏动画定时器
+	constexpr UINT kLoadingTimerId{ 0x4152 };  // “翻译中”逐点动画定时器
+	constexpr UINT kReflowTimerId{ 0x4153 };   // 窗口宽度变化后的消息重排
+	// 单条消息按小段拆成多个 Label：整个译文只建一个 Label 时，它的离屏表面高度随文本线性增长，
+	// 长译文会超过合成绘制表面的尺寸上限。拆段只影响显示，消息原文和复制内容仍是完整的。
+	constexpr size_t kDisplayChunkChars{ 800 };
+	constexpr size_t kDictMaxTextChars{ 4000 };  // 字典模式逐词建节点，超长译文退回普通纯文本
 
-	// 历史条目上的时间戳：今天只显示 HH:mm，非今天只显示 MM-DD
-	std::wstring fmtStamp(long long ts)
+	// 历史条目的相对时间：刚刚 / N分钟 / N小时 / N天
+	std::wstring fmtRelative(long long ts)
 	{
-		time_t t = (time_t)(ts / 1000);
-		tm local{};
-		localtime_s(&local, &t);
-		time_t now = time(nullptr);
-		tm cur{};
-		localtime_s(&cur, &now);
-		const bool today = local.tm_year == cur.tm_year && local.tm_yday == cur.tm_yday;
-		wchar_t buf[16]{};
-		wcsftime(buf, 16, today ? L"%H:%M" : L"%m-%d", &local);
-		return buf;
+		const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		const long long seconds = (std::max)(0LL, now - ts) / 1000;
+		if (seconds < 60) return Lang::get(L"quick.timeJustNow");
+		std::wstring key;
+		long long n = 0;
+		if (seconds < 3600) { key = L"quick.timeMinutes"; n = seconds / 60; }
+		else if (seconds < 86400) { key = L"quick.timeHours"; n = seconds / 3600; }
+		else { key = L"quick.timeDays"; n = seconds / 86400; }
+		std::wstring out = Lang::get(key);
+		const std::wstring num = std::to_wstring(n);
+		const size_t pos = out.find(L"%1");
+		if (pos != std::wstring::npos) out.replace(pos, 2, num);
+		return out;
 	}
 
-	// 单行条目放得下的标题：超长截断加省略号
-	std::wstring fitTitle(const std::wstring& s, size_t maxChars)
+	// “翻译中”文字本体；三个点用独立标签做透明度渐显，不再反复改文本宽度。
+	std::wstring translatingBase()
 	{
-		if (s.size() <= maxChars) return s;
-		return s.substr(0, maxChars) + L"…";
+		std::wstring s = Lang::get(L"quick.translating");
+		while (!s.empty() && (s.back() == L'.' || s.back() == L'…' || s.back() == L' ')) s.pop_back();
+		return s;
+	}
+
+	float smoothStep(float v)
+	{
+		v = std::clamp(v, 0.f, 1.f);
+		return v * v * (3.f - 2.f * v);
+	}
+
+	// 光标命中：只看当前真正位于指针下的可见按钮，不用控件缓存的“上次悬停”状态。
+	bool visibleButtonAt(Ling::Node* node, POINT pos)
+	{
+		if (!node || !node->visual.IsVisible()) return false;
+		if ((node->typeMask() & Ling::Button::kTag) && node->isPosIn(pos)) return true;
+		for (auto& ch : node->children)
+			if (visibleButtonAt(ch.get(), pos)) return true;
+		return false;
+	}
+
+	// 按 DWrite 实际字宽截断标题，保证历史条目始终单行并以省略号收尾。
+	std::wstring fitTitleWidth(const std::wstring& s, float maxW, float dpi)
+	{
+		if (s.empty() || maxW <= 0.f) return s;
+		auto widthOf = [dpi](const std::wstring& v) -> float {
+			auto layout = Ling::D2D::makeTextLayout(v, 13.f * dpi);
+			if (!layout) return 0.f;
+			DWRITE_TEXT_METRICS m{};
+			return SUCCEEDED(layout->GetMetrics(&m)) ? m.width : 0.f;
+		};
+		const float limit = maxW * dpi;
+		if (widthOf(s) <= limit) return s;
+		const std::wstring ellipsis = L"…";
+		size_t lo = 0, hi = s.size();
+		while (lo < hi) {
+			const size_t mid = (lo + hi + 1) / 2;
+			if (widthOf(s.substr(0, mid) + ellipsis) <= limit) lo = mid;
+			else hi = mid - 1;
+		}
+		// 不把 UTF-16 代理对截成半个字符。
+		if (lo > 0 && s[lo - 1] >= 0xD800 && s[lo - 1] <= 0xDBFF) --lo;
+		return s.substr(0, lo) + ellipsis;
 	}
 
 	// 下拉宽度：弹层与触发按钮取同一常量，两者始终等宽，避免"弹出项比下拉栏宽/窄"的错位。
@@ -153,12 +204,17 @@ WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent, bool c
 	YGNodeSetMinContentHeight(host->node, 0.f);
 	buildTranslateTab(host);
 	ensureTargetWhenSrcZh();   // 源为中文/自动识别时，目标默认英语
+	// TextBox 的按键订阅在它构造时已注册；这里补上文本框本身没有的撤销/重做。
+	keyDownTok = win->onKeyDown.add([this, weakThis = getWeakThis()](UINT key) {
+		if (weakThis.lock()) handleInputHistoryShortcut(key);
+	});
 
 	// 侧栏动画定时器只注册一次，toggleHistory 只负责启停
 	timerTok = win->onTimer.add([this, weakThis = getWeakThis()](UINT id) {
 		if (!weakThis.lock()) return;
-		if (id != kAnimTimerId) return;
-		animateHistory();
+		if (id == kAnimTimerId) animateHistory();
+		else if (id == kLoadingTimerId) animateTranslating();
+		else if (id == kReflowTimerId) reflowMessages();
 	});
 	// 历史侧栏展开时，点击侧栏外的空白处收起它；点切换按钮本身交给 onClick，避免被这里
 	// 先收起来又被 onClick 展开（连点两次看起来像没反应）
@@ -196,27 +252,40 @@ WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent, bool c
 			const bool on = h.bubble->parent && h.bubble->parent->isPosIn(pos);
 			h.btn->visual.IsVisible(on);
 		}
-		// 历史条目：悬停该行时才显示行尾删除键
+		// 历史条目：整行悬停底色；行尾的相对时间同时变成删除键。
 		for (auto& r : histRows) {
-			if (!r.row || !r.del) continue;
-			r.del->visual.IsVisible(r.row->isPosIn(pos));
+			if (!r.row || !r.tail) continue;
+			const bool on = r.row->isPosIn(pos);
+			if (on == r.hovered) continue;
+			r.hovered = on;
+			r.row->setBg(on ? SettingTheme::sidebarAccent
+				: (r.selected ? SettingTheme::accent : 0));
+			if (on) {
+				r.tail->setText(Icon::Remove);
+				r.tail->setFontFamily(Icon::Family);
+				r.tail->setFontSize(Icon::DropSize);
+				r.tail->setColor(SettingTheme::textMuted);
+				r.tail->setHoverColor(SettingTheme::destructive);
+			}
+			else {
+				r.tail->setText(r.timeText);
+				r.tail->setFontFamily(L"");
+				r.tail->setFontSize(11.f);
+				r.tail->setColor(SettingTheme::textMuted);
+				r.tail->setHoverColor(SettingTheme::textMuted);
+			}
 		}
 	});
-	// 发送按钮的光标由这里统一决定：可发送时为手型，置灰时为普通箭头
-	cursorTok = win->onCursor.add([this](bool* handled) {
-		if (!sendBtn || !win || !win->hwnd) return;
-		POINT p{};
-		if (!GetCursorPos(&p)) return;
-		ScreenToClient(win->hwnd, &p);
-		if (!sendBtn->isPosIn(p)) return;
-		SetCursor(LoadCursorW(nullptr, canSendNow() ? IDC_HAND : IDC_ARROW));
-		if (handled) *handled = true;
-	});
+	// 光标处理要排在消息正文的 Text 光标处理之后（见 installCursorHandler），
+	// 否则刚离开可选文字、移入按钮时会被旧的 I 型光标覆盖。
+	installCursorHandler();
 	// 发送按钮的点击同样由这里处理：置灰时直接忽略
 	sendClickTok = win->onMouseDown.add([this](POINT pos, bool isRight) {
 		if (isRight || !sendBtn || !visual.IsVisible()) return;
 		if (!sendBtn->isPosIn(pos)) return;
-		if (canSendNow()) doTranslate(L"");
+		if (!canSendNow()) return;
+		// 不能在 onMouseDown 派发中销毁旧的 selectable Text：它们的鼠标回调还在同一次派发里。
+		defer([this]() { if (canSendNow()) doTranslate(L""); });
 	});
 	loadSessions();
 }
@@ -225,12 +294,15 @@ WinSettingQuickTranslate::~WinSettingQuickTranslate()
 {
 	hideOptionsBox();
 	if (histAnimRunning) win->killTimer(kAnimTimerId);
+	win->killTimer(kLoadingTimerId);
+	win->killTimer(kReflowTimerId);
 	win->onTimer.remove(timerTok);
 	win->onMouseDown.remove(mouseDownTok);
 	win->onMouseDown.remove(inputFocusWatchTok);
 	win->onMouseMove.remove(mouseMoveTok);
 	win->onCursor.remove(cursorTok);
 	win->onMouseDown.remove(sendClickTok);
+	win->onKeyDown.remove(keyDownTok);
 	// 离开这一页就把离线翻译模型（几百 MB）还回去：截图会话那条链路已在 WinCap::onClosed
 	// 释放过，这里补上缺的那条 —— 否则在这一页翻过一次离线之后，模型会一直常驻到退出。
 	// release() 内部加锁，后台还在翻的那一段会先跑完，不会被抽掉。
@@ -244,10 +316,67 @@ void WinSettingQuickTranslate::focusInput()
 	if (input) input->focus();
 }
 
+void WinSettingQuickTranslate::defer(std::function<void()> fn)
+{
+	auto weak = getWeakThis();
+	if (auto* app = Ling::App::get()) {
+		app->dq.TryEnqueue([this, weak, fn = std::move(fn)]() {
+			if (weak.lock() && fn) fn();
+		});
+	}
+	else if (weak.lock() && fn) {
+		fn();
+	}
+}
+
+void WinSettingQuickTranslate::setInputTextProgrammatic(const std::wstring& text, bool clearHistory)
+{
+	if (!input) return;
+	suppressUndoRecord_ = true;
+	input->setText(text);
+	suppressUndoRecord_ = false;
+	lastInputText_ = text;
+	if (clearHistory) {
+		undoStack_.clear();
+		redoStack_.clear();
+	}
+}
+
+void WinSettingQuickTranslate::applyInputHistory(bool redo)
+{
+	if (!input) return;
+	auto& from = redo ? redoStack_ : undoStack_;
+	auto& to = redo ? undoStack_ : redoStack_;
+	if (from.empty()) return;
+	std::wstring target = from.back();
+	from.pop_back();
+	if (target != lastInputText_) to.push_back(lastInputText_);
+	// setText 会同步触发 onTextChanged：抑制其中的撤销快照记录和回车发送逻辑。
+	setInputTextProgrammatic(target, false);
+}
+
+bool WinSettingQuickTranslate::handleInputHistoryShortcut(UINT key)
+{
+	if (!input || !input->isFocused()) return false;
+	const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+	if (!ctrl || alt) return false;
+	const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+	if (key == 'Z' && !shift) {
+		applyInputHistory(false);
+		return true;
+	}
+	if (key == 'Y' || (key == 'Z' && shift)) {
+		applyInputHistory(true);
+		return true;
+	}
+	return false;
+}
+
 // 热键取到的选区文字走这里：与用户手动回车完全同一条路径（用户气泡 + 译文气泡 + 历史）。
 void WinSettingQuickTranslate::submitText(const std::wstring& text)
 {
-	doTranslate(text);
+	defer([this, text]() { doTranslate(text); });
 }
 
 // ============ 语言选项弹层 ============
@@ -263,10 +392,16 @@ void WinSettingQuickTranslate::showOptionsBox(Ling::Button* anchor,
 	}
 	hideOptionsBox();
 	auto weak = getWeakThis();
-	const float itemH = 30.f;
-	const float itemGap = 4.f;
-	const bool attach = searchable;
-	const float extra = attach ? 0.f : 8.f;
+	// 与设置页普通下拉（SettingUi::selectDdl）共用同一套行高 / 行距，
+	// 不再让快捷翻译的弹层选项比其它下拉更紧凑、左右留白也不一致。
+	const float itemH = SettingUi::kDdlItemH;
+	const float itemGap = SettingUi::kDdlItemGap;
+	// 弹层统一走 SettingUi::frameDropdownBox：与设置页普通下拉同一套卡片描边色外环、
+	// popover 内底、圆角和四周留白。四周 4px 留白统一由 popupOptionList 自己给，
+	// 这里只额外计外环的 2px，不能再叠一层内边距（否则服务下拉的留白会比语言下拉大一倍）。
+	const float dpi = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+	const float edge = 1.f / dpi;           // 1 个物理像素对应的逻辑长度
+	const float extra = edge * 2.f;
 	const float searchRowH = (anchor && win && win->dpi > 0.f && anchor->h > 0.f) ? anchor->h / win->dpi : 0.f;
 	// 窗口内下拉不能比宿主客户区还高：按可用高度减少可见行数（整行），
 	// 否则面板被压扁时底部 4px 留白会被裁掉，看起来比左右窄。
@@ -279,46 +414,75 @@ void WinSettingQuickTranslate::showOptionsBox(Ling::Button* anchor,
 	}
 	const float boxH = SettingUi::popupOptionListHeight((int)options.size(), itemH, itemGap,
 		rows, searchable, searchRowH) + extra;
-	optionsPopup = std::make_unique<SettingUi::InlinePopup>(win, anchor, boxW, boxH);
-	auto* box = optionsPopup->box();
-	box->setBg(SettingTheme::popover);
-	box->setBorder(0.f, 0);
-	box->setBorderRadius(SettingTheme::radius);
-	if (attach) {
-		box->setPadding(0.f);
-		optionsPopup->setAttachTop(true);
-		optionsPopup->setAttachInset(0.f);
-	} else {
-		box->setPadding(4.f);
+	// 展开期间触发按钮保持「已点开」的悬停底色，不因指针移入选项列表而消失；收起时还原。
+	if (anchor) {
+		const bool inInput = (anchor == providerBtn || anchor == toneBtn);
+		const uint32_t fixedBg = inInput ? SettingTheme::sidebarAccent : SettingTheme::popupSelBg;
+		anchor->setBg(fixedBg);
+		anchor->setHoverBg(fixedBg);
 	}
-	SettingUi::popupOptionList(optionsPopup.get(), extra, options, current, itemH, itemGap,
-		rows, searchable, placeholder, searchKeys,
-		[this, weak, onPick](int i) {
-			if (!weak.lock()) return;
-			hideOptionsBox();
-			if (onPick) onPick(i);
-			restoreFocusAfterPopup();
-		},
-		[this, weak]() {
-			if (!weak.lock()) return;
-			hideOptionsBox();
-			restoreFocusAfterPopup();
-		}, searchRowH, kQuickDropSize);
-
-	optionsPopup->onDismiss = [this, weak]() {
+	const bool restoreFocus = restoreInputFocusAfterPopup_;
+	auto picked = [this, weak, onPick](int i) {
 		if (!weak.lock()) return;
-		// 点外部 / 窗口失焦：不强行把焦点抢回输入框（失焦可能是用户切到别的程序）。
-		// 输入框的编辑态由「打开时是否聚焦」决定，见 showOptionsBox 开头的记录。
+		hideOptionsBox();
+		if (onPick) onPick(i);
+		restoreFocusAfterPopup();
+	};
+	auto cancelled = [this, weak]() {
+		if (!weak.lock()) return;
+		hideOptionsBox();
+		restoreFocusAfterPopup();
+	};
+	if (searchable) {
+		// 搜索型语言下拉必须留在宿主窗口内：搜索框要拿真实键盘焦点和 IME 候选。
+		// 顶栏下方空间足够，因此同样优先向下贴着触发框展开；放不下才向上翻。
+		optionsPopup = std::make_unique<SettingUi::InlinePopup>(win, anchor, boxW + edge * 2.f, boxH);
+		auto* inner = SettingUi::frameDropdownBox(optionsPopup->box(), dpi);
+		optionsPopup->setContentRoot(inner);
+		optionsPopup->setAttachInset(1.f);
+		optionsPopup->setAttachTop(true);
+		SettingUi::popupOptionList(optionsPopup.get(), extra, options, current, itemH, itemGap,
+			rows, true, placeholder, searchKeys, picked, cancelled, searchRowH, kQuickDropSize);
+		optionsPopup->onDismiss = [this, weak]() {
+			if (!weak.lock()) return;
+			hideOptionsBox();
+		};
+		// 延迟打开：窗口内层在 open 时订阅宿主事件，不能改变当前点击事件的订阅列表。
+		auto* popup = optionsPopup.get();
+		if (auto* app = Ling::App::get()) {
+			app->dq.TryEnqueue([this, popup, weak, restoreFocus]() {
+				popup->open();
+				if (restoreFocus && weak.lock()) focusInput();
+			});
+		} else {
+			popup->open();
+			if (restoreFocus) focusInput();
+		}
+		return;
+	}
+	// 非搜索型下拉（翻译服务 / 语气）放在独立顶层窗里：默认贴着按钮向下展开；
+	// 只有屏幕工作区下方确实放不下时才向上翻。不能再像窗口内层那样被宿主底边提前逼得上弹。
+	optionsPopupTop = std::make_unique<SettingUi::Popup>(win, boxW + edge * 2.f, boxH);
+	optionsPopupTop->setAnchor(anchor);
+	optionsPopupTop->setTrigger(anchor);
+	// Popup 自带的 box 是 ScrollerBox（内层还有自己的 content），不能直接拿它当带内边距的外壳；
+	// 隐藏它，改在 body 下按与语言下拉完全相同的 frameDropdownBox 结构搭建，
+	// 这样独立顶层窗也有同样的卡片描边、popover 内底、圆角和选项悬停底。
+	optionsPopupTop->box()->hide();
+	auto* outer = optionsPopupTop->body.get();
+	outer->setFlexDirection(Ling::FlexDirection::Column);
+	auto* inner = SettingUi::frameDropdownBox(outer, dpi);
+	optionsPopupTop->setContentRoot(inner);
+	SettingUi::popupOptionList(optionsPopupTop.get(), extra, options, current, itemH, itemGap,
+		rows, false, placeholder, searchKeys, picked, cancelled, searchRowH, kQuickDropSize);
+	optionsPopupTop->onDismiss = [this, weak]() {
+		if (!weak.lock()) return;
 		hideOptionsBox();
 	};
-	// 延迟打开：窗口内层在 open 时订阅宿主事件，不能改变当前点击事件的订阅列表。
-	auto* popup = optionsPopup.get();
-	const bool restoreFocus = restoreInputFocusAfterPopup_;
+	auto* popup = optionsPopupTop.get();
 	if (auto* app = Ling::App::get()) {
 		app->dq.TryEnqueue([this, popup, weak, restoreFocus]() {
 			popup->open();
-			// 打开下拉本身不该把输入框的编辑态弄丢：按下时 TextBox 已先 blur，
-			// 这里在弹层打开后把焦点还给输入框；下拉的搜索框仍可在用户点击时接管。
 			if (restoreFocus && weak.lock()) focusInput();
 		});
 	} else {
@@ -341,16 +505,50 @@ void WinSettingQuickTranslate::restoreFocusAfterPopup()
 
 void WinSettingQuickTranslate::hideOptionsBox()
 {
-	if (!optionsPopup) return;
-	optionsPopup->hide();
-	// 析构会解绑宿主事件并移除窗口内节点；在事件回调里关闭时推迟到派发结束后执行。
+	if (!optionsPopup && !optionsPopupTop) return;
+	auto restoreAnchor = [this](Ling::Button* anchor) {
+		if (!anchor) return;
+		const bool inInput = (anchor == providerBtn || anchor == toneBtn);
+		anchor->setHoverBg(inInput ? SettingTheme::sidebarAccent : SettingTheme::popupSelBg);
+		anchor->setBg(0);
+	};
 	auto* app = Ling::App::get();
-	if (app) {
-		auto pending = std::make_shared<std::unique_ptr<SettingUi::InlinePopup>>(std::move(optionsPopup));
-		app->dq.TryEnqueue([pending]() { pending->reset(); });
-	} else {
-		optionsPopup.reset();
+	if (optionsPopup) {
+		optionsPopup->hide();
+		// 展开时锚点按钮底色被锁成悬停色，收起后恢复常态透明底与各自悬停色。
+		restoreAnchor(castAs<Ling::Button>(optionsPopup->anchorNode()));
+		// 析构会解绑宿主事件并移除窗口内节点；在事件回调里关闭时推迟到派发结束后执行。
+		if (app) {
+			auto pending = std::make_shared<std::unique_ptr<SettingUi::InlinePopup>>(std::move(optionsPopup));
+			app->dq.TryEnqueue([pending]() { pending->reset(); });
+		} else {
+			optionsPopup.reset();
+		}
 	}
+	if (optionsPopupTop) {
+		optionsPopupTop->hide();
+		restoreAnchor(optionsPopupTop->anchorButton());
+		if (app) {
+			auto pending = std::make_shared<std::unique_ptr<SettingUi::Popup>>(std::move(optionsPopupTop));
+			app->dq.TryEnqueue([pending]() { pending->reset(); });
+		} else {
+			optionsPopupTop.reset();
+		}
+	}
+}
+
+bool WinSettingQuickTranslate::closeOptionsBoxFor(Ling::Button* btn)
+{
+	// InlinePopup 的宿主按下钩子会刻意跳过「点在锚点上」，把这一下留给触发按钮做开关；
+	// 触发按钮必须自己识别“当前展开的就是我”并收起，否则展开后再点同一个下拉没反应。
+	// 独立顶层 Popup 的外部点击钩子同样把锚点上的点击留给按钮自身做开关。
+	if (!btn) return false;
+	const bool sameInline = optionsPopup && optionsPopup->anchorNode() == btn;
+	const bool sameTop = optionsPopupTop && optionsPopupTop->anchorButton() == btn;
+	if (!sameInline && !sameTop) return false;
+	hideOptionsBox();
+	restoreFocusAfterPopup();
+	return true;
 }
 
 // ============ 翻译面板 ============
@@ -419,7 +617,7 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	clearBtn->setColor(SettingTheme::textMuted);
 	clearBtn->setHoverColor(SettingTheme::textPrimary);   // 不设 hover 色会落到按钮默认的深灰
 	clearBtn->setHoverBg(SettingTheme::accent);
-	clearBtn->onClick.add([this](Ling::Button*) { clearSessions(); });
+	clearBtn->onClick.add([this](Ling::Button*) { defer([this]() { clearSessions(); }); });
 
 	auto newHistBtn = histInner->makeChild<Ling::Button>();
 	newHistBtn->setText(L"");
@@ -453,7 +651,7 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 		newPlus->setColor(SettingTheme::textSecondary);
 		newText->setColor(SettingTheme::textSecondary);
 		});
-	newHistBtn->onClick.add([this](Ling::Button*) { startNewSession(); });
+	newHistBtn->onClick.add([this](Ling::Button*) { defer([this]() { startNewSession(); }); });
 
 	histScroll = histInner->makeChild<Ling::ScrollerBox>();
 	histScroll->setFlexGrow(1.f);
@@ -549,6 +747,7 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	srcLangBtn->setBorderRadius(SettingTheme::radiusSm);
 	srcLangBtn->setHoverBg(SettingTheme::popupSelBg);   // 与其它下拉触发框一致
 	srcLangBtn->onClick.add([this](Ling::Button* btn) {
+		if (closeOptionsBoxFor(btn)) return;
 		if (optionsPopup) return;
 		showLangBox(btn, false);
 		});
@@ -593,6 +792,7 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	tgtLangBtn->setBorderRadius(SettingTheme::radiusSm);
 	tgtLangBtn->setHoverBg(SettingTheme::popupSelBg);   // 与其它下拉触发框一致
 	tgtLangBtn->onClick.add([this](Ling::Button* btn) {
+		if (closeOptionsBoxFor(btn)) return;
 		if (optionsPopup) return;
 		showLangBox(btn, true);
 		});
@@ -685,8 +885,11 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	providerBtn->setPadding(10.f, 0, 10.f, 0);
 	providerBtn->setFlexShrink(1.f);   // 允许收缩：窄窗时压缩到可用宽度，不被剪裁
 	providerBtn->setBorderRadius(SettingTheme::radiusSm);
-	providerBtn->setHoverBg(SettingTheme::popupSelBg);   // 与其它下拉触发框一致
+	// 工具行位于 secondary 输入框内；普通下拉的 popupSelBg 与输入框底相同，悬停看不出来。
+	// 用更高一档的悬停底色（深色主题 #404040），与输入框有清晰明度差。
+	providerBtn->setHoverBg(SettingTheme::sidebarAccent);
 	providerBtn->onClick.add([this](Ling::Button* btn) {
+		if (closeOptionsBoxFor(btn)) return;
 		if (optionsPopup) return;
 		showProviderBox(btn);
 		});
@@ -701,8 +904,9 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	toneBtn->setPadding(10.f, 0, 10.f, 0);
 	toneBtn->setFlexShrink(1.f);
 	toneBtn->setBorderRadius(SettingTheme::radiusSm);
-	toneBtn->setHoverBg(SettingTheme::popupSelBg);
+	toneBtn->setHoverBg(SettingTheme::sidebarAccent);   // 同上：输入框内下拉统一用 #404040 悬停底
 	toneBtn->onClick.add([this](Ling::Button* btn) {
+		if (closeOptionsBoxFor(btn)) return;
 		if (optionsPopup) return;
 		showToneBox(btn);
 		});
@@ -723,9 +927,18 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	sendBtn = toolRow->makeChild<Ling::Node>();
 	sendBtn->setWidth(36.f);
 	sendBtn->setHeight(36.f);
-	sendBtn->setBorderRadius(SettingTheme::radiusFull);
+	// 圆形底不再用 Node 的圆角裁剪（1× 抗锯齿会有台阶），改由 4× 超采样 Canvas 绘制，
+	// 与胶囊开关同一套做法；图标 Label 叠在 Canvas 之上。
+	sendBtn->setBorderRadius(0.f);
+	sendBtn->setBg(0);
 	sendBtn->setJustifyContent(Ling::Justify::Center);   // 图标居中：普通 Node 默认从左上角开始排
 	sendBtn->setAlignItems(Ling::Align::Center);
+	sendBg = sendBtn->makeChild<SettingUi::SoftCircleCanvas>();
+	sendBg->setPositionType(Ling::Position::Absolute);
+	sendBg->setPosition(Ling::Edge::Left, 0.f);
+	sendBg->setPosition(Ling::Edge::Top, 0.f);
+	sendBg->setSizePercent(100.f, 100.f);
+	sendBg->fillColor = SettingTheme::contentBorderHover;
 	sendIcon = sendBtn->makeChild<Ling::Label>();
 	sendIcon->setText(Icon::Send2);
 	sendIcon->setFontFamily(Icon::Family);
@@ -736,10 +949,27 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	auto weak = getWeakThis();
 	input->onTextChanged.add([this, weak](Ling::TextBox*, const std::wstring& val) {
 		if (!weak.lock()) return;
+		if (!suppressUndoRecord_ && val != lastInputText_) {
+			std::wstring content = val;
+			const bool trailingNewline = !content.empty()
+				&& (content.back() == L'\r' || content.back() == L'\n');
+			if (trailingNewline) {
+				while (!content.empty() && (content.back() == L'\r' || content.back() == L'\n')) content.pop_back();
+			}
+			// 回车产生的末尾换行只是提交动作，不单独作为撤销步骤；如果粘贴带来了新正文，
+			// 仍要先保存粘贴前的快照，撤销才能回到粘贴前。
+			if (!trailingNewline || content != lastInputText_) {
+				undoStack_.push_back(lastInputText_);
+				if (undoStack_.size() > 256) undoStack_.erase(undoStack_.begin());
+				redoStack_.clear();
+				lastInputText_ = content;
+			}
+		}
 		updateSendBtn();   // 有无输入 / 当前服务是否正在翻 → 切换发送按钮配色
 		// 输入字数（Label::setText 内部会刷新窗口）
 		if (counterLab)
 			counterLab->setText(std::to_wstring(val.size()) + L" / 5000");
+		if (suppressUndoRecord_) return;   // 程序化回填/撤销：不再递归触发提交
 		if (val.empty()) return;
 		wchar_t last = val.back();
 		if (last != L'\r' && last != L'\n') return;
@@ -748,11 +978,13 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 		// 当前服务正在翻：回车不发送、也不清空输入，只去掉这次回车敲进去的换行。
 		// 换到别的服务后这条限制自然解除（请求按服务区分）。
 		if (providerBusy(Setting::get()->getTranslateProvider())) {
-			input->setText(t);
+			setInputTextProgrammatic(t, false);
 			return;
 		}
-		input->setText(L"");
-		doTranslate(t);
+		// 先同步清空输入，再在本次按键派发结束后新建消息节点：
+		// 直接销毁可选文本节点会把正在派发按键/鼠标事件的 Text 回调变成悬空指针。
+		setInputTextProgrammatic(L"", true);
+		defer([this, t]() { doTranslate(t); });
 		});
 
 	refreshTopBar();
@@ -777,15 +1009,17 @@ bool WinSettingQuickTranslate::canSendNow()
 }
 
 // 发送按钮配色：无输入、或**当前所选服务**正在翻译 = 置灰（不可发送）；
-// 有输入 = #0FDC78 底 + 白图标。翻译请求按服务区分：换到别的服务立刻就能发。
+// 有输入 = 官方绿底 + 白图标。翻译请求按服务区分：换到别的服务立刻就能发。
 void WinSettingQuickTranslate::updateSendBtn()
 {
 	if (!sendBtn) return;
 	const bool canSend = canSendNow();
-	// 置灰底色要和输入框底色（secondary）区分开：浅色下 secondary 与 popupSelBg 同为 #F5F4F4，
-	// 直接复用会让圆形按钮整块消失，所以按主题各取一档。
-	const uint32_t disabledBg = SettingTheme::isDark() ? 0x424242FF : 0xDDDDDDFF;
-	sendBtn->setBg(canSend ? 0x0FDC78FF : disabledBg);
+	// 置灰底色用比 secondary 强一档的 neutral 令牌，发送态用官方绿。
+	const uint32_t disabledBg = SettingTheme::contentBorderHover;
+	if (sendBg) {
+		sendBg->fillColor = canSend ? SettingTheme::accentGreen : disabledBg;
+		sendBg->paint();
+	}
 	if (sendIcon) sendIcon->setColor(canSend ? 0xFFFFFFFF : SettingTheme::textMuted);
 }
 
@@ -964,7 +1198,47 @@ Ling::Label* WinSettingQuickTranslate::makeSelectableText(Ling::Node* parent,
 	return label;
 }
 
-Ling::Node* WinSettingQuickTranslate::appendBubble(const std::wstring& role, const std::wstring& text)
+void WinSettingQuickTranslate::appendWrappedText(Ling::Node* bubble, const std::wstring& text, uint32_t color)
+{
+	if (!bubble) return;
+	if (text.empty()) {
+		makeSelectableText(bubble, L"", 13.f, color);
+		return;
+	}
+	for (size_t pos = 0; pos < text.size();) {
+		size_t end = (std::min)(text.size(), pos + kDisplayChunkChars);
+		if (end < text.size()) {
+			// 不拆 UTF-16 代理对；优先在换行或空白/标点处断开，避免把单词拆到两个 Label。
+			if (end > pos && text[end - 1] >= 0xD800 && text[end - 1] <= 0xDBFF) --end;
+			const size_t nl = text.rfind(L'\n', end - 1);
+			if (nl != std::wstring::npos && nl > pos) {
+				end = nl + 1;
+			}
+			else {
+				const size_t sp = text.find_last_of(L" \t，。；、！？,.;!?", end - 1);
+				if (sp != std::wstring::npos && sp + 1 > pos + kDisplayChunkChars / 2) end = sp + 1;
+			}
+			if (end <= pos) end = (std::min)(text.size(), pos + kDisplayChunkChars);
+		}
+		std::wstring raw = text.substr(pos, end - pos);
+		// 不把排版换行写进文本本身：Label 只保存原始内容，换行交给 DWrite 按当前宽度完成。
+		// 这样选中复制不会多出回车；拖动宽度时只改标签宽度，不需要重写文本。
+		float naturalW = bubbleMaxW_;
+		if (auto layout = Ling::D2D::makeTextLayout(raw, 13.f * win->dpi)) {
+			DWRITE_TEXT_METRICS m{};
+			if (SUCCEEDED(layout->GetMetrics(&m)))
+				naturalW = (std::ceil(m.width) + 1.f) / win->dpi;
+		}
+		auto* label = makeSelectableText(bubble, raw, 13.f, color);
+		if (label) {
+			label->setWidth((std::min)(bubbleMaxW_, naturalW));
+			reflowTexts.push_back({ label, naturalW, label->getWeakThis() });
+		}
+		pos = end;
+	}
+}
+
+Ling::Node* WinSettingQuickTranslate::appendBubble(const std::wstring& role, const std::wstring& text, bool loading)
 {
 	// 一条消息 = block（整宽，Column）：上面右/左对齐的气泡行，下面挂释义卡（字典模式）
 	auto block = msgList->makeChild<Ling::Node>();
@@ -991,47 +1265,37 @@ Ling::Node* WinSettingQuickTranslate::appendBubble(const std::wstring& role, con
 		bubble->setBg(SettingTheme::secondary);
 	}
 
-	// 译文 + 开了字典模式 → 词元流（英文单词可点），否则单标签
-	if (role != L"user" && dictModeOn()) {
+	// “翻译中”占位：文字本体和三个点分开。三个点始终占据布局宽度、只做透明度动画，
+	// 因此逐点出现时气泡宽度和排版不会跳动。
+	if (role != L"user" && loading) {
+		auto* line = bubble->makeChild<Ling::Node>();
+		line->setFlexDirection(Ling::FlexDirection::Row);
+		line->setAlignItems(Ling::Align::Center);
+		auto* base = line->makeChild<Ling::Label>();
+		base->setFontSize(13.f);
+		base->setColor(SettingTheme::textPrimary);
+		base->setText(translatingBase());
+		for (int i = 0; i < 3; ++i) {
+			auto* dot = line->makeChild<Ling::Label>();
+			dot->setFontSize(13.f);
+			dot->setColor(SettingTheme::textPrimary);
+			dot->setText(L".");
+			dot->visual.Opacity(0.f);
+		}
+	}
+	// 译文 + 开了字典模式 → 词元流（英文单词可点），否则单标签。
+	else if (role != L"user" && dictModeOn() && text.size() <= kDictMaxTextChars) {
 		buildResultContent(bubble, block, text);
 	}
 	else {
-		makeSelectableText(bubble, wrapText(text, bubbleMaxW_), 13.f,
+		appendWrappedText(bubble, text,
 			role == L"user" ? SettingTheme::primaryForeground : SettingTheme::textPrimary);
 	}
-	// 译文气泡带复制按钮；「翻译中…」的占位气泡等结果回来再挂（见 updateBubble）
-	if (role != L"user" && text != Lang::get(L"quick.translating"))
+	// 译文气泡带复制按钮；「翻译中」的占位气泡等结果回来后再挂。
+	if (role != L"user" && !loading)
 		appendCopyButton(bubble, text);
-	scrollToBottom();
 	updateWelcome();
 	return bubble;
-}
-
-void WinSettingQuickTranslate::updateBubble(Ling::Node* bubble, const std::wstring& text)
-{
-	if (!bubble) return;
-	// 消息 block = row(气泡) 的父节点
-	Ling::Node* block = (bubble->parent ? bubble->parent->parent : nullptr);
-	// 内容重建 → 挂在该条上的释义卡一并失效
-	if (dictCard && block && dictCard->parent == block) resetDictState();
-	// 旧的复制按钮是气泡的兄弟节点（row 的第二个子节点），一并摘掉，避免反复回填时堆叠
-	if (auto* row = bubble->parent) {
-		while (row->children.size() > 1)
-			row->removeChild(row->children.back().get());
-	}
-	while (!bubble->children.empty())
-		bubble->removeChild(bubble->children.back().get());
-	dictViews.erase(std::remove_if(dictViews.begin(), dictViews.end(),
-		[&](const DictTextView& v) { return v.block == block; }), dictViews.end());
-	if (dictModeOn() && block) {
-		buildResultContent(bubble, block, text);
-	}
-	else {
-		makeSelectableText(bubble, wrapText(text, bubbleMaxW_), 13.f,
-			SettingTheme::textPrimary);
-	}
-	appendCopyButton(bubble, text);
-	scrollToBottom();
 }
 
 // 译文气泡右侧的复制按钮：默认隐藏，鼠标停悬到这条结果所在行才显示。
@@ -1294,6 +1558,7 @@ void WinSettingQuickTranslate::fillDictCard(Ling::Node* card, const DictEntry& e
 	if (!e.ok) {
 		addLab(e.error.empty() ? Lang::get(L"setting.dictNotFound") : e.error, 12.f,
 			SettingTheme::textMuted, 0.f);
+		installCursorHandler();
 		return;
 	}
 	std::wstring head = e.word;
@@ -1311,6 +1576,7 @@ void WinSettingQuickTranslate::fillDictCard(Ling::Node* card, const DictEntry& e
 	}
 	for (auto& p : e.phrases)
 		addLab(p.zh.empty() ? p.en : (p.en + L"    " + p.zh), 11.f, SettingTheme::textMuted, 3.f);
+	installCursorHandler();
 }
 
 void WinSettingQuickTranslate::resetDictState()
@@ -1325,8 +1591,181 @@ void WinSettingQuickTranslate::resetDictState()
 
 void WinSettingQuickTranslate::scrollToBottom()
 {
-	win->refresh();
+	// 新气泡刚插入时 Yoga 还没重算 content 高度；先同步布局，否则 getMaxScrollY()
+	// 仍是旧内容的底部，长消息就会停在顶部（只滚到了上一条的末尾）。
+	win->layout();
 	if (msgScroll) msgScroll->scrollTo(msgScroll->getMaxScrollY());
+	win->refresh();
+}
+
+void WinSettingQuickTranslate::installCursorHandler()
+{
+	if (!win) return;
+	if (cursorSubscribed_) {
+		win->onCursor.remove(cursorTok);
+		cursorSubscribed_ = false;
+	}
+	auto weak = getWeakThis();
+	cursorTok = win->onCursor.add([this, weak](bool* handled) {
+		if (weak.lock()) updateCursor(handled);
+	});
+	cursorSubscribed_ = true;
+}
+
+void WinSettingQuickTranslate::updateCursor(bool* handled)
+{
+	if (!win || !win->hwnd) return;
+	POINT p{};
+	if (!GetCursorPos(&p)) return;
+	ScreenToClient(win->hwnd, &p);
+	// 发送按钮是普通 Node，按可用状态给手型/箭头；其余按钮统一手型。
+	if (sendBtn && sendBtn->isPosIn(p) && sendBtn->visual.IsVisible()) {
+		SetCursor(LoadCursorW(nullptr, canSendNow() ? IDC_HAND : IDC_ARROW));
+		if (handled) *handled = true;
+		return;
+	}
+	if (win->body && visibleButtonAt(win->body.get(), p)) {
+		SetCursor(LoadCursorW(nullptr, IDC_HAND));
+		if (handled) *handled = true;
+	}
+}
+
+void WinSettingQuickTranslate::layout()
+{
+	Ling::Node::layout();
+	if (!msgScroll || !win || win->dpi <= 0.f) return;
+	const float viewW = msgScroll->w / win->dpi;
+	if (viewW < 80.f) return;
+	// 消息行里除了正文外，还固定有：滚动条让位、气泡左右内边距、复制按钮和间距。
+	const float avail = (std::max)(120.f, viewW - (compact_ ? 6.f : 0.f) - 16.f - 36.f);
+	if (std::abs(avail - bubbleMaxW_) < 0.5f) return;
+	bubbleMaxW_ = avail;
+	// 拖动窗口时 WM_SIZE 连续触发。只保留一个下一帧的重排任务，不再每次重置防抖；
+	// 否则持续拖动期间定时器永远被推后，正文只在松手后跳一次。
+	if (win->hwnd && !reflowScheduled_) {
+		reflowScheduled_ = true;
+		win->setTimer(16, kReflowTimerId);
+	}
+}
+
+void WinSettingQuickTranslate::clearMessageView()
+{
+	if (!msgList) return;
+	while (!msgList->children.empty())
+		msgList->removeChild(msgList->children.back().get());
+	resetDictState();
+	dictViews.clear();
+	copyHosts.clear();
+	loadingViews.clear();
+	reflowTexts.clear();
+}
+
+bool WinSettingQuickTranslate::isRequestPending(int reqId) const
+{
+	for (const auto& p : pending)
+		if (p.id == reqId) return true;
+	return false;
+}
+
+void WinSettingQuickTranslate::renderCurrentSession(bool scrollBottom)
+{
+	if (!msgList || !msgScroll || !win) return;
+	const float prevY = msgScroll->getScrollY();
+	const float prevMax = msgScroll->getMaxScrollY();
+	const bool wasAtBottom = prevMax <= 1.f || prevMax - prevY <= 4.f * win->dpi;
+	clearMessageView();
+	if (Session* s = currentSession()) {
+		for (auto& m : s->msgs) {
+			const bool loading = m.role != L"user" && isRequestPending(m.reqId);
+			auto* bubble = appendBubble(m.role, m.content, loading);
+			if (!loading || !bubble) continue;
+			if (bubble->children.empty()) continue;
+			auto* line = bubble->children.front().get();
+			LoadingView view;
+			view.alive = bubble->getWeakThis();
+			for (size_t i = 0; i < 3 && i + 1 < line->children.size(); ++i)
+				view.dots[i] = static_cast<Ling::Label*>(line->children[i + 1].get());
+			loadingViews.push_back(view);
+		}
+	}
+	updateWelcome();
+	if (scrollBottom || wasAtBottom) {
+		scrollToBottom();
+	}
+	else {
+		win->layout();
+		msgScroll->scrollTo((std::min)(prevY, msgScroll->getMaxScrollY()));
+		win->refresh();
+	}
+	// 新建的消息文本会注册自己的 I 型光标处理；把页面这层排到它们之后，
+	// 这样指针在按钮上时，始终以当前位置真正命中的按钮为准。
+	installCursorHandler();
+}
+
+void WinSettingQuickTranslate::startTranslatingAnimation()
+{
+	if (pending.empty()) {
+		stopTranslatingAnimation();
+		return;
+	}
+	if (loadingAnimRunning_) return;
+	loadingAnimRunning_ = true;
+	loadingAnimStart_ = GetTickCount64();
+	win->setTimer(16, kLoadingTimerId);
+	animateTranslating();
+}
+
+void WinSettingQuickTranslate::stopTranslatingAnimation()
+{
+	if (loadingAnimRunning_) {
+		win->killTimer(kLoadingTimerId);
+		loadingAnimRunning_ = false;
+	}
+	loadingAnimStart_ = 0;
+}
+
+void WinSettingQuickTranslate::animateTranslating()
+{
+	if (pending.empty()) {
+		stopTranslatingAnimation();
+		return;
+	}
+	std::erase_if(loadingViews, [](const LoadingView& v) { return v.alive.expired(); });
+	if (loadingViews.empty()) return;
+	const float t = static_cast<float>((GetTickCount64() - loadingAnimStart_) % 1500);
+	const float fadeOut = 1.f - smoothStep((t - 1100.f) / 180.f);
+	for (auto& v : loadingViews) {
+		for (int i = 0; i < 3; ++i) {
+			if (!v.dots[i]) continue;
+			const float appear = smoothStep((t - i * 180.f) / 160.f);
+			v.dots[i]->visual.Opacity(appear * fadeOut);
+		}
+	}
+}
+
+void WinSettingQuickTranslate::reflowMessages()
+{
+	win->killTimer(kReflowTimerId);
+	reflowScheduled_ = false;
+	if (!msgList || !msgScroll || !win) return;
+	// 字典模式会把词边界直接写进文本，需按新宽度重建词元；普通消息只改标签文本。
+	if (dictModeOn()) {
+		renderCurrentSession(false);
+		return;
+	}
+	const float prevY = msgScroll->getScrollY();
+	const float prevMax = msgScroll->getMaxScrollY();
+	const bool wasAtBottom = prevMax <= 1.f || prevMax - prevY <= 4.f * win->dpi;
+	std::erase_if(reflowTexts, [](const ReflowText& r) { return r.alive.expired(); });
+	for (auto& r : reflowTexts) {
+		if (!r.label) continue;
+		const float target = (std::min)(bubbleMaxW_, r.naturalWidth);
+		if (std::abs(r.label->w / win->dpi - target) > 0.1f) r.label->setWidth(target);
+	}
+	win->layout();
+	if (wasAtBottom) msgScroll->scrollTo(msgScroll->getMaxScrollY());
+	else msgScroll->scrollTo((std::min)(prevY, msgScroll->getMaxScrollY()));
+	win->refresh();
 }
 
 void WinSettingQuickTranslate::updateWelcome()
@@ -1347,7 +1786,7 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 	if (providerBusy(provider)) return;
 	std::wstring text = trim(preset.empty() && input ? input->getText() : preset);
 	if (text.empty()) return;
-	if (input) input->setText(L"");
+	setInputTextProgrammatic(L"", true);
 
 	Session* s = currentSession();
 	if (!s) { startNewSession(); s = currentSession(); if (!s) return; }
@@ -1358,15 +1797,16 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 	s->msgs.push_back(um);
 	if (s->title.empty())
 		s->title = text.size() > 24 ? text.substr(0, 24) : text;
-	appendBubble(L"user", text);
 
 	Msg am;
 	am.role = L"assistant";
 	am.reqId = nextReqId++;
 	s->msgs.push_back(am);
 	const int reqId = am.reqId;
-	Ling::Node* bubble = appendBubble(L"assistant", Lang::get(L"quick.translating"));
-	pending.push_back(PendingReq{ reqId, provider, bubble });
+	const std::wstring sessionId = s->id;
+	pending.push_back(PendingReq{ reqId, provider, sessionId });
+	renderCurrentSession();   // 用户消息和占位气泡一起算完高度，再滚到最新一行
+	startTranslatingAnimation();
 	updateSendBtn();   // 当前服务在翻：按钮置灰（换到别的服务会重新变绿）
 	saveSessions();
 	refreshHistoryList();
@@ -1376,6 +1816,10 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 	req.sourceLang = Setting::get()->getTranslateSourceLang();
 	req.targetLang = Setting::get()->getTranslateTargetLang();
 	req.provider = provider;
+	// 快捷翻译的目标语言下拉只有具体语种、没有「自动」：用户看到什么目标就翻成什么。
+	// 即使离线词表的源语判断有误（如将德语判为英语），也不能因此把目标语言改为中文。
+	req.lockTarget = !req.targetLang.empty()
+		&& _wcsicmp(req.targetLang.c_str(), L"auto") != 0;
 	// 语气只对微软在线翻译有意义
 	if (_wcsicmp(provider.c_str(), TranslateProvider::Microsoft) == 0)
 		req.tone = Setting::get()->getTranslateMsTone();
@@ -1387,20 +1831,25 @@ void WinSettingQuickTranslate::doTranslate(const std::wstring& preset)
 			if (!weak.lock()) return;
 			auto it = std::find_if(pending.begin(), pending.end(),
 				[reqId](const PendingReq& p) { return p.id == reqId; });
-			if (it == pending.end()) return;   // 这条已不在等待（正常不会发生）
-			Ling::Node* bubble = it->bubble;
+			if (it == pending.end()) return;   // 会话被删或页面已切换丢弃，不再回填
+			const std::wstring sid = it->sessionId;
 			pending.erase(it);
-			updateSendBtn();
-			if (Session* s = currentSession()) {
+			if (Session* s = [&]() -> Session* {
+				for (auto& x : sessions) if (x.id == sid) return &x;
+				return nullptr;
+			}()) {
 				for (auto& m : s->msgs) {
 					if (m.reqId != reqId) continue;
 					m.content = r.ok ? r.text
 						: (r.error.empty() ? Lang::get(L"quick.error") : r.error);
-					updateBubble(bubble, m.content);
 					break;
 				}
 			}
-			scrollToBottom();
+			if (pending.empty()) stopTranslatingAnimation();
+			updateSendBtn();
+			// 结果更新到所属会话的数据；只有仍在该会话时才重建消息。新建/切换会话后，
+			// 旧请求回来不会碰到已经销毁的气泡指针。
+			if (sid == curId) renderCurrentSession();
 			saveSessions();
 			refreshHistoryList();
 			});
@@ -1508,57 +1957,62 @@ void WinSettingQuickTranslate::refreshHistoryList()
 		const bool sel = s.id == curId;
 		row->setBg(sel ? SettingTheme::accent : 0);
 
-		// 标题/时间：整行可点（切换会话），不做自己的悬停底色
+		// 标题优先占满左侧；右侧固定宽度留给相对时间/删除键，避免悬停时整行抖动。
+		const float contentW = histW_ - 2.f * (compact_ ? 12.f : 20.f);
+		const float tailW = 40.f;
+		const float itemPad = compact_ ? 4.f : 6.f;
+		const float titleMaxW = (std::max)(24.f, contentW - tailW - itemPad * 2.f - 2.f);
 		auto* item = row->makeChild<Ling::Button>();
 		const std::wstring label = empty ? Lang::get(L"quick.untitled") : s.title;
-		item->setText(fmtStamp(s.ts) + L"  " + fitTitle(label, compact_ ? 5 : 9));
+		item->setText(fitTitleWidth(label, titleMaxW, win->dpi));
 		item->setFlexGrow(1.f);
 		item->setFlexShrink(1.f);
 		item->setHeightPercent(100.f);
 		item->setFlexDirection(Ling::FlexDirection::Row);
 		item->setJustifyContent(Ling::Justify::Start);
 		item->setAlignItems(Ling::Align::Center);
-		item->setPadding(compact_ ? 6.f : 8.f, 0, compact_ ? 6.f : 8.f, 0);
+		item->setPadding(itemPad, 0, itemPad, 0);
 		item->setBorderRadius(SettingTheme::radiusSm);
 		item->setColor(sel ? SettingTheme::textPrimary : SettingTheme::textSecondary);
-		item->setHoverBg(0);   // 条目本身不做悬停底色
-		item->setHoverColor(sel ? SettingTheme::textPrimary : SettingTheme::textSecondary);   // 悬停不改文字颜色
+		item->setHoverBg(0);   // 悬停底色由整行统一绘制
+		item->setHoverColor(sel ? SettingTheme::textPrimary : SettingTheme::textSecondary);
 		std::wstring sid = s.id;
 		item->onClick.add([this, sid](Ling::Button*) {
-			// 有请求在跑时不切会话：每条请求的结果要回填到它自己的气泡，消息列表不能重建
-			if (anyBusy()) return;
-			loadSession(sid);
-			if (histOpen) toggleHistory();   // 选中后收起侧栏
+			defer([this, sid]() {
+				loadSession(sid);
+				if (histOpen) toggleHistory();   // 选中后收起侧栏
+			});
 			});
 
-		// 删除键默认隐藏，悬停该行时显示（见 onMouseMove）
-		auto* del = row->makeChild<Ling::Button>();
-		del->setText(Icon::Remove);
-		del->setFontFamily(Icon::Family);
-		del->setFontSize(Icon::DropSize);   // 较行内图标小一档
-		del->setWidth(20.f);
-		del->setHeight(20.f);
-		del->setMarginRight(compact_ ? 4.f : 6.f);   // 与上下留白一致：行高 32、按钮 20，上下各 6
-		del->setColor(SettingTheme::textMuted);
-		del->setHoverBg(0);   // 悬停不加底色，仅图标变红
-		del->setHoverColor(SettingTheme::destructive);
-		del->visual.IsVisible(false);
-		del->onClick.add([this, sid](Ling::Button*) { deleteSession(sid); });
-		histRows.push_back({ row, del });
+		// 行尾同一个按钮：平时显示相对时间，悬停整行时变成删除键（见 onMouseMove）。
+		auto* tail = row->makeChild<Ling::Button>();
+		const std::wstring timeText = fmtRelative(s.ts);
+		tail->setText(timeText);
+		tail->setFontSize(11.f);
+		tail->setWidth(tailW);
+		tail->setHeightPercent(100.f);
+		tail->setColor(SettingTheme::textMuted);
+		tail->setHoverColor(SettingTheme::textMuted);
+		tail->setHoverBg(0);
+		tail->onClick.add([this, sid](Ling::Button*) { defer([this, sid]() { deleteSession(sid); }); });
+		histRows.push_back({ row, tail, timeText, sel, false });
 	}
 }
 
 // 删除单个历史条目：删除后立即保存；若删的是当前会话，同时清空消息区
 void WinSettingQuickTranslate::deleteSession(const std::wstring& id)
 {
-	if (anyBusy()) return;
 	sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
 		[&](const Session& s) { return s.id == id; }), sessions.end());
+	const size_t before = pending.size();
+	std::erase_if(pending, [&](const PendingReq& p) { return p.sessionId == id; });
+	if (pending.size() != before) {
+		if (pending.empty()) stopTranslatingAnimation();
+		updateSendBtn();
+	}
 	if (curId == id) {
 		curId.clear();
-		while (!msgList->children.empty()) {
-			msgList->removeChild(msgList->children.back().get());
-		}
+		renderCurrentSession();
 	}
 	saveSessions();
 	refreshHistoryList();
@@ -1571,23 +2025,12 @@ void WinSettingQuickTranslate::loadSession(const std::wstring& id)
 	for (auto& s : sessions) if (s.id == id) { target = &s; break; }
 	if (!target) return;
 	curId = id;
-	// 重建气泡
-	while (!msgList->children.empty()) {
-		msgList->removeChild(msgList->children.back().get());
-	}
-	resetDictState();
-	dictViews.clear();
-	for (auto& m : target->msgs) {
-		appendBubble(m.role, m.content);
-	}
+	renderCurrentSession();
 	refreshHistoryList();
-	scrollToBottom();
-	updateWelcome();
 }
 
 void WinSettingQuickTranslate::startNewSession()
 {
-	if (anyBusy()) return;
 	// 已经有一个空会话（还没输入/输出）时，直接切到它，不再重复新建
 	for (auto& s : sessions) {
 		if (s.title.empty() && s.msgs.empty()) {
@@ -1602,29 +2045,21 @@ void WinSettingQuickTranslate::startNewSession()
 		std::chrono::system_clock::now().time_since_epoch()).count();
 	sessions.push_back(ns);
 	curId = ns.id;
-	while (!msgList->children.empty()) {
-		msgList->removeChild(msgList->children.back().get());
-	}
-	resetDictState();
-	dictViews.clear();
-	if (input) input->setText(L"");
+	setInputTextProgrammatic(L"", true);
+	renderCurrentSession();
 	saveSessions();   // 空会话一并保存，重启后仍可回到该条目
 	if (histOpen) toggleHistory();   // 新建后收起侧栏
 	refreshHistoryList();
-	scrollToBottom();
-	updateWelcome();
 }
 
 void WinSettingQuickTranslate::clearSessions()
 {
-	if (anyBusy()) return;
 	sessions.clear();
 	curId.clear();
-	while (!msgList->children.empty()) {
-		msgList->removeChild(msgList->children.back().get());
-	}
-	resetDictState();
-	dictViews.clear();
+	pending.clear();
+	stopTranslatingAnimation();
+	updateSendBtn();
+	renderCurrentSession();
 	saveSessions();
 	refreshHistoryList();
 	updateWelcome();
@@ -1708,28 +2143,6 @@ std::wstring WinSettingQuickTranslate::trim(std::wstring s)
 	if (a == std::wstring::npos) return {};
 	auto b = s.find_last_not_of(L" \t\r\n");
 	return s.substr(a, b - a + 1);
-}
-
-std::wstring WinSettingQuickTranslate::wrapText(const std::wstring& text, float maxW)
-{
-	if (text.empty()) return text;
-	auto layout = Ling::D2D::makeTextLayout(text, 13.f * win->dpi, maxW * win->dpi, FLT_MAX);
-	if (!layout) return text;
-	DWRITE_TEXT_METRICS m{};
-	if (FAILED(layout->GetMetrics(&m)) || m.lineCount <= 1) return text;
-	std::vector<DWRITE_LINE_METRICS> lines(m.lineCount);
-	UINT32 actual = 0;
-	if (FAILED(layout->GetLineMetrics(lines.data(), (UINT32)lines.size(), &actual)) || actual == 0)
-		return text;
-	std::wstring out;
-	size_t pos = 0;
-	for (UINT32 i = 0; i < actual; i++) {
-		if (i) out += L'\n';
-		if (lines[i].length > 0) out += text.substr(pos, lines[i].length);
-		pos += lines[i].length;
-	}
-	if (pos < text.size()) out += text.substr(pos);
-	return out;
 }
 
 WinSettingQuickTranslate::Session* WinSettingQuickTranslate::currentSession()

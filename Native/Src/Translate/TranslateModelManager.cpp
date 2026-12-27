@@ -4,6 +4,7 @@
 #include "TranslateLangs.h"
 #include "TranslatePackTable.h"
 #include "../Ocr/PluginPaths.h"
+#include "../Ocr/OcrPackFetch.h"
 #include "../Net/HttpClient.h"
 #include <thread>
 #include <vector>
@@ -18,6 +19,9 @@ namespace {
 	// bergamot 引擎来自 BergamotTranslatorsSharp —— nupkg 本质是个 zip
 	const std::wstring kBergamotNupkg =
 		L"https://api.nuget.org/v3-flatcontainer/bergamottranslatorsharp/0.5.1/bergamottranslatorsharp.0.5.1.nupkg";
+	// compact-fasttext 的 lid.176.ftz 数据表，随离线语言包按需下载，不编入主程序。
+	const std::wstring kLidModelUrl =
+		L"https://github.com/CM-idea/SnowAir/raw/main/Native/Models/fasttext_lid.bin";
 
 	struct PairSpec {
 		std::wstring pairId;
@@ -226,6 +230,29 @@ alignment: soft
 		std::filesystem::remove_all(tmp, ec);
 		return false;
 	}
+
+	bool downloadLidModel(const std::filesystem::path& dest,
+		const std::function<void(uint64_t, uint64_t)>& onProgress)
+	{
+		if (ftlid_model_check_file(dest.c_str())) return true;
+		auto tmp = dest;
+		tmp += L".download";
+		std::error_code ec;
+		for (const auto& url : OcrPackFetch::githubMirrors(kLidModelUrl)) {
+			std::filesystem::remove(tmp, ec);
+			if (!SnowHttp::downloadFile(url, tmp, onProgress)) continue;
+			if (!ftlid_model_check_file(tmp.c_str())) {
+				std::filesystem::remove(tmp, ec);
+				continue;
+			}
+			std::filesystem::remove(dest, ec);
+			std::filesystem::rename(tmp, dest, ec);
+			if (!ec) return true;
+			std::filesystem::remove(tmp, ec);
+		}
+		std::filesystem::remove(tmp, ec);
+		return false;
+	}
 }
 
 TranslateModelManager& TranslateModelManager::instance()
@@ -239,6 +266,11 @@ bool TranslateModelManager::isDllInstalled() const
 	std::error_code ec;
 	auto dll = PluginPaths::bergamotDll();
 	return std::filesystem::is_regular_file(dll, ec) && std::filesystem::file_size(dll, ec) > 8ull * 1024 * 1024;
+}
+
+bool TranslateModelManager::isLidModelInstalled() const
+{
+	return ftlid_model_check_file(PluginPaths::translateLidModel().c_str()) != 0;
 }
 
 bool TranslateModelManager::isBranchInstalled(const std::wstring& pairId) const
@@ -331,7 +363,8 @@ void TranslateModelManager::download(const std::wstring& packId,
 		// （用户反馈"下载卡到 13%"），实际是下载完在整包解压、还不上报进度。
 		const size_t wDllDown = self.isDllInstalled() ? 0 : 6;
 		const size_t wDllExtract = self.isDllInstalled() ? 0 : 2;
-		size_t totalFiles = wDllDown + wDllExtract;
+		const size_t wLidDown = self.isLidModelInstalled() ? 0 : 1;
+		size_t totalFiles = wDllDown + wDllExtract + wLidDown;
 		for (const auto& pr : pack->pairs)
 			totalFiles += 2 + (!pr.vocabGz.empty() ? 1 : 0)
 				+ (!pr.srcVocabGz.empty() ? 1 : 0) + (!pr.trgVocabGz.empty() ? 1 : 0);
@@ -379,7 +412,26 @@ void TranslateModelManager::download(const std::wstring& packId,
 			report(0.f);
 		}
 
-		// 2) 每个语言对的模型（.gz → 解压成 .bin/.spm）
+		// 2) 共享语种识别模型：所有离线语言包共用一份，缺失时随本次语言包一起下载。
+		if (wLidDown) {
+			st.stage = 2;
+			st.item.clear();
+			st.got = st.total = 0;
+			report(0.f);
+			if (!downloadLidModel(PluginPaths::translateLidModel(), [&](uint64_t g, uint64_t t) {
+					st.got = g;
+					st.total = t;
+					report(t ? (float)g / (float)t : 0.f);
+				})) {
+				if (done) done(false, L"离线语种识别模型下载失败，请检查网络后重试");
+				return;
+			}
+			step += wLidDown;
+			st.got = st.total = 0;
+			report(0.f);
+		}
+
+		// 3) 每个语言对的模型（.gz → 解压成 .bin/.spm）
 		for (const auto& pr : pack->pairs) {
 			auto pairDir = models / pr.pairId;
 			std::filesystem::create_directories(pairDir, ec);

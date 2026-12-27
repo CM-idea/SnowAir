@@ -39,13 +39,13 @@ namespace ToolbarTheme
 	inline constexpr float sliderValueWidth{ 28.f };
 	// 滑条轨道控件 ↔ 数值：比 propGap 更紧（与属性气泡内边距一致）
 	inline constexpr float sliderValueGap{ 8.f };
-	// 圆角滑条：轨 4 / 钮 14 / #333·绿·浅灰
+	// 圆角滑条：轨 4 / 钮 14 / neutral 轨·官方绿·neutral 钮
 	// 颜色随工具栏主题刷新（见文件末尾 refresh()），故不再写 constexpr。
 	inline constexpr float sliderTrackH{ 4.f };
 	inline constexpr float sliderThumbR{ 7.f };
-	inline uint32_t sliderTrack{ 0x333333FFu };
-	inline uint32_t sliderFill{ 0x34C759FFu };
-	inline uint32_t sliderThumb{ 0xD9D9D9FFu };
+	inline uint32_t sliderTrack{ SettingTheme::kLight.accent };
+	inline uint32_t sliderFill{ SettingTheme::brandGreen };
+	inline uint32_t sliderThumb{ SettingTheme::kLight.foreground };
 
 	// 色块统一：18
 	inline constexpr float swatchSize{ 18.f };
@@ -53,16 +53,16 @@ namespace ToolbarTheme
 	inline constexpr float swatchRadius{ 2.f };
 
 	// —— 主题色（运行时随 ToolbarStore::current() 刷新，勿再写 constexpr／勿当编译期常量用）——
-	inline uint32_t background{ 0xFFFFFFFFu };
-	inline uint32_t hoverBg{ 0xF2F2F2FFu };
-	inline uint32_t border{ 0xE0E0E0FFu };
-	inline uint32_t splitter{ 0xDDDDDDFFu };
-	inline uint32_t dragHandleColor{ 0x51515180u };
+	inline uint32_t background{ SettingTheme::kLight.popover };
+	inline uint32_t hoverBg{ SettingTheme::kLight.accent };
+	inline uint32_t border{ SettingTheme::kLight.border };
+	inline uint32_t splitter{ SettingTheme::kLight.border };
+	inline uint32_t dragHandleColor{ (SettingTheme::kLight.foreground & 0xFFFFFF00u) | 0x80u };
 	// 图标色（工具栏按钮）：正常/停悬同色 / 禁用 / 选中 / 框选
-	inline uint32_t iconNormal{ 0x515151FFu };
-	inline uint32_t iconDisabled{ 0x51515166u };
-	inline uint32_t iconActive{ 0x34C759FFu };
-	inline uint32_t selection{ 0x34C759FFu };
+	inline uint32_t iconNormal{ SettingTheme::kLight.foreground };
+	inline uint32_t iconDisabled{ (SettingTheme::kLight.foreground & 0xFFFFFF00u) | 0x66u };
+	inline uint32_t iconActive{ SettingTheme::brandGreen };
+	inline uint32_t selection{ SettingTheme::brandGreen };
 
 	// 选区左上角信息条
 	inline constexpr float infoHeight{ 36.f };
@@ -86,9 +86,10 @@ namespace ToolbarTheme
 		// 背景 / 停悬底
 		background = c.primary;
 		hoverBg = c.hover;
-		// 描边 / 分隔线 / 拖拽手柄：由图标色淡化派生（浅色主题→淡灰，深色主题→淡白）
-		border = withAlpha(c.icon, 0x26u);
-		splitter = withAlpha(c.icon, 0x26u);
+		// 描边 / 分隔线：图标色 10% 透明度，铺在主题底上正好合成 neutral 的 --border
+		// （浅色 #0A0A0A@10% → ≈#E5E5E5；深色 #FAFAFA@10% on #171717 → #2E2E2E）
+		border = withAlpha(c.icon, 0x1Au);
+		splitter = withAlpha(c.icon, 0x1Au);
 		dragHandleColor = withAlpha(c.icon, 0x80u);
 		// 滑条
 		sliderTrack = c.hover;

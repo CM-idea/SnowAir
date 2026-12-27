@@ -46,7 +46,7 @@ private:
 	void saveFile();
 	void finishRecord(bool toClipboard);
 	// 录屏入历史：历史只记视频路径，封面取收工这一刻的选区画面
-	void addRecordHistory(const std::wstring& path, int durationSec);
+	static void addRecordHistory(WinCap* win, const std::wstring& path, int durationSec);
 	void updateTimerText();
 	void updateGifIcon();
 	void applyToggleStyle(Ling::Button* btn, bool selected);
@@ -64,9 +64,9 @@ private:
 	void onDragDown(POINT pos, bool isRight);
 	void onDragMove(POINT pos);
 	void onDragUp(POINT pos, bool isRight);
-	// —— 贴边隐藏 ——
-	// 只有"手动拖动后松手贴在屏幕上/下边缘"才触发；自动布局本来就在边缘不算。
-	// 隐藏后只留一条边在屏幕上，鼠标移到边上滑出，移开后自动缩回。
+	// —— 工具栏贴边（与基本功能 → 演示组共用设置）——
+	// 只有手动拖动后松手贴近屏幕上/下边缘才触发；吸附在 onDragUp 立即完成，
+	// 自动隐藏下面用 peek 状态：藏到边缘外，鼠标移到露出的边上滑出，移开再缩回。
 	void peekCollapse();
 	void peekReveal();
 	void schedulePeekCollapse();
@@ -77,6 +77,7 @@ private:
 	static constexpr UINT peekTimerId{ 101 };
 	static constexpr int peekStripPx{ 4 };          // 缩进后露出的条高（逻辑像素）
 	static constexpr UINT peekHideDelayMs{ 150 };   // 鼠标移出后多久缩回
+	static constexpr float defaultSnapRadiusPx{ 24.f };   // 靠近选框默认位置多少逻辑像素时磁吸
 private:
 	void beginRecordFinish();
 	WinCap* win;

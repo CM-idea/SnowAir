@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Win/AnnotHost.h"
 #include "Tool/ToolSub.h"
+#include "Tool/DpiUtil.h"
 #include "Tool/IconCodes.h"
 #include "History.h"
 #include "ShapeMosaic.h"
@@ -165,7 +166,9 @@ ComPtr<ID2D1Bitmap> ShapeMosaic::createEffectBitmap()
 
 	auto d2d = Ling::D2D::get();
 	auto ctx = d2d->deviceContext.Get();
-	const float logical = std::max(1.f, strokeWidth / std::max(0.01f, win->dpi));
+	// strokeWidth 是创建/回填该标注时由属性栏给出的物理像素；反算必须用同一 DPI 源。
+	const float styleDpi = win->toolSub ? win->toolSub->dpi : win->dpi;
+	const float logical = std::max(1.f, DpiUtil::fromPx(strokeWidth, styleDpi));
 	const float t = std::clamp(logical, 0.f, 100.f);
 	// 马赛克 30 保持原来的块大小；模糊默认给足半径并用随机半径抗固定卷积核反推，
 	// 两趟前缀和实现保证拖动强度滑条时仍然跟手。
@@ -194,6 +197,12 @@ ComPtr<ID2D1Bitmap> ShapeMosaic::createEffectBitmap()
 	if (FAILED(ctx->CreateBitmap(localSize, nullptr, 0, &targetProps, targetBitmap.GetAddressOf())))
 		return result;
 
+	// 同 ShapePatina：离屏取样用全局共享的 deviceContext，切目标前后必须恢复
+	// 调用方的 target / transform，别把同批次后续绘制留到空目标上。
+	ComPtr<ID2D1Image> prevTarget;
+	D2D1_MATRIX_3X2_F prevXform{};
+	ctx->GetTarget(prevTarget.GetAddressOf());
+	ctx->GetTransform(&prevXform);
 	ctx->SetTarget(targetBitmap.Get());
 	ctx->SetTransform(D2D1::Matrix3x2F::Translation(-mosaicOrigin.x, -mosaicOrigin.y));
 	ctx->BeginDraw();
@@ -205,8 +214,8 @@ ComPtr<ID2D1Bitmap> ShapeMosaic::createEffectBitmap()
 		if (!cur->isUndo) cur->paint(ctx);
 	}
 	HRESULT hr = ctx->EndDraw();
-	ctx->SetTransform(D2D1::Matrix3x2F::Identity());
-	ctx->SetTarget(nullptr);
+	ctx->SetTransform(prevXform);
+	ctx->SetTarget(prevTarget.Get());
 	if (FAILED(hr)) return result;
 
 	D2D1_BITMAP_PROPERTIES1 cpuProps{

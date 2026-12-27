@@ -46,7 +46,7 @@ private:
 	void updatePreviewOnMouseMove(const POINT& pos);
 	void updatePreviewOnMouseDown(const POINT& pos);
 	// 轨迹/波纹的取色：只有一个共享色号，两行各放一个色块，改一处两处同步
-	void pickMouseFxColor();
+	void pickMouseFxColor(Ling::Button* anchor);
 	void syncColorSwatches();
 	void updateSwatchVisibility();
 	// 「光标放大」预览：动画期间临时藏掉系统光标，由预览层画放大的真实光标，

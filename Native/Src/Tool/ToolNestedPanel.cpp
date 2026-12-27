@@ -110,6 +110,7 @@ void ToolNestedPanel::clearContent()
 	if (contentNode) contentNode->removeAllChildren();
 	activeSlider_ = nullptr;
 	activeValue_ = nullptr;
+	sliderValueGetter_ = nullptr;
 	textStrokeTrigger_ = nullptr;
 	textStrokeRing_ = nullptr;
 	textStrokeSwatch_ = nullptr;
@@ -151,12 +152,28 @@ Ling::Button* ToolNestedPanel::makeIconBtn(const wchar_t* icon, const std::wstri
 	return btn;
 }
 
-PropSlider::Pair ToolNestedPanel::addSlider(float minV, float maxV, float val, std::function<void(float)> onChange)
+PropSlider::Pair ToolNestedPanel::addSlider(float minV, float maxV, float val,
+	std::function<void(float)> onChange, std::function<float()> valueGetter)
 {
-	auto pair = PropSlider::mount(contentNode, minV, maxV, val, std::move(onChange));
+	auto pair = PropSlider::mount(contentNode, minV, maxV, val,
+		[this, cb = std::move(onChange)](float nv) {
+			if (!suppressChange_ && cb) cb(nv);
+		});
 	activeSlider_ = pair.slider;
 	activeValue_ = pair.value;
+	sliderValueGetter_ = std::move(valueGetter);
 	return pair;
+}
+
+void ToolNestedPanel::syncFromOwner()
+{
+	if (!open_ || !activeSlider_ || !sliderValueGetter_) return;
+	const float val = sliderValueGetter_();
+	suppressChange_ = true;
+	activeSlider_->setValue(val);
+	suppressChange_ = false;
+	// 文字描边气泡的色块也随当前标注回刷
+	if (kind_ == Kind::TextStroke) refreshTextStrokeSwatch();
 }
 
 void ToolNestedPanel::applyOwnerDpi()
@@ -282,7 +299,7 @@ void ToolNestedPanel::openCorner(const RECT& workArea, Ling::Button* anchor)
 		owner->refreshNestedTrigger();
 		owner->notifyStyleChanged();
 		owner->pulseShapePreview();       // 画布预览跟着刷新（多边形/星形会画出倒圆效果）
-	});
+	}, [this]() { return owner->cornerRadius; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
 }
@@ -303,7 +320,7 @@ void ToolNestedPanel::openWmAngle(const RECT& workArea, Ling::Button* anchor)
 	addSlider(0.f, 360.f, owner->watermarkAngle, [this](float nv) {
 		owner->watermarkAngle = nv;
 		owner->notifyStyleChanged();
-	});
+	}, [this]() { return owner->watermarkAngle; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
 	owner->refreshNestedTrigger();
@@ -326,7 +343,7 @@ void ToolNestedPanel::openWmOpacity(const RECT& workArea, Ling::Button* anchor)
 	addSlider(10.f, 100.f, (float)owner->watermarkOpacity, [this](float nv) {
 		owner->watermarkOpacity = (int)std::lround(nv);
 		owner->notifyStyleChanged();
-	});
+	}, [this]() { return (float)owner->watermarkOpacity; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
 	owner->refreshNestedTrigger();
@@ -357,6 +374,8 @@ void ToolNestedPanel::openShapeSides(const RECT& workArea, Ling::Button* anchor,
 			owner->applyShapeSidesLive(star, v);   // 选中的同形态形状实时变
 			owner->notifyStyleChanged();
 			owner->pulseShapePreview();            // 画布上的形状预览也跟着刷新
+		}, [this, star]() {
+			return star ? (float)owner->starPoints : (float)owner->polygonSides;
 		});
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
@@ -400,10 +419,10 @@ void ToolNestedPanel::openTextStroke(const RECT& workArea, Ling::Button* anchor)
 	refreshTextStrokeSwatch();
 
 	sliderTip_ = Lang::get(L"tool.textStrokeWidth");
-	addSlider(1.f, 12.f, owner->textStrokeWidth, [this](float nv) {
+	addSlider(1.f, 33.f, owner->textStrokeWidth, [this](float nv) {
 		owner->textStrokeWidth = nv;
 		owner->notifyStyleChanged();
-	});
+	}, [this]() { return owner->textStrokeWidth; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + (ToolbarTheme::iconSize + ToolbarTheme::propGap)
 		+ PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
@@ -447,7 +466,7 @@ void ToolNestedPanel::openPenOpacity(const RECT& workArea, Ling::Button* anchor)
 		owner->applyLiveHighlighterStyle();
 		owner->notifyStyleChanged();
 		owner->setPenOpacityPreview(true);
-	});
+	}, [this]() { return (float)owner->penMarkerOpacity; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
 	owner->refreshNestedTrigger();
@@ -470,7 +489,7 @@ void ToolNestedPanel::openRectOpacity(const RECT& workArea, Ling::Button* anchor
 		owner->rectOpacity = (int)std::lround(nv);
 		owner->rememberOpacity(owner->rectOpacity);
 		owner->notifyStyleChanged();
-	});
+	}, [this]() { return (float)owner->rectOpacity; });
 	finishOpen(workArea, anchor,
 		ToolbarTheme::propPad * 2.f + PropSlider::rowLogicW() + ToolbarTheme::shadowPad * 2.f);
 	owner->refreshNestedTrigger();
@@ -499,7 +518,7 @@ void ToolNestedPanel::rebuildPatinaWmRow()
 	addSlider(8.f, 80.f, (float)owner->patinaWmSize, [this](float nv) {
 		owner->patinaWmSize = (int)std::round(nv);
 		owner->notifyStyleChanged();
-	});
+	}, [this]() { return (float)owner->patinaWmSize; });
 }
 
 void ToolNestedPanel::openPatinaWm(const RECT& workArea, Ling::Button* anchor)

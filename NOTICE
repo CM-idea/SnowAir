@@ -1,5 +1,5 @@
 SnowAir 轻雪
-Copyright (c) 2026 CM-idea
+Copyright (c) 2026 城迷工坊
 https://github.com/CM-idea/SnowAir
 
 本产品以 Apache License 2.0 授权发布，全文见 LICENSE 文件。
@@ -31,6 +31,14 @@ This product is licensed under the Apache License, Version 2.0 — see the LICEN
    来自 PaddlePaddle / PaddleOCR
    https://github.com/PaddlePaddle/PaddleOCR
    Licensed under the Apache License, Version 2.0.（按需下载、不随安装包分发）
+
+5) compact-fasttext（fastText lid.176.ftz 语言识别模型）
+   https://github.com/readdle/compact-fasttext
+   Copyright (c) 2016-present, Facebook, Inc. 及 compact-fasttext 贡献者
+   推理代码 Licensed under the MIT License；
+   模型权重来自 Facebook fastText，Licensed under CC-BY-SA 3.0
+   https://creativecommons.org/licenses/by-sa/3.0/
+   模型说明：https://fasttext.cc/docs/en/language-identification.html
 
 其余第三方组件（如 Yoga、zxing-cpp、quirc、cgif 等）分别遵循各自的开源许可协议，
 其版权归各自作者所有。

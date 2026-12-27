@@ -22,6 +22,7 @@
 #include "Setting.h"
 #include "ColorText.h"
 #include "Win/WinPin.h"
+#include "Win/PinShadow.h"
 #include "ReadBarcode.h"
 #include "ClipboardAlpha.h"
 
@@ -2140,14 +2141,61 @@ bool Util::pinHistoryFile(const std::wstring& historyId)
 	if (path.empty()) return false;
 	auto [w, h, data] = Util::loadImagePixels(path);
 	if (w <= 0 || h <= 0 || data.empty()) return false;
-	// 位置：屏幕工作区中央
+	// 历史贴图同样是「无投影底图 + 透明投影留白」。旧缓存若已经烘进阴影，也先还原成
+	// 干净底图；窗口位置随之补偿，内容在屏幕上的位置不变。
+	ImageTransform::PixelRect meta = ImageTransform::opaqueContentRect(data.data(), w, h);
+	const int oldContentOffsetX = meta.left;
+	const int oldContentOffsetY = meta.top;
+	int shiftX = 0, shiftY = 0;
+	bool prepared = false;
+	if (meta.width() > 0 && meta.height() > 0) {
+		const int shadowWidth = meta.left > 0
+			? (std::max)(PinShadow::kHoverShadowWidth, meta.left / 2) : PinShadow::kHoverShadowWidth;
+		ImageTransform::PixelRect withShadow = meta;
+		withShadow.shadowWidth = shadowWidth;
+		withShadow.shadowColor = PinShadow::kHoverShadowColor;
+		auto rest = PinShadow::rebuild(data, w, h, withShadow, meta.cornerRadius, false);
+		if (!rest.pixels.empty()) {
+			shiftX = meta.left - rest.pad;
+			shiftY = meta.top - rest.pad;
+			data = std::move(rest.pixels);
+			w = rest.width;
+			h = rest.height;
+			meta = { rest.pad, rest.pad, rest.pad + (meta.right - meta.left),
+				rest.pad + (meta.bottom - meta.top), meta.cornerRadius,
+				shadowWidth, PinShadow::kHoverShadowColor };
+			prepared = true;
+		}
+	}
+	// 优先恢复上次贴出时的位置；旧记录没有位置，或原位置已不在任何现有显示器
+	// 工作区内（拔掉副屏 / 被拖出屏幕）时，再回退到主屏工作区中央。
 	RECT rc{};
 	SystemParametersInfo(SPI_GETWORKAREA, 0, &rc, 0);
 	int areaW = rc.right - rc.left;
 	int areaH = rc.bottom - rc.top;
 	int x = rc.left + (std::max)(0, (areaW - w) / 2);
 	int y = rc.top + (std::max)(0, (areaH - h) / 2);
-	return WinPin::initFromData(x, y, w, h, data, path) != nullptr;
+	if (auto* s = Setting::get()) {
+		int savedX = 0, savedY = 0;
+		if (s->getPinHistoryPosition(historyId, savedX, savedY)) {
+			// 记录的是窗口左上角（含投影透明留白），用图像真实内容左上角判断是否
+			// 仍在现有显示器工作区内，避免贴屏幕左/上边缘时被误判为越界。
+			const POINT pt{ savedX + oldContentOffsetX, savedY + oldContentOffsetY };
+			HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+			MONITORINFO mi{};
+			mi.cbSize = sizeof(mi);
+			if (mon && GetMonitorInfoW(mon, &mi) && PtInRect(&mi.rcWork, pt)) {
+				x = savedX + shiftX;
+				y = savedY + shiftY;
+			}
+		}
+	}
+	WinPin* pin = WinPin::initFromData(x, y, w, h, data, path);
+	if (pin && prepared) {
+		pin->setPinShadowSource(data, w, h, meta);
+		pin->applyPinShadowAppearance();
+	}
+	return pin != nullptr;
 }
 
 // ============ 截图输出路径 ============
@@ -2394,6 +2442,29 @@ std::wstring Util::foregroundAppName()
 	return processBaseName(pid);
 }
 
+std::wstring Util::windowTitle(HWND hwnd, UINT timeoutMs)
+{
+	if (!hwnd || !IsWindow(hwnd)) return {};
+	constexpr size_t kMaxTitle = 4096;   // 黑名单匹配不需要超长标题；同时避免目标返回异常长度
+	DWORD_PTR lengthResult = 0;
+	// WM_GETTEXTLENGTH 本身也可能阻塞；同样走带超时的发送。
+	if (!SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, 0, 0,
+		SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &lengthResult)) {
+		return {};
+	}
+	const size_t len = (std::min)(static_cast<size_t>(lengthResult), kMaxTitle);
+	if (len == 0) return {};
+	std::wstring text(len + 1, L'\0');
+	DWORD_PTR copied = 0;
+	if (!SendMessageTimeoutW(hwnd, WM_GETTEXT, static_cast<WPARAM>(len + 1),
+		reinterpret_cast<LPARAM>(text.data()),
+		SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &copied)) {
+		return {};
+	}
+	text.resize((std::min)(static_cast<size_t>(copied), len));
+	return text;
+}
+
 // 指定窗口的「身份」：标题 + 任务管理器里的进程名 + 程序文件说明。
 // 窗口标题会被软件实时改写（AI 对话、编辑器常见），黑名单不能只靠它。
 Util::WindowIdentity Util::windowIdentity(HWND hwnd)
@@ -2402,13 +2473,7 @@ Util::WindowIdentity Util::windowIdentity(HWND hwnd)
 	if (!hwnd) return info;
 	if (HWND root = GetAncestor(hwnd, GA_ROOT)) hwnd = root;
 
-	const int len = GetWindowTextLengthW(hwnd);
-	if (len > 0) {
-		std::wstring text(static_cast<size_t>(len) + 1, L'\0');
-		const int got = GetWindowTextW(hwnd, text.data(), len + 1);
-		text.resize(got > 0 ? static_cast<size_t>(got) : 0);
-		info.title = std::move(text);
-	}
+	info.title = windowTitle(hwnd);
 
 	DWORD pid = 0;
 	GetWindowThreadProcessId(hwnd, &pid);

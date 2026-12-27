@@ -40,11 +40,11 @@ float ToolLong::contentPadRight() const
 float ToolLong::contentWidth() const
 {
 	const float drag = ToolbarTheme::paddingLeft + ToolbarTheme::dragIconSize + dragMarginRight();
-	if (!editMode_) {
-		// drag + long | edit | pin | save | close | clipboard
-		return drag + btnSize * 6.f + contentPadRight();
-	}
 	const float sep = ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
+	if (!editMode_) {
+		// drag + long + offset + | + edit + pin + save + close + clipboard
+		return drag + btnSize * 7.f + sep + contentPadRight();
+	}
 	// drag + 7 annot + | + undo + | + save close clipboard
 	return drag + btnSize * 11.f + sep * 2.f + contentPadRight();
 }
@@ -71,6 +71,13 @@ void ToolLong::syncCaptureState(bool capturing, bool paused, bool finished, bool
 	applyLongBtnStyle();
 	bindLongTip();
 	if (hwnd) layout();
+}
+
+void ToolLong::setOffsetMode(bool on)
+{
+	offsetMode_ = on;
+	if (!btnOffset) return;
+	applyToggleStyle(btnOffset, offsetMode_);
 }
 
 void ToolLong::setEditMode(bool on)
@@ -115,8 +122,9 @@ float ToolLong::getBtnCenterX() const
 	float x = pad + ToolbarTheme::paddingLeft * dpi
 		+ ToolbarTheme::dragIconSize * dpi + dragMarginRight() * dpi;
 	if (!editMode_) {
-		// 非编辑栏：对准「编辑」钮（第 2 个图标）
-		return x + btnSize * dpi * 1.5f;
+		// 非编辑栏：对准「编辑」钮（开始滚动、偏移 → 分隔线 → 编辑）
+		const float sep = ToolbarTheme::splitterWidth + (ToolbarTheme::splitterGap - hoverInset) * 2.f;
+		return x + (btnSize * 2.5f + sep) * dpi;
 	}
 	if (curAnnotId_.empty()) {
 		// 编辑栏但还没选工具：对准第一个标注钮（矩形）
@@ -254,7 +262,7 @@ Ling::Node* ToolLong::makeSpliter()
 void ToolLong::buildBar()
 {
 	annotBtns.clear();
-	btnLong = btnUndo = dragHandle = nullptr;
+	btnLong = btnOffset = btnUndo = dragHandle = nullptr;
 	tip->hide();
 	contentNode->removeAllChildren();
 	refreshSize();
@@ -281,6 +289,13 @@ void ToolLong::buildBar()
 		btnLong->onClick.add([this](Ling::Button* b) { onClick(b); });
 		applyLongBtnStyle();
 		bindLongTip();
+
+		btnOffset = makeIconBtn(Icon::Offset, L"offset");
+		tip->bind(btnOffset, Lang::get(L"long.offset"));
+		btnOffset->onClick.add([this](Ling::Button* b) { onClick(b); });
+		applyToggleStyle(btnOffset, offsetMode_);
+
+		makeSpliter();
 
 		auto btnEdit = makeIconBtn(Icon::Pen, L"edit");
 		tip->bind(btnEdit, Lang::get(L"long.edit"));
@@ -345,7 +360,8 @@ void ToolLong::buildBar()
 	auto btnClose = makeIconBtn(Icon::Cancel, L"close");
 	btnClose->setColor(Icon::ColorCancel);
 	btnClose->setHoverColor(Icon::ColorCancel);
-	tip->bind(btnClose, Lang::get(L"tool.close"));
+	// 编辑态这颗红叉是「取消编辑」：只退回长截图工具栏，不关闭整个长截图
+	tip->bind(btnClose, Lang::get(L"tool.cancel"));
 	btnClose->onClick.add([this](Ling::Button* b) { onClick(b); });
 
 	auto btnDone = makeIconBtn(Icon::Done, L"clipboard");
@@ -423,8 +439,21 @@ void ToolLong::onClick(Ling::Button* btn)
 		win->longToggle();
 		return;
 	}
+	if (btn->id == L"offset") {
+		win->toggleLongOffset();
+		return;
+	}
 	if (btn->id == L"edit") {
 		win->toggleLongEdit();
+		return;
+	}
+	if (btn->id == L"close") {
+		if (editMode_) {
+			// 编辑栏的取消：回退到非编辑的长截图工具栏（长截图的「关闭」仍走下面 win->close）
+			win->toggleLongEdit();
+			return;
+		}
+		win->close();
 		return;
 	}
 	if (btn->id == L"pin") {

@@ -10,6 +10,8 @@
 #include "WinCap.h"
 #include "WinPin.h"                 // 贴图边框改完立即推给已开着的贴图
 #include "ClipPin.h"                // 贴屏卡片同理（「显示边框」走的是同一套贴图边框样式）
+#include "WinImageEdit.h"           // 软件主题切换时让已打开的图片编辑器立即跟随
+#include "WinClipboard.h"           // 软件主题切换时让已打开的剪切板浮窗立即跟随
 #include "SettingTheme.h"
 #include "../Plugin/PluginHost.h"
 #include "../Ocr/PluginPaths.h"
@@ -254,6 +256,7 @@ WinSettingAppearance::WinSettingAppearance(Ling::WinBase* parent) :Ling::Node(pa
 
 WinSettingAppearance::~WinSettingAppearance()
 {
+    SettingUi::closeColorPicker(win);
     PluginHost::instance().setRackPreview(false);
     selectPopup.reset();
     tbKindPopup.reset();
@@ -298,9 +301,9 @@ void WinSettingAppearance::buildTabActions(Ling::Node* row)
 // 「初始属性 / 预览效果 / 恢复默认」三按钮的选中态（停悬背景常驻）
 void WinSettingAppearance::tbRefreshActionState()
 {
-    const uint32_t selBg = 0xE5E5E5FFu;   // #E5E5E5
+    const uint32_t selBg = SettingTheme::isDark() ? SettingTheme::primary : SettingTheme::border;   // #E5E5E5
     // 选中底是浅灰：深色主题下文字必须转深色，否则白字压在浅灰上几乎看不见
-    const uint32_t selFg = SettingTheme::isDark() ? 0x171717FFu : SettingTheme::textPrimary;
+    const uint32_t selFg = SettingTheme::isDark() ? SettingTheme::primaryForeground : SettingTheme::textPrimary;
     auto apply = [selBg, selFg](Ling::Button* b, bool on) {
         if (!b) return;
         if (on) {
@@ -853,6 +856,8 @@ void WinSettingAppearance::initThemeCtrls(Ling::Node* p)
             // 延迟到浮层关闭后再执行，避免与 destroyPopup 的 body 访问冲突（同语言切换）。
             Ling::App::get()->dq.TryEnqueue([this]() {
                 SettingTheme::apply(Setting::get()->getAppTheme());
+                WinImageEdit::onAppThemeChanged();
+                WinClipboard::onAppThemeChanged();
                 if (win) win->close();
                 Ling::App::get()->dq.TryEnqueue([]() { WinSetting::init(3); });
             });
@@ -1028,29 +1033,27 @@ void WinSettingAppearance::refreshPinPreview()
 
 void WinSettingAppearance::pickPinColor()
 {
-    const uint32_t cur = Setting::get()->getPinBorderColor();
-    static COLORREF cust[16] = {};
-    CHOOSECOLORW cc{};
-    cc.lStructSize = sizeof(cc);
-    cc.hwndOwner = win ? win->hwnd : nullptr;
-    cc.lpCustColors = cust;
-    cc.rgbResult = RGB((cur >> 24) & 0xFFu, (cur >> 16) & 0xFFu, (cur >> 8) & 0xFFu);
-    cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-    if (!ChooseColorW(&cc)) return;
-    const uint32_t v = (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 24)
-        | (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 16)
-        | (static_cast<uint32_t>(GetBValue(cc.rgbResult)) << 8) | 0xFFu;
-    Setting::get()->setPinBorderColor(v);
-    if (pinColorSwatch) { pinColorSwatch->setBg(v); pinColorSwatch->setHoverBg(v); }
-    if (pinColorHex) {
-        wchar_t buf[16];
-        swprintf_s(buf, L"#%02X%02X%02X", (v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF);
-        pinColorHex->setText(buf);
-    }
-    refreshPinPreview();
-    WinPin::refreshBorderAppearance();
-    ClipPin::refreshBorderAppearance();
-    tbRefreshRestore();
+    auto* s = Setting::get();
+    if (!s || !pinColorSwatch) return;
+    const uint32_t cur = s->getPinBorderColor();
+    const int pct = std::clamp((int)std::lround(((cur & 0xFFu) * 100.0) / 255.0), 10, 100);
+    // 自绘取色板（色板 / 色相 / 透明度 / 色号 / 吸管 / 预设色），不再走系统颜色对话框
+    SettingUi::openColorPicker(win, pinColorSwatch, cur, pct, 10, 100,
+        [this](uint32_t v, int) {
+            auto* st = Setting::get();
+            if (!st) return;
+            st->setPinBorderColor(v);
+            if (pinColorSwatch) { pinColorSwatch->setBg(v); pinColorSwatch->setHoverBg(v); }
+            if (pinColorHex) {
+                wchar_t buf[16];
+                swprintf_s(buf, L"#%02X%02X%02X", (v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF);
+                pinColorHex->setText(buf);
+            }
+            refreshPinPreview();
+            WinPin::refreshBorderAppearance();
+            ClipPin::refreshBorderAppearance();
+            tbRefreshRestore();
+        });
 }
 
 // ---- 托盘图标卡（开关 + 5 样式预览 + 单选 + 上传） ----
@@ -1281,24 +1284,21 @@ void WinSettingAppearance::refreshTrayPreviews()
 
 void WinSettingAppearance::pickTrayColor()
 {
-    const uint32_t cur = Setting::get()->getTrayCustomColor();
-    static COLORREF cust[16] = {};
-    CHOOSECOLORW cc{};
-    cc.lStructSize = sizeof(cc);
-    cc.hwndOwner = win ? win->hwnd : nullptr;
-    cc.lpCustColors = cust;
-    cc.rgbResult = RGB((cur >> 24) & 0xFFu, (cur >> 16) & 0xFFu, (cur >> 8) & 0xFFu);
-    cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-    if (!ChooseColorW(&cc)) return;
-    const uint32_t v = (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 24)
-        | (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 16)
-        | (static_cast<uint32_t>(GetBValue(cc.rgbResult)) << 8) | 0xFFu;
-    Setting::get()->setTrayCustomColor(v);
-    Setting::get()->setTrayIconStyle((int)TrayIcon::Style::CustomColor);   // 选色即切到「自定义颜色」
-    TrayIcon::apply();
-    refreshTrayRadios();
-    refreshTrayPreviews();
-    tbRefreshRestore();
+    auto* s = Setting::get();
+    if (!s || !trayColorGlyph) return;
+    const uint32_t cur = s->getTrayCustomColor();
+    const int pct = std::clamp((int)std::lround(((cur & 0xFFu) * 100.0) / 255.0), 10, 100);
+    SettingUi::openColorPicker(win, trayColorGlyph, cur, pct, 10, 100,
+        [this](uint32_t v, int) {
+            auto* st = Setting::get();
+            if (!st) return;
+            st->setTrayCustomColor(v);
+            st->setTrayIconStyle((int)TrayIcon::Style::CustomColor);   // 选色即切到「自定义颜色」
+            TrayIcon::apply();
+            refreshTrayRadios();
+            refreshTrayPreviews();
+            tbRefreshRestore();
+        });
 }
 
 void WinSettingAppearance::pickTrayIcon()
@@ -1471,7 +1471,8 @@ bool WinSettingAppearance::appearanceAtDefaults() const
     // 「工具栏外观」页：布局与初始属性都为默认值
     auto def = ToolbarStore::defaultLayout(tbKind);
     return !s->hasAnyToolDesign() && tbActive == def.active && tbInactive == def.inactive
-        && s->getCaptureToolbarAlign() == 0;
+        && s->getCaptureToolbarAlign() == 0
+        && s->getToolInitColor() == 0xFF272CFFu && !s->getToolColorLink();
 }
 
 void WinSettingAppearance::tbRefreshRestore()
@@ -1539,6 +1540,8 @@ void WinSettingAppearance::tbRestoreDefaults()
     // 「工具栏外观」页：布局回到默认 + 清空初始属性（编辑器回到默认值显示）
     ToolbarStore::restoreDefaults(tbKind);
     Setting::get()->clearToolDesign();
+    Setting::get()->setToolInitColor(0xFF272CFFu);   // 初始颜色也回默认（色板首色）
+    Setting::get()->setToolColorLink(false);
     Setting::get()->setCaptureToolbarAlign(0);
     if (auto* cap = WinCap::get()) cap->layoutTools();
     auto st = ToolbarStore::loadLayout(tbKind);
@@ -1558,6 +1561,23 @@ namespace {
 	using ToolInitial::kStarNums;
 	using ToolInitial::kMarkerNums;
 	const InitialToolDef* initialDefOf(const std::wstring& id) { return ToolInitial::find(id); }
+	// 「初始颜色」不是工具，用一个保留 id 走同一套「点选 → 卡片2 编辑」流程
+	constexpr const wchar_t* kInitColorSlot{ L"color" };
+	// "#RRGGBB" / "RRGGBB" → 0xRRGGBB（不足 6 位或非法返回 false）
+	bool tbParseHex6(const std::wstring& text, uint32_t& out)
+	{
+		std::wstring hex;
+		for (wchar_t ch : text) {
+			if (ch == L'#') continue;
+			const bool digit = (ch >= L'0' && ch <= L'9')
+				|| (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F');
+			if (!digit) return false;
+			hex += ch;
+		}
+		if (hex.size() != 6) return false;
+		out = (uint32_t)wcstoul(hex.c_str(), nullptr, 16);
+		return true;
+	}
 	// —— 顶部工具栏：只列"有初始属性"的工具，顺序跟随实际工具栏（不在工具栏里的排在最后）——
 	int initialLayoutPos(const std::vector<std::wstring>& active, const wchar_t* defId)
 	{
@@ -1685,18 +1705,26 @@ void WinSettingAppearance::tbRefreshInitialToolbar()
 	// —— 工具行：跟「显示区」同款卡片 + 白色 chip，多行自动换行 ——
 	tbInitialBarBox->removeAllChildren();
 	tbInitialToolBtns.clear();
+	tbInitColorBarBtn = nullptr;
+	tbInitColorBarRing = nullptr;
+	tbInitColorBarRingInner = nullptr;
+	tbInitColorBarDot = nullptr;
 	auto* bar = SettingUi::card(tbInitialBarBox);
 	bar->setMarginBottom(0.f);   // 与下方属性卡片的间距由 tbInitialBarBox 负责
 	bar->setFlexDirection(Ling::FlexDirection::Row);
 	bar->setFlexWrap(Ling::Wrap::Wrap);
 	bar->setAlignItems(Ling::Align::Center);
 	for (auto* d : initialDefsInLayoutOrder(ToolbarStore::defaultLayout(0).active)) {
+		const std::wstring id = d->id;
 		auto* b = bar->makeChild<Ling::Button>();
 		b->setSize(kBtnSide, kBtnSide);
 		b->setBorderRadius(SettingTheme::radiusSm);
 		b->setFontFamily(Icon::Family);
 		b->setFontSize(Icon::SizeSm);
-		b->setText(ToolInitial::iconOf(*d));   // 图标体现当前默认形态（文案不变）
+		// 图标体现当前默认形态（文案不变）。高亮例外：工具栏槽位用它自己的马克笔字形，
+		// 矩形/椭圆形态只在属性栏里区分，这里不能跟着默认形态换成矩形。
+		const std::wstring slotIcon = ToolInitial::iconForSlot(id);
+		b->setText(slotIcon.empty() ? std::wstring(d->icon) : slotIcon);
 		b->setMargin(0.f, 0.f, kBtnGap, kBtnGap);
 		b->setFlexShrink(0.f);
 		b->setJustifyContent(Ling::Justify::Center);
@@ -1704,11 +1732,63 @@ void WinSettingAppearance::tbRefreshInitialToolbar()
 		// 马赛克切到「模糊」：图标换成模糊复合图标，停悬文字也改成「模糊」
 		const bool mosaicBlur = (wcscmp(d->id, L"mosaic") == 0 && ToolInitial::isMosaicBlur());
 		if (tbTip_) tbTip_->bind(b, Lang::get(mosaicBlur ? L"tool.blur" : d->nameKey));
-		const std::wstring id = d->id;
 		b->onClick.add([this, id](Ling::Button*) { this->tbSelectInitialSlot(id); });
 		tbInitialToolBtns.push_back({ b, id, nullptr });
 		tbStyleInitialToolBtn(tbInitialToolBtns.back());
+		// 「显示光标」右边：整体的初始颜色色块（点选后在下方卡片里设置）
+		if (id == L"show-cursor") {
+			auto* sw = bar->makeChild<Ling::Button>();
+			sw->setSize(kBtnSide, kBtnSide);
+			sw->setBorderRadius(SettingTheme::radiusSm);
+			sw->setMargin(0.f, 0.f, kBtnGap, kBtnGap);
+			sw->setFlexShrink(0.f);
+			sw->setJustifyContent(Ling::Justify::Center);
+			sw->setAlignItems(Ling::Align::Center);
+			if (tbTip_) tbTip_->bind(sw, Lang::get(L"setting.tbInitColor"));
+			sw->onClick.add([this](Ling::Button*) { this->tbSelectInitialSlot(kInitColorSlot); });
+			// 色块：18×18、圆角 2，纯色填充、不描边。
+			// 选中态用「外环实心绿 + 内底实心挖空」两层叠出 1px 圆环，而不是给色块 setBorder：
+			// 描边外沿和圆角 clip 边缘重合会被二次抗锯齿，四个角会糊出小尖角/噪点。
+			auto* ring = sw->makeChild<Ling::Node>();
+			ring->setSize(22.f, 22.f);
+			ring->setBorderRadius(4.f);
+			ring->setAlignItems(Ling::Align::Center);
+			ring->setJustifyContent(Ling::Justify::Center);
+			ring->setFlexShrink(0.f);
+			auto* hole = ring->makeChild<Ling::Node>();
+			hole->setSize(20.f, 20.f);
+			hole->setBorderRadius(3.f);   // 同心：外环圆角(4) − 环宽(1)
+			hole->setAlignItems(Ling::Align::Center);
+			hole->setJustifyContent(Ling::Justify::Center);
+			hole->setFlexShrink(0.f);
+			auto* dot = hole->makeChild<Ling::Node>();
+			dot->setSize(18.f, 18.f);
+			dot->setBorderRadius(2.f);
+			dot->setFlexShrink(0.f);
+			tbInitColorBarBtn = sw;
+			tbInitColorBarRing = ring;
+			tbInitColorBarRingInner = hole;
+			tbInitColorBarDot = dot;
+			tbStyleInitialColorBtn();
+			tbRefreshInitialColorRow();
+		}
 	}
+}
+
+// 工具行里的「初始颜色」色块：选中 = 浅灰底 + 色块外一圈 1px 绿环（纯色块叠出，不用描边）
+void WinSettingAppearance::tbStyleInitialColorBtn()
+{
+	if (!tbInitColorBarBtn) return;
+	const bool on = (tbInitialSlot == kInitColorSlot);
+	const uint32_t chipBg = on ? SettingTheme::secondary : SettingTheme::cardBg;
+	tbInitColorBarBtn->setBg(chipBg);
+	tbInitColorBarBtn->setBorder(1.f, on ? SettingTheme::input : SettingTheme::border);
+	// 悬停不变底色：外环/内底的挖空色必须与按钮底同色，否则会露出一块补丁
+	tbInitColorBarBtn->setHoverBg(chipBg);
+	// 选中态：色块外周一圈绿色描边（与属性栏色块选中态同款）
+	if (tbInitColorBarRing)
+		tbInitColorBarRing->setBg(on ? 0x34C759FFu : chipBg);
+	if (tbInitColorBarRingInner) tbInitColorBarRingInner->setBg(chipBg);
 }
 
 // 只刷新工具行按钮的选中样式：不 removeAllChildren，点选时不会整行图标一起闪
@@ -1738,6 +1818,7 @@ void WinSettingAppearance::tbSelectInitialSlot(const std::wstring& slot)
 	tbInitFormSel = -1;   // 换工具：形态选择回到该工具的默认形态
 	// 只改已有按钮的选中样式，避免整行 removeAllChildren 造成"所有图标一起闪"
 	for (auto& item : tbInitialToolBtns) tbStyleInitialToolBtn(item);
+	tbStyleInitialColorBtn();
 	tbRefreshInitialEditor();
 }
 
@@ -1752,6 +1833,10 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	tbInitCursor = nullptr;
 	tbInitDragIdx = -1;
 	tbInitDropIdx = -1;
+	// 卡片每次重建：初始颜色行的控件指针一并作废
+	tbInitColorSwatch = nullptr;
+	tbInitColorHex = nullptr;
+	tbInitColorAlpha = nullptr;
 	box->show();
 	// 固定卡片高度：占位与属性态一致，切换时不跳动
 	box->setHeight(SettingTheme::cardPadY * 2.f + 36.f);
@@ -1765,6 +1850,127 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 	};
 	const InitialToolDef* def = initialDefOf(tbInitialSlot);
 	auto* s = Setting::get();
+	if (tbInitialSlot == kInitColorSlot) {
+		if (!s) { renderHint(); return; }
+		// 一行：左「颜色同步」文字 + 开关，右（色块 + #RRGGBB + 百分比）
+		auto* row = box->makeChild<Ling::Node>();
+		row->setWidthPercent(100.f);
+		row->setFlexDirection(Ling::FlexDirection::Row);
+		row->setAlignItems(Ling::Align::Center);
+
+		auto* linkLab = row->makeChild<Ling::Label>();
+		linkLab->setText(Lang::get(L"setting.tbInitColorLink"));
+		linkLab->setFontSize(12.f);
+		// 与其他开关项的标签保持同一套主文字色
+		linkLab->setColor(SettingTheme::textPrimary);
+		linkLab->setMarginRight(10.f);
+		linkLab->setFlexShrink(0.f);
+
+		auto* linkSw = row->makeChild<Ling::Button>();
+		linkSw->setFlexShrink(0.f);
+		SettingUi::styleToggle(linkSw, s->getToolColorLink());
+		linkSw->onClick.add([this, linkSw](Ling::Button*) {
+			auto* st = Setting::get();
+			const bool next = !st->getToolColorLink();
+			st->setToolColorLink(next);
+			SettingUi::styleToggle(linkSw, next);
+			this->tbRefreshRestore();
+			this->win->refresh();
+			});
+
+		auto* grow = row->makeChild<Ling::Node>();
+		grow->setFlexGrow(1.f);
+
+		auto* hexRow = row->makeChild<Ling::Node>();
+		hexRow->setSize(122.f, 28.f);
+		hexRow->setBg(SettingTheme::secondary);
+		hexRow->setBorderRadius(6.f);
+		hexRow->setFlexShrink(0.f);
+		auto* swatch = hexRow->makeChild<Ling::Button>();
+		swatch->setPositionType(Ling::Position::Absolute);
+		swatch->setPosition(Ling::Edge::Left, 5.f);
+		swatch->setPosition(Ling::Edge::Top, 5.f);
+		swatch->setSize(18.f, 18.f);
+		swatch->setBorderRadius(2.f);   // 圆角 2；纯色块不描边（圆角描边会糊出噪点）
+		swatch->setFlexShrink(0.f);
+		swatch->onClick.add([this](Ling::Button*) { this->tbPickInitialColor(); });
+		tbInitColorSwatch = swatch;
+
+		auto* hex = hexRow->makeChild<Ling::TextBox>();
+		hex->setPositionType(Ling::Position::Absolute);
+		hex->setPosition(Ling::Edge::Left, 29.f);
+		hex->setPosition(Ling::Edge::Top, 0.f);
+		hex->setSize(88.f, 28.f);
+		hex->setBg(0);
+		hex->setPadding(0.f);
+		hex->setSingleLine(true);
+		hex->setVerticalCenter(true);
+		hex->setFontSize(12.f);
+		hex->setColor(SettingTheme::textPrimary);
+		hex->setSelectionBgColor(0x34C75966u);
+		hex->onTextChanged.add([this](Ling::TextBox*, const std::wstring& t) {
+			if (tbInitColorUpdating) return;
+			uint32_t rgb = 0;
+			if (!tbParseHex6(t, rgb)) return;   // 不满 6 位：等输完，失焦再收回
+			auto* st = Setting::get();
+			const uint32_t next = (rgb << 8) | (st->getToolInitColor() & 0xFFu);   // 透明度单独设
+			if (next == st->getToolInitColor()) return;
+			st->setToolInitColor(next);
+			this->tbRefreshInitialColorRow();
+			this->win->refresh();
+			});
+		hex->onFocusChanged.add([this](Ling::TextBox*, bool focused) {
+			if (!focused) this->tbRefreshInitialColorRow();   // 输入不完整：失焦收回当前色号
+			});
+		tbInitColorHex = hex;
+
+		auto* alphaRow = row->makeChild<Ling::Node>();
+		alphaRow->setSize(42.f, 28.f);
+		alphaRow->setMarginLeft(10.f);
+		alphaRow->setBg(SettingTheme::secondary);
+		alphaRow->setBorderRadius(6.f);
+		alphaRow->setFlexShrink(0.f);
+		auto* alpha = alphaRow->makeChild<Ling::TextBox>();
+		alpha->setPositionType(Ling::Position::Absolute);
+		alpha->setPosition(Ling::Edge::Left, 5.f);
+		alpha->setPosition(Ling::Edge::Top, 0.f);
+		alpha->setSize(22.f, 28.f);
+		alpha->setBg(0);
+		alpha->setPadding(0.f);
+		alpha->setSingleLine(true);
+		alpha->setVerticalCenter(true);
+		alpha->setFontSize(12.f);
+		alpha->setColor(SettingTheme::textPrimary);
+		alpha->setSelectionBgColor(0x34C75966u);
+		alpha->onTextChanged.add([this](Ling::TextBox*, const std::wstring& t) {
+			if (tbInitColorUpdating) return;
+			const int pct = std::clamp(t.empty() ? 100 : _wtoi(t.c_str()), 10, 100);
+			auto* st = Setting::get();
+			const uint32_t a = (uint32_t)std::lround(255.0 * pct / 100.0);
+			const uint32_t next = (st->getToolInitColor() & 0xFFFFFF00u) | (a & 0xFFu);
+			if (next == st->getToolInitColor()) return;
+			st->setToolInitColor(next);
+			this->tbRefreshInitialColorRow();
+			this->win->refresh();
+			});
+		alpha->onFocusChanged.add([this](Ling::TextBox*, bool focused) {
+			if (!focused) this->tbRefreshInitialColorRow();
+			});
+		tbInitColorAlpha = alpha;
+
+		auto* unit = alphaRow->makeChild<Ling::Label>();
+		unit->setPositionType(Ling::Position::Absolute);
+		unit->setPosition(Ling::Edge::Right, 3.f);
+		unit->setPosition(Ling::Edge::Top, 7.f);
+		unit->setSize(12.f, 14.f);
+		unit->setText(L"%");
+		unit->setFontSize(10.f);
+		unit->setJustifyContent(Ling::Justify::End);
+		unit->setColor(SettingTheme::textTertiary);
+
+		tbRefreshInitialColorRow();
+		return;
+	}
 	if (!def || !s) { renderHint(); return; }
 
 	// 单行 chip：沿用原工具栏拖拽区的外观；选中态 = 浅灰实心，正在编辑的形态图标变绿
@@ -1845,7 +2051,7 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 		auto* lb = row->makeChild<Ling::Label>();
 		lb->setText(Lang::get(def->nameKey));
 		lb->setFontSize(12.f);
-		lb->setColor(SettingTheme::textSecondary);
+		lb->setColor(SettingTheme::textPrimary);
 		lb->setFlexShrink(0.f);
 		lb->setMarginRight(10.f);
 		auto* sw = row->makeChild<Ling::Button>();
@@ -2037,40 +2243,90 @@ void WinSettingAppearance::tbRefreshInitialEditor()
 			val->setTextAlignCenter(true);
 			val->setScrollBarVisible(false);
 			val->setSelectionBgColor(0x34C75966u);
+			val->setSingleLine(true);   // 回车直接确认并结束编辑
 			val->setText(std::to_wstring(cur));
 			const std::wstring designId = numDesignId;
 			const std::wstring key = n.key;
 			const int mn = n.min, mx = n.max;
-			// 输入框与滑条双向同步（sync 防回环）
+			// 输入框与滑条双向同步（sync 用于防止回环）。
+			// 输入过程中不得回写输入框文本：逐字符夹紧并调用 setText 会改变正在输入的值，
+			// 同时清除选区和光标。仅在失焦或按下回车时规范化文本；
+			// 输入期间只将合法值实时同步给滑条与设置。
 			auto sync = std::make_shared<bool>(false);
-			auto applyVal = [this, val, sl, designId, key, mn, mx, sync](const std::wstring& t) {
+			auto applyVal = [this, val, sl, designId, key, mn, mx, sync](bool normalizeText) {
 				if (*sync) return;
 				std::wstring digits;
-				for (wchar_t ch : t) if (ch >= L'0' && ch <= L'9') digits += ch;
-				// 越界夹紧：超上限直接显示上限（如箭头 64，输入 88 → 64），空值按最小值
-				const int iv = std::clamp(digits.empty() ? mn : _wtoi(digits.c_str()), mn, mx);
+				for (wchar_t ch : val->getText()) if (ch >= L'0' && ch <= L'9') digits += ch;
+				if (digits.empty()) {
+					if (!normalizeText) return;   // 全选删空：等用户输入或失焦回落到最小值
+					digits = std::to_wstring(mn);
+				}
+				const long long raw = _wtoi64(digits.c_str());
+				const bool outOfRange = raw < mn || raw > mx;
+				if (outOfRange && !normalizeText && raw < mn) return;   // 输入 "20" 途中的 "2"：先原样留着
+				const int iv = (int)std::clamp<long long>(raw, mn, mx);
 				Setting::get()->setToolDesignInt(designId, key, iv);
 				*sync = true;
-				val->setText(std::to_wstring(iv));
+				if (normalizeText) val->setText(std::to_wstring(iv));
 				sl->setValue((float)iv);
 				*sync = false;
 				this->tbRefreshRestore();
 				};
-			val->onTextChanged.add([applyVal](Ling::TextBox*, const std::wstring& t) { applyVal(t); });
+			val->onTextChanged.add([applyVal](Ling::TextBox*, const std::wstring&) { applyVal(false); });
 			val->onFocusChanged.add([applyVal, val](Ling::TextBox*, bool focused) {
-				if (!focused) applyVal(val->getText());   // 失焦兜底再正规化一次
+				if (!focused) applyVal(true);   // 失焦 / 回车：夹紧并正规化显示
 				});
 			sl->onValueChanged.add([this, designId, key, mn, mx, val, sync](Ling::Slider*, float v) {
 				if (*sync) return;
 				const int iv = std::clamp((int)std::lround(v), mn, mx);
 				Setting::get()->setToolDesignInt(designId, key, iv);
 				*sync = true;
-				val->setText(std::to_wstring(iv));
+				if (!val->isFocused()) val->setText(std::to_wstring(iv));
 				*sync = false;
 				this->tbRefreshRestore();
 				});
 		}
 	}
+}
+
+// 「初始颜色」行回填：色块颜色 / 色号 / 百分比，以及工具行里那颗色块的内圈。
+// 正在编辑的输入框不回写文本（否则会清掉光标与选区）。
+void WinSettingAppearance::tbRefreshInitialColorRow()
+{
+	auto* s = Setting::get();
+	if (!s) return;
+	const uint32_t c = s->getToolInitColor();
+	if (tbInitColorBarDot) tbInitColorBarDot->setBg(c);
+	if (tbInitColorSwatch) { tbInitColorSwatch->setBg(c); tbInitColorSwatch->setHoverBg(c); }
+	tbInitColorUpdating = true;
+	if (tbInitColorHex && !tbInitColorHex->isFocused()) {
+		wchar_t buf[16];
+		swprintf_s(buf, L"#%06X", (unsigned)((c >> 8) & 0xFFFFFF));
+		tbInitColorHex->setText(buf);
+	}
+	if (tbInitColorAlpha && !tbInitColorAlpha->isFocused()) {
+		const int pct = (int)std::lround(((c & 0xFFu) * 100.0) / 255.0);
+		tbInitColorAlpha->setText(std::to_wstring(pct));
+	}
+	tbInitColorUpdating = false;
+}
+
+void WinSettingAppearance::tbPickInitialColor()
+{
+	auto* s = Setting::get();
+	if (!s || !tbInitColorSwatch) return;
+	const uint32_t cur = s->getToolInitColor();
+	const int pct = std::clamp((int)std::lround(((cur & 0xFFu) * 100.0) / 255.0), 10, 100);
+	// 自绘取色板：色号与透明度一起回写（与行内 #RRGGBB / % 输入框同一份设置）
+	SettingUi::openColorPicker(win, tbInitColorSwatch, cur, pct, 10, 100,
+		[this](uint32_t rgba, int) {
+			auto* st = Setting::get();
+			if (!st || rgba == st->getToolInitColor()) return;
+			st->setToolInitColor(rgba);
+			this->tbRefreshInitialColorRow();
+			this->tbRefreshRestore();
+			this->win->refresh();
+		});
 }
 
 namespace {
@@ -2925,7 +3181,7 @@ void WinSettingAppearance::tbBuildTheme(Ling::Node* host)
                 auto* sw = swatches->makeChild<Ling::Button>();
                 sw->setHoverBg(SettingTheme::border);   // 悬停不变色
                 int slot = s;
-                sw->onClick.add([this, slot](Ling::Button*) { this->tbPickColor(slot); });
+            sw->onClick.add([this, slot, sw](Ling::Button*) { this->tbPickColor(slot, sw); });
                 // 悬停文字提示：告诉用户点的是哪个颜色（背景颜色 / 图标颜色 …），与 chip 提示同一套 Tip
                 if (tbTip_) tbTip_->bind(sw, std::wstring(ToolbarStore::slotName(s)) + L"颜色");
                 ring = sw;
@@ -3030,36 +3286,25 @@ void WinSettingAppearance::tbRefreshTheme()
     }
 }
 
-void WinSettingAppearance::tbPickColor(int slot)
+void WinSettingAppearance::tbPickColor(int slot, Ling::Button* anchor)
 {
-    if (slot < 0 || slot > 5) return;
+    if (slot < 0 || slot >= 5 || !anchor) return;
     SettingUi::closePopup(win);   // 先收起可能打开的其它弹层
-
-    // 直接调用系统颜色选择器（commdlg 的 ChooseColor）。
-    // 应用内颜色是 RGBA(0xRRGGBBAA)，系统用 COLORREF(0x00BBGGRR)，这里互转（alpha 固定不透明）。
+    // 自绘取色板：设置页的工具主题自定义色与其它自定义颜色用同一套色板
     const uint32_t curCol = tbSlotColor(ToolbarStore::custom(), slot);
-    static COLORREF custColors[16] = {};   // 系统对话框的"自定义颜色"槽，进程内记忆
-    CHOOSECOLORW cc{};
-    cc.lStructSize = sizeof(cc);
-    cc.hwndOwner = win ? win->hwnd : nullptr;
-    cc.lpCustColors = custColors;
-    cc.rgbResult = RGB((curCol >> 24) & 0xFFu, (curCol >> 16) & 0xFFu, (curCol >> 8) & 0xFFu);
-    cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-    if (!ChooseColorW(&cc)) return;   // 用户取消
-
-    const uint32_t v = (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 24)
-        | (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 16)
-        | (static_cast<uint32_t>(GetBValue(cc.rgbResult)) << 8) | 0xFFu;
-
-    auto c = ToolbarStore::custom();
-    switch (slot) {
-    case 0: c.primary = v; break;
-    case 1: c.hover = v; break;
-    case 2: c.icon = v; break;
-    case 3: c.accent = v; break;
-    case 4: c.selection = v; break;
-    }
-    ToolbarStore::applyCustom(c, true);
-    tbRefreshTheme();
-    tbRefreshPreview();
+    const int pct = std::clamp((int)std::lround(((curCol & 0xFFu) * 100.0) / 255.0), 10, 100);
+    SettingUi::openColorPicker(win, anchor, curCol, pct, 10, 100,
+        [this, slot](uint32_t v, int) {
+            auto c = ToolbarStore::custom();
+            switch (slot) {
+            case 0: c.primary = v; break;
+            case 1: c.hover = v; break;
+            case 2: c.icon = v; break;
+            case 3: c.accent = v; break;
+            case 4: c.selection = v; break;
+            }
+            ToolbarStore::applyCustom(c, true);
+            tbRefreshTheme();
+            tbRefreshPreview();
+        });
 }

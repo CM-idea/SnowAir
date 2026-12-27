@@ -35,5 +35,6 @@ namespace PluginPaths {
 	inline std::filesystem::path ocrBin() { return root() / L"ocr-bin"; }
 	inline std::filesystem::path translateRoot() { return root() / L"translate"; }
 	inline std::filesystem::path bergamotDll() { return translateRoot() / L"bergamot.dll"; }
+	inline std::filesystem::path translateLidModel() { return translateRoot() / L"fasttext_lid.bin"; }
 	inline std::filesystem::path translateModels() { return translateRoot() / L"models"; }
 }

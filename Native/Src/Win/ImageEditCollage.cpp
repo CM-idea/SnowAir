@@ -5315,7 +5315,7 @@ void ImageEditCollage::paintScreen(ID2D1DeviceContext* rt)
             if (it != splitGroups_.end()) hb = boundsOf(it->second.original);
         }
         const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
-        if (auto brush = solidBrush(rt, 0x34C75966)) {
+        if (auto brush = solidBrush(rt, (ImageEditTheme::accent & 0xFFFFFF00u) | 0x66u)) {
             rt->DrawRectangle(D2D1::RectF(
                 ox + (hb.left - art.left) * s, oy + (hb.top - art.top) * s,
                 ox + (hb.right - art.left) * s, oy + (hb.bottom - art.top) * s),

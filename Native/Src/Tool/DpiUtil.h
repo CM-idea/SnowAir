@@ -9,9 +9,23 @@
 // 返回值是缩放倍数（1.0 = 96 DPI），可直接与逻辑值相乘。
 namespace DpiUtil
 {
-	inline float px(float logic, float dpi)
+	// DPI 缺失或无效时统一回退到 100%。该函数是唯一的归一化入口，调用方不得重复实现。
+	inline float normalized(float dpi)
 	{
-		return logic * dpi;
+		return dpi > 0.001f ? dpi : 1.f;
+	}
+
+	// 逻辑值（DIP，96 DPI 下的设计值）→ 当前缩放下的物理像素。
+	inline float px(float dip, float dpi)
+	{
+		return dip * normalized(dpi);
+	}
+
+	// 反向换算唯一口径：物理像素 → 逻辑值。和 px() 成对使用；
+	// 禁止在业务代码里再写 /dpi、/max(0.01f, dpi)、dpi > 0 ? dpi : 1 之类的私有版本。
+	inline float fromPx(float physical, float dpi)
+	{
+		return physical / normalized(dpi);
 	}
 
 	inline float dpiForMonitor(HMONITOR monitor)

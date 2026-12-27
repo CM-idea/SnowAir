@@ -89,9 +89,12 @@ void ToolColorPanel::pollOutsideClick()
 			RECT panelRect{};
 			const bool inPanel = GetWindowRect(hwnd, &panelRect) && PtInRect(&panelRect, pt);
 			// 属性栏和二级面板自己有点击/开关逻辑（颜色块再点一次=切换），这里不抢。
-			const bool inOwnerBars = owner && owner->colorPanelClickInsideBars(pt);
+			const bool inOwnerBars = external_
+				? (external_->clickInsideBars && external_->clickInsideBars(pt))
+				: (owner && owner->colorPanelClickInsideBars(pt));
 			if (!inPanel && !inOwnerBars) {
-				if (owner) owner->dismissColorPanelFromPicker();
+				if (external_) closePanel();   // closePanel 负责触发外部的 onDismiss 落盘
+				else if (owner) owner->dismissColorPanelFromPicker();
 				else closePanel();
 			}
 		}
@@ -185,6 +188,31 @@ void ToolColorPanel::buildPicker()
 {
 	if (!owner) return;
 	picker_ = body->makeChild<ImageEditColorPicker>();
+	if (external_) {
+		const auto ext = *external_;
+		picker_->startFloating(ext.rgba, ext.percent, ext.minPercent, ext.maxPercent,
+			[this](uint32_t color, int percent) {
+				if (!external_) return;
+				external_->rgba = color;
+				external_->percent = percent;
+				applying_ = true;
+				if (external_->onApply) external_->onApply(color, percent);
+				applying_ = false;
+			},
+			[this]() { closePanel(); },
+			false);
+		picker_->setCloseOnPreset(true);
+		picker_->setFloatingBubble(arrowX, tipDown_, borderless_);
+		picker_->setPickingChanged([this](bool on) {
+			if (owner) owner->setEyedropperActive(on);
+		});
+		picker_->setFrozenSnapshotProvider([this](POINT& origin, int& width, int& height,
+			std::vector<BYTE>& bgra) {
+			return owner && owner->copyFrozenSnapshot(origin, width, height, bgra);
+		});
+		picker_->attachInput();
+		return;
+	}
 	const bool stroke = owner->colorPanelIsForStroke();
 	const size_t idx = owner->selectedColorIdx();
 	const auto& pal = owner->colorPalette();
@@ -218,6 +246,10 @@ void ToolColorPanel::buildPicker()
 void ToolColorPanel::refreshSelection()
 {
 	if (!open_ || !picker_ || applying_ || !owner) return;
+	if (external_) {
+		picker_->setFloatingColor(external_->rgba, external_->percent);
+		return;
+	}
 	const bool stroke = owner->colorPanelIsForStroke();
 	const size_t idx = owner->selectedColorIdx();
 	const auto& pal = owner->colorPalette();
@@ -231,13 +263,24 @@ void ToolColorPanel::updatePosition(const RECT& workArea)
 	if (!open_) return;
 	applyOwnerDpi();
 	float triggerCX = 0.f, triggerBottom = 0.f;
-	owner->getColorTriggerAnchor(triggerCX, triggerBottom);
-	const float subPad = ToolbarTheme::shadowPad * dpi;
+	float refTop = 0.f, refBottom = 0.f;
+	bool preferBelow = false;
+	if (external_) {
+		triggerCX = external_->anchorCenterX;
+		triggerBottom = external_->refBottom;
+		refTop = external_->refTop;
+		refBottom = external_->refBottom;
+		preferBelow = external_->preferBelow;
+	}
+	else {
+		owner->getColorTriggerAnchor(triggerCX, triggerBottom);
+		const float subPad = ToolbarTheme::shadowPad * dpi;
+		const RECT parent = owner->colorPanelParentBodyRect();
+		refTop = static_cast<float>(parent.top) + subPad;
+		refBottom = static_cast<float>(parent.bottom) - subPad;
+		preferBelow = owner->colorPanelPreferBelow();
+	}
 	const float gap = ToolbarTheme::propBubbleGap;
-	const RECT parent = owner->colorPanelParentBodyRect();
-	const float refTop = static_cast<float>(parent.top) + subPad;
-	const float refBottom = static_cast<float>(parent.bottom) - subPad;
-	const bool preferBelow = owner->colorPanelPreferBelow();
 	const auto place = ToolbarChrome::placeBubble(
 		workArea, refTop, refBottom, w, h, gap,
 		triggerCX - w / 2.f, triggerCX, preferBelow, tipDown_, arrowX, x, y);
@@ -249,6 +292,32 @@ void ToolColorPanel::updatePosition(const RECT& workArea)
 		SetWindowLongPtr(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner->hwnd));
 	}
 	if (place.needPaint) refresh();
+}
+
+bool ToolColorPanel::openExternal(ExternalRequest request, const RECT& workArea)
+{
+	if (!hwnd || !owner) return false;
+	if (open_) {
+		if (external_) closePanel();
+		else owner->dismissColorPanelFromPicker();   // 收起普通标注色板，复用同一浮窗
+	}
+	external_ = std::move(request);
+	ToolbarChrome::settleDpiAt(this, (int)external_->anchorCenterX, (int)external_->refBottom);
+	applyOwnerDpi();
+	refreshSize();
+	destroyPicker();
+	buildPicker();
+	open_ = true;
+	updatePosition(workArea);
+	show();
+	mouseDown_ = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	setTimer(25, kOutsideClickTimerId);
+	if (hwnd) {
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	}
+	refresh();
+	return true;
 }
 
 void ToolColorPanel::open(const RECT& workArea)
@@ -278,11 +347,17 @@ void ToolColorPanel::open(const RECT& workArea)
 
 void ToolColorPanel::closePanel()
 {
-	if (!open_) return;
+	if (!open_) {
+		external_.reset();
+		return;
+	}
 	if (picker_) picker_->cancelPicking();   // 吸色中关面板：立即恢复主窗口的抓屏资格
 	open_ = false;
 	if (hwnd) killTimer(kOutsideClickTimerId);
 	hide();
+	auto done = std::move(external_);
+	external_.reset();
+	if (done && done->onDismiss) done->onDismiss();
 }
 
 void ToolColorPanel::raiseTopmost()

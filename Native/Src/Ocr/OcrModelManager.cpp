@@ -8,8 +8,8 @@
 #include <thread>
 
 namespace {
-	// lw.PPOCR.C 官方模型包（det + cls + rec + 字典），按档位取不同 zip。
-	// 固定到发布号，避免与运行时版本串味（其文档明确要求"一个发布号的整套一起用"）。
+	// PP-OCRv6 模型包（det + cls + rec + 字典），按档位取不同 zip。
+	// 模型独立固定到 1.3.0；1.4.0 运行时兼容这些有效 LWM 模型，运行时可单独更新。
 	const std::wstring kPackBase =
 		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.3.0/";
 

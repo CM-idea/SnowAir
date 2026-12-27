@@ -18,6 +18,9 @@ namespace {
 		int width{ 0 };
 		int height{ 0 };
 		std::vector<std::unique_ptr<ShapeBase>> shapes;
+		// 当前实时画面是从「查找元素」阶段离开的：回退后再前进到最新，应恢复该阶段，
+		// 而不是把悬停框/空白选区当成一张已确认的截图进入 Adjust。
+		bool restoreSelect{ false };
 	};
 
 	std::deque<CaptureTrailEntry> g_trail;
@@ -299,7 +302,11 @@ void WinCap::captureTrailSessionClosed()
 bool WinCap::navigateCaptureTrail(int delta)
 {
 	if (!captureTrailEligible_ || g_depth == 0) return false;
-	if (stage != CapStage::Adjust || pendingRecord) return false;
+	// 查找元素（Select）阶段同样属于可回溯的截图会话：此时还没有选区工具栏，
+	// 命中回溯后载入历史截图并进入 Adjust；有历史选中态时再往回看。
+	// 拖拽中/待转录屏不切换，避免指针按下状态与旧会话的选区调整互相干扰。
+	if ((stage != CapStage::Adjust && stage != CapStage::Select) || pendingRecord || isPress)
+		return false;
 	if (!cutMask) return false;
 	if (g_current < 0 && !g_liveValid) return false;
 	storeCaptureTrailCurrent();
@@ -321,6 +328,8 @@ bool WinCap::navigateCaptureTrail(int delta)
 		else return false;
 	}
 	if (target == g_current) return false;
+	if (g_current < 0)
+		g_live.restoreSelect = (stage == CapStage::Select);
 
 	CaptureTrailEntry* e = target < 0 ? &g_live : &g_trail[static_cast<size_t>(target)];
 	std::vector<BYTE> loaded;
@@ -337,19 +346,33 @@ bool WinCap::navigateCaptureTrail(int delta)
 	const auto& pixels = e->pixels.empty() ? loaded : e->pixels;
 	App::createBitmapFromBGRA(e->width, e->height, pixels, &screenImg);
 	if (!screenImg) return false;
+	if (stage == CapStage::Select) {
+		// 查找元素阶段可能已有悬停高亮/在途查询：先从 Select 干净退出，再套用历史选区，
+		// 否则迟到的悬停结果会把刚载入的历史截图选区覆盖掉。
+		cutMask->cancelHoverQuery();
+		cutMask->clearRect();
+		selectionFromElement_ = false;
+		selectDragging_ = false;
+		isPress = false;
+	}
 	if (target >= 0) e->pixels.clear();
 	hideScreenImg = false;
 	g_current = target;
+	if (target < 0 && e->restoreSelect) {
+		// 最新画面最初是从查找元素阶段进入回溯的：前进回来仍回到查找元素，
+		// 清掉临时选区/工具栏与标注，不要停在上一张历史图的 Adjust。
+		e->restoreSelect = false;
+		enterReselect();
+		layoutTools();
+		refresh();
+		return true;
+	}
 	const float sx = e->width > 0 ? w / static_cast<float>(e->width) : 1.f;
 	const float sy = e->height > 0 ? h / static_cast<float>(e->height) : 1.f;
 	cutMask->maskRect = D2D1::RectF(
 		e->selection.left * sx, e->selection.top * sy,
 		e->selection.right * sx, e->selection.bottom * sy);
-	cutMask->hideLabel = false;
-	cutMask->refreshLabel();
-	stage = CapStage::Adjust;
-	isPress = false;
-	selectDragging_ = false;
+	enterAdjustSelection();
 	ensureHistory();
 	if (history) {
 		if (!e->shapes.empty()) {

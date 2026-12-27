@@ -1432,6 +1432,25 @@ void ShapeText::moveCaretTo(bool end)
 	win->refresh();
 }
 
+std::wstring ShapeText::selectedText() const
+{
+	if (!isEditing || !selectAll_ || text.empty()) return L"";
+	return text;
+}
+
+void ShapeText::eraseSelectedText()
+{
+	if (!isEditing || !selectAll_ || text.empty()) return;
+	text.clear();
+	caretIndex_ = 0;
+	selectAll_ = false;
+	makeTextLayout();
+	if (attachTo) setAttachPose(attachCx, attachCy);
+	else if (!isFrame()) syncRectFromLayout();
+	syncEditingPanel();
+	win->refresh();
+}
+
 void ShapeText::finishEdit(bool suppressNextClick)
 {
 	if (!isEditing) return;

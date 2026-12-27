@@ -419,7 +419,7 @@ void ImageEditMerge::paintScene(ID2D1RenderTarget* rt)
         const float t = std::min(marqueeY0_, marqueeY1_);
         const float r = std::max(marqueeX0_, marqueeX1_);
         const float b = std::max(marqueeY0_, marqueeY1_);
-        auto fillBrush = solidBrush(rt, 0x34C7591Fu);
+        auto fillBrush = solidBrush(rt, (ImageEditTheme::accent & 0xFFFFFF00u) | 0x1Fu);
         if (fillBrush) rt->FillRectangle(D2D1::RectF(l, t, r, b), fillBrush.Get());
         if (accentBrush) rt->DrawRectangle(D2D1::RectF(l, t, r, b), accentBrush.Get());
     }
@@ -463,7 +463,7 @@ void ImageEditMerge::paintScene(ID2D1RenderTarget* rt)
         }
         if (layer) rt->PopLayer();
         // 边框同样半透明
-        auto dragBorder = solidBrush(rt, 0x34C759AAu);
+        auto dragBorder = solidBrush(rt, (ImageEditTheme::accent & 0xFFFFFF00u) | 0xAAu);
         if (geo && dragBorder) rt->DrawGeometry(geo.Get(), dragBorder.Get(), 2.f * dpi);
     }
 }

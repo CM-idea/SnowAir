@@ -363,6 +363,7 @@
         "tooFast": "Terlalu cepat, pelan-pelan",
         "pause": "Jeda",
         "edit": "Edit",
+        "offset": "Offset",
         "reachedBottom": "Sudah mencapai dasar, tangkapan dihentikan",
         "tooLong": "Sudah mencapai panjang maksimum, tangkapan dihentikan"
     },

@@ -43,6 +43,11 @@ public:
 	void startCapture();             // 自动滚动
 	void startManualScroll(float wheelSpace); // 用户滚轮：切手动并把这下滚轮转给页面
 	void setPaused(bool on);
+	// 偏移：临时把截图选框上下移动并在新视口位置抓帧，向上补顶部 / 向下补底部；再次单击恢复原选区位置。
+	void toggleOffsetMode();
+	bool isOffsetMode() const { return offsetMode_; }
+	// 偏移滚动时隐藏绿框；只有悬停预览结果时恢复显示
+	bool isOffsetHidingFrame() const { return offsetMode_ && !(previewHot || previewPanning || selViewportPanning); }
 	// 鼠标停在右侧预览窗 = 临时暂停（手/自动滚动通用）：停滚动、停抓帧拼接，
 	// 恢复遮罩在选区里显示大图预览；离开时原样接续。
 	void enterPreviewHold();
@@ -90,10 +95,14 @@ private:
 	void stopStitchThread();
 	void stitchLoop();
 	void resetStitchState();
+	bool beginWithFirstFrame(std::vector<BYTE>&& first);
+	// 手动滚动入口：用会话开始时已经冻结的整屏底图作为长图首帧。
+	// 它在遮罩出现前就已抓好，不依赖滚轮等待/实时抓屏，页面滚得再快也不会丢开头。
+	bool seedFromFrozenSnapshot();
 	void firstStep();
 	void flushTail();
 	// —— 驱动 ——
-	void startCaptureMode(bool manual);
+	void startCaptureMode(bool manual, bool fromFrozenSnapshot = false);
 	void switchToAuto();
 	void switchToManual();
 	void startAutoScroll();
@@ -119,6 +128,14 @@ private:
 	void noteUserWheel(POINT screenPt, int wheelDelta);
 	void requestManualTakeover(POINT screenPt);
 	void syncToolBtn();
+	void setOffsetMode(bool on, bool resumeCapture);
+	bool handleOffsetWheel(POINT screenPt, int wheelDelta);
+	int offsetMoveViewportBy(int dy);
+	void offsetAutoTick();
+	void startOffsetAutoDrive();
+	void finishOffsetAutoAtLimit();
+	void captureOffsetFrame(int shiftRows);
+	bool resumeManualAfterFinish(float wheelSpace);
 	// —— 预览 / 交互 ——
 	void paintImgPreview(ID2D1DeviceContext* ctx);
 	// 编辑态：预览图上下左右四条手柄，用来二次裁剪长图范围（裁掉多余的边/角落）
@@ -158,7 +175,7 @@ private:
 	void ensureSelPreviewBmp();
 	void paintPreviewViewFrame(ID2D1DeviceContext* ctx);
 	bool showSelViewport() const;
-	bool isInspecting() const { return previewHot || previewPanning; }
+	bool isInspecting() const { return previewHot || previewPanning || offsetMode_; }
 	float viewRatio() const;
 	float viewportRatio() const; // 当前采集视口在长图里的位置（0=顶，1=底）
 	// —— 收尾 ——
@@ -260,6 +277,23 @@ private:
 	bool previewFollowBottom{ true };
 	bool previewFollowTop{ false };
 	bool previewHot{ false };
+	// 偏移模式：打开期间真实移动截图选框（Capture 视口）抓帧补顶部/底部，关闭时恢复原选区位置。
+	bool offsetMode_{ false };
+	bool offsetHold_{ false };    // 打开时正在自动/手动滚动：由 previewHold 挂起原滚动，关闭后恢复
+	bool offsetWindowHollow_{ false };
+	ULONGLONG offsetAutoLastMs_{ 0 };
+	double offsetAutoAccum_{ 0.0 };
+	double offsetManualPxCarry_{ 0.0 };
+	int offsetSavedTop_{ 0 };     // 上一次偏移停下的位置：再次打开偏移时先显示到这里
+	bool offsetHasSaved_{ false };
+	bool offsetMoved_{ false };
+	bool offsetRebasePending_{ false };
+	int offsetEntryViewportTop_{ 0 };
+	int offsetRebasePos_{ 0 };
+	D2D1_RECT_F offsetOriginalRect_{};
+	POINT offsetOriginalCap_{};
+	int offsetMinTop_{ 0 };   // 偏移时选框顶边允许的最小/最大客户区 y（限制在原目标窗口范围内）
+	int offsetMaxTop_{ 0 };
 	// 编辑态的裁剪范围（源像素）：从四边各裁掉多少；导出时只保留中间矩形
 	int trimTop_{ 0 };
 	int trimBottom_{ 0 };

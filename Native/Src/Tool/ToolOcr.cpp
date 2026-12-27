@@ -126,7 +126,8 @@ namespace {
 			// 贴图透明层：节点几何就是识别框，字号按框宽标定、行距按框高标定，
 			// 选区 HitTestTextRange 的线框因而正好等于识别框；不再做二次缩放。
 			if (exactBox) return;
-			if (fitW <= 0.f || fitH <= 0.f || inkH <= 0.f || w <= 0.f || h <= 0.f) return;
+			if (fitW <= 0.f || fitH <= 0.f || !(inkH > 0.f) || !std::isfinite(inkH)
+				|| w <= 0.f || h <= 0.f) return;
 			// 字号已经在建框时按识别框适配过（见 rebuildEditors 里的 measureTextSize）；
 			// 这里只做最后兜底，并且**只缩不放**：放大等于把文字画布整体拉伸，边缘会发虚。
 			// 竖排是"每字一行"的多行文本，行距由排版决定、不能再用 inkH 估算，直接按整列自然高度缩放。
@@ -319,11 +320,11 @@ namespace {
 	// 折行方式必须与 Ling::TextBox 一致（EMERGENCY_BREAK：超长无空格串也按宽度断开）；
 	// 用 WRAP 会把长 URL 当成一行，量出来的高度偏小、最后一行被裁。
 	float measureTextHeight(const std::wstring& s, float fontSizeLogical, float maxWidthLogical, float dpi,
-		bool bold = false)
+		bool bold = false, const wchar_t* family = nullptr)
 	{
 		auto* d2d = Ling::D2D::get();
 		if (!d2d || !d2d->dwriteFactory || s.empty() || maxWidthLogical <= 0.f) return 0.f;
-		auto fmt = d2d->getTextFormat(L"");
+		auto fmt = family ? d2d->getTextFormat(family) : d2d->getTextFormat(L"");
 		if (!fmt) return 0.f;
 		Microsoft::WRL::ComPtr<IDWriteTextLayout> tl;
 		if (FAILED(d2d->dwriteFactory->CreateTextLayout(s.c_str(), (UINT32)s.size(),
@@ -420,6 +421,14 @@ namespace {
 			sink->Close();
 			D2D1_RECT_F box{};
 			if (FAILED(path->GetBounds(nullptr, &box))) return S_OK;
+			// 空白（行尾空格）的 glyph run 没有轮廓：空几何的 GetBounds 会给出
+			// FLT_MAX 级别的倒置矩形。直接并进 bounds_ 会把墨迹高污染成 FLT_MAX，
+			// 下游 OcrText 的 fitH/inkH 缩放比因此变成 0 —— 整行译文（长句按行宽切分后
+			// 常以空格收尾）就被缩成看不见。空/非有限的包围盒一律跳过。
+			if (!std::isfinite(box.left) || !std::isfinite(box.top)
+				|| !std::isfinite(box.right) || !std::isfinite(box.bottom)
+				|| box.right <= box.left || box.bottom <= box.top)
+				return S_OK;
 			box.left += baselineX;
 			box.right += baselineX;
 			box.top += baselineY;
@@ -474,11 +483,11 @@ namespace {
 		top = b.top;
 		width = b.right - b.left;
 		height = b.bottom - b.top;
-		return width > 0.f && height > 0.f;
+		return width > 0.f && height > 0.f && std::isfinite(width) && std::isfinite(height);
 	}
 
-	// 译文定字号用的参考字号：字形轮廓在 32px 下量（与 snow-shot 的大字号 shaping 同思路），
-	// 小字号直接量容易受 hinting/取整影响。按目标文字自己的墨迹高反推实际字号。
+	// 字号探测使用 32 px 测量字形轮廓，大字号可降低 hinting 与取整影响；
+	// 随后按目标文字自身的墨迹高反推实际字号。
 	constexpr float kOcrFontProbe = 32.f;
 	struct TranslationFontFit {
 		float fontSize{ 0.f };
@@ -866,6 +875,93 @@ namespace {
 		return s.substr(b, e - b + 1);
 	}
 
+	// 一行文字折合成多少个「全角字宽」（用于估平均字宽，与颜色段映射同一套比例）。
+	// 字高相同的行，字号越大平均字宽也越大 —— 两个独立信号一起用，标题判断更稳。
+	float textAdvanceUnits(const std::wstring& s)
+	{
+		float total = 0.f;
+		for (wchar_t c : s) {
+			if ((c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+				|| (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF)) total += 1.f;
+			else if (c == L' ' || c == L'\t') total += 0.30f;
+			else if (c == L'.' || c == L',' || c == L':' || c == L';' || c == L'|' || c == L'/'
+				|| c == L'\\' || c == L'-' || c == L'_' || c == L'(' || c == L')'
+				|| c == L'[' || c == L']') total += 0.35f;
+			else total += 0.55f;
+		}
+		return total;
+	}
+
+	// 行首是否已经有编号（1. / 1) / (1) / 1、 / 1:）——已有编号的行不能再补圆点。
+	bool startsWithOrderedMarker(const std::wstring& t)
+	{
+		size_t k = 0;
+		while (k < t.size() && (t[k] == L' ' || t[k] == L'\t')) ++k;
+		if (k >= t.size()) return false;
+		bool paren = false;
+		if (t[k] == L'(' || t[k] == L'（') { paren = true; ++k; }
+		const size_t d = k;
+		while (k < t.size() && t[k] >= L'0' && t[k] <= L'9' && k - d < 3) ++k;
+		if (k == d) return false;
+		if (paren) return k < t.size() && (t[k] == L')' || t[k] == L'）');
+		if (k >= t.size()) return false;
+		if (t[k] != L')' && t[k] != L'）' && t[k] != L'.' && t[k] != L'．'
+			&& t[k] != L'、' && t[k] != L':' && t[k] != L'：') return false;
+		++k;
+		// OCR 可能丢失编号后的空格（"1.按下…"）；但 "12.30" / "12:30" 这种数字开头不算编号。
+		return k >= t.size() || t[k] < L'0' || t[k] > L'9';
+	}
+
+	// 行首图标被 OCR 当成文字时，文本开头多出来的那 1~2 个「假字」有多少个字符。
+	// 只有识别结果真的带了这段前缀（后面会从 text 里删掉），才允许把 iconStartX 当作
+	// 文字起点去裁背景：否则会出现「背景从第一个字后面开始，旧字露出来 + 新字整段又画一遍」
+	// —— 实测把「用 Go 掌控桌面。」识别成「用 用 Go 掌控桌面。」就是这个原因。
+	size_t iconPrefixChars(const std::wstring& raw)
+	{
+		const std::wstring text = trimSpaces(raw);
+		if (text.size() < 2) return 0;
+		size_t k = 0;
+		while (k < text.size() && k <= 2 && !hasWideGlyph(std::wstring(1, text[k]))) ++k;
+		if (k >= 1 && k <= 2 && k < text.size()) return k;
+		if (k == 0) {
+			// 图标被认成汉字（聊天图标→口、钥匙→必…）：仅这几个容易和图标混淆的方框/符号字可删。
+			switch (text[0]) {
+			case L'\u53E3': case L'\u5FC5': case L'\u2460':
+			case L'\u4E1D': case L'\u3007': case L'\u56D7':
+				return 1;
+			default: break;
+			}
+		}
+		return 0;
+	}
+
+	// 一行文字右侧真正还能排字的空白边界（image 像素）。
+	// limitX 是「其它识别文字」给出的右界；这里再用原图像素确认这段空白里没有图形/图标
+	// （红圆、图片、色块等没有 OCR 框的东西）。碰到第一个非底色像素就停在它左边，
+	// 译文借空白时既不会压到图形，也不会因为右侧明明空着还被一个字的槽宽硬缩字号。
+	float blankRightLimit(const std::vector<BYTE>& px, int W, int H,
+		float fx, float fy, float fw, float fh, float limitX)
+	{
+		if (px.empty() || W <= 0 || H <= 0 || (size_t)W * (size_t)H * 4 > px.size()) return limitX;
+		int br = 0, bg = 0, bb = 0;
+		if (!regionBg(px, W, H, fx, fy, fw, fh, br, bg, bb)) return limitX;
+		const int y0 = std::clamp((int)std::floor(fy), 0, H - 1);
+		const int y1 = std::clamp((int)std::ceil(fy + fh), y0 + 1, H);
+		const int xs = std::clamp((int)std::ceil(fx + fw), 0, W);
+		const int xe = std::clamp((int)std::ceil(limitX), xs, W);
+		for (int x = xs; x < xe; ++x) {
+			for (int y = y0; y < y1; ++y) {
+				const BYTE* p = px.data() + ((size_t)y * W + x) * 4;   // BGRA
+				if ((std::max)({ std::abs((int)p[2] - br), std::abs((int)p[1] - bg),
+					std::abs((int)p[0] - bb) }) > 40) {
+					// 给图形留 2px 安全边；但不超过识别框自身的右沿（文字本身已在这条线内）。
+					return std::max(fx + fw, (float)x - 2.f);
+				}
+			}
+		}
+		return limitX;
+	}
+
 	// 一行文字在原图里的墨迹范围（相对识别框，image 像素）。
 	// 纵向只统计框宽 35%~85% 的「中间带」：侧栏条目的图标、徽章边框往往比正文高，
 	// 整框统计会把 14px 正文量成 21px、误判成标题后放大一圈。中间带基本只剩字形。
@@ -1137,6 +1233,47 @@ int RunOcrOverlaySelfTest(FILE* log)
 	}
 	// 3) 文字块 10 行 + 底部独立高亮线：墨迹只算文字那一段，不能把亮线算进字高。
 	{
+		// 行首「图标被认成字」的前缀：只有真实存在可删前缀时才把它当图标分界。
+		// 正常首字 + 宽空格（用 Go…）不是图标，否则旧字没盖住、新字重画 → 首字重复。
+		check(iconPrefixChars(L"用 Go 掌控桌面。") == 0
+			&& iconPrefixChars(L"SnowAir 设置中心") == 0
+			&& iconPrefixChars(L"8 外观设置") == 2
+			&& iconPrefixChars(L"Q 功能设置") == 2
+			&& iconPrefixChars(L"口 功能设置") == 1,
+			L"OCR行首图标：只认真正可删的假字前缀，正常首字+空格不当图标");
+		check(startsWithOrderedMarker(L"1. 按下快捷键") && startsWithOrderedMarker(L"1.按下快捷键")
+			&& startsWithOrderedMarker(L"(2) 选择区域")
+			&& !startsWithOrderedMarker(L"今天开始") && !startsWithOrderedMarker(L"2026 年")
+			&& !startsWithOrderedMarker(L"12.30 开始"),
+			L"OCR编号条目：1. / (2) 已有编号时不再用像素圆点补出第二个标记");
+		// 右侧空白边界：像素级检查停在未参与 OCR 的图形之前（红圆/图片），不压上去。
+		auto px = makeImage(80, 20, 40);
+		fillRect(px, 80, 20, 50, 0, 60, 20, 200);
+		const float stop = blankRightLimit(px, 80, 20, 0, 0, 10, 20, 80);
+		auto plain = makeImage(80, 20, 40);
+		const float open = blankRightLimit(plain, 80, 20, 0, 0, 10, 20, 80);
+		check(std::fabs(stop - 48.f) <= 0.01f && std::fabs(open - 80.f) <= 0.01f,
+			L"OCR译文借空白：像素级确认空白边界，遇到图形停在它左侧 2px，纯空白借到边界");
+		// 编号 "1." 的句点紧贴着数字，不是孤立圆点；真正的行首圆点仍能被找回。
+		{
+			auto numbered = makeImage(120, 24, 20);
+			fillRect(numbered, 120, 24, 10, 6, 13, 16, 230);   // 数字 1 的竖笔
+			fillRect(numbered, 120, 24, 14, 12, 17, 15, 230);  // 紧贴数字的句点
+			fillRect(numbered, 120, 24, 30, 5, 110, 16, 230);  // 正文
+			auto isolated = makeImage(120, 24, 20);
+			fillRect(isolated, 120, 24, 10, 11, 14, 15, 230);  // 孤立的条目圆点
+			fillRect(isolated, 120, 24, 26, 5, 110, 16, 230);  // 正文
+			auto distant = makeImage(160, 24, 20);
+			fillRect(distant, 160, 24, 6, 11, 11, 16, 230);     // 离正文很远的小点（前一个控件）
+			fillRect(distant, 160, 24, 46, 5, 150, 16, 230);    // 正文（fx=40，x1≈54）
+			check(ocr::leadingBulletDotX(numbered, 120, 24, 20, 4, 18) < 0.f
+				&& ocr::leadingBulletDotX(isolated, 120, 24, 20, 4, 18) > 0.f
+				&& ocr::leadingBulletDotX(distant, 160, 24, 40, 4, 18) < 0.f,
+				L"OCR条目圆点：1. 的句点/远处控件小点不算圆点，紧挨正文的孤立圆点仍能找回");
+		}
+	}
+	// 4) 文字块 10 行 + 底部独立高亮线：墨迹只算文字那一段，不能把亮线算进字高。
+	{
 		auto px = makeImage(120, 30, 51);
 		fillRect(px, 120, 30, 10, 4, 110, 14, 235);
 		fillRect(px, 120, 30, 0, 29, 120, 30, 240);
@@ -1205,6 +1342,20 @@ int RunOcrOverlaySelfTest(FILE* log)
 				el, et, ew, eh, L"Segoe UI");
 			check(me && std::fabs(eh - 13.5f) <= 1.0f,
 				L"OCR译文定字号：英文目标同样按 Segoe UI 实际墨迹高反推（回测≈13.5px）");
+
+			// 行尾空格没有字形轮廓：D2D 对空白 glyph run 的 GetBounds 是倒置的极大矩形，
+			// 不能把它并进墨迹包围盒（否则墨迹高=FLT_MAX，按行宽切出来的长译文行会被缩成 0）。
+			const std::wstring trail = L"A framework for building desktop apps with Go, with native UI or web "
+				L"frontend options. On macOS, Windows, ";
+			std::wstring trimmed = trail;
+			while (!trimmed.empty() && trimmed.back() == L' ') trimmed.pop_back();
+			float al = 0.f, at = 0.f, aw = 0.f, ah = 0.f;
+			float bl = 0.f, bt = 0.f, bw = 0.f, bh = 0.f;
+			const bool trailMeasured = measureTextInk(trail, 13.28f, 1.f, false, al, at, aw, ah, L"Segoe UI");
+			const bool trimMeasured = measureTextInk(trimmed, 13.28f, 1.f, false, bl, bt, bw, bh, L"Segoe UI");
+			check(trailMeasured && trimMeasured && std::isfinite(ah) && ah > 0.f && ah < 40.f
+				&& std::fabs(ah - bh) <= 0.5f,
+				L"OCR译文墨迹：行尾空格的空轮廓不污染墨迹高（仍是正常字高，不是 FLT_MAX）");
 		}
 		Ling::D2D::dispose();
 		if (SUCCEEDED(hr)) CoUninitialize();
@@ -1852,7 +2003,10 @@ void ToolOcr::rebuildEditors()
 					inkRightPx[i] = (r.x + li.right) * scaleX;
 					inkFullTopPx[i] = (r.y + li.top) * scaleY;
 					inkFullHeightPx[i] = (li.bottom - li.top) * scaleY;
-					if (li.iconStart >= 0)
+					// 只有识别文字里确实带了「图标假字」前缀（之后会被删掉）才认这个分界；
+					// 否则「用 Go 掌控桌面。」这类首字+空格的正常文本会被误当图标 → 旧字没盖住、
+					// 新字又从分界处整行重画，看起来就是首字重复。
+					if (li.iconStart >= 0 && !r.bullet && iconPrefixChars(r.text) > 0)
 						iconStartX[i] = (int)std::floor(r.x) + li.iconStart;
 					// 复杂背景（图片/彩色横幅上的标题）会把背景像素也算成墨迹，量出的"字高"
 					// 比检测框还高。这种不可信的结果不能拿来定字号：按检测框高度估一个保守值，
@@ -1888,15 +2042,40 @@ void ToolOcr::rebuildEditors()
 		}
 		std::vector<float> sorted = ik;
 		std::sort(sorted.begin(), sorted.end());
-		const float bodyRef = sorted.empty() ? 0.f : sorted[sorted.size() / 2];
+		// 标准中位数（偶数个取中间两数的平均）。sorted[n/2] 取偏上的值，
+		// 偶数行中只要有一行大字，基准就会被抬高，可能将标题误判为正文。
+		const float bodyRef = sorted.empty() ? 0.f
+			: (sorted.size() % 2 ? sorted[sorted.size() / 2]
+				: (sorted[sorted.size() / 2 - 1] + sorted[sorted.size() / 2]) * 0.5f);
 		const float headingThresh = bodyRef * 1.45f;
-		// 英文标题常是粗体短行，字身比正文高 1.2~1.4 倍，达不到 1.45 的通用阈值；
-		// 只按通用阈值会把标题压回正文大小。短行 + 略高单独判为标题。
+		// 正文列宽 / 平均字宽的基准（只统计未达到「强标题」阈值的行，标题不会把基准抬高）。
+		// 不采用 imgW 的固定比例作为「短行」标准：满宽为 765 的页面中，一个 366 px 的标题
+		// 占 48%，会被 45% 的阈值漏掉；相对正文列宽判断才能不受缩放和留白影响。
+		float bodyW = 0.f, bodyAdv = 0.f;
+		{
+			std::vector<float> ws, ads;
+			for (size_t i = 0; i < n; ++i) {
+				if (ik[i] >= headingThresh) continue;
+				ws.push_back(result_.regions[i].w);
+				const float em = textAdvanceUnits(result_.regions[i].text);
+				if (em > 0.f) ads.push_back(result_.regions[i].w / em);
+			}
+			if (!ws.empty()) { std::sort(ws.begin(), ws.end()); bodyW = ws[ws.size() / 2]; }
+			if (!ads.empty()) { std::sort(ads.begin(), ads.end()); bodyAdv = ads[ads.size() / 2]; }
+		}
+		// 英文标题常为粗体短行，字身比正文高 1.2~1.4 倍，达不到 1.45 的通用阈值；
+		// 仅按该阈值，标题会被归为正文。因此还要求「字身更高」「相对正文列为短行」
+		// 「平均字宽按比例变大」三项同时成立。单纯因升部、降部或括号而变高的正文行，
+		// 字宽不会同步增大，不会被误判为标题。
 		auto isHeading = [&](size_t i) {
 			if (ik[i] < bodyRef * 1.18f) return false;
 			if (ik[i] >= headingThresh) return true;
 			const auto& r = result_.regions[i];
-			return r.text.size() <= 40 && r.w <= imgW * 0.45f;
+			if (r.text.size() > 40) return false;
+			if (r.w > std::max(imgW * 0.45f, bodyW * 0.80f)) return false;
+			const float em = textAdvanceUnits(r.text);
+			const float adv = (em > 0.f) ? r.w / em : 0.f;
+			return bodyAdv <= 0.f || adv >= bodyAdv * 1.15f;
 		};
 		// 正文基准用中位数而不是平均值：截图里常混着版本号、角标、表格小字，
 		// 平均值会被这些小字拉低，导致整屏正文重绘偏小。中位数对少数小字不敏感。
@@ -1931,6 +2110,27 @@ void ToolOcr::rebuildEditors()
 				if (tiny * 100 < bodyN * 80) bodyInk = minReadPx * kCjkInkRatio * dpi;
 			}
 		}
+		// 每个段落自己的正文基准（同一段多行取中位）。和全局基准接近时仍统一到全局，
+		// 保持一段正文一行大一行小的问题不回来；明显更小的独立段落（版本号、按钮等）
+		// 保留自己的字身 —— 否则右侧空白一旦借给译文，它们会被全局正文基准放大到正文大小。
+		std::vector<float> paraInk(n, bodyInk);
+		for (size_t a = 0; a < n;) {
+			size_t b = a + 1;
+			while (b < n && result_.regions[b].para == result_.regions[a].para) ++b;
+			std::vector<float> vals;
+			for (size_t k = a; k < b; ++k) {
+				const bool bh = result_.regions[k].bold && result_.regions[k].text.size() <= 40;
+				if (!isHeading(k) && !bh) vals.push_back(ik[k]);
+			}
+			if (!vals.empty()) {
+				std::sort(vals.begin(), vals.end());
+				float med = (vals.size() % 2) ? vals[vals.size() / 2]
+					: (vals[vals.size() / 2 - 1] + vals[vals.size() / 2]) * 0.5f;
+				if (med >= bodyInk * 0.85f) med = bodyInk;
+				for (size_t k = a; k < b; ++k) paraInk[k] = med;
+			}
+			a = b;
+		}
 		for (size_t i = 0; i < n; i++) {
 			// 短行 + 粗体（Important 这类彩色小标题）也用自己的字身，不压回正文：
 			// 原文识别结果是加粗/略大的，译文不该被全局正文基准抹平。
@@ -1944,7 +2144,7 @@ void ToolOcr::rebuildEditors()
 			// 标题不补"西文阈值损失"的 2px：标题笔画更粗，阈值没吃那么多，
 			// 再补会把 20px 的 Release Notes 画成 26px。
 			const float headIk = hasWideGlyph(result_.regions[i].text) ? ik[i] : std::max(1.f, ik[i] - 2.f);
-			hEff[i] = head ? headIk : bodyInk;
+			hEff[i] = head ? headIk : paraInk[i];
 			inkEff[i] = hEff[i];
 		}
 		// 表格里的"高个子"不是标题：标题独占一行，表格一行里有好几个格子。
@@ -2249,7 +2449,9 @@ void ToolOcr::rebuildEditors()
 			// 圆点：引擎识别到的直接用，漏掉的从原图像素里找回
 			bool bullet = reg.bullet;
 			float bulletX = -1.f;   // 像素里找到的圆点左边界（image 像素）：排版按它左对齐
-			if (!bullet && !reg.rotated && !reg.vertical)
+			// 编号条目（1. / 2) …）的编号后面常有一个句点——像素找圆点会把它误认成条目圆点，
+			// 再在译文前补一个「•」，变成「1. • …」。已有编号的行不做像素补圆点。
+			if (!bullet && !reg.rotated && !reg.vertical && !startsWithOrderedMarker(reg.text))
 				bulletX = ocr::leadingBulletDotX(srcImage_, imgW, imgH, reg.x, reg.y, reg.h);
 			if (bulletX >= 0.f) bullet = true;
 			std::wstring text;
@@ -2317,21 +2519,31 @@ void ToolOcr::rebuildEditors()
 			// 译文只缩不放：西文→中文不再加字号，OCR 多大最多画多大。
 			const float scriptAdj = (!wide && srcWide) ? 0.95f : 1.f;
 			const float fLogical = std::max(7.f / dpi, f * scriptAdj);
-			// 段内所有行统一按这一段的宽度重排：早先"译文逐行贴回原行槽位"会让译文继承
-			// 原行折行留下的参差右边（一段三行的正文被拆成三条短行、右侧空一大截）。
+			// 段内所有行统一按该段宽度重排。若逐行贴回原行槽位，译文会继承原行折行的
+			// 参差右边界，导致一段三行的正文被拆成三条短行、右侧出现大块空白。
 			// 段首对齐：整段用**第一行**的起点（续行的缩进是同一段的折行，不能再带出来）；
 			// 圆点没被并进文字的行会偏出一两个字符宽，按整块左边界吸一下。
 			float px = reg.x * scaleX;
+			// 竖排多列会并成一块横排译文：整块左沿取最左列（reg 是最右列），宽度才能覆盖全部列。
+			if (!vcols.empty())
+				for (size_t k = i; k < j; ++k) px = std::min(px, result_.regions[k].x * scaleX);
 			if (bulletX >= 0.f) px = bulletX * scaleX;   // 圆点是从像素里找回来的：条目左端按圆点列对齐
 			else if (aligns[i] == 0 && px > blockLeftPx && px - blockLeftPx <= 3.0f * fLogical * dpi)
 				px = blockLeftPx;
 			const float pw = std::max(1.f, rightMost - px);
 			// 中文译文按原段落的墨迹宽度折行，避免比原文宽出一圈。
-			// **英文等西文译文不这么做**：西文比中文长，塞进原段宽度会折出很多行、只能靠缩字号
-			// 硬塞，缩完没法读。西文改为借右侧空白加宽折行（右侧有别的文字就停在它左边界）。
+			// 英文等西文译文不按原段宽度折行：西文通常比中文长，限制为原段宽度会产生过多换行，
+			// 只能通过缩小字号容纳，影响可读性。西文改为利用右侧空白加宽折行，
+			// 右侧有其他文字时停在其左边界。
 			float boxWidth = pw;
 			if (!wide) {
 				float rightLimit = w;
+				float ux0 = reg.x, uy0 = reg.y, ux1 = reg.x + reg.w, uy1 = reg.y + reg.h;
+				for (size_t k = i + 1; k < j; ++k) {
+					const auto& rk = result_.regions[k];
+					ux0 = std::min(ux0, rk.x); uy0 = std::min(uy0, rk.y);
+					ux1 = std::max(ux1, rk.x + rk.w); uy1 = std::max(uy1, rk.y + rk.h);
+				}
 				for (size_t k = 0; k < n; ++k) {
 					if (k >= i && k < j) continue;
 					const auto& o = result_.regions[k];
@@ -2340,6 +2552,14 @@ void ToolOcr::rebuildEditors()
 					const float oy0 = o.y * scaleY, oy1 = (o.y + o.h) * scaleY;
 					if (std::min(oy1, bottomMost) - std::max(oy0, py) <= 0.f) continue;
 					rightLimit = std::min(rightLimit, ox);
+				}
+				// 再按原图像素确认右侧空白里没有未参与 OCR 的图形（红圆/图标/图片）。
+				{
+					const float limitImg = std::min((float)imgW,
+						rightLimit / std::max(0.0001f, scaleX));
+					const float safeImg = blankRightLimit(srcImage_, imgW, imgH,
+						ux0, uy0, ux1 - ux0, uy1 - uy0, limitImg);
+					rightLimit = std::min(rightLimit, safeImg * scaleX);
 				}
 				// 借右侧空白要有限度：多栏 / 多区块版式里"右边没字"往往只是这一栏自己的留白，
 				// 一直借到面板右沿就会横跨到别的栏上 —— 表现为一条横贯全宽的底色带把原图盖掉。
@@ -2379,11 +2599,9 @@ void ToolOcr::rebuildEditors()
 			bool perLine = !verticalPara && !rotatedBlock;
 			bool forceBlock = false;   // 横排逐行也塞不下：整段折行兜底，不截断
 
-			// 目标文字的字号不再从源语言的 kInk 系数"猜"：西文墨迹比 0.8、中文 0.96，
-			// 用源语言系数给目标语言定字号会系统性偏大或偏小。这里按目标语言自己的
-			// 真实字形轮廓量出墨迹高，再反推字号——小图小字也能和原文的墨迹高对上。
-			// probe 取 32px（与 snow-shot 的 kOcrTextLayoutMinPixelSize 同一量级），
-			// 避免 10px 小字号下字形度量取整影响斜体/抗锯齿/宽高比。
+			// 目标文字的字号根据目标语言自身的真实字形轮廓反推，不沿用源语言的 kInk 系数：
+			// 西文墨迹比约 0.8、中文约 0.96，混用会系统性偏大或偏小。
+			// 探测字号取 32 px，避免 10 px 小字号下的字形度量取整影响斜体、抗锯齿和宽高比判断。
 			const float availH = std::max(1.f, bottomMost - py);
 			const wchar_t* trFamily = wide ? L"Microsoft YaHei UI" : L"Segoe UI";
 			float fDraw = fLogical;
@@ -2397,7 +2615,7 @@ void ToolOcr::rebuildEditors()
 					trProbeW = fit.probeInkW;
 				}
 			}
-			float measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+			float measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold, trFamily);
 			// 逐行落位由 OcrText 按每个行框的墨迹高单独收口，不再先拿"整段文本框行高"
 			// 和原文墨迹高相比预缩一次。以前这一步把 13~14px 的中文字压到 9~11px，
 			// 然后再按行框缩第二次，小图上就只剩一小撮字。
@@ -2407,7 +2625,7 @@ void ToolOcr::rebuildEditors()
 					const float next = std::max(minF, fDraw * (availH / measured) * 0.97f);
 					if (next >= fDraw - 0.01f) break;
 					fDraw = next;
-					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold, trFamily);
 				}
 			}
 			// 这一段自己的底色：按**本段原文的包围盒**（多行并成一块，逐段取色）采外圈中位色，
@@ -2432,7 +2650,11 @@ void ToolOcr::rebuildEditors()
 			// pushDown 只服务于"同一栏里前一段变高"。下一段的起点跑到上一段原文下沿之上，
 			// 说明已经换栏 / 换区块了：这时还带着上一栏的顺延量，就会把这一栏整个推下去，
 			// 多栏页面越往下越歪 —— 这正是"多布局翻译错乱"的成因之一。
-			if (pushDown > 0.f && py + 1.f < prevParaBottom) pushDown = 0.f;
+			// 换栏/回到上方 → 重置；另外如果这一段起点已经在「上一段译文的实际下沿」之下
+			// （多栏文章后面另起的图片说明/天气框等，隔着一大块空白），也不再带着上一栏
+			// 顺延量 —— 否则后面的独立版块会被整体推下去、压在自己的边框上。
+			if (pushDown > 0.f && (py + 1.f < prevParaBottom
+				|| py >= prevParaBottom + pushDown + 2.f)) pushDown = 0.f;
 			const float top = py + pushDown;
 			float contentBottom = top;   // 译文内容的最下沿（滚轮范围 + 后续段落下移量都用它）
 
@@ -2476,11 +2698,19 @@ void ToolOcr::rebuildEditors()
 						if (std::fabs(oCy - lineCy) > 0.5f * (slot.thick + oThick)) continue;
 						rightLimit = std::min(rightLimit, oxw);
 					}
-					// 横排不借右侧空白：识别行右边可能就是图形/图标，译文不能为了少缩
-					// 一个字就压过去；斜排仍保留借空白（诗行右侧通常是大片纸面）。
-					slot.ext = slot.rot.valid
-						? std::max(slot.len, std::max(1.f, rightLimit - lineStart))
-						: slot.len;
+					// 右侧空白可以借，但先用原图像素确认那一带确实是空白（没有红圆/图标/图片
+					// 这类没有识别框的图形）。这样既不会压到旁边的图形，也不会让「右边明明
+					// 全是空的」的正文还被行宽硬缩得比标题小一大截。
+					if (slot.rot.valid) {
+						slot.ext = std::max(slot.len, std::max(1.f, rightLimit - lineStart));
+					}
+					else {
+						const float limitImg = std::min((float)imgW,
+							rightLimit / std::max(0.0001f, scaleX));
+						const float safeImg = blankRightLimit(srcImage_, imgW, imgH,
+							rk.x, rk.y, rk.w, rk.h, limitImg);
+						slot.ext = std::max(slot.len, safeImg * scaleX - lineStart);
+					}
 				}
 				// 字号上限：整段译文放不进这些行槽位的总长度时，按目标文字的真实墨迹宽度
 				// 等比例收字号；不再用包含行距/尾随空白的 TextBox 行宽去估。
@@ -2516,6 +2746,17 @@ void ToolOcr::rebuildEditors()
 								const float next = std::max(minRead, fs * 0.92f);
 								if (next >= fs - 0.01f) break;
 								fs = next;
+							}
+							// 单行标签（按钮/胶囊/菜单项）：宁可再缩一点也要留在这个控件内部，
+							// 不能触发整段折行 —— 胶囊按钮折成两行会溢出背景、盖到别的控件。
+							// 下限取原字号的 45%（且不小于 8px），仍保证可读。
+							if (lineCount == 1 && widthOf(rest, fs) > limit) {
+								const float hardMin = std::max(8.f, fDraw * 0.45f);
+								while (fs > hardMin && widthOf(rest, fs) > limit) {
+									const float next = std::max(hardMin, fs * 0.92f);
+									if (next >= fs - 0.01f) break;
+									fs = next;
+								}
 							}
 							if (widthOf(rest, fs) > limit) {
 								// 不截断：这一段落回整段排版（按段宽自然折行、往下顺延），
@@ -2615,7 +2856,8 @@ void ToolOcr::rebuildEditors()
 					lineBox->setFontFamily(segFamily);
 					// 也按目标文字的实际轮廓量墨迹高，不再用固定的中文 0.96 / 西文 0.8 系数。
 					float il = 0.f, it = 0.f, iw = 0.f, ih = 0.f;
-					if (measureTextInk(s, fSeg, dpi, segBold, il, it, iw, ih, segFamily) && ih > 0.f)
+					if (measureTextInk(s, fSeg, dpi, segBold, il, it, iw, ih, segFamily)
+						&& ih > 0.f && std::isfinite(ih))
 						lineBox->inkH = ih;
 					else
 						lineBox->inkH = fSeg * dpi * (wideSeg ? kCjkInkRatio : kYaheiInkRatio);
@@ -2697,19 +2939,19 @@ void ToolOcr::rebuildEditors()
 					fDraw = std::min(fDraw, std::max(12.f, pw * 0.55f));
 					const float minRead = hasWideGlyph(text) ? 13.f : 11.f;
 					for (int it = 0; it < 8; ++it) {
-						measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+						measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold, trFamily);
 						if (measured <= availH || fDraw <= minRead) break;
 						const float next = std::max(std::min(minRead, fDraw),
 							fDraw * (availH / measured) * 0.97f);
 						if (next >= fDraw - 0.01f) break;
 						fDraw = next;
 					}
-					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold);
+					measured = measureTextHeight(text, fDraw, boxWidth / dpi, dpi, paraBold, trFamily);
 				}
 				// —— 整段兜底：竖排（一个字一行，没有行框）或者译文比原文长（逐行塞不下）——
 				// 译文按原文段宽折行，放不下就往下顺延，后面的段落跟着整体下移。
 				// 行距：让译文整段占据**原文这一段的高度**（n 行译文 → 每行 = 段高 / n）。
-				const float oneLine = measureTextHeight(L"Hg", fDraw, 1e5f, dpi, paraBold);
+				const float oneLine = measureTextHeight(L"Hg", fDraw, 1e5f, dpi, paraBold, trFamily);
 				const int trLines = (oneLine > 0.f && measured > 0.f)
 					? std::max(1, (int)std::lround(measured / oneLine)) : 1;
 				float gapPitch = 0.f;   // 原文相邻行框顶的行距（中位）
@@ -2742,14 +2984,18 @@ void ToolOcr::rebuildEditors()
 					const float origInkH = estimateInkHeight(srcImage_, imgW, imgH, reg.x, reg.y, reg.w, reg.h,
 						&inkTopRow) * scaleY;
 					if (origInkH > 0.f
-						&& measureTextInk(text, fDraw, dpi, paraBold, inkL, inkT, inkW, inkH) && inkT > 0.f) {
+						&& measureTextInk(text, fDraw, dpi, paraBold, inkL, inkT, inkW, inkH, trFamily)
+						&& inkT > 0.f) {
 						const float origInkTop = (reg.y + inkTopRow) * scaleY;   // 原文第一行墨迹顶（面板像素）
 						topAdj = std::clamp(origInkTop - inkT - top, -fDrawPx, fDrawPx);
 					}
 				}
 				const float drawTop = top + topAdj;
 				auto* box = body->makeChild<Ling::TextBox>();
-				box->setFontFamily(L"Microsoft YaHei UI");
+				// 整段块的字族必须与上述宽度、高度测量一致：纯西文使用 Segoe UI（与识别模式
+				// 的重绘规则相同），含方块字使用微软雅黑。若测量使用 Segoe UI 而绘制固定为微软雅黑，
+				// 英文标题虽测量可容纳，实际却可能将「Go.」单独折成一行。
+				box->setFontFamily(trFamily);
 				box->setPositionType(Ling::Position::Absolute);
 				box->setPosition(Ling::Edge::Left, px / dpi);
 				box->setPosition(Ling::Edge::Top, drawTop / dpi);
@@ -2862,30 +3108,11 @@ void ToolOcr::rebuildEditors()
 		}
 		text = trimSpaces(text);
 		// 引擎偶尔还是把行首图标留成 1~2 个 ASCII 字符（8 外观设置 / Q 功能设置）：
-		// 像素上已经找到"图标→文字"的分界时，把这段前缀删掉；"SnowAir 设置中心"这种
-		// 正常西文开头的行前缀超过 2 个字符，不会误删。
+		// 像素上已经找到"图标→文字"的分界（iconStartX 只在识别结果确实带了可删前缀时才设）
+		// 时，把这段前缀删掉；"SnowAir 设置中心"这种正常西文开头不会被误删。
 		if (!rotGeo.valid && !reg.vertical && i < iconStartX.size() && iconStartX[i] >= 0) {
-			auto wide = [](wchar_t c) {
-				return (c >= 0x3000 && c <= 0x303F) || (c >= 0x3040 && c <= 0x30FF)
-					|| (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
-					|| (c >= 0xFF00 && c <= 0xFFEF);
-			};
-			size_t k = 0;
-			while (k < text.size() && k <= 2 && !wide(text[k])) ++k;
-			if (k >= 1 && k <= 2 && k < text.size()) {
-				text.erase(0, k);
-			}
-			else if (k == 0 && text.size() >= 2) {
-				// 图标被认成汉字（聊天图标→口、钥匙→必…）：像素上已确认有行首图标，
-				// 这种"像方框/符号"的首字直接当图标去掉；正文首字（历/检/反/开）不动。
-				switch (text[0]) {
-				case L'\u53E3': case L'\u5FC5': case L'\u2460':
-				case L'\u4E1D': case L'\u3007': case L'\u56D7':
-					text.erase(0, 1);
-					break;
-				default: break;
-				}
-			}
+			const size_t k = iconPrefixChars(text);
+			if (k > 0 && k < text.size()) text.erase(0, k);
 		}
 		const float boxW = rotGeo.valid ? rotGeo.len : std::max(1.f, reg.w * scaleX);   // 面板物理像素
 		const float boxHPx = rotGeo.valid ? rotGeo.thick : std::max(1.f, reg.h * scaleY);

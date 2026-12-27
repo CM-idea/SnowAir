@@ -196,6 +196,13 @@ public:
 	std::wstring getToolDesignStr(const std::wstring& toolId, const std::wstring& key, const std::wstring& def);
 	void setToolDesignStr(const std::wstring& toolId, const std::wstring& key, const std::wstring& value);
 	void clearToolDesign();
+	// —— 初始颜色（外观 > 工具栏外观 > 初始属性 > 色块）——
+	// 各工具打开时的默认颜色（RGBA，默认 = 截图属性栏色板首色）。alpha 由初始颜色行的「%」决定。
+	UINT32 getToolInitColor();
+	void setToolInitColor(UINT32 rgba);
+	// 「颜色跟随」：截图中改了颜色后，把这个色值写回初始颜色（其它工具下次打开也跟着变）
+	bool getToolColorLink();
+	void setToolColorLink(bool on);
 	// 记忆工具样式：记住上次选中的标注工具样式（如箭头样式），不记忆滑动条
 	bool getRememberToolStyle();
 	void setRememberToolStyle(bool on);
@@ -213,6 +220,9 @@ public:
 	// 快捷浮窗呼出位置：0 默认（鼠标居中）/ 1 中下 ↓ / 2 中上 ↑ / 3 右上 ↗ / 4 右下 ↘
 	int getClipboardFloatPosition();
 	void setClipboardFloatPosition(int v);
+	// 快捷剪贴板浮窗每页加载条数：首屏一页，滚动到底按同一数量继续取下一页；默认 100，范围 5-3333。
+	int getClipboardFloatPageSize();
+	void setClipboardFloatPageSize(int v);
 	// 记住的浮窗尺寸（逻辑像素）；<= 0 = 没存过 / 开关关闭。只在上面开关打开时读写。
 	int getClipboardPanelW();
 	int getClipboardPanelH();
@@ -287,6 +297,10 @@ public:
 	void setEncodeSpeed(int v);
 	bool getHwAccel();
 	void setHwAccel(bool on);
+	// 软件编码 worker 线程数：0 = 不限制（由 MFT 自动选择），1–64 = 指定线程数。
+	static constexpr int kMaxSoftwareEncoderThreads{ 64 };
+	int getSoftwareEncoderThreads();
+	void setSoftwareEncoderThreads(int v);
 	bool getHideToolbarInRecord();
 	void setHideToolbarInRecord(bool on);
 	// 「记录操作按键」：录制中把按键/鼠标操作显示在录制画面里。
@@ -300,9 +314,6 @@ public:
 	// 「选框鼠标跟随」（视频录制）：录制中处于穿透态时，光标贴近选区边缘就让选区自动平移跟随
 	bool getSelFollowMouse();
 	void setSelFollowMouse(bool on);
-	// 录屏工具栏「贴边隐藏」：手动拖到屏幕上/下边缘后自动缩进边缘（见 ToolVideo）
-	bool getRecordToolbarPeek();
-	void setRecordToolbarPeek(bool on);
 	// 录屏默认开启鼠标穿透：开录即穿透，录制中可用快捷键/工具条按钮临时开关
 	bool getRecordDefaultPierce();
 	void setRecordDefaultPierce(bool on);
@@ -421,6 +432,11 @@ public:
 		std::wstring source;
 		int width{ 0 };
 		int height{ 0 };
+		// 贴图记录窗口上次所在位置（物理屏幕像素）。旧记录没有该字段时 hasPinPosition=false，
+		// 恢复历史贴图回退到主屏工作区中心。
+		int pinX{ 0 };
+		int pinY{ 0 };
+		bool hasPinPosition{ false };
 		int durationSec{ 0 };      // 录屏时长（秒）；截图/未知为 0
 		long long createdAt{ 0 };  // ms epoch
 		// 隐藏 OCR 标签（身份证/银行卡/合同/发票等）：不显示，只参与历史搜索
@@ -456,6 +472,9 @@ public:
 	// 同一路径的贴图记录只保留最新一条。
 	std::wstring addPinHistory(const std::wstring& sourcePath, int width, int height,
 		const std::vector<BYTE>& bgra = {});
+	// 记住/读取贴图窗口位置。位置缺失或不在当前任一显示器工作区时由调用方回退居中。
+	void setPinHistoryPosition(const std::wstring& id, int x, int y);
+	bool getPinHistoryPosition(const std::wstring& id, int& x, int& y);
 	// 清空贴图历史：只删记录，不动源图片
 	void clearPinHistory();
 	// 自定义标签：按真实文件路径存（目录扫描出来、未登记的条目也能打标签）
@@ -583,9 +602,8 @@ public:
 		long long createdAfter{ 0 };      // 只取这个时间之后（ms；0 = 不限）
 		long long createdBefore{ 0 };     // 只取这个时间之前（ms；0 = 不限）
 	};
-	// 每页条数：浮层 / 历史页 / 信封共用（默认只读一页 100 条，滚到底再取下一页；
-	// 同类开源剪贴板管理器的懒加载页大小多在 50~100，首屏只加载当前可见所需的一小批）
-	static constexpr size_t kClipboardPageSize{ 100 };
+	// 历史页 / 信封每次从剪贴板库取 50 条，滚到底再取下一页（快捷浮窗使用独立的可配置条数）。
+	static constexpr size_t kClipboardPageSize{ 50 };
 	bool clipboardDbQueryCount(const ClipboardQuery& query, size_t& total);
 	// 自检（--selftest）：搜索 WHERE 子句 + snowair_initials 在临时内存库上跑一遍。
 	// 返回 0 = 通过，非 0 = 失败步骤号（写进自检日志便于定位）

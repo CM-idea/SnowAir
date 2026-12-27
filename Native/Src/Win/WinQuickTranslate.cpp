@@ -91,8 +91,8 @@ public:
 protected:
 	void onCreated() override
 	{
-		const uint32_t bg = SettingTheme::isDark() ? 0xE5E5E5FFu : 0x262626FFu;
-		const uint32_t fg = SettingTheme::isDark() ? 0x262626FFu : 0xFFFFFFFFu;
+		const uint32_t bg = SettingTheme::primary;
+		const uint32_t fg = SettingTheme::primaryForeground;
 		if (auto* d2d = Ling::D2D::get())
 		{
 			if (d2d->deviceContext)
@@ -370,7 +370,7 @@ void WinQuickTranslate::onCreated()
 	{
 		if (vk != VK_ESCAPE) return;
 		// 语言栏下拉展开时 Esc 只收下拉，不要把整个面板一起关掉
-		if (page_ && page_->hasOptionsPopup()) return;
+		if (page_ && page_->hasOptionsPopup()) { page_->dismissOptionsPopup(); return; }
 		// 输入法正在组字：Esc 先取消组字，不要把面板关掉
 		if (IsImeComposing()) return;
 		RequestClose(true);

@@ -84,6 +84,8 @@ WinSetting::WinSetting() : Ling::WinBase()
 
 WinSetting::~WinSetting()
 {
+	// 自绘取色器浮层挂在各子页的色块上：宿主销毁前先隐藏并延后释放，避免悬垂指针
+	SettingUi::closeColorPicker(this);
 	// 页内 Modal 挂在宿主节点上（Window 作用域才是独立置顶窗）；宿主销毁前先静默收掉，避免留下孤儿遮罩。
 	SettingUi::Modal::dismissFor(this);
 	// 注销「?」气泡：SettingUi 里存的是裸指针，窗口销毁后必须清掉，避免悬垂引用
@@ -279,7 +281,6 @@ void WinSetting::onCreated()
 	sideNav->setPadding(SettingTheme::sidePadX, SettingTheme::sidePadY,
 		SettingTheme::sidePadX, SettingTheme::sidePadY);
 
-	// ① 顶部：LOGO（深色方块 + 雪花标） + SnowAir + 设置中心
 	{
 		auto brandTop = sideNav->makeChild<Ling::Node>();
 		brandTop->setFlexDirection(Ling::FlexDirection::Row);
@@ -317,10 +318,9 @@ void WinSetting::onCreated()
 		subLabel->setColor(SettingTheme::textSecondary);
 	}
 
-	// ② 中部：7 菜单
 	initMenuItems(sideNav);
 
-	// ③ 底部：版本号（zinc-400 弱文字）。数字从当前 exe 的内存版本资源取，与「关于」页同源；后缀带 Lite 版本标记。
+	// 底部版本号取自 exe 的版本资源，与关于页同源。
 	auto versionLabel = sideNav->makeChild<Ling::Label>();
 	const auto appVer = Util::getAppVersion();
 	versionLabel->setText(wfmt(L"V%d.%d.%d%s", appVer[0], appVer[1], appVer[2], SettingUi::kEditionTag));
@@ -355,7 +355,7 @@ void WinSetting::onCreated()
 	//   min-width:0 允许卡片水平收缩到可用宽度，配合 Text 折行才能真正让内容不被撑宽。
 	YGNodeStyleSetMinWidth(card->node, 0.f);
 	card->setFlexDirection(Ling::FlexDirection::Column);
-	card->setBg(SettingTheme::background);
+	card->setBg(SettingTheme::card);
 	// 内容卡不画 1px 描边：描边沿 16px 圆弧逐段抗锯齿，在深色底上会呈现为颗粒。
 	// 卡片边界改由底色差 + 圆角本身表达。
 	card->setBorderRadius(SettingTheme::contentCardRadius);
@@ -365,7 +365,12 @@ void WinSetting::onCreated()
 	contentScroll = card->makeChild<Ling::ScrollerBox>();
 	contentScroll->setFlexGrow(1.0);
 	contentScroll->setHeightPercent(100.f);
-	contentScroll->setScrollBarVisible(false);   // 设置页不显示滚动条（滚轮仍可滚）
+	// 普通内容页默认不显示滚动条；全局热键 / 系统按键在 loadPage 中单独启用。
+	contentScroll->setScrollBarVisible(false);
+	contentScroll->setScrollBarWidth(4.f);
+	contentScroll->setScrollBarInset(10.f, 10.f);
+	contentScroll->setScrollBarColors(Ling::Color(SettingTheme::contentBorder),
+		Ling::Color(SettingTheme::contentBorderHover));
 	YGNodeStyleSetMinWidth(contentScroll->node, 0.f);
 	contentScroll->content->setFlexDirection(Ling::FlexDirection::Column);
 	contentScroll->content->setPadding(SettingTheme::contentPadX, SettingTheme::contentPadY,
@@ -396,8 +401,8 @@ void WinSetting::onCreated()
 	// 加载默认页（热键页 index=0）
 	loadPage(menuIndex);
 
-	// 每天一次的静默版本检查：应用长期不退出时，靠「打开设置」把这一天的检查补上
-	//（内部按 Setting::updateCheckDay 记账，同一天不会重复请求）
+	// 按周期进行的静默版本检查：应用长期不退出时，靠「打开设置」补上到期检查；
+	// 周期以本地上午 10 点为界，未到 10 点则只安排等待。
 	Update::checkLater();
 
 	// onCreated 早于 createNativeWindow 的 layout()，先手动排版，避免首帧节点都在 (0,0)
@@ -548,8 +553,10 @@ void WinSetting::loadPage(int index)
 	// 热键页的延时秒数框会在悬停时接管滚轮；切页前恢复，避免新页面无法滚动。
 	contentScroll->setWheelEnabled(true);
 	contentScroll->show();
+	// 只给内容较长的全局热键、系统按键页显示右侧滚动条；其他普通页保持原来的隐藏样式。
+	contentScroll->setScrollBarVisible(index == 0 || index == 2);
 	// 内容卡默认用背景色；快捷翻译页会把它改成画布色（见 case 1）
-	if (cardNode) cardNode->setBg(SettingTheme::background);
+	if (cardNode) cardNode->setBg(SettingTheme::card);
 	if (pageQuick) {
 		cardNode->removeChild(pageQuick);   // 立即销毁 pageQuick（返回值丢弃 == 解构）
 		pageQuick = nullptr;
@@ -664,7 +671,7 @@ void WinSetting::loadPage(int index)
 			SettingTheme::contentPadX, SettingTheme::contentPadY);
 		break;
 	case 7:
-		// 关于页：设计稿要求分隔线与目录信息贴卡片底 → 页面高度必须恒等于卡片高度。
+		// 关于页要让分隔线与目录信息贴住卡片底，页面高度必须恒等于卡片高度。
 		// 与「快捷翻译 / 截图历史」同策略：隐藏整页滚动容器，页面直接挂到视口容器 cardNode，
 		// 页面再用 margin-top:auto 把按钮组顶到底部、目录信息压在最下面。
 		contentScroll->hide();

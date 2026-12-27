@@ -1,0 +1,13 @@
+The pre-trained model weights embedded in this library were extracted from
+Facebook's lid.176.ftz language identification model, which is distributed
+under the Creative Commons Attribution-Share-Alike License 3.0:
+
+    https://creativecommons.org/licenses/by-sa/3.0/
+
+The model was trained on data from:
+  - Wikipedia (https://www.wikipedia.org/)
+  - Tatoeba (https://tatoeba.org/)
+  - SETimes (http://nlp.ffzg.hr/resources/corpora/setimes/)
+
+Attribution: Facebook, Inc.
+Source: https://fasttext.cc/docs/en/language-identification.html

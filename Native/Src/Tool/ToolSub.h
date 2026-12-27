@@ -4,11 +4,11 @@
 #include <unordered_map>
 #include "ToolbarTheme.h"
 #include "ToolbarWindow.h"
+#include "ToolColorPanel.h"
 
 class AnnotHost;
 class ShapeBase;
 class Tip;
-class ToolColorPanel;
 class ColorSwatchCanvas;
 class ToolFontPanel;
 class ToolNestedPanel;
@@ -93,10 +93,9 @@ public:
 	void setEmbedHost(Ling::Node* host, Ling::WinBase* hostWin);
 	// 右栏双缓冲：切工具时新内容先建在隐藏层（beginTool），全部建完调用这里一次性换上
 	void commitEmbedContent();
-	// 嵌入右栏的视觉规格（图片编辑器设计稿：42×42 卡片网格 + 整行滑轨滑条）
+	// 嵌入右栏的视觉规格
 	struct EmbedStyle {
 		float card{ 42.f };      // 卡片本体边长
-		// 4 列整宽 202：首卡贴左、末卡贴右（与右侧数值栏右边缘对齐），中间均分
 		float gapX{ 11.33f };    // 卡片之间的水平间距 = (202 - 4×42) / 3
 		float gapY{ 10.f };      // 卡片上下间距
 		float radius{ 10.f };    // 卡片圆角
@@ -158,6 +157,10 @@ public:
 	// 截图工具栏颜色面板：当前是否在改描边色 / 从面板内部请求收起
 	bool colorPanelIsForStroke() const { return colorPanelForStroke_; }
 	bool colorPanelIsOpen() const;
+	// 选区投影等非工具栏项复用自绘取色窗（回调由调用方提供，不污染标注工具色板）。
+	bool openExternalColorPanel(ToolColorPanel::ExternalRequest request, const RECT& workArea);
+	bool externalColorPanelOpen() const;
+	void closeExternalColorPanel();
 	void dismissColorPanelFromPicker();
 	// 截图颜色面板吸色开始/结束：通知宿主临时让出抓屏内容（忽略压暗层）。
 	void setEyedropperActive(bool on);
@@ -209,6 +212,11 @@ public:
 	// 取消选中标注时把「边数/角数」这类二级属性栏一并收起：
 	// 否则取消选中后那条角数滑条还挂在属性栏上，和"属性栏跟选中走"的预期不符。
 	void closeNestedPopup();
+	// 标注样式的两个单位口径（唯一入口）：
+	//   getSliderLogicalVal() = 属性栏显示/持久化的逻辑值；
+	//   getSliderVal() = 按本属性栏 DPI 换成的物理像素，供标注在宿主坐标中落笔。
+	// 需要回填滑条时只用逻辑值，不要拿像素值再除某个宿主/工具栏 DPI。
+	float getSliderLogicalVal() const;
 	float getSliderVal() const;
 	float setShapeSliderVal(const std::wstring& tool, float px);
 	static constexpr float mainGap{ 2.f };
@@ -230,15 +238,17 @@ public:
 	const std::vector<UINT32>& colorPalette() const { return colors; }
 	size_t customColorIdx() const { return customColorIndex; }
 	size_t selectedColorIdx() const { return colorPanelForStroke_ ? strokeColorIndex : selectColorIndex; }
-	void onColorPicked(size_t index);
 	// 把色板指到指定颜色（二次选中标注时同步它的颜色）；不在预设里就落到自定义色块
 	void selectColorByValue(UINT32 rgba);
 	void getColorTriggerAnchor(float& screenCenterX, float& screenBottom) const;
-	bool pickCustomColor();
 	void notifyStyleChanged();
 	void refreshNestedTrigger();
 	// 二次选中同步属性后，把各开关按钮的选中态刷成当前工具状态
 	void refreshStyleToggles();
+	// 全局属性控件回刷：把主滑条 / 二级气泡滑条 / 右栏嵌入滑条及颜色/文字描边
+	// 控件同步到当前 ToolSub 成员值（由 refreshStyleToggles 统一调用）。
+	// 抑制控件回调，避免刷新过程反过来把刚选中的标注样式改掉。
+	void syncOpenStyleControls();
 	// 属性栏中按创建顺序登记的可回退选项：右键时从右到左依次关闭，不按工具硬编码顺序
 	struct StyleToggle {
 		std::function<bool()> active;
@@ -364,7 +374,6 @@ private:
 		std::function<void(float)> onChange, const wchar_t* labelKey, const wchar_t* unitText,
 		Ling::Label** outValue, Ling::Node** outFill, Ling::Label** outLabel = nullptr,
 		Ling::Node** outRow = nullptr);
-	// 当前工具主滑条的单位（设计稿：线宽/圆角/字号 Px，边数角数 n，透明度 %）
 	const wchar_t* sliderUnitText() const;
 	// 右栏：边数/角数与圆角的整行滑轨（与其它滑条同一套样式），随形态显隐
 	void initCornerSlider();
@@ -605,6 +614,10 @@ private:
 	// —— 标注属性栏形态按钮的选中态 ——
 	void refreshLineKindBtns();
 	void beginTool(const std::wstring& id, const wchar_t* titleKey = nullptr);
+	// 「初始属性 > 初始颜色」：把设置里的颜色落到色板（没记过颜色的工具用它开局）
+	void applyInitialColor();
+	// 「颜色跟随」：把当前工具实际在用的颜色写回初始颜色（换工具 / 收栏时落盘）
+	void flushInitialColorLink();
 	void initSize(int btnCount, bool withColors, bool centerOnBtn = false, float extraLogicW = 0.f);
 	void refreshSize();
 	// 跨屏后按新显示器的缩放重算尺寸（ToolbarWindow::adoptMonitorDpi 的回调）
@@ -763,6 +776,7 @@ private:
 	float sliderVal{ 2.f };
 	float sliderMin{ 1.f }, sliderMax{ 20.f };
 	bool suppressSliderStyleNotify{ false };
+	bool syncingOpenControls_{ false };   // syncOpenStyleControls 执行中：各滑条 onChange 让路
 	std::wstring curToolId, curSliderKey;
 	static constexpr float numberMin{ 6.f }, numberMax{ 86.f };
 	std::vector<UINT32> colors = { 0xFF272CFF, 0x00FF40FF, 0x1677FFFF, 0xFFCC00FF, 0x000000FF, 0xFFFFFFFF, 0xFF272CFF };

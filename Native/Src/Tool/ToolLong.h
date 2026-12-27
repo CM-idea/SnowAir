@@ -13,6 +13,8 @@ public:
 	~ToolLong();
 	// 采集状态：进行中 / 暂停 / 结束。autoActive 表示当前是自动滚动（手动滚动时按钮保持“未开始”的样子）。
 	void syncCaptureState(bool capturing, bool paused, bool finished, bool autoActive);
+	// 偏移模式开关：按钮点亮，并保留状态以便切回非编辑栏时恢复样式
+	void setOffsetMode(bool on);
 	bool isEditMode() const { return editMode_; }
 	void setEditMode(bool on);
 	void cancelAnnotSelect();
@@ -51,6 +53,7 @@ private:
 	int dragWinX{ 0 }, dragWinY{ 0 };
 	Ling::Button* dragHandle{ nullptr };
 	Ling::Button* btnLong{ nullptr };
+	Ling::Button* btnOffset{ nullptr };
 	Ling::Button* btnUndo{ nullptr };
 	std::vector<Ling::Button*> annotBtns;
 	std::wstring curAnnotId_;
@@ -58,6 +61,7 @@ private:
 	bool paused{ false };
 	bool finished{ false };
 	bool autoActive{ false };
+	bool offsetMode_{ false };
 	static constexpr float btnSize{ 42.f };
 	static constexpr float toolbarRadius{ ToolbarTheme::borderRadius };
 	static constexpr float hoverRadius{ ToolbarTheme::hoverRadius };

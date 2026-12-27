@@ -20,9 +20,10 @@ public:
 	void mouseMove(const float x, const float y) override { (void)x; (void)y; hoverDraggerIndex = -1; };
 	void setViewport(const D2D1_RECT_F& vp);
 	void applyStyle();
-	// 只标脏、不立刻重建：拖动标注时包浆暂时不画（避免旧位图盖住跟手位置），
-	// 松手后的第一帧 paint 再按新位置重烘。
-	void invalidate() { dirty = true; }
+	// 帧外重烘：下层标注变了就按新位置重新取样。
+	// 离屏烘焙会切 D2D target 并回读像素（CopyFromBitmap/Map），必须在绘制批次之外做；
+	// 放在 paint 里会打断正在 BeginDraw 的那一帧，表现为拖动标注时选区信息栏忽隐忽现。
+	void rebuildEffect() { dirty = true; rebuild(); }
 private:
 	void rebuild();
 	Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;

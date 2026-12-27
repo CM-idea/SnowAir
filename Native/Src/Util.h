@@ -195,6 +195,11 @@ public:
 	};
 	// 取窗口（自动提升到根窗口）的身份；取不到的部分留空，不抛异常。
 	static WindowIdentity windowIdentity(HWND hwnd);
+	// 带超时的窗口标题读取。跨进程 GetWindowTextW 会同步发 WM_GETTEXT 给目标窗口的
+	// UI 线程（开机首次启动的微信/输入法等可能暂时不处理消息），调用方若在 UI 线程
+	// 就会被一起卡成“未响应”。这里用 SendMessageTimeoutW + SMTO_ABORTIFHUNG：
+	// 超时只返回空标题，不影响按进程名识别来源。
+	static std::wstring windowTitle(HWND hwnd, UINT timeoutMs = 50);
 	// 指定窗口所属进程名（不含扩展名，即任务管理器里显示的名字）；本进程或取不到时返回空
 	static std::wstring windowProcessName(HWND hwnd);
 	// 删除文件到系统回收站（失败才退回永久删除），避免用户误删

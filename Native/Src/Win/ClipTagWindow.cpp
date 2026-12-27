@@ -36,27 +36,27 @@ namespace
 
 	uint32_t CardBgColor()
 	{
-		return SettingTheme::isDark() ? 0x2C2C2CFFu : 0xFFFFFFFFu;
+		return SettingTheme::card;                 // neutral：浅 #FFFFFF / 深 #171717
 	}
 
 	uint32_t BorderColor()
 	{
-		return SettingTheme::isDark() ? 0x3A3A3AFFu : 0xE6E3E3FFu;
+		return SettingTheme::sidebarBorder;        // 浅 #E5E5E5 / 深 rgba(255,255,255,.10)
 	}
 
 	uint32_t FieldBgColor()
 	{
-		return SettingTheme::isDark() ? 0x1A1A1AFFu : 0xF5F4F4FFu;
+		return SettingTheme::secondary;            // 浅 #F5F5F5 / 深 #262626
 	}
 
 	uint32_t TagBgColor()
 	{
-		return SettingTheme::isDark() ? 0x333333FFu : 0xE9E7E7FFu;
+		return SettingTheme::border;               // 浅 #E5E5E5 / 深 #2E2E2E（10% 白合成）
 	}
 
 	uint32_t ChipHoverColor()
 	{
-		return SettingTheme::isDark() ? 0x2E2E2EFFu : 0xEDECECFFu;
+		return SettingTheme::contentBorderHover;   // 浅 #D4D4D4 / 深 #404040
 	}
 
 	bool PtInRectF(const D2D1_RECT_F& r, POINT p)
@@ -212,6 +212,17 @@ void ClipTagWindow::onCreated()
 	edit_->setVerticalCenter(true);
 	edit_->setPadding(4.f, 0.f, 6.f, 0.f);
 	edit_->hide();
+}
+
+void ClipTagWindow::refreshTheme()
+{
+	if (edit_) {
+		edit_->setBg(FieldBgColor());
+		edit_->setColor(SettingTheme::foreground);
+		edit_->setCaretColor(SettingTheme::foreground);
+		edit_->setPlaceholderColor(SettingTheme::mutedForeground);
+	}
+	refresh();
 }
 
 void ClipTagWindow::layout()

@@ -8,11 +8,11 @@
 #include <thread>
 
 namespace {
-	// lw.PPOCR.C 原生运行时包（与模型包同一个发布号）
+	// lw.PPOCR.C 原生运行时包（稳定 C ABI v1；模型包独立固定版本）
 	const std::wstring kNativeUrl =
-		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.3.0/"
-		L"lw.PPOCR.C-1.3.0-windows-x64-msvc.zip";
-	constexpr const char* kRuntimeVersion = "1.3.0";
+		L"https://github.com/lxw112190/lw.PPOCR.C/releases/download/v1.4.0/"
+		L"lw.PPOCR.C-1.4.0-windows-x64-msvc.zip";
+	constexpr const char* kRuntimeVersion = "1.4.0";
 	constexpr const wchar_t* kRuntimeMarker = L"runtime.id";
 
 	// 主 DLL 必须装成；其余是它依赖的 VC 运行库（包里自带，取不到就跳过，系统多半也有）。
@@ -23,6 +23,16 @@ namespace {
 		L"msvcp140_atomic_wait.dll", L"msvcp140_codecvt_ids.dll",
 		L"vcruntime140.dll", L"vcruntime140_1.dll",
 	};
+
+	std::string readRuntimeMarker(const std::filesystem::path& dir)
+	{
+		std::ifstream marker(dir / kRuntimeMarker, std::ios::binary);
+		std::string value;
+		std::getline(marker, value);
+		while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' '))
+			value.pop_back();
+		return value;
+	}
 }
 
 OcrRuntimeManager& OcrRuntimeManager::instance()
@@ -46,13 +56,8 @@ bool OcrRuntimeManager::isInstalled(OcrPackVariant v) const
 	auto dll = PluginPaths::ocrRuntime(v) / L"lw_ppocr_c.dll";
 	if (!std::filesystem::is_regular_file(dll, ec) || std::filesystem::file_size(dll, ec) <= 100 * 1024)
 		return false;
-	// 运行时也带发布号：旧版 1.2.0 的 DLL 不满足 1.3.0，需重新下载覆盖
-	std::ifstream marker(PluginPaths::ocrRuntime(v) / kRuntimeMarker, std::ios::binary);
-	std::string value;
-	std::getline(marker, value);
-	while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' '))
-		value.pop_back();
-	return value == kRuntimeVersion;
+	// 运行时也带发布号：旧版的 DLL 不满足当前 1.4.0，需重新下载覆盖
+	return readRuntimeMarker(PluginPaths::ocrRuntime(v)) == kRuntimeVersion;
 }
 
 bool OcrRuntimeManager::hasOutdated(OcrPackVariant v) const
@@ -62,6 +67,23 @@ bool OcrRuntimeManager::hasOutdated(OcrPackVariant v) const
 	if (!std::filesystem::is_regular_file(dll, ec) || std::filesystem::file_size(dll, ec) <= 100 * 1024)
 		return false;
 	return !isInstalled(v);   // 有 DLL，但 marker 不是当前版本
+}
+
+std::wstring OcrRuntimeManager::installedVersion() const
+{
+	const std::string value = readRuntimeMarker(PluginPaths::ocrRuntime(OcrPackVariant::Tiny));
+	if (value.empty() || value.size() > 32)
+		return {};
+	for (const unsigned char ch : value) {
+		if (ch < 0x20 || ch >= 0x7f)
+			return {};
+	}
+	return std::wstring(value.begin(), value.end());
+}
+
+std::wstring OcrRuntimeManager::availableVersion() const
+{
+	return std::wstring(kRuntimeVersion, kRuntimeVersion + std::char_traits<char>::length(kRuntimeVersion));
 }
 
 void OcrRuntimeManager::download(OcrPackVariant v,
@@ -78,6 +100,8 @@ void OcrRuntimeManager::download(OcrPackVariant v,
 			if (done) done(true, {});
 			return;
 		}
+		// 覆盖安装前先放掉已加载的引擎和 DLL，避免 OCR 用过一次后文件被占用、复制失败。
+		LwPpOcrEngine::release();
 
 		auto tmp = dir / L"_pkg";
 		std::filesystem::remove_all(tmp, ec);

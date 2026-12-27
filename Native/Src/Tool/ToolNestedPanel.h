@@ -30,6 +30,9 @@ public:
 	// 文字描边：色块选择 + 粗细滑条
 	void openTextStroke(const RECT& workArea, Ling::Button* anchor);
 	void refreshTextStrokeSwatch();
+	// 从所属属性栏的当前状态回刷本气泡的滑条（值来源在创建滑条时登记，
+	// 新增气泡无需再改外部 switch）；抑制回调，不改标注样式
+	void syncFromOwner();
 	void closePanel();
 	bool isOpen() const { return open_; }
 	Kind kind() const { return kind_; }
@@ -55,7 +58,8 @@ private:
 	void rebuildPatinaWmRow();
 	void rebuildEmojiGrid();
 	Ling::Button* makeIconBtn(const wchar_t* icon, const std::wstring& tip, bool active, std::function<void()> onClick);
-	PropSlider::Pair addSlider(float minV, float maxV, float val, std::function<void(float)> onChange);
+	PropSlider::Pair addSlider(float minV, float maxV, float val, std::function<void(float)> onChange,
+		std::function<float()> valueGetter = nullptr);
 private:
 	ToolSub* owner;
 	Kind kind_{ Kind::None };
@@ -74,11 +78,13 @@ private:
 	// 当前内容的滑条（悬停时在滑条上方显示说明；多边形/星形还会在画布上预览形状）
 	Ling::Slider* activeSlider_{ nullptr };
 	Ling::Label* activeValue_{ nullptr };
+	std::function<float()> sliderValueGetter_;   // 当前滑条显示值的唯一来源（owner 成员）
 	Ling::Button* textStrokeTrigger_{ nullptr };
 	Ling::Node* textStrokeRing_{ nullptr };
 	ColorSwatchCanvas* textStrokeSwatch_{ nullptr };
 	std::wstring sliderTip_;
 	bool sliderHover_{ false };
+	bool suppressChange_{ false };   // 程序化同步滑条显示值时不派发 onChange（避免回写刚选中的标注）
 	bool sidesHover_{ false };
 	bool opacityHover_{ false };   // 荧光笔透明度滑条悬停：画布上显示半透明笔迹预览
 	inline static float btnSize{ 42.f };

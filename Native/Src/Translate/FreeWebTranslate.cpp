@@ -433,7 +433,11 @@ TranslateResult baiduTranslate(const TranslateRequest& req)
 	static const std::wstring appId = L"20240601002067575";
 	static const std::wstring secret = L"FR7xu9EngQpmqAcvcC27";
 
-	const std::wstring q = req.text.size() > 5000 ? req.text.substr(0, 5000) : req.text;
+	if (req.text.size() > 5000) {
+		r.error = L"百度翻译单次文本超过 5000 字符";
+		return r;
+	}
+	const std::wstring& q = req.text;
 	const std::wstring salt = newSalt();
 	const std::string sign = md5Hex(wToUtf8(appId + q + salt + secret));
 	if (sign.empty()) {
@@ -491,6 +495,7 @@ TranslateResult baiduTranslate(const TranslateRequest& req)
 constexpr const wchar_t* kIndexUrl = L"https://index-translate.bilibili.com/v1/chat/completions";
 constexpr const wchar_t* kIndexModel = L"Index-Translate-2B";
 constexpr size_t kIndexChunkChars = 500;
+constexpr size_t kIndexMinChunkChars = 60;
 
 // JSON 字符串转义（提示词里可能有引号、反斜杠、换行）
 std::string jsonEscape(const std::wstring& s)
@@ -618,8 +623,9 @@ std::vector<IndexChunk> splitIndexText(const std::wstring& text, size_t maxChars
 	return out;
 }
 
-bool parseIndexReply(const std::string& body, std::wstring& out, std::wstring& err)
+bool parseIndexReply(const std::string& body, std::wstring& out, std::wstring& err, bool& truncated)
 {
+	truncated = false;
 	try {
 		auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(body));
 		if (obj.HasKey(L"error")) {
@@ -631,7 +637,12 @@ bool parseIndexReply(const std::string& body, std::wstring& out, std::wstring& e
 		if (!obj.HasKey(L"choices")) { err = L"哔哩哔哩翻译返回格式异常"; return false; }
 		auto choices = obj.GetNamedArray(L"choices", nullptr);
 		if (!choices || choices.Size() == 0) { err = L"哔哩哔哩翻译返回空结果"; return false; }
-		auto msg = choices.GetObjectAt(0).GetNamedObject(L"message", nullptr);
+		auto choice = choices.GetObjectAt(0);
+		const std::wstring finish = choice.GetNamedString(L"finish_reason", L"").c_str();
+		// finish_reason=length 表示输出撞到 max_tokens 被截断，不能把半截（甚至复读中的）
+		// 内容当译文；调用方会缩小片段重新请求。
+		truncated = _wcsicmp(finish.c_str(), L"length") == 0;
+		auto msg = choice.GetNamedObject(L"message", nullptr);
 		if (!msg) { err = L"哔哩哔哩翻译返回格式异常"; return false; }
 		std::wstring text = msg.GetNamedString(L"content", L"").c_str();
 		// 服务端没关思考时，content 前面可能带一段 <think>…</think>
@@ -678,8 +689,9 @@ TranslateResult indexTranslate(const TranslateRequest& req)
 	const std::wstring text = trimWs(req.text);
 	if (text.empty()) { r.ok = true; return r; }
 
-	std::wstring out;
-	for (auto& chunk : splitIndexText(text, kIndexChunkChars)) {
+	std::wstring error;
+	std::function<bool(const IndexChunk&, std::wstring&)> translateChunk =
+		[&](const IndexChunk& chunk, std::wstring& out) -> bool {
 		const std::wstring prompt = indexPrompt(req, chunk.text);
 		const int maxTokens = (int)std::min<size_t>(4096, chunk.text.size() * 3 + 128);
 		const std::string body = std::string("{\"model\":\"") + wToUtf8(kIndexModel)
@@ -690,12 +702,40 @@ TranslateResult indexTranslate(const TranslateRequest& req)
 		headers[L"Accept"] = L"application/json";
 		auto resp = SnowHttp::post(kIndexUrl, body, L"application/json", headers);
 		if (!resp.ok) {
-			r.error = indexHttpError(resp);
-			return r;
+			error = indexHttpError(resp);
+			return false;
 		}
 		std::wstring piece, err;
-		if (!parseIndexReply(resp.body, piece, err)) {
-			r.error = std::move(err);
+		bool truncated = false;
+		if (!parseIndexReply(resp.body, piece, err, truncated)) {
+			error = std::move(err);
+			return false;
+		}
+		if (truncated) {
+			if (chunk.text.size() <= kIndexMinChunkChars) {
+				error = L"哔哩哔哩翻译输出被截断";
+				return false;
+			}
+			// 缩小片段后重新翻译，直到服务能完整返回结果；不要使用被截断的残片。
+			std::wstring merged;
+			for (const auto& sub : splitIndexText(chunk.text, chunk.text.size() / 2)) {
+				std::wstring part;
+				if (!translateChunk(sub, part)) return false;
+				merged += part;
+				merged += sub.sep;
+			}
+			out = std::move(merged);
+			return true;
+		}
+		out = std::move(piece);
+		return true;
+	};
+
+	std::wstring out;
+	for (auto& chunk : splitIndexText(text, kIndexChunkChars)) {
+		std::wstring piece;
+		if (!translateChunk(chunk, piece)) {
+			r.error = std::move(error);
 			return r;
 		}
 		out += piece;

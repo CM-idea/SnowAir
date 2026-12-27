@@ -82,6 +82,8 @@ public:
 	// 把输入法组字窗贴到插入符、候选框摆到插入符下方（见 .cpp 注释）
 	// 文字编辑中：把系统剪贴板里的文本粘进正在编辑的文字
 	void pasteTextFromClipboard();
+	// 文字编辑中：把选中的文字写进系统剪贴板（cut=true 时同时删除选中内容 = 剪切）
+	void copySelectedTextToClipboard(bool cut);
 	void positionImeWindow();
 	// 右栏「文字」输入框与画布上的编辑文字同源：
 	// 编辑开始/内容变化时把文字推给输入框，结束后清空。
@@ -101,7 +103,9 @@ public:
 	virtual void setPinOpacityPercent(int /*percent*/) {}
 	// 下层标注变了（拖动/改属性/撤销删除）→ 重新采样它上面盖着的模糊/马赛克。
 	// changed 传 nullptr 表示"全部滤镜都重算"。z 序后面的才是盖在上面的。
-	void refreshFiltersAbove(ShapeBase* changed);
+	// includePatina=false 用于 annotUp 尾部：包浆留给函数退出时的 clearPatinaSkip
+	// 统一按最终几何重烘一次，避免松手时连做两遍全屏取样。
+	void refreshFiltersAbove(ShapeBase* changed, bool includePatina = true);
 	// 拖动标注时：把压在这个标注上面的包浆标脏，并让 paintShapes 暂时跳过它们，
 	// 否则旧包浆位图会把跟手的新位置盖回旧位置；松手后按新位置重烘。
 	void invalidatePatinaAbove(ShapeBase* changed);
@@ -149,6 +153,8 @@ public:
 	std::vector<ShapeBase*> selectedShapesForTool(const std::wstring& toolId) const;
 	virtual void layoutTools() = 0;
 	virtual void onHistoryChanged();
+	// 标注批量选中框 / 分组框的高亮绿：默认官方绿，图片编辑器跟随 ImageEditTheme::accent。
+	virtual uint32_t annotSelectionAccent() const { return 0x34C759FFu; }
 	// 撤销/重做后：多选组框要按恢复后的几何重新包一遍（否则框停在旧位置）
 	void onHistoryUndoRedo();
 	// 属性栏锚定主工具条（截图 ToolCap / 录屏 ToolVideo）
@@ -179,6 +185,9 @@ public:
 	// 标注坐标下的底图范围：水印 / 包浆 / 高亮铺满的唯一依据。
 	// 默认取 screenImg 的像素尺寸（标注坐标 = 底图像素）；截图选区与图片编辑器各自覆写。
 	virtual D2D1_RECT_F annotContentRect() const;
+	// 底图内容外沿的圆角半径（标注坐标）。只用于把视口滤镜裁在真实内容里；
+	// 由透明导出效果包出的圆角由对应宿主报告，不在这里猜其它形状。
+	virtual float annotContentCornerRadius() const { return 0.f; }
 	// 滤镜（马赛克/油画）取样用的底图：默认是会话底图 screenImg。
 	// 演示画布选中快照时覆盖为快照的冻结画面（见 WinCap）。
 	virtual ID2D1Bitmap* annotSampleBitmap() const { return screenImg.Get(); }

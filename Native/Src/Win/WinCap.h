@@ -3,12 +3,13 @@
 #include "CutMask.h"
 #include "../Shape/LaserStroke.h"
 #include "MouseFxParams.h"
+#include "CapVideo.h"
 
 class CapLong;
-class CapVideo;
 class ToolbarWindow;
 class ToolOcr;
 class ToolQrcode;
+namespace ImageTransform { struct PixelRect; }
 // 录制期的选框层：独立的透明置顶窗，只画选框描边/控点/标签，并用 WDA_EXCLUDEFROMCAPTURE
 // 排除在录制画面之外（主窗口还要录标注/鼠标高亮，不能整窗排除）。定义见 WinCap.cpp。
 class SelectionChrome;
@@ -62,7 +63,7 @@ public:
 	int demoBoardPageCount() const { return (int)demoBoard_.pages.size(); }
 	void demoBoardClear();                        // 无色：清背景（PPT 同时结束放映）
 	void demoBoardSetColor(UINT32 color);
-	void demoBoardPickColor();                    // 「自定义」取色
+	void demoBoardPickColor(Ling::Button* anchor);   // 「自定义」取色：自绘取色板，锚定到触发色块
 	void demoBoardPickBackground();               // 选择背景（图片多选 / PPT）
 	void demoBoardToggleAdjust();                 // 调整背景开关（PPT 时不可用）
 	void demoBoardStepPage(int delta);            // PgUp/PgDn
@@ -85,6 +86,9 @@ public:
 	bool demoRecAudioOn() const { return demoRecAudio_; }
 	bool demoRecMicOn() const { return demoRecMic_; }
 	int demoRecElapsed() const { return demoRecElapsed_; }
+	// 已点完成/另存为，后台还在编码收尾：期间禁止重开录屏、退出画布，
+	// 等回调清掉标记后再继续，避免旧回调作用到新录制。
+	bool demoRecFinishing() const { return demoRecFinishing_; }
 	// —— 演示画布：快照 ——
 	// 点工具栏「快照」：展开/收起快照属性栏
 	void toggleDemoSnapshotBar();
@@ -109,6 +113,8 @@ public:
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> getCutImg();
 	// alignOverride：-1 = 用「工具栏对齐」设置；0/1/2 = 强制左/右/居中（长截图栏固定右对齐）
 	void layoutTool(ToolbarWindow* tool, int alignOverride = -1);
+	// 计算工具栏（录屏工具栏）的默认摆放位置：选框下方优先，其次上方/选框内。
+	bool computeToolbarDefaultPosition(ToolbarWindow* tool, int& outX, int& outY, int alignOverride = -1) const;
 	void layoutTools() override;
 	void onToolChanged() override;
 	void onHistoryChanged() override;
@@ -201,9 +207,10 @@ public:
 	// 图片收工：按「截图完成执行」存盘，并统一处理剪贴板/历史/回溯/关窗。
 	// forceImageClipboard=true 时即使设置是「复制文件」也把图片本身放进剪贴板。
 	void finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool keepOpen,
-		bool forceImageClipboard);
+		bool forceImageClipboard, ULONGLONG actionStart = 0);
 	// 落盘放后台：剪贴板已经就绪后，把 PNG 编码/写盘/历史录入交给工作线程，不阻塞完成
-	void saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, bool focusedName);
+	void saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, bool focusedName,
+		ULONGLONG actionStart = 0);
 	// 本次会话是否用固定「焦点窗口_<时间>」文件名：
 	// 必须是「截取焦点窗口」热键带进来的会话，且「其他功能 → 保存窗口名」已打开。
 	bool useFocusedWindowSaveName() const;
@@ -214,12 +221,16 @@ public:
 	void startGif();
 	// 录屏 ✓ 收尾的提前信号：让采集线程在收选框/工具栏之前就开始结束，缩短到剪贴板就绪的等待。
 	void requestStopRecord();
-	std::wstring stopRecord(bool userAbort = false);
+	// 异步收尾：UI 线程不等待录制线程，结果在回调里回到 UI 线程
+	void stopRecordAsync(RecordFinishCallback cb, bool userAbort = false);
+	// 判断这次录制的保存收尾是否达到慢导出提示阈值（按实际编码方式与录制时长）。
+	bool shouldShowRecordSaveProgress(int durationSeconds) const;
 	// 录屏收工（点 ✓ / 保存）时先隐藏屏幕上的那层：编码收尾要 join 采集线程，
 	// 避免用户在选框与遮罩上多停留数百毫秒
 	void hideRecordOverlay();
 	void layoutLongTool();
 	void longToggle();
+	void toggleLongOffset();
 	bool longSaveToFile();
 	bool longCopyToClipboard();
 	bool longPinToScreen();
@@ -320,9 +331,9 @@ private:
 	bool enterByArg();
 	void relayoutTool();
 	void enterLiveStage();
-	// applyEffects=false：不要「选区圆角/阴影」这类导出效果，拿原始选区像素（OCR 叠加层要用）
+	// applyEffects=false：不要「选区圆角/阴影」这类导出效果，拿原始选区像素（OCR 叠加层等要 1:1 坐标）
 	bool exportSelection(std::vector<BYTE>& pixels, int& cw, int& ch, bool includeAnnot = true,
-		bool applyEffects = true);
+		bool applyEffects = true, ImageTransform::PixelRect* exportedContent = nullptr);
 	// 记住本次选区（屏幕坐标），供全局热键「重复截图」重新抓同一块
 	void rememberLastRegion();
 	bool beginMaskResize(POINT pos);
@@ -341,6 +352,9 @@ private:
 	// 信息栏（onDown 里已先返回）、编辑/绘制中都不算空白。
 	bool canFinishOnBlankDoubleClick(POINT pos);
 	void setToolChromeHidden(bool hidden);
+	// 把当前可见的主工具栏 / 属性栏换算成宿主客户区矩形，回灌给 CutMask
+	// 作为信息栏避让障碍；工具栏定位、显隐或换阶段后调用。
+	void syncInfoBarAvoidRects();
 	bool nudgeSelectionByOutsideWheel(POINT pos, int dir);
 	bool nudgeSelectionByArrow(int dx, int dy);
 	// 按住选框拖动（isPress + maskDragging）时的微调：WASD / 方向键 / 滚轮都走它
@@ -395,6 +409,23 @@ private:
 	uint64_t ocrRunId_{ 0 };   // 识别/翻译请求代次：结果回来时代次变了就丢弃
 	std::unique_ptr<ToolQrcode> toolQrcode;
 	std::unique_ptr<SelectionChrome> chrome_;
+	// 选区控件（压暗/描边/控点/标签）的渲染归属，由会话阶段唯一决定：
+	//   InHost    = 主窗口绘制，普通截图交互态；
+	//   Separate  = 独立排除捕获层（SelectionChrome）绘制，录制态；
+	//   Suppressed= 临时整帧不画（抓「译文实时画面」进图的那一瞬）。
+	// 不再由 chrome_ / hideSelChromeForCopy_ 这些其他功能的临时状态反推，
+	// 避免视觉选区与逻辑选区（maskRect + hitTest）被拆开。
+	enum class SelChrome { InHost, Separate, Suppressed };
+	SelChrome selChrome_{ SelChrome::InHost };
+	void setSelChrome(SelChrome mode);
+	// 进入普通选区调整态的唯一入口：同步 stage / 输入态 / 渲染归属 / 控件显示标志
+	void enterAdjustSelection();
+	// 抓「译文实时画面」期间临时抑制选框控件，离开作用域必还原
+	struct SelChromeSuppressGuard {
+		WinCap* win;
+		explicit SelChromeSuppressGuard(WinCap* w) : win(w) { win->setSelChrome(SelChrome::Suppressed); }
+		~SelChromeSuppressGuard() { if (win && win->hwnd) win->setSelChrome(SelChrome::InHost); }
+	};
 	Ling::Canvas* canvas{ nullptr };
 	POINT pixPos{}, pixFocus{};
 	// 取景放大镜的唯一缩放来源：取样点所在显示器。setPixPosAt 写入，paintPix 复用，
@@ -408,6 +439,10 @@ private:
 	float pixClipRadius_{ 0.f };
 	float pixClipDpi_{ 0.f };
 	bool isPress{ false }, isClosed{ false }, isMouseTransparent{ false };
+	// 本次 WinCap 对象的唯一身份；关闭时清零。异步录制回调必须同时核对
+	// WinCap::get() 与此值，避免旧会话/旧录制的回调命中新对象或新录制。
+	uint64_t sessionToken_{ 0 };
+	bool isRecordSessionCurrent(uint64_t token) const { return token != 0 && sessionToken_ == token; }
 	// 「隐藏/显示工具栏」的当前状态（系统按键 F1，只有命令键能触发）。随会话重建，不落盘
 	bool toolHidden{ false };
 	// 托盘「屏幕录制」：本次会话框选完成后直接进录屏（不再弹截图工具栏）
@@ -447,6 +482,7 @@ private:
 	// —— 演示画布：屏幕录制 ——
 	bool demoRecBarOpen_{ false };     // 属性栏是否展开过（选别的工具会临时替换它）
 	bool demoRecRunning_{ false };
+	bool demoRecFinishing_{ false };
 	bool demoRecPaused_{ false };
 	bool demoRecGif_{ false };
 	bool demoRecAudio_{ true };
@@ -454,8 +490,9 @@ private:
 	int demoRecElapsed_{ 0 };          // 已录秒数（暂停时不累加）
 	static constexpr UINT demoRecTickTimerId{ 0x5601 };
 	void startDemoRecording();
-	// 停止采集并复位状态；deleteFile=true 时把临时文件删掉（取消）
-	std::wstring stopDemoRecording(bool deleteFile);
+	// 停止采集并复位状态；cb 为空或 userAbort=true 时把临时文件删掉（取消）
+	void stopDemoRecordingAsync(
+		std::function<void(const RecordFinishResult&, int durationSec)> cb, bool userAbort = false);
 	// 录屏入历史：历史只记视频路径，封面取收工这一刻的选区画面
 	void addRecordHistory(const std::wstring& path, int durationSec);
 	void closeDemoRecBar();
@@ -480,7 +517,6 @@ private:
 	// 退出演示时只有它为 true 才弹确认（保存过且没改就直接退）。
 	bool demoSnapsDirty_{ false };
 	bool snapshotCapturing_{ false }; // 抓冻结画面时跳过标注/光标/高亮/按键层
-	bool hideSelChromeForCopy_{ false }; // 抓「译文实时画面」时跳过选框描边/控点/标签/光标等
 	// 结果栏长按看原图（OCR 浮层透明的大片空白由宿主处理）
 	static constexpr UINT ocrLongPressTimerId{ 0x5801 };
 	static constexpr UINT ocrLongPressMs{ 250 };
@@ -568,8 +604,9 @@ private:
 	static constexpr ULONGLONG clickRippleLifeMs{ MouseFx::rippleLifeMs };
 	static constexpr ULONGLONG clickZoomLifeMs{ 320 };
 	static constexpr float clickZoomScale{ 1.8f };        // 放大峰值倍率
-	void updateSelFollowCursor();
-	void updateMouseFx();                             // 高亮/轨迹/单击效果统一轮询（原 updateMouseHighlight）
+	// 返回本拍是否真的重绘了覆盖层：定时器合并两者，一拍最多 refresh 一次
+	bool updateSelFollowCursor();
+	bool updateMouseFx();                             // 高亮/轨迹/单击效果统一轮询（原 updateMouseHighlight）
 	// 高亮/线条的状态推进：普通录屏与演示画布录制共用（lineAllowed=false 时让位给渐隐画笔）
 	bool updateTrailFx(POINT screenCur, bool haveCursor, int trailMode, bool lineAllowed, int64_t nowMs);
 	void paintMouseHighlight(ID2D1DeviceContext* ctx);

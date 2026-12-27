@@ -3,6 +3,7 @@
 #include "SettingWidgets.h"
 #include "SettingTheme.h"
 #include "../Setting.h"
+#include "../ClipboardPaging.h"
 #include "../Lang.h"
 #include "../Util.h"
 #include "../App.h"
@@ -23,25 +24,10 @@
 #include <commdlg.h>
 #include <cmath>
 
+using SettingUi::halfCol;
+using SettingUi::halfRow;
+
 namespace {
-	// 半栏布局：整行 100%，列固定 50% − 半个列距；落单时也保持半宽
-	//（grid2Cells 按 flex 分配，单项会被拉满整行）
-	Ling::Node* halfRow(Ling::Node* parent)
-	{
-		auto* row = parent->makeChild<Ling::Node>();
-		row->setFlexDirection(Ling::FlexDirection::Row);
-		row->setWidthPercent(100.f);
-		return row;
-	}
-	Ling::Node* halfCol(Ling::Node* row, bool right)
-	{
-		auto* col = row->makeChild<Ling::Node>();
-		col->setWidthPercent(50.f);
-		col->setFlexDirection(Ling::FlexDirection::Column);
-		if (right) col->setPaddingLeft(SettingTheme::optionGap * 0.5f);
-		else col->setPaddingRight(SettingTheme::optionGap * 0.5f);
-		return col;
-	}
 
 	// 数字输入弹窗（截图回溯 / 保留天数共用）：外观、确认/取消、Enter 行为完全一致。
 	// 回调拿到的是去掉首尾空白后的原始文本；0 / 非法字符的语义由调用方解释。
@@ -118,6 +104,68 @@ namespace {
 		const size_t pos = s.find(token);
 		if (pos != std::wstring::npos) s.replace(pos, token.size(), std::to_wstring(days));
 		return s;
+	}
+
+	constexpr int kPageSizeCustom{ -2 };
+
+	std::wstring formatClipboardPageCount(int count)
+	{
+		std::wstring s = Lang::get(L"setting.clipboardPageSizeCount");
+		const std::wstring token = L"%1";
+		const size_t pos = s.find(token);
+		if (pos != std::wstring::npos) s.replace(pos, token.size(), std::to_wstring(count));
+		return s;
+	}
+
+	// 当前每页条数 → 下拉显示状态：命中预设选中对应项；自定义值显示实际条数。
+	std::pair<int, std::wstring> clipboardPageDdlState(int pageSize,
+		const std::vector<int>& values, const std::vector<std::wstring>& labels)
+	{
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (values[i] == kPageSizeCustom) continue;
+			if (values[i] == pageSize) return { static_cast<int>(i), labels[i] };
+		}
+		if (pageSize >= ClipboardPaging::kMinPageSize && pageSize <= ClipboardPaging::kMaxPageSize)
+			return { -1, formatClipboardPageCount(pageSize) };
+		return { 3, labels[3] };   // 不限制
+	}
+
+	constexpr int kEncoderThreadsCustom{ -2 };
+
+	std::wstring formatEncoderThreadCount(int count)
+	{
+		std::wstring s = Lang::get(L"setting.fnRecEncoderThreadsCount");
+		const std::wstring token = L"%1";
+		const size_t pos = s.find(token);
+		if (pos != std::wstring::npos) s.replace(pos, token.size(), std::to_wstring(count));
+		return s;
+	}
+
+	std::pair<int, std::wstring> encoderThreadsDdlState(int threads,
+		const std::vector<int>& values, const std::vector<std::wstring>& labels)
+	{
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (values[i] == kEncoderThreadsCustom) continue;
+			if (values[i] == threads) return { static_cast<int>(i), labels[i] };
+		}
+		if (threads >= 1 && threads <= Setting::kMaxSoftwareEncoderThreads)
+			return { -1, formatEncoderThreadCount(threads) };
+		return { 0, labels[0] };
+	}
+
+	bool parseEncoderThreadCount(const std::wstring& text, int& out)
+	{
+		if (text.empty()) return false;
+		int n = 0;
+		for (wchar_t ch : text) {
+			if (ch < L'0' || ch > L'9') return false;
+			if (n <= Setting::kMaxSoftwareEncoderThreads)
+				n = n * 10 + (ch - L'0');
+		}
+		if (n < 1) return false;   // 0 仍视为取消
+		// 超过 64 视为不限制（与把超大值写进配置时的归一化结果一致）。
+		out = n > Setting::kMaxSoftwareEncoderThreads ? 0 : n;
+		return true;
 	}
 
 	// 当前保留天数 → 下拉应该显示的 (选中下标, 显示文字)。
@@ -202,9 +250,6 @@ namespace {
 	// 输入框能多占一点；所有行仍按同一宽度左缘对齐。
 	float gOutputLabelW{ 150.f };
 
-	// 「删除 / 重置」类（垃圾桶图标）按钮：红底（20% 红）+ 红图标
-	constexpr uint32_t kDangerRedBg{ 0xFF383C33 };   // #FF383C @ 20%
-	constexpr uint32_t kDangerRed{ 0xFF383CFF };     // #FF383C
 	bool isTrashGlyph(const wchar_t* glyph) { return glyph && _wcsicmp(glyph, Icon::Remove) == 0; }
 
 	// 「鼠标轨迹效果」下拉的显示顺序：高亮 / 线条 / 局部放大 / 无。
@@ -253,24 +298,26 @@ namespace {
 	}
 
 	// 「文件输出」行右侧辅助按钮（方形图标按钮，与输入框同高）
-	// 样式对齐「插件集成 → 下载按钮」：平铺浅灰(#F5F4F4)、无描边、无停悬变化；
-	// 垃圾桶图标（重置）用红色图标。
+	// 样式对齐「插件集成 → 下载按钮」：平铺 neutral secondary、无描边、无停悬变化；
+	// 垃圾桶图标（重置）用 destructive 图标。
 	Ling::Button* outIconBtn(Ling::Node* row, const wchar_t* glyph)
 	{
 		const bool danger = isTrashGlyph(glyph);
+		const uint32_t dangerBg = (SettingTheme::destructive & 0xFFFFFF00u) | 0x33u;
+		const uint32_t ink = danger ? SettingTheme::destructive : SettingTheme::foreground;
 		auto* b = row->makeChild<Ling::Button>();
 		b->setText(glyph);
 		b->setFontFamily(Icon::Family);
 		b->setFontSize(Icon::SizeSm);
-		b->setColor(danger ? kDangerRed : 0x000000FF);
-		b->setHoverColor(danger ? kDangerRed : 0x000000FF);
+		b->setColor(ink);
+		b->setHoverColor(ink);
 		b->setWidth(SettingTheme::ctrlH);
 		b->setHeight(SettingTheme::ctrlH);
 		b->setFlexShrink(0.f);
 		b->setBorderRadius(SettingTheme::radiusCtl);
 		b->setBorder(0.f, 0);
-		b->setBg(danger ? kDangerRedBg : 0xF5F4F4FF);
-		b->setHoverBg(danger ? kDangerRedBg : 0xF5F4F4FF);
+		b->setBg(danger ? dangerBg : SettingTheme::secondary);
+		b->setHoverBg(danger ? dangerBg : SettingTheme::secondary);
 		b->setMarginLeft(SettingTheme::sp2);
 		b->hide();   // 默认不显示：点进输入框（或已有自定义值）才浮出
 		return b;
@@ -479,6 +526,7 @@ WinSettingFeatures::WinSettingFeatures(Ling::WinBase* parent) : Ling::Node(paren
 WinSettingFeatures::~WinSettingFeatures()
 {
 	SettingUi::closePopup(win);
+	SettingUi::closeColorPicker(win);
 	MagLens::get().hide();
 	restorePreviewCursor();
 	if (!win) return;
@@ -669,24 +717,24 @@ void WinSettingFeatures::updatePreviewOnMouseDown(const POINT& pos)
 	paintPreview();
 }
 
-void WinSettingFeatures::pickMouseFxColor()
+void WinSettingFeatures::pickMouseFxColor(Ling::Button* anchor)
 {
 	auto* s = Setting::get();
-	if (!s) return;
+	if (!s || !anchor) return;
 	const UINT32 cur = s->getMouseHighlightColor();
-	static COLORREF cust[16]{};
-	CHOOSECOLORW cc{};
-	cc.lStructSize = sizeof(cc);
-	cc.hwndOwner = win ? win->hwnd : nullptr;   // 调色板以设置窗为宿主，避免落到设置窗背后
-	cc.lpCustColors = cust;
-	cc.rgbResult = RGB((cur >> 24) & 0xFFu, (cur >> 16) & 0xFFu, (cur >> 8) & 0xFFu);
-	cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-	if (!ChooseColorW(&cc)) return;
-	s->setMouseHighlightColor(((UINT32)GetRValue(cc.rgbResult) << 24)
-		| ((UINT32)GetGValue(cc.rgbResult) << 16)
-		| ((UINT32)GetBValue(cc.rgbResult) << 8) | 0xFFu);
-	syncColorSwatches();
-	paintPreview();   // 颜色变了立刻重画预览（笔刷按新色号重建）
+	const int pct = std::clamp((int)std::lround(((cur & 0xFFu) * 100.0) / 255.0), 10, 100);
+	// 自绘取色板：轨迹高亮 / 线条跟随 / 单击波纹共用同一个色号，改一处两处色块同步
+	SettingUi::openColorPicker(win, anchor, cur, pct, 10, 100,
+		[this](uint32_t rgba, int) {
+			auto* st = Setting::get();
+			if (!st) return;
+			// 录制端按固定透明度绘制（色号只存 RGB）；这里统一存不透明值，避免无效的 alpha 残留
+			const uint32_t v = (rgba & 0xFFFFFF00u) | 0xFFu;
+			if (v == st->getMouseHighlightColor()) return;
+			st->setMouseHighlightColor(v);
+			syncColorSwatches();
+			paintPreview();   // 颜色变了立刻重画预览（笔刷按新色号重建）
+		});
 }
 
 void WinSettingFeatures::syncColorSwatches()
@@ -1150,16 +1198,18 @@ void WinSettingFeatures::buildBasic(Ling::Node* p)
 		// 顺序：自动文本识别在前，「滚动后执行」紧随其后（用户要求）。
 		SettingUi::toggleRow(g, Lang::get(L"setting.pinAutoOcr"), s->getPinAutoOcr(),
 			[](bool on) { Setting::get()->setPinAutoOcr(on); }, true);
-		SettingUi::selectRow(g, Lang::get(L"setting.pinWheelAction"),
+		SettingUi::selectRow(g, Lang::get(L"setting.pinWheelAction"), L"",
 			{ Lang::get(L"setting.pinWheelZoomAtCursor"),
 			  Lang::get(L"setting.pinWheelZoomEdge"),
 			  Lang::get(L"setting.pinWheelOpacity") },
 			std::clamp(s->getPinWheelAction(), 0, 2),
-			[](int i, const std::wstring&) { Setting::get()->setPinWheelAction(i); }, true);
+			[](int i, const std::wstring&) { Setting::get()->setPinWheelAction(i); }, true,
+			Lang::get(L"setting.pinWheelActionTip"));
 		SettingUi::toggleRow(g, Lang::get(L"setting.pinAutoFit"), s->getPinAutoFit(),
 			[](bool on) { Setting::get()->setPinAutoFit(on); }, true);
 		SettingUi::selectRow(g, Lang::get(L"setting.pinDoubleClick"),
-			{ Lang::get(L"setting.pinDoubleThumb"), Lang::get(L"setting.pinDoubleClose") }, s->getPinDoubleClickAction(),
+			{ Lang::get(L"setting.pinDoubleThumb"), Lang::get(L"setting.pinDoubleClose"),
+			  Lang::get(L"setting.pinDoubleDestroy") }, s->getPinDoubleClickAction(),
 			[](int i, const std::wstring&) { Setting::get()->setPinDoubleClickAction(i); }, true);
 		SettingUi::grid2Cells(g);
 	}
@@ -1170,10 +1220,11 @@ void WinSettingFeatures::buildBasic(Ling::Node* p)
 		SettingUi::selectRow(g, Lang::get(L"setting.demoDefaultTool"),
 			{ Lang::get(L"setting.demoFadeBrush"), Lang::get(L"setting.demoBrush"), Lang::get(L"setting.demoNone") }, s->getDemoDefaultTool(),
 			[](int i, const std::wstring&) { Setting::get()->setDemoDefaultTool(i); }, true);
-		SettingUi::selectRow(g, Lang::get(L"setting.demoEdge"),
+		SettingUi::selectRow(g, Lang::get(L"setting.demoEdge"), L"",
 			{ Lang::get(L"setting.demoEdgeSnap"), Lang::get(L"setting.demoEdgeHide"), Lang::get(L"setting.demoNone") },
 			std::clamp(s->getDemoEdgeBehavior(), 0, 2),
-			[](int i, const std::wstring&) { Setting::get()->setDemoEdgeBehavior(i); }, true);
+			[](int i, const std::wstring&) { Setting::get()->setDemoEdgeBehavior(i); }, true,
+			Lang::get(L"setting.demoEdgeTip"));
 		SettingUi::grid2Cells(g);
 	}
 }
@@ -1200,7 +1251,8 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecMic"),
 		{ Lang::get(L"setting.fnRecMicDefault"), Lang::get(L"setting.fnRecMicOff") }, s->getRecordMic(),
 		[](int i, const std::wstring&) { Setting::get()->setRecordMic(i); }, true);
-	// 顺序按用户指定：编码模式 → 硬件加速 → 编码质量 → 鼠标穿透
+	// 顺序按用户指定：编码模式 → 编码线程 → 编码质量 → 硬件加速 → 记录操作按键
+	// → 鼠标穿透 → 鼠标轨迹效果 → 排除工具栏 → 鼠标单击效果 → 选框鼠标跟随
 	{
 		// 自动 / H.264 都走 H.264，选项上不再区分；H.265 按本机能力补「不可用 / 无法播放」。
 		std::vector<std::wstring> encOpts{
@@ -1214,15 +1266,73 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		SettingUi::selectRow(g, Lang::get(L"setting.fnRecEncoder"), encOpts, s->getVideoEncoder(),
 			[](int i, const std::wstring&) { Setting::get()->setVideoEncoder(i); }, true);
 	}
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHwAccel"), s->getHwAccel(),
-		[](bool on) { Setting::get()->setHwAccel(on); }, true);
+	// 软件编码线程数（沿用原「工具栏贴边隐藏」位置）：默认不限制（MFT 自动），可选 2 / 4 / 6 或自定义。
+	{
+		auto r = SettingUi::optionRow(g, Lang::get(L"setting.fnRecEncoderThreads"), L"", true,
+			SettingTheme::ctrlH, Lang::get(L"setting.fnRecEncoderThreadsTip"));
+		const std::vector<int> values{ 0, 2, 4, 6, kEncoderThreadsCustom };
+		const std::vector<std::wstring> labels{
+			Lang::get(L"setting.fnRecEncoderThreadsUnlimited"),
+			formatEncoderThreadCount(2),
+			formatEncoderThreadCount(4),
+			formatEncoderThreadCount(6),
+			Lang::get(L"setting.fnRecEncoderThreadsCustom") };
+		const auto initial = encoderThreadsDdlState(s->getSoftwareEncoderThreads(), values, labels);
+		auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
+		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, initial.first,
+			[this, ddlHolder, values, labels](int i, const std::wstring&) {
+				if (i < 0 || i >= static_cast<int>(values.size())) return;
+				const int v = values[static_cast<size_t>(i)];
+				const auto restoreDdl = [ddlHolder, values, labels]() {
+					if (!*ddlHolder) return;
+					const auto live = encoderThreadsDdlState(
+						Setting::get()->getSoftwareEncoderThreads(), values, labels);
+					SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+					SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+				};
+				if (v != kEncoderThreadsCustom) {
+					Setting::get()->setSoftwareEncoderThreads(v);
+					this->syncRestoreState();
+					return;
+				}
+				// 选「自定义」先退回当前有效值；确认合法输入后才保存并显示新值。
+				restoreDdl();
+				auto weak = getWeakThis();
+				auto openDialog = [this, weak, values, labels, restoreDdl, ddlHolder]() {
+					if (!weak.lock()) return;
+					showNumberInputDialog(win,
+						Lang::get(L"setting.fnRecEncoderThreadsCustomTitle"),
+						Lang::get(L"setting.fnRecEncoderThreadsPlaceholder"),
+						[this, weak, values, labels, restoreDdl, ddlHolder](const std::wstring& text) {
+							if (!weak.lock()) return;
+							int threads = 0;
+							if (!parseEncoderThreadCount(text, threads)) {
+								restoreDdl();
+								return;
+							}
+							Setting::get()->setSoftwareEncoderThreads(threads);
+							const auto live = encoderThreadsDdlState(
+								Setting::get()->getSoftwareEncoderThreads(), values, labels);
+							if (*ddlHolder) {
+								SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+								SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+							}
+							this->syncRestoreState();
+						},
+						[weak, restoreDdl]() { if (weak.lock()) restoreDdl(); });
+				};
+				if (auto* app = Ling::App::get()) app->dq.TryEnqueue(openDialog);
+				else openDialog();
+			}, false, {}, initial.first >= 0 ? L"" : initial.second);
+		*ddlHolder = ddl;
+		ddl->setWidth(SettingTheme::dropdownWidth);
+		ddl->setFlexShrink(0.f);
+	}
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecBitrate"),
 		{ Lang::get(L"setting.fnRecBitrateLow"), Lang::get(L"setting.fnRecBitrateMid"), Lang::get(L"setting.fnRecBitrateHigh") }, s->getEncodeSpeed(),
 		[](int i, const std::wstring&) { Setting::get()->setEncodeSpeed(i); }, true);
-	// 录屏默认开启鼠标穿透（开录即穿，录制中可临时开关）
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecMousePierce"), L"", s->getRecordDefaultPierce(),
-		[](bool on) { Setting::get()->setRecordDefaultPierce(on); }, true,
-		Lang::get(L"setting.fnRecMousePierceTip"));
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHwAccel"), s->getHwAccel(),
+		[](bool on) { Setting::get()->setHwAccel(on); }, true);
 	// 「记录操作按键」：位置可选 视窗左侧 / 视窗右侧 / 无（无 = 关闭，默认）。
 	// 显示与分体式绘制见 WinCap::paintKeyOverlay
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecKeystrokes"), L"",
@@ -1231,8 +1341,10 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		std::clamp(s->getKeyOverlayPos(), 0, 2),
 		[](int i, const std::wstring&) { Setting::get()->setKeyOverlayPos(i); }, true,
 		Lang::get(L"setting.fnRecKeystrokesTip"));
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHideToolbar"), s->getHideToolbarInRecord(),
-		[](bool on) { Setting::get()->setHideToolbarInRecord(on); }, true);
+	// 录屏默认开启鼠标穿透（开录即穿，录制中可临时开关）
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecMousePierce"), L"", s->getRecordDefaultPierce(),
+		[](bool on) { Setting::get()->setRecordDefaultPierce(on); }, true,
+		Lang::get(L"setting.fnRecMousePierceTip"));
 	// 「鼠标轨迹效果」：高亮提醒（原来的鼠标高亮）/ 线条跟随（变短渐隐的画笔）/ 无（默认）。
 	// 选中效果后整张卡片都生效：悬停卡片即在预览层里跟着光标画出来（见 WinCap::paintMouseTrail）。
 	// 色块在下拉左侧，只在用色时出现：高亮提醒 / 线条跟随；点开是系统调色板。
@@ -1245,10 +1357,10 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 
 		auto* swatch = r.ctrlBox->makeChild<Ling::Button>();
 		swatch->setSize(18.f, 18.f);
-		swatch->setBorderRadius(4.f);
+		swatch->setBorderRadius(2.f);   // 与外观页各颜色色块统一圆角 2
 		swatch->setMarginRight(4.f);
 		swatch->setText(L"");
-		swatch->onClick.add([this](Ling::Button*) { pickMouseFxColor(); });
+		swatch->onClick.add([this, swatch](Ling::Button*) { pickMouseFxColor(swatch); });
 		trailSwatch_ = swatch;
 
 		auto* ddl = SettingUi::selectDdl(r.ctrlBox,
@@ -1269,10 +1381,8 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		ddl->setFlexShrink(0.f);
 		trailPreviewArea_ = r.row;
 	}
-	// 行为见 ToolVideo：手动把录屏工具栏拖到屏幕上/下边缘后自动缩进边缘，悬停滑出
-	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecToolbarPeek"), L"", s->getRecordToolbarPeek(),
-		[](bool on) { Setting::get()->setRecordToolbarPeek(on); }, true,
-		Lang::get(L"setting.fnRecToolbarPeekTip"));
+	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHideToolbar"), s->getHideToolbarInRecord(),
+		[](bool on) { Setting::get()->setHideToolbarInRecord(on); }, true);
 	// 「鼠标单击效果」：单色波纹 / 光标放大 / 无（默认）。单击卡片任意位置直接预览。
 	// 单色波纹用色，色块在下拉左侧；光标放大只是把光标短暂放大，没有颜色可调，故不显示色块。
 	{
@@ -1282,10 +1392,10 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 
 		auto* swatch = r.ctrlBox->makeChild<Ling::Button>();
 		swatch->setSize(18.f, 18.f);
-		swatch->setBorderRadius(4.f);
+		swatch->setBorderRadius(2.f);   // 与外观页各颜色色块统一圆角 2
 		swatch->setMarginRight(4.f);
 		swatch->setText(L"");
-		swatch->onClick.add([this](Ling::Button*) { pickMouseFxColor(); });
+		swatch->onClick.add([this, swatch](Ling::Button*) { pickMouseFxColor(swatch); });
 		clickSwatch_ = swatch;
 
 		auto* ddl = SettingUi::selectDdl(r.ctrlBox,
@@ -1772,6 +1882,74 @@ void WinSettingFeatures::buildQuickFloat(Ling::Node* p)
 			Setting::get()->setClipboardFloatPosition(ClipboardPlacement::uiIndexToPosition(i));
 			this->syncRestoreState();
 		}, true);
+
+	// 每页加载条数：首屏一页，滚动到底按同样数量继续取下一页。
+	{
+		auto r = SettingUi::optionRow(halfCol(rowPos, true),
+			Lang::get(L"setting.clipboardPageSize"), L"", true,
+			SettingTheme::ctrlH, Lang::get(L"setting.clipboardPageSizeTip"));
+		r.row->setMarginBottom(0.f);
+		const std::vector<int> values{ 10, 50, 100, ClipboardPaging::kUnlimitedPageSize, kPageSizeCustom };
+		const std::vector<std::wstring> labels{
+			formatClipboardPageCount(10),
+			formatClipboardPageCount(50),
+			formatClipboardPageCount(100),
+			Lang::get(L"setting.clipboardPageSizeUnlimited"),
+			Lang::get(L"setting.clipboardPageSizeCustom") };
+		const auto initial = clipboardPageDdlState(Setting::get()->getClipboardFloatPageSize(), values, labels);
+		auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
+		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, initial.first,
+			[this, ddlHolder, values, labels](int i, const std::wstring&) {
+				if (i < 0 || i >= static_cast<int>(values.size())) return;
+				const int v = values[static_cast<size_t>(i)];
+				const auto restoreDdl = [ddlHolder, values, labels]() {
+					if (!*ddlHolder) return;
+					const auto live = clipboardPageDdlState(
+						Setting::get()->getClipboardFloatPageSize(), values, labels);
+					SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+					SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+				};
+				if (v != kPageSizeCustom) {
+					Setting::get()->setClipboardFloatPageSize(v);
+					this->syncRestoreState();
+					return;
+				}
+				// 选“自定义”时，下拉先退回当前实际值；确认合法输入后才更新并显示新值。
+				restoreDdl();
+				auto weak = getWeakThis();
+				auto openDialog = [this, weak, values, labels, restoreDdl, ddlHolder]() {
+					if (!weak.lock()) return;
+					showNumberInputDialog(win,
+						Lang::get(L"setting.clipboardPageSizeCustomTitle"),
+						Lang::get(L"setting.clipboardPageSizePlaceholder"),
+						[this, weak, values, labels, restoreDdl, ddlHolder](const std::wstring& text) {
+							if (!weak.lock()) return;
+							int pageSize = 0;
+							if (ClipboardPaging::parsePageSize(text, pageSize) == ClipboardPaging::ParseResult::Invalid) {
+								restoreDdl();
+								SettingUi::ConfirmDialog::ask(win,
+									Lang::get(L"setting.clipboardPageSizeInvalid"),
+									[](bool) {}, L"", L"", true);
+								return;
+							}
+							Setting::get()->setClipboardFloatPageSize(pageSize);
+							const auto live = clipboardPageDdlState(
+								Setting::get()->getClipboardFloatPageSize(), values, labels);
+							if (*ddlHolder) {
+								SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+								SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+							}
+							this->syncRestoreState();
+						},
+						[weak, restoreDdl]() { if (weak.lock()) restoreDdl(); });
+				};
+				if (auto* app = Ling::App::get()) app->dq.TryEnqueue(openDialog);
+				else openDialog();
+			}, false, {}, initial.first >= 0 ? L"" : initial.second);
+		*ddlHolder = ddl;
+		ddl->setWidth(SettingTheme::dropdownWidth);
+		ddl->setFlexShrink(0.f);
+	}
 }
 
 

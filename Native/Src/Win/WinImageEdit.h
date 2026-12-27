@@ -31,15 +31,19 @@ public:
     static void init();
     static void dispose();
     static WinImageEdit* get();
+    // 「软件主题」切换后立即把已打开的图片编辑器切到新主题（保留当前画布内容 / 撤销栈）。
+    static void onAppThemeChanged();
 
     Mode mode() const { return mode_; }
     void setMode(Mode mode);
     // 用指定图片新建一张编辑画布（供插件右键「图片编辑」使用）。
     void openImage(const std::wstring& path);
     // 导入图片，并把贴图里已有的矢量标注一起搬进来（可在编辑器里继续选中/修改）。
-    // shapes 使用图片像素坐标；width/height 是图片像素尺寸。
+    // shapes 使用整张导入图片（含烘焙装饰）的像素坐标；width/height 是导入图片像素尺寸。
+    // contentRect 非空时是底图内真实内容区域（同一像素坐标），用于水印等内容裁剪。
     void importImageWithShapes(const std::wstring& path,
-        std::vector<std::unique_ptr<ShapeBase>> shapes, int width, int height);
+        std::vector<std::unique_ptr<ShapeBase>> shapes, int width, int height,
+        const D2D1_RECT_F* contentRect = nullptr, float contentCornerRadius = 0.f);
     bool hasContent() const;
     // 当前是否处于「贴图导入 + 编辑器激活」的置顶状态（标注属性栏据此跟随）
     bool pinAwareTopmostActive() const;
@@ -96,6 +100,8 @@ private:
     void layout() override;
 
     void buildUi();
+    // 主题切换：只重建外壳控件，保留正在编辑的拼图 / 合并文档对象和标注历史。
+    void rebuildChromeForTheme();
     void buildLeftColumn();
     void buildRightColumn();
     void buildToolbar();
@@ -103,8 +109,7 @@ private:
     void buildCollageProps();
     void buildDocProps();
 
-    // 右侧属性行（按设计稿 1235_555）：整行就是滑轨，左侧标签药丸 + 右侧数值；
-    // 拖动整行 / 悬停滚轮 / 点数值直接输入，三种方式都能改值。
+    // 右侧属性行：支持拖动整行、悬停滚轮或点击数值输入来改值。
     struct TrackRow {
         Ling::Node* owner{ nullptr };   // 所属属性区（串图 / 合并），用来过滤当前模式
         Ling::Node* track{ nullptr };
@@ -119,7 +124,7 @@ private:
         float minV, float maxV, TrackRow& out, std::function<void(float)> apply,
         const wchar_t* unitText = L"Px");
     void syncTrackRow(TrackRow& r);                 // 值 → 输入框（不动回调）
-    // 值 → 滑条本体（亮色那一段）的宽度：设计稿里它就是"已滑过的部分"，不是固定标签
+    // 按当前值更新滑条的亮色已填充部分
     void updateTrackFill(TrackRow& r);
     void applyTrackRow(TrackRow& r, float v, bool writeBox);
     TrackRow* trackRowAt(POINT pos, bool includeBox);
@@ -352,6 +357,7 @@ private:
     // 上方的尺寸 / 外边框 / 间距 / 圆角 / 背景色是固定区，永远显示。
     Ling::Node* collageLayoutGroup_{ nullptr };
     Ling::Node* docProps_{ nullptr };
+    std::vector<Ling::Node*> layoutCardBgs_;   // 与 layoutCards_ 一一对应：48×48 图标底（选中常驻）
 
     // 拼图属性
     TrackRow collageBorder_;

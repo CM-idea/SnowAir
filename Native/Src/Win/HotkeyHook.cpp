@@ -65,6 +65,9 @@ namespace
 	std::function<bool()> g_windowAllow;
 	std::vector<HotkeyHook::Binding> g_session;
 	std::function<bool()> g_sessionAllow;
+	// 低位级钩子看到的注入按键（按下）时间：vk -> GetTickCount64。供前台窗口丢弃被其他程序
+	// 注入且路由到 SnowAir 的命令键；只要够 UI 线程取一次消息即可，250ms 是保守上限。
+	std::atomic<ULONGLONG> g_injectedKeyDown[256]{};
 	// 绑定换代号：换代前 Post 出去、换代后才到 UI 线程的旧 kMsgFire 一律丢弃
 	std::atomic<unsigned> g_generation{ 0 };
 	// 本钩子线程**装钩子那一刻**的代号。thread_local：hookProc 与 hookThread 跑的同一个线程。
@@ -169,9 +172,15 @@ namespace
 			return CallNextHookEx(nullptr, code, wp, lp);
 		}
 		auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
-		// 自己合成的按键不参与匹配（免得绕回来）
-		if (kb->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, code, wp, lp);
 		const bool up = (kb->flags & LLKHF_UP) != 0;
+		if (kb->flags & LLKHF_INJECTED) {
+			// 不参与 SnowAir 的全局热键匹配（免得绕回来），但记下按下时间：
+			// 注入的 Ctrl+C/Enter 仍会作为普通 WM_KEYDOWN 到达前台截图窗口，
+			// WinCap::onKey 用 consumeInjectedKey 把它们和真实用户按键区分开。
+			if (!up && kb->vkCode < 256)
+				g_injectedKeyDown[kb->vkCode].store(GetTickCount64(), std::memory_order_relaxed);
+			return CallNextHookEx(nullptr, code, wp, lp);
+		}
 		// 录制模式：消费所有按键，包括已被其他进程注册的全局热键。
 		// 否则设置页等待按键时，该组合会在系统热键分发阶段被消费，设置窗口收不到 WM_KEYDOWN。
 		if (g_capturing.load(std::memory_order_relaxed)) {
@@ -568,6 +577,13 @@ namespace HotkeyHook
 	bool installed()
 	{
 		return g_thread != nullptr;
+	}
+
+	bool consumeInjectedKey(UINT vk)
+	{
+		if (vk >= 256) return false;
+		const ULONGLONG tick = g_injectedKeyDown[vk].exchange(0, std::memory_order_relaxed);
+		return tick != 0 && GetTickCount64() - tick <= 250;
 	}
 
 	void beginCapture(CaptureCallback cb)

@@ -3,6 +3,8 @@
 #include <vector>
 #include <cwctype>
 #include "TranslateTypes.h"
+#include "FastTextModel.h"
+#include "FastText/include/fasttext_lid.h"
 
 // 语种归一 / 原文粗检测 / 自动换向 / 语言对解析。
 // 供 TranslateService（检测与换向）与 BergamotEngine（选离线语言对）共用。
@@ -42,7 +44,7 @@ namespace TranslateLangs {
 	// 拉丁字母语种的「明显是英语」粗判（保守，只用于自动方向的加分判断）：
 	// 拉丁字母天生无法像假名/谚文那样一眼区分语种。以前这里一律返回 en，结果西语、法语、
 	// 德语、葡语全被当成英语送去翻译（#261）。现在只在看到足够多的英语功能词时才敢猜 en；
-	// 猜不出就返回空，让在线引擎用 auto 自己识别。离线模型没有 auto 档，另走 detectLegacy。
+	// 猜不出就返回空，让在线引擎用 auto 自己识别。离线模型没有 auto 档，另走 detectOffline。
 	// 注意：这里刻意不使用英语里也常见的单字母（a / i）或 no 等单独定案，并要求英语功能词
 	// 多于其它拉丁语种功能词，避免把「Hola, como estas」误判成英语。
 	inline bool looksLikeEnglishLatin(const std::wstring& text)
@@ -131,6 +133,67 @@ namespace TranslateLangs {
 		return en >= 1 && en > other;
 	}
 
+	// —— 离线模式的拉丁语种识别 ——
+	// 在线服务有服务端 auto 检测，不需要本地猜；离线模型只接受具体语种，必须给出一个源语。
+	// 使用随离线语言包下载的 fastText lid.176.ftz 模型（compact-fasttext 纯 C 推理实现），
+	// 对拉丁字母语种做字符 n-gram 分类，避免把德语、西语等一律当成英语。
+	inline std::string utf8FromWide(const std::wstring& text)
+	{
+		std::string out;
+		out.reserve(text.size() * 3);
+		for (size_t i = 0; i < text.size(); ++i) {
+			unsigned cp = (unsigned)text[i];
+			if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.size()) {
+				const unsigned lo = (unsigned)text[i + 1];
+				if (lo >= 0xDC00 && lo <= 0xDFFF) {
+					cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+					++i;
+				}
+				else cp = 0xFFFD;
+			}
+			else if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
+			if (cp < 0x80) out.push_back((char)cp);
+			else if (cp < 0x800) {
+				out.push_back((char)(0xC0 | (cp >> 6)));
+				out.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+			else if (cp < 0x10000) {
+				out.push_back((char)(0xE0 | (cp >> 12)));
+				out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+				out.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+			else {
+				out.push_back((char)(0xF0 | (cp >> 18)));
+				out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+				out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+				out.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+		}
+		return out;
+	}
+
+	// 离线模式：脚本可辨的直接用脚本结果；拉丁语种用 fastText 模型识别。
+	inline std::wstring detectImpl(const std::wstring& text, bool latinAsEnglish);
+
+	inline std::wstring detectOffline(const std::wstring& text)
+	{
+		const std::wstring d = detectImpl(text, false);
+		if (!d.empty()) return d;
+		if (countScripts(text).lat <= 0) return L"";
+		if (!FastTextModel::ensureLoaded())
+			return looksLikeEnglishLatin(text) ? L"en" : L"";
+		const std::string utf8 = utf8FromWide(text);
+		FTLIDResult r{};
+		if (ftlid_detect(utf8.c_str(), (int32_t)utf8.size(), &r) != 0 || r.num_languages <= 0)
+			return looksLikeEnglishLatin(text) ? L"en" : L"";
+		std::wstring lang;
+		for (const char* p = r.languages[0].lang_code; p && *p; ++p)
+			lang.push_back((wchar_t)(unsigned char)*p);
+		if (lang == L"zh") return L"zh-CN";
+		if (lang == L"nb" || lang == L"nn") return L"no";
+		return lang;
+	}
+
 	// 粗粒度原文检测（保守版）：
 	//   假名→ja；谚文→ko；西里尔多于拉丁→ru；**汉字过半**→zh-CN；
 	//   拉丁字母只在「明显是英语」时→en，其余返回空（交给在线服务的 auto，不再硬认成 en）。
@@ -151,13 +214,6 @@ namespace TranslateLangs {
 	inline std::wstring detect(const std::wstring& text)
 	{
 		return detectImpl(text, false);
-	}
-
-	// 旧版粗检测：拉丁字母一律当英语。仅离线模型（没有 auto 输入）继续沿用，保持旧方向可用；
-	// 在线服务绝不能再用这一版，否则就是 #261 里「西语被当作英语送去翻译」的根因。
-	inline std::wstring detectLegacy(const std::wstring& text)
-	{
-		return detectImpl(text, true);
 	}
 
 	// 该语种脚本占全文"字母"的比例（0~1）：用来判"整段基本就是某种语言"（换向门限 85%）。
@@ -202,17 +258,17 @@ namespace TranslateLangs {
 	}
 
 	// 自动换向：源为空/auto 时用检测结果补上；之后若源与目标同语种，把目标换到对侧（中↔英）。
-	// 拉丁字母语种无法从脚本可靠区分：除「明显是英语」（或离线模型 assumeLatinEnglish）外，
-	// 源保持 auto，交给在线引擎识别；不能像旧版那样一律写成 en。
+	// 拉丁字母语种无法从脚本可靠区分：在线服务除「明显是英语」外源保持 auto，交给服务端识别。
+	// 离线模型没有 auto 档，另用 detectOffline 的 fastText 模型检测得到具体语种。
 	// 默认配置是 auto→en，选中英文文本时正好会命中"en→en"，这里换成 en→zh-CN。
-	// assumeLatinEnglish：仅离线模型用。在线服务必须保持 false。
+	// offlineDetect：仅离线模型用，启用离线拉丁语种检测。在线服务必须保持 false。
 	// keepTarget：用户明确选了目标语言时置 true —— 自动补源语可以，但绝不改目标，
 	// 即使检测出源语和目标相同（中翻中 / 英译英）也保持目标不变。
 	inline void resolveDirection(std::wstring& src, std::wstring& tgt, const std::wstring& text,
-		bool assumeLatinEnglish = false, bool keepTarget = false)
+		bool offlineDetect = false, bool keepTarget = false)
 	{
 		if (src.empty() || _wcsicmp(src.c_str(), L"auto") == 0) {
-			auto d = assumeLatinEnglish ? detectLegacy(text) : detect(text);
+			auto d = offlineDetect ? detectOffline(text) : detect(text);
 			if (!d.empty()) src = d;
 		}
 		// 用户显式指定的源语与原文明显对不上时，按检测结果纠正源语。
@@ -221,7 +277,7 @@ namespace TranslateLangs {
 		// 判据用脚本占比（不是"见一个字母就算"）：该语言的脚本几乎不出现（<15%）才算对不上，
 		// 中英混排、专有名词、代码片段都不会被误纠正。
 		else if (countScripts(text).letters() >= 8 && langShare(src, text) < 0.15f) {
-			const std::wstring d = assumeLatinEnglish ? detectLegacy(text) : detect(text);
+			const std::wstring d = offlineDetect ? detectOffline(text) : detect(text);
 			if (!d.empty()) src = d;
 		}
 		// 目标语言选「自动检测」：中文 → 英文；英文 → 中文；其余默认英文。

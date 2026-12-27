@@ -20,22 +20,14 @@ namespace MenuTheme
 		Palette p;
 		const int mode = Setting::get() ? Setting::get()->getAppTheme() : 1;
 		const bool dark = (mode == 2) || (mode == 0 && !SettingTheme::sysIsLight());
-		if (!dark) {
-			p.bg = 0xFFFFFFFF;       // 浅色：白底
-			p.border = 0x0000001A;   // 浅色：1px rgba(0,0,0,0.1)
-			p.fg = 0x0B0C0EE0;       // 浅色：前景色 alpha 224
-			p.hover = 0xF4F4F5FF;    // 浅色：悬停底色
-			p.hoverFg = 0x0B0C0EFF;  // 浅色：悬停前景色
-			p.sep = 0x0000000D;      // 浅色：分隔线 rgba(0,0,0,0.05)
-		}
-		else {
-			p.bg = 0x1F1F1FFF;       // 深色：菜单底 #1F1F1F
-			p.border = 0xFFFFFF1A;   // 深色：1px rgba(255,255,255,0.1)
-			p.fg = 0xF5F5F5E6;       // 深色：前景色 alpha 230
-			p.hover = 0x363635FF;    // 深色：悬停底 #363635
-			p.hoverFg = 0xFFFFFFFF;  // 深色：悬停前景色
-			p.sep = 0xFFFFFF14;      // 深色：分隔线 rgba(255,255,255,0.08)
-		}
+		// 与软件主题共用 neutral 色板：菜单 = popover 浮层语义
+		const auto& t = SettingTheme::paletteFor(dark);
+		p.bg = t.popover;                 // 浅色 #FFFFFF / 深色 #171717
+		p.border = t.sidebarBorder;       // 浅色 #E5E5E5 / 深色 rgba(255,255,255,.10)
+		p.fg = t.popoverForeground;       // 浅色 #0A0A0A / 深色 #FAFAFA
+		p.hover = t.accent;               // 浅色 #F5F5F5 / 深色 #262626
+		p.hoverFg = t.accentForeground;   // 浅色 #171717 / 深色 #FAFAFA
+		p.sep = t.border;                 // 浅色 #E5E5E5 / 深色 rgba(255,255,255,.10)
 		return p;
 	}
 

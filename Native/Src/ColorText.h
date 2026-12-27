@@ -19,6 +19,8 @@
 #include <cwctype>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 namespace ColorText
 {
@@ -29,6 +31,30 @@ namespace ColorText
 		uint8_t b{ 0 };
 		uint8_t a{ 255 };
 	};
+
+	// 相对亮度 / 对比度：用于判断色块是否需要描边（对比度足够时不需要）。
+	// rgb 的低 24 位为 0xRRGGBB；传入带 alpha 的 0xRRGGBBAA 也能用（只取 RGB）。
+	inline float RelativeLuminance(uint32_t rgb)
+	{
+		auto linear = [](uint32_t channel) -> float {
+			const float c = static_cast<float>(channel & 0xFFu) / 255.f;
+			return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+		};
+		return 0.2126f * linear((rgb >> 16) & 0xFFu)
+			+ 0.7152f * linear((rgb >> 8) & 0xFFu)
+			+ 0.0722f * linear(rgb & 0xFFu);
+	}
+	inline float ContrastRatio(uint32_t rgbA, uint32_t rgbB)
+	{
+		const float a = RelativeLuminance(rgbA);
+		const float b = RelativeLuminance(rgbB);
+		return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f);
+	}
+	inline bool SwatchNeedsBorder(uint32_t rgb, uint32_t background)
+	{
+		// 非文本对比度下限 3:1：色块本身已经能和卡片底区分开就不描边。
+		return ContrastRatio(rgb, background) < 3.f;
+	}
 
 	inline bool IsSpace(wchar_t ch)
 	{

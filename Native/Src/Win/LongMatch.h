@@ -518,6 +518,57 @@ public:
 		return out;
 	}
 
+	// 偏移模式专用：视口本身移动了 dy 行（正=下移），画面内容静止不动。
+	// 落点确定就是 pos_ + dy，不需要（也不应该）再靠图像匹配猜；整帧都有效，
+	// 不套用滚内容时学到的固定栏裁剪（否则贴底的任务栏可能被当成固定栏裁掉）。
+	Stitched pushViewportShift(const Byte* frame, int stride, int dy)
+	{
+		Stitched out;
+		if (!started_ || !frame || dy == 0) return out;
+		if (tooLong_) { out.tooLong = true; return out; }
+		fixedTop_ = fixedBottom_ = 0;
+		candTop_ = candBottom_ = 0;
+		topHits_ = bottomHits_ = 0;
+		topMiss_ = bottomMiss_ = 0;
+		FrameProfile cur;
+		cur.build(frame, w_, h_, stride);
+		const int oldPos = pos_;
+		pos_ = oldPos + dy;
+		out.accepted = true;
+		out.shift = oldPos - pos_;
+		if (pos_ + contentBottom() > canvasH_) growDown(frame, stride, out);
+		else if (pos_ + contentTop() < 0) growUp(frame, stride, out);
+		if (tooLong_) out.tooLong = true;
+		predicted_ = pos_;
+		lastShift_ = out.shift;
+		haveShift_ = true;
+		lostMotion_ = 0;
+		setBaseline(std::move(cur), frame, stride);
+		return out;
+	}
+
+	// 偏移取消、恢复到原视口后，重设“上一帧基准”到当前视口画面。
+	// 只改基准与视口位置，不动已经拼好的画布（补进来的底部内容保留）。
+	void rebase(const Byte* frame, int stride, int viewportTop)
+	{
+		if (!started_ || !frame) return;
+		pos_ = viewportTop;
+		predicted_ = pos_;
+		lastShift_ = 0;
+		haveShift_ = false;
+		lostMotion_ = 0;
+		fixedTop_ = fixedBottom_ = 0;
+		candTop_ = candBottom_ = 0;
+		topHits_ = bottomHits_ = 0;
+		topMiss_ = bottomMiss_ = 0;
+		FrameProfile cur;
+		cur.build(frame, w_, h_, stride);
+		prev_ = std::move(cur);
+		prevPixels_.resize((size_t)h_ * rowBytes_);
+		for (int y = 0; y < h_; ++y)
+			memcpy(prevPixels_.data() + (size_t)y * rowBytes_, frame + (size_t)y * stride, rowBytes_);
+	}
+
 	// 页面停稳后补抓的清晰帧：直接把画布底部这段换成新抓的像素，
 	// 去掉快滚过程中留下的运动模糊。先在 ±2 行内确认这一帧确实和画布底部对得上。
 	bool refreshTail(const Byte* frame, int stride)

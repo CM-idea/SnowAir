@@ -1,7 +1,9 @@
 #pragma once
+#include <functional>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
-#include <memory>
 #include <include/Ling.h>
 
 // 录制参数只在 CapVideo.cpp 里构造，头文件用前向声明就够 ——
@@ -13,6 +15,15 @@ namespace LensScene { class Tap; }
 
 class WinCap;
 class ToolVideo;
+
+// 一次录制收尾的结果。由后台收尾线程判定，经 UI DispatcherQueue 回传，
+// 调用方（ToolVideo / WinCap）在回调里完成保存、剪贴板或删除。
+struct RecordFinishResult
+{
+	std::wstring path;      // 有效成片的临时文件路径；失败 / 取消时为空
+	bool failed{ false };
+};
+using RecordFinishCallback = std::function<void(const RecordFinishResult&)>;
 // 屏幕录制。区域已经由 WinCap 定好了，所以它不是窗口，只管工具条和编码线程。
 class CapVideo
 {
@@ -44,7 +55,6 @@ public:
 	void startMp4(bool useSpeaker, bool useMic);
 	void startGif();
 	// 先给采集线程发收工信号（幂等）：UI 收框/收工具栏的同时它就结束等拍，不再多抓一帧。
-	// 真正的 join 仍在 stop() 里做（stop() 也会再置一次 isFinish）。
 	void requestStop();
 	// 录制中选区被挪动：把「相对开录时的平移量」交给采集线程，让录出来的画面跟着选区走
 	void syncCaptureMove();
@@ -60,11 +70,16 @@ public:
 	// 选区能不能被挪到这块屏上继续录：同适配器、且采集侧没在它上面换失败过。
 	// 动图那条走 GDI 抓屏，覆盖整块虚拟桌面，不受显卡分组限制。
 	bool canSwitchToMonitor(const RECT& mon) const;
-	// 停止录制并返回录好的临时文件路径；没在录制时返回空串。
+	// 异步停止录制：UI 线程只发收工信号并收起遮罩/取景源，立刻返回。
+	// join 采集线程、Finalize、判定成片有效性都在独立的后台收尾对象里完成，
+	// 结果经 UI DispatcherQueue 交给 cb —— UI 线程永不等待编码器或写盘线程，
+	// 所以「点完成后托盘右键无响应」从架构上不再可能发生。
 	// hideHost=false：演示画布内录屏用 —— 停止后不能把画布窗口一起隐藏
-	std::wstring stop(bool hideHost = true, bool userAbort = false);
+	void stopAsync(RecordFinishCallback cb, bool hideHost = true, bool userAbort = false);
 	// Ctrl+S / Ctrl+C 转给工具条上的"存文件" / "存剪切板"；没在录制时返回 false
 	bool onSaveKey(bool toClipboard);
+	// 按录制时长、视频实际硬/软编码类型及动图格式，判断保存收尾是否可能明显等待。
+	bool shouldShowSaveProgress(int durationSeconds) const;
 	void setToolVisible(bool visible);
 	void notifyHistoryChanged();
 	void cancelAnnotSelect();
@@ -75,14 +90,16 @@ public:
 private:
 	WinCap* win;
 	std::unique_ptr<ToolVideo> tool;
-	std::unique_ptr<VideoMp4::DESKTOPCAPTUREPARAMS> mp4Param;
-	std::unique_ptr<VideoGif::GifParam> gifParam;
+	// 一次录制的运行期状态由采集线程与后台收尾线程共享持有：
+	// CapVideo 被销毁时也不会让仍在收尾的线程访问悬空指针。
+	std::shared_ptr<VideoMp4::DESKTOPCAPTUREPARAMS> mp4Param;
+	std::shared_ptr<VideoGif::GifParam> gifParam;
 	// 开录那一刻选区的原点（虚拟桌面坐标）：录制中选区的位移都相对它算
 	int capBaseX{ 0 }, capBaseY{ 0 };
 	// 开录时算好的「能跨过去的那几块屏」（同显卡适配器）：选区跨屏时现取，避免每次移动都查 DXGI
 	std::vector<RECT> reachable_;
 	// 屏幕上圆形镜头预览的取景源：开录时交给采集线程写入，停止后置为不活跃。
 	std::shared_ptr<LensScene::Tap> lensTap_;
-	std::jthread captureThread;
+	std::shared_ptr<std::jthread> captureThread;
 	bool paused{ false };
 };

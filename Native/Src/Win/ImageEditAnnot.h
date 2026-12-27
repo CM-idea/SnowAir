@@ -1,5 +1,6 @@
 #pragma once
 #include "AnnotHost.h"
+#include "ImageEditTheme.h"
 #include <windows.h>
 
 class WinImageEdit;
@@ -50,6 +51,18 @@ public:
     // 底图（画板像素）：马赛克/包浆等滤镜取样用
     void setContentBitmap(std::vector<BYTE>& pixels, int w, int h);
     void clearContentBitmap();
+    // 从贴图导入：底图保留已烘焙的圆角/阴影。导入方同时报告画板坐标下的真实内容矩形与半径，
+    // 水印/包浆/高亮仍只铺在内容上，装饰留白不参与视口滤镜范围。
+    void setImportedContent(const D2D1_RECT_F& rect, float cornerRadius)
+    {
+        importedContentRect_ = rect;
+        contentCornerRadius_ = std::max(0.f, cornerRadius);
+    }
+    void clearImportedContent()
+    {
+        importedContentRect_ = {};
+        contentCornerRadius_ = 0.f;
+    }
     // 画板原点移动：把已有标注整体平移到新的原点下（视口滤镜重新铺满）
     void shiftCoordinates(float dx, float dy);
 
@@ -67,8 +80,10 @@ public:
     D2D1_POINT_2F annotToClientPt(float ax, float ay) const override;
     D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const override;
     D2D1_RECT_F annotContentRect() const override;
+    float annotContentCornerRadius() const override { return contentCornerRadius_; }
     // 锚点模式由图片编辑器左上角的光标按钮控制
     bool anchorModeActive() const override;
+    uint32_t annotSelectionAccent() const override { return ImageEditTheme::accent; }
     bool queryMainBarAnchor(MainBarAnchor& out) const override;
     // 属性栏不走气泡：直接嵌进右栏「工具属性」栏位
     void layoutTools() override;
@@ -82,5 +97,7 @@ private:
     void syncViewportFiltersForCanvas();
 
     WinImageEdit* editor_{ nullptr };
+    D2D1_RECT_F importedContentRect_{};
+    float contentCornerRadius_{ 0.f };
     winrt::event_token tokTimer_{};
 };

@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "SettingWidgets.h"
 #include "SettingTheme.h"
+#include "ImageEditColorPopup.h"   // 自绘取色板（设置页的自定义颜色统一复用它）
+#include "ImageEditTheme.h"        // 取色板配色：跟随软件主题
 #include "WinSetting.h"   // Content 作用域：内容卡片的精确矩形
 #include "../Tool/IconCodes.h"
 #include "../Tool/ToolbarChrome.h"   // 悬停气泡外壳（圆角 + 小三角）复用工具栏那套
@@ -12,6 +14,7 @@
 #include "../Tip.h"                  // 系统 tooltip（设置项旁的「?」说明）
 #include <algorithm>
 #include <map>
+#include <type_traits>
 #include <unordered_map>
 
 namespace SettingUi {
@@ -245,6 +248,25 @@ void InlinePopup::refresh()
     if (host) host->refresh();
 }
 
+Ling::Node* frameDropdownBox(Ling::Node* outer, float dpi)
+{
+    if (!outer) return nullptr;
+    const float d = dpi > 0.f ? dpi : 1.f;
+    const float edge = 1.f / d;   // 1 个物理像素外环
+    outer->setBg(SettingTheme::border);   // 与卡片描边统一
+    outer->setBorder(0.f, 0);
+    outer->setBorderRadius(SettingTheme::radiusCtl);
+    outer->setPadding(edge, edge, edge, edge);
+    auto* inner = outer->makeChild<Ling::Node>();
+    inner->setWidthPercent(100.f);
+    inner->setFlexGrow(1.f);
+    inner->setFlexShrink(1.f);
+    inner->setFlexDirection(Ling::FlexDirection::Column);
+    inner->setBg(SettingTheme::popover);
+    inner->setBorderRadius(SettingTheme::radiusCtl - edge);
+    return inner;
+}
+
 namespace {
 
 // 为下拉按钮绑定浮层（选项列表 + 回调），复用全局 gPopup 实现互斥显示
@@ -287,9 +309,9 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
         //    合成的一整块圆角面板。
         const float dpi     = (w && w->dpi > 0.f) ? w->dpi : 1.f;
         const float headerH = (btn->h > 0.f) ? btn->h / dpi : 32.f;   // 首行高度严格等于触发框
-        const float itemH   = compact ? 24.f : 32.f;
-        const float itemGap = compact ? 2.f : 4.f;   // 选项之间间距
-        const float pad     = compact ? 0.f : 4.f;   // 选项区四周内边距
+        const float itemH   = compact ? kDdlCompactItemH : kDdlItemH;
+        const float itemGap = compact ? kDdlCompactItemGap : kDdlItemGap;   // 选项之间间距
+        const float pad     = compact ? 0.f : kDdlListPad;   // 选项区四周内边距
 
         // 搜索式下拉：列表包含全部选项（当前项排第一个、正常滚动）；非搜索式仍把当前值放在首行、列表里不重复。
         const int cur = *sel;   // 每次展开都取最新选中项
@@ -356,20 +378,11 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             }
             box = gPopup->box();
         }
-        box->setBg(SettingTheme::border);   // 外壳填描边色：内底内缩后正好露出一圈 1px 外环
-        box->setBorder(0.f, 0);
+        // 统一弹层外壳：卡片描边色 1px 外环 + popover 内底，首行/选项都挂在内容根下。
         // 浮层与触发框圆角必须一致：展开后首行盖在原触发框位置上，
         // 若两者圆角不同（10 vs 8），同一处的四角会"跳一下"。
-        box->setBorderRadius(SettingTheme::radiusCtl);
-        box->setPadding(edge, edge, edge, edge);
-
-        // 内底：浮层真正的底色与圆角；首行/选项都挂在它下面。
-        auto* panel = box->makeChild<Ling::Node>();
-        panel->setWidthPercent(100.f);
-        panel->setBg(SettingTheme::popover);
-        panel->setBorderRadius(SettingTheme::radiusCtl - edge);
-        panel->setFlexDirection(Ling::FlexDirection::Column);
-        panel->setFlexShrink(1.f);
+        auto* panel = frameDropdownBox(box, dpi);
+        if (searchable && gInlinePopup) gInlinePopup->setContentRoot(panel);
 
         // 首行：复刻触发框（同高/同左右内边距/同字号与箭头），左内边距用触发框自己的值。
         // 图标触发框（below）在按钮下方展开，不复刻首行。
@@ -514,7 +527,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             item->setFlexDirection(Ling::FlexDirection::Row);
             item->setJustifyContent(compact ? Ling::Justify::Center : Ling::Justify::Start);
             item->setAlignItems(Ling::Align::Center);
-            item->setPadding(compact ? 4.f : 8.f, 0, compact ? 22.f : 8.f, 0);
+            item->setPadding(compact ? 4.f : kDdlItemPadX, 0, compact ? 22.f : kDdlItemPadX, 0);
             if (compact) item->setFontSize(12.f);
             item->setBorderRadius(SettingTheme::radiusInner);   // 与外框(10)同心
             item->setColor(SettingTheme::popupFg);
@@ -701,11 +714,21 @@ Ling::Button* makeBtn(Ling::Node* parent, const std::wstring& text,
         b->setHoverColor(SettingTheme::foreground);
         break;
     case BtnVariant::Destructive:
-        b->setBorder(1.f, SettingTheme::destructive);
-        b->setBg(SettingTheme::destructive);
-        b->setColor(SettingTheme::destructiveForeground);
-        b->setHoverBg(0xDC2626FF);         // red-600
-        b->setHoverColor(SettingTheme::destructiveForeground);
+        // 清空 / 重置这类破坏性按钮：深色 = 暗红底 + 纯白字；浅色 = 白底亮红字 + 轻描边。
+        // 两者悬停都只换底色，文字颜色保持不变。
+        b->setBorder(1.f, SettingTheme::destructiveBorder);
+        if (SettingTheme::isDark()) {
+            b->setBg(SettingTheme::destructiveBg);
+            b->setColor(0xFFFFFFFFu);
+            b->setHoverBg(SettingTheme::destructiveBorder);
+            b->setHoverColor(0xFFFFFFFFu);
+        } else {
+            constexpr uint32_t kLightDestructiveText{ 0xFF272CFFu };   // 浅色主题专用亮红
+            b->setBg(SettingTheme::card);
+            b->setColor(kLightDestructiveText);
+            b->setHoverBg(SettingTheme::destructiveBg);
+            b->setHoverColor(kLightDestructiveText);   // 悬停不变字色
+        }
         break;
     }
     if (onClick) {
@@ -935,6 +958,235 @@ void Popup::uninstallHook()
     }
 }
 
+// ─── 自绘颜色选择器浮层（设置页 / 演示画布的自定义颜色统一入口）────────────
+//  复用图片编辑器的取色板 ImageEditColorPicker：色板 / 色相 / 透明度 / 色号 / 吸管 / 预设色。
+//  独立 WS_POPUP 顶层窗：不抢宿主激活（WS_EX_NOACTIVATE）、归属宿主（GWLP_HWNDPARENT），
+//  点窗口外任意处即关（WH_MOUSE_LL，与 SettingUi::Popup 同一套思路）。
+namespace {
+
+class ColorPickerPopup : public Ling::WinBase
+{
+public:
+    ColorPickerPopup(Ling::WinBase* host, Ling::Button* anchor, uint32_t rgba,
+        int percent, int minPercent, int maxPercent,
+        std::function<void(uint32_t, int)> apply)
+        : host_(host), anchor_(anchor), apply_(std::move(apply))
+    {
+        dpi = (host && host->dpi > 0.f) ? host->dpi : 1.f;
+        rgba_ = rgba;
+        minPct_ = std::clamp(minPercent, 0, 99);
+        maxPct_ = std::clamp(maxPercent, minPct_ + 1, 100);
+        percent_ = std::clamp(percent, minPct_, maxPct_);
+        DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if (host && host->hwnd && (GetWindowLongPtrW(host->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            ex |= WS_EX_TOPMOST;
+        createNativeWindow(ex, WS_POPUP);
+        if (host && host->hwnd && hwnd)
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host->hwnd));
+    }
+
+    ~ColorPickerPopup()
+    {
+        unhook();
+        if (hwnd) { close(); hwnd = nullptr; }
+    }
+
+    void open()
+    {
+        setSize(kLogicalW, kLogicalH);
+        buildPicker();
+        place();
+        if (hwnd) {
+            const bool topmostHost = host_ && host_->hwnd
+                && (GetWindowLongPtrW(host_->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            SetWindowPos(hwnd, topmostHost ? HWND_TOPMOST : HWND_TOP,
+                (int)x, (int)y, (int)w, (int)h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        installHook();
+        refresh();
+    }
+
+    // 立即隐藏 + 解钩（真正的析构由调度队列延后，避免在事件/钩子派发中途销毁窗口）
+    void shutdown()
+    {
+        unhook();
+        if (picker_) picker_->cancelPicking();
+        if (hwnd && GetFocus() == hwnd && host_ && host_->hwnd) SetFocus(host_->hwnd);
+        if (hwnd) hide();
+    }
+
+    Ling::WinBase* hostWindow() const { return host_; }
+    Ling::Button* anchorButton() const { return anchor_; }
+    bool isPicking() const { return picker_ && picker_->isPicking(); }
+
+    bool containsScreenPoint(POINT pt) const
+    {
+        if (!hwnd) return false;
+        RECT wr{};
+        return GetWindowRect(hwnd, &wr) && PtInRect(&wr, pt) != FALSE;
+    }
+
+    // 鼠标落点是否在触发色块上（落在它上面的点击交给按钮 onClick 做开/关切换）
+    bool isAnchorAt(POINT pt) const
+    {
+        if (!anchor_ || !host_ || !host_->hwnd) return false;
+        const RECT rc = anchorScreenRect();
+        return PtInRect(&rc, pt) != FALSE;
+    }
+
+protected:
+    void onCreated() override
+    {
+        body->setBg(0);
+    }
+
+private:
+    void buildPicker()
+    {
+        // 设置页的取色板跟随「软件外观」的深浅色主题（不是截图工具栏主题）；
+        // ImageEditTheme 是取色板配色的来源，先把当前软件主题刷进去再建面板。
+        ImageEditTheme::apply();
+        picker_ = body->makeChild<ImageEditColorPicker>();
+        picker_->startFloating(rgba_, percent_, minPct_, maxPct_,
+            [this](uint32_t rgba, int pct) {
+                rgba_ = rgba;
+                percent_ = pct;
+                if (apply_) apply_(rgba, pct);
+            },
+            [this]() { SettingUi::closeColorPicker(host_); },
+            false,    // 截图属性栏同款「气泡 + 箭头」外壳（自带描边，不再额外盖框）
+            true);    // 配色跟随软件主题（软件外观的浅色 / 深色）
+        // 点预设色 = 选完即走（与截图属性栏取色板一致）；点浮层外也能收起
+        picker_->setCloseOnPreset(true);
+        picker_->attachInput();
+        onKeyDown.add([this](UINT key) {
+            if (key == VK_ESCAPE) SettingUi::closeColorPicker(host_);
+        });
+    }
+    static constexpr float kLogicalW{ ImageEditColorPicker::kLogicalW };
+    static constexpr float kLogicalH{ ImageEditColorPicker::kLogicalH + ToolbarTheme::caretSize };
+
+    RECT anchorScreenRect() const
+    {
+        RECT rc{};
+        if (!anchor_ || !host_ || !host_->hwnd) return rc;
+        float sy = 0.f;
+        for (Ling::Node* p = anchor_->parent; p; p = p->parent)
+            if (auto* sb = castAs<Ling::ScrollerBox>(p)) sy += sb->getScrollY();
+        POINT tl{ static_cast<LONG>(anchor_->x), static_cast<LONG>(anchor_->y - sy) };
+        POINT br{ tl.x + static_cast<LONG>(anchor_->w), tl.y + static_cast<LONG>(anchor_->h) };
+        ClientToScreen(host_->hwnd, &tl);
+        ClientToScreen(host_->hwnd, &br);
+        return RECT{ tl.x, tl.y, br.x, br.y };
+    }
+
+    void place()
+    {
+        if (!hwnd || !anchor_ || !host_ || !host_->hwnd) return;
+        const RECT ar = anchorScreenRect();
+        if (ar.right <= ar.left || ar.bottom <= ar.top) return;
+        const RECT work = ToolbarChrome::workAreaNear(ar);
+        const float anchorCX = (float)(ar.left + ar.right) * 0.5f;
+        // 与截图属性栏取色板同一套气泡落点：默认上弹（窗口在色块上方、箭头朝下），
+        // 上方空间不够时由 placeBubble 自动翻到下弹；横向超出屏幕时夹紧，箭头仍指向色块。
+        const auto p = ToolbarChrome::placeBubble(
+            work, (float)ar.top, (float)ar.bottom, w, h, ToolbarTheme::propBubbleGap,
+            anchorCX - w * 0.5f, anchorCX, false, tipDown_, arrowX_, x, y);
+        tipDown_ = p.tipDown;
+        arrowX_ = p.arrowX;
+        if (picker_) picker_->setFloatingBubble(arrowX_, tipDown_, false);
+        if (p.moved) setPosition(p.x, p.y);
+    }
+
+    void installHook()
+    {
+        if (hook_) return;
+        hook_ = SetWindowsHookExW(WH_MOUSE_LL, colorPickerMouseProc, GetModuleHandleW(nullptr), 0);
+    }
+    void unhook()
+    {
+        if (hook_) { UnhookWindowsHookEx(hook_); hook_ = nullptr; }
+    }
+
+    static LRESULT CALLBACK colorPickerMouseProc(int code, WPARAM wParam, LPARAM lParam);
+
+    Ling::WinBase* host_{ nullptr };
+    Ling::Button* anchor_{ nullptr };
+    ImageEditColorPicker* picker_{ nullptr };
+    std::function<void(uint32_t, int)> apply_;
+    uint32_t rgba_{ 0xFFFFFFFFu };
+    int percent_{ 100 };
+    int minPct_{ 10 };
+    int maxPct_{ 100 };
+    bool tipDown_{ false };   // 气泡在锚点上方、箭头朝下
+    float arrowX_{ 0.f };     // 箭头在窗口内的横坐标（物理像素）
+    HHOOK hook_{ nullptr };
+};
+
+std::unique_ptr<ColorPickerPopup> gColorPicker;
+
+// 全局低级鼠标钩子：左/右/中键按下在浮层（及其触发色块）之外 → 关闭。
+// 吸色模式期间不干预：取色板已 SetCapture，外部点击由取色板自己取色并结束。
+LRESULT CALLBACK ColorPickerPopup::colorPickerMouseProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && gColorPicker && gColorPicker->hwnd
+        && (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)) {
+        auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
+        if (!gColorPicker->isPicking() && !gColorPicker->containsScreenPoint(ms->pt)) {
+            // 左键点在触发色块上：不在这里关，交给按钮 onClick 判断开关切换
+            const bool onAnchor = (wParam == WM_LBUTTONDOWN) && gColorPicker->isAnchorAt(ms->pt);
+            if (!onAnchor) SettingUi::closeColorPicker(nullptr);
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+void retireColorPicker()
+{
+    if (!gColorPicker) return;
+    auto pending = std::make_shared<std::unique_ptr<ColorPickerPopup>>(std::move(gColorPicker));
+    (*pending)->shutdown();   // 立即隐藏/解钩；窗口析构推迟到调度队列
+    auto* app = Ling::App::get();
+    if (app) app->dq.TryEnqueue([pending]() mutable { pending->reset(); });
+    else pending->reset();
+}
+
+} // namespace
+
+bool openColorPicker(Ling::WinBase* host, Ling::Button* anchor,
+    uint32_t rgba, int percent, int minPercent, int maxPercent,
+    std::function<void(uint32_t rgba, int percent)> onApply)
+{
+    if (!host || !anchor) return false;
+    if (gColorPicker && gColorPicker->anchorButton() == anchor) {
+        retireColorPicker();   // 再点同一色块 = 收起
+        return false;
+    }
+    retireColorPicker();
+    closePopup(host);          // 与下拉互斥（同宿主的下拉先收起）
+    auto popup = std::make_unique<ColorPickerPopup>(host, anchor, rgba, percent,
+        minPercent, maxPercent, std::move(onApply));
+    popup->open();
+    gColorPicker = std::move(popup);
+    return true;
+}
+
+void closeColorPicker(Ling::WinBase* host)
+{
+    if (!gColorPicker) return;
+    if (host && gColorPicker->hostWindow() != host) return;
+    retireColorPicker();
+}
+
+bool isColorPickerOpen(Ling::WinBase* host, Ling::Button* anchor)
+{
+    if (!gColorPicker) return false;
+    if (host && gColorPicker->hostWindow() != host) return false;
+    if (anchor && gColorPicker->anchorButton() != anchor) return false;
+    return true;
+}
+
 // ─── SettingUi::HoverTip：悬停气泡（圆角矩形 + 底部小三角）───────────────
 //   外壳直接复用工具栏停悬气泡那套 ToolbarChrome::paintPropBubble（一体闭合路径，
 //   圆角与三角接缝处不会多出一条描边）；宽度自适应内容 —— 文字少时不强制宽度（贴合文字），
@@ -949,8 +1201,8 @@ constexpr float kTipProbeH{ 400.f };// 首次测量的探测高度（只为取�
 constexpr float kTipJoinSlack{ 12.f };
 // 颜色按 RRGGBBAA 解析（Ling::Color 的约定）
 // 气泡配色随主题反转：浅色模式深底白字（更醒目），深色模式浅底深字（在暗背景上才跳出来）
-uint32_t tipBg() { return SettingTheme::isDark() ? 0xE5E5E5FF : 0x262626FF; }
-uint32_t tipFg() { return SettingTheme::isDark() ? 0x262626FF : 0xFFFFFFFF; }
+uint32_t tipBg() { return SettingTheme::primary; }
+uint32_t tipFg() { return SettingTheme::primaryForeground; }
 }
 
 // ============================================================================
@@ -1052,7 +1304,8 @@ SearchRow makeSearchRow(Ling::Node* parent, float rowH, float sidePad, float tex
 }
 
 
-PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
+template <typename PopupT>
+PopupOptionList buildPopupOptionList(PopupT* popup, float extraH,
     const std::vector<std::wstring>& items, int current,
     float itemH, float itemGap, int maxRows, bool searchable,
     const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
@@ -1122,7 +1375,7 @@ PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
         it->setFlexDirection(Ling::FlexDirection::Row);
         it->setJustifyContent(Ling::Justify::Start);
         it->setAlignItems(Ling::Align::Center);
-        it->setPadding(10.f, 0, 10.f, 0);
+        it->setPadding(kDdlItemPadX, 0, kDdlItemPadX, 0);
         it->setBorderRadius(SettingTheme::radiusInner);   // 与外框同心
         it->setColor(SettingTheme::popupFg);
         // 悬停文字与常态同色：不设就退回 Button 默认深灰，在深色浮层上看不见
@@ -1171,16 +1424,42 @@ PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
     };
     if (searchBox) {
         wireSearchBox(searchBox, searchClear, query, rebuild);
-        if (popup) {
-            popup->onKeyDown = [query, firstPick, onPick, onCancel](UINT key) {
-                if (key == VK_RETURN && !query->empty() && *firstPick >= 0 && onPick) onPick(*firstPick);
-                else if (key == VK_ESCAPE && onCancel) onCancel();
-            };
+        if constexpr (std::is_same_v<PopupT, InlinePopup>) {
+            if (popup) {
+                popup->onKeyDown = [query, firstPick, onPick, onCancel](UINT key) {
+                    if (key == VK_RETURN && !query->empty() && *firstPick >= 0 && onPick) onPick(*firstPick);
+                    else if (key == VK_ESCAPE && onCancel) onCancel();
+                };
+            }
         }
     }
 
     rebuild();
     return out;
+}
+
+PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
+    const std::vector<std::wstring>& items, int current,
+    float itemH, float itemGap, int maxRows, bool searchable,
+    const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
+    std::function<void(int)> onPick, std::function<void()> onCancel,
+    float searchRowH, float searchArrowSize)
+{
+    return buildPopupOptionList(popup, extraH, items, current, itemH, itemGap, maxRows,
+        searchable, placeholder, searchKeys, std::move(onPick), std::move(onCancel),
+        searchRowH, searchArrowSize);
+}
+
+PopupOptionList popupOptionList(Popup* popup, float extraH,
+    const std::vector<std::wstring>& items, int current,
+    float itemH, float itemGap, int maxRows, bool searchable,
+    const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
+    std::function<void(int)> onPick, std::function<void()> onCancel,
+    float searchRowH, float searchArrowSize)
+{
+    return buildPopupOptionList(popup, extraH, items, current, itemH, itemGap, maxRows,
+        searchable, placeholder, searchKeys, std::move(onPick), std::move(onCancel),
+        searchRowH, searchArrowSize);
 }
 
 HoverTip::HoverTip(Ling::WinBase* host) : Ling::WinBase(), host(host)
@@ -1651,12 +1930,12 @@ Ling::Button* helpTipButton(Ling::Node* parent, const std::wstring& text)
     if (!Setting::get() || !Setting::get()->getFeatureTips()) return nullptr;  // 总开关关闭
 
     // 问号按钮：用图标字库里的「问题」字形（无圆底/描边）。
-    // 常态：浅色 #E5E5E5 / 深色 #434343（都比正文淡，不抢眼），悬停提亮到前景色。
+    // 常态：neutral 三级文字色（比正文淡，不抢眼），悬停提亮到前景色。
     auto* btn = parent->makeChild<Ling::Button>();
     btn->setText(Icon::Problem);
     btn->setFontFamily(Icon::Family);
     btn->setFontSize(16.f);
-    btn->setColor(SettingTheme::isDark() ? 0x434343FF : 0xE5E5E5FF);
+    btn->setColor(SettingTheme::faintForeground);
     btn->setHoverColor(SettingTheme::textPrimary);
     btn->setSize(18.f, 18.f);
     btn->setPadding(0.f, 0.f, 0.f, 0.f);
@@ -1824,6 +2103,26 @@ Ling::Node* grid2(Ling::Node* parent)
     return g;
 }
 
+// 半栏布局：整行 100%，列固定 50% − 半个列距；落单时也保持半宽
+//（grid2Cells 按 flex 分配，单项会被拉满整行）
+Ling::Node* halfRow(Ling::Node* parent)
+{
+    auto* row = parent->makeChild<Ling::Node>();
+    row->setFlexDirection(Ling::FlexDirection::Row);
+    row->setWidthPercent(100.f);
+    return row;
+}
+
+Ling::Node* halfCol(Ling::Node* row, bool right)
+{
+    auto* col = row->makeChild<Ling::Node>();
+    col->setWidthPercent(50.f);
+    col->setFlexDirection(Ling::FlexDirection::Column);
+    if (right) col->setPaddingLeft(SettingTheme::optionGap * 0.5f);
+    else col->setPaddingRight(SettingTheme::optionGap * 0.5f);
+    return col;
+}
+
 void grid2Cells(Ling::Node* grid)
 {
     if (!grid) return;
@@ -1860,41 +2159,152 @@ void grid2Cells(Ling::Node* grid)
 // ============================================================================
 //  Toggle Row：Switch 行
 // ============================================================================
-// 轨道色随主题（关：浅色 E5E5E5 / 深色 3A3A3A；开：0FDC78）—— 见 SettingTheme
+// 轨道色随主题（关：neutral --input；开：轻雪官方绿）—— 见 SettingTheme
+
+namespace {
+// 胶囊开关的自绘画布：轨道/滑块都是小尺寸圆形，Composition 的圆角 clip 在 1× 下
+// 边缘抗锯齿很粗（放大看是一圈台阶）。这里用 D2D 在 4× 位图上画好，再线性缩小贴回：
+// 等效每个物理像素 16 个采样点，圆边过渡更细腻。
+class ToggleCanvas : public Ling::Canvas
+{
+public:
+    explicit ToggleCanvas(Ling::WinBase* w) : Ling::Canvas(w) {}
+    bool on{ false };
+    float scale{ 1.f };
+    uint32_t trackColor{ SettingTheme::toggleTrackOff };
+
+    void layout() override
+    {
+        Ling::Canvas::layout();
+        paint();
+    }
+
+    void paint()
+    {
+        auto* ctx = startPaint();
+        if (!ctx) return;
+        ctx->Clear(0);
+        const float d = (win && win->dpi > 0.f) ? win->dpi : 1.f;
+        const float W = w, H = h;   // 物理像素
+        if (W <= 0.f || H <= 0.f) { finishPaint(); return; }
+        constexpr float ss = 4.f;
+        const UINT tw = (UINT)std::ceil(W * ss), th = (UINT)std::ceil(H * ss);
+        D2D1_BITMAP_PROPERTIES1 props{};
+        props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        props.dpiX = 96.f;
+        props.dpiY = 96.f;
+        props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp;
+        if (SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(tw, th), nullptr, 0, &props, bmp.GetAddressOf()))) {
+            Microsoft::WRL::ComPtr<ID2D1Image> prevTarget;
+            ctx->GetTarget(prevTarget.GetAddressOf());
+            D2D1_MATRIX_3X2_F prevXf{};
+            ctx->GetTransform(&prevXf);
+            ctx->SetTarget(bmp.Get());
+            ctx->SetTransform(D2D1::Matrix3x2F::Scale(ss, ss));
+            ctx->Clear(D2D1::ColorF(0, 0.f));
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> track, knob;
+            ctx->CreateSolidColorBrush(Ling::Color(trackColor).getD2DColor(), track.GetAddressOf());
+            ctx->CreateSolidColorBrush(D2D1::ColorF(1.f, 1.f, 1.f, 1.f), knob.GetAddressOf());
+            if (track) {
+                const float r = H * 0.5f;   // 胶囊端部 = 高度一半
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.f, 0.f, W, H), r, r), track.Get());
+            }
+            if (knob) {
+                const float pad = 2.f * scale * d;
+                const float thumb = 20.f * scale * d;
+                const float cx = on ? W - pad - thumb * 0.5f : pad + thumb * 0.5f;
+                ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, H * 0.5f), thumb * 0.5f, thumb * 0.5f), knob.Get());
+            }
+            ctx->SetTarget(prevTarget.Get());
+            ctx->SetTransform(prevXf);
+            ctx->Flush();   // 刚写完的位图马上当源贴回，必须先 Flush
+            // 4× → 1× 的缩小必须用高质量立方滤波（普通双线性只会稀疏取样，台阶仍在）
+            ctx->DrawBitmap(bmp.Get(), D2D1::RectF(0.f, 0.f, W, H), 1.f,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        }
+        finishPaint();
+    }
+};
+} // namespace
+
+void SoftCircleCanvas::layout()
+{
+    Ling::Canvas::layout();
+    paint();
+}
+
+void SoftCircleCanvas::paint()
+{
+    auto* ctx = startPaint();
+    if (!ctx) return;
+    ctx->Clear(0);
+    const float W = w, H = h;   // 物理像素
+    if (W <= 0.f || H <= 0.f) { finishPaint(); return; }
+    constexpr float ss = 4.f;   // 与胶囊开关同一套 4× 超采样
+    const UINT tw = (UINT)std::ceil(W * ss), th = (UINT)std::ceil(H * ss);
+    D2D1_BITMAP_PROPERTIES1 props{};
+    props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    props.dpiX = 96.f;
+    props.dpiY = 96.f;
+    props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp;
+    if (SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(tw, th), nullptr, 0, &props, bmp.GetAddressOf()))) {
+        Microsoft::WRL::ComPtr<ID2D1Image> prevTarget;
+        ctx->GetTarget(prevTarget.GetAddressOf());
+        D2D1_MATRIX_3X2_F prevXf{};
+        ctx->GetTransform(&prevXf);
+        ctx->SetTarget(bmp.Get());
+        ctx->SetTransform(D2D1::Matrix3x2F::Scale(ss, ss));
+        ctx->Clear(D2D1::ColorF(0, 0.f));
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fill;
+        ctx->CreateSolidColorBrush(Ling::Color(fillColor).getD2DColor(), fill.GetAddressOf());
+        if (fill) {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(W * 0.5f, H * 0.5f), W * 0.5f, H * 0.5f), fill.Get());
+        }
+        ctx->SetTarget(prevTarget.Get());
+        ctx->SetTransform(prevXf);
+        ctx->Flush();   // 高分辨率底图写完再当源贴回
+        ctx->DrawBitmap(bmp.Get(), D2D1::RectF(0.f, 0.f, W, H), 1.f,
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    }
+    finishPaint();
+}
 
 void styleToggle(Ling::Button* btn, bool on, float height)
 {
-    // 44×24 轨道 + 20×20 滑块；无描边。轨道：关闭 #E5E5E5(浅)/#424242(深)，开启恒为 #0FDC78；
+    // 44×24 轨道 + 20×20 滑块；无描边。轨道：关闭 neutral --input，开启恒为轻雪官方绿；
     // 滑块恒为纯白（两种状态、两种主题都一样），悬停不产生任何颜色变化。
     // 半径 = 高度一半（胶囊形），不参与"圆角统一 10"。
     // height 可传更小的值（分类弹窗里的小开关 20），其余尺寸按比例缩。
     if (height < 12.f) height = 12.f;
     const float scale = height / kToggleH;
     const float width = 44.f * scale;
-    const float thumbSize = 20.f * scale;
-    const float pad = 2.f * scale;
     btn->setSize(width, height);
-    btn->setBorderRadius(height * 0.5f);
+    // 按钮自身不再带圆角 clip / 底色：边框/底色都会在 1× 圆角处产生粗糙 AA，
+    // 轨道与滑块统一由 ToggleCanvas 超采样绘制。
+    btn->setBorderRadius(0.f);
     btn->setBorderWidth(0.f);
     btn->setText(L"");
     btn->setPadding(0, 0, 0, 0);
     const uint32_t track = on ? SettingTheme::toggleTrackOn : SettingTheme::toggleTrackOff;
-    btn->setBg(track);
-    // 悬停色与常态色取同一值：Button 在悬停期间 setBg 只写缓存不刷新 visual，
-    // 必须靠 setHoverBg 立即落笔，同时保证鼠标进出不产生任何颜色变化。
-    btn->setHoverBg(track);
-    Ling::Node* thumb = nullptr;
-    if (btn->children.size() >= 2) thumb = btn->children.back().get();
-    if (!thumb) {
-        thumb = btn->makeChild<Ling::Node>();
+    btn->setBg(0);
+    btn->setHoverBg(0);   // 悬停不变色
+    ToggleCanvas* canvas = nullptr;
+    for (auto& ch : btn->children) {
+        if (auto* c = castAs<Ling::Canvas>(ch.get())) { canvas = static_cast<ToggleCanvas*>(c); break; }
     }
-    thumb->setSize(thumbSize, thumbSize);
-    thumb->setBorderRadius(thumbSize * 0.5f);
-    thumb->setPositionType(Ling::Position::Absolute);
-    thumb->setBorderWidth(0.f);              // 兼容旧构建已带描边的滑块
-    thumb->setBg(0xFFFFFFFF);                // 纯白：开/关、浅色/深色都一样
-    thumb->setPosition(Ling::Edge::Left, on ? width - thumbSize - pad : pad);
-    thumb->setPosition(Ling::Edge::Top, pad);   // (height-thumb)/2 与 2px 在 24 高时一致
+    if (!canvas) {
+        canvas = btn->makeChild<ToggleCanvas>();
+        canvas->setPositionType(Ling::Position::Absolute);
+        canvas->setPosition(Ling::Edge::Left, 0.f);
+        canvas->setPosition(Ling::Edge::Top, 0.f);
+    }
+    canvas->scale = scale;
+    canvas->on = on;
+    canvas->trackColor = track;
+    canvas->setSize(width, height);
+    canvas->paint();   // 已布局过：立即重画（首次布局前 w/h 为 0，paint 会安全跳过，稍后 layout 再画）
 }
 
 Ling::Button* toggleRow(Ling::Node* parent,

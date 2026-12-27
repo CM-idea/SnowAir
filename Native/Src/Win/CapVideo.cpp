@@ -10,14 +10,16 @@
 #include "../Setting.h"
 #include "../Lang.h"
 #include "../Util.h"
+#include "../RunLog.h"
 // VideoMp4.hpp / VideoGif.hpp 里用的是裸 ComPtr，本项目的 pch 没有这条 using，
 // 在包含它们之前补上，头文件本身保持原样。
 using namespace Microsoft::WRL;
 #include "VideoMp4.hpp"
 #include "VideoGif.hpp"
 #include <algorithm>
+#include <thread>
 #include <vector>
-#include <mftransform.h>   // MFTEnumEx：探测本机有没有 H.265 编码器
+#include <mftransform.h>   // MFTEnumEx：探测本机有没有 H.265 / 硬件编码器
 
 namespace {
     // 录制临时文件名直接用「视频文件名格式」的末段。
@@ -150,17 +152,123 @@ void CapVideo::dispose()
     if (tool) tool->close();
 }
 
+namespace {
+// 一次录制的后台收尾：持有采集线程与参数的 shared_ptr，等采集线程自然退出后
+// 判定成片有效性，再把结果经 UI DispatcherQueue 送回调用方。
+// UI 只发「停止请求」；等待采集线程、编码落盘和成片检查都在后台完成，
+// 结果再回 UI，所以托盘菜单不会因为收尾慢而卡死。
+struct RecordFinisher
+{
+    std::shared_ptr<VideoMp4::DESKTOPCAPTUREPARAMS> mp4Param;
+    std::shared_ptr<VideoGif::GifParam> gifParam;
+    std::shared_ptr<std::jthread> captureThread;
+    RecordFinishCallback cb;
+    bool userAbort{ false };
+
+    void run()
+    {
+        // 独占保活到 run 结束：CapVideo 此时可能已经销毁
+        auto p = mp4Param;
+        auto g = gifParam;
+        auto th = captureThread;
+        mp4Param.reset();
+        gifParam.reset();
+        captureThread.reset();
+
+        const ULONGLONG t0 = GetTickCount64();
+        if (th && th->joinable())
+            th->join();
+
+        RecordFinishResult res{};
+        if (p)
+        {
+            res.path = p->f;
+            // 未写入任何帧时，Finalize 可能生成 0 字节文件；
+            // Finalize / WriteSample 失败时即使有部分帧，MP4 仍不完整。
+            if (p->framesWritten == 0 || p->Failed)
+            {
+                DeleteFileW(res.path.c_str());
+                res.path.clear();
+                res.failed = true;
+            }
+        }
+        else if (g)
+        {
+            res.path = g->path;
+            bool bad = g->failed.load();
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (!bad && (!GetFileAttributesExW(res.path.c_str(), GetFileExInfoStandard, &fad)
+                || (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0)))
+                bad = true;
+            if (bad)
+            {
+                DeleteFileW(res.path.c_str());
+                res.path.clear();
+                res.failed = true;
+            }
+        }
+        RunLog::info(wfmt(L"record: finish background wait=%llums path=%s failed=%d abort=%d",
+            GetTickCount64() - t0, res.path.c_str(), res.failed ? 1 : 0, userAbort ? 1 : 0));
+
+        if (cb)
+        {
+            auto fn = std::move(cb);
+            if (auto* app = Ling::App::get();
+                app && app->dq.TryEnqueue([fn, res]() { fn(res); }))
+            {
+            }
+            else
+            {
+                // UI 已退出时不能再在后台跑保存/剪贴板/关窗这些 UI 动作，
+                // 只负责删掉本次临时文件，避免留下半成品。
+                RunLog::warn(L"record: ui queue unavailable, discard finished temp file");
+                if (!res.path.empty()) DeleteFileW(res.path.c_str());
+            }
+        }
+    }
+};
+
+void postResult(RecordFinishCallback cb, const RecordFinishResult& res)
+{
+    if (!cb) return;
+    if (auto* app = Ling::App::get();
+        app && app->dq.TryEnqueue([cb, res]() { cb(res); }))
+    {
+    }
+    else
+    {
+        cb(res);
+    }
+}
+}
+
 void CapVideo::discard()
 {
-    // stop() 会把参数置空，重复调用返回空串（dispose 再进来也安全）
     // userAbort = true：用户主动放弃，收尾阶段的失败不该再弹「录屏失败」
-    const std::wstring path = stop(true, true);
-    if (!path.empty()) DeleteFileW(path.c_str());
+    stopAsync([](const RecordFinishResult& r) {
+        if (!r.path.empty()) DeleteFileW(r.path.c_str());
+    }, true, true);
 }
 
 bool CapVideo::isRecording() const
 {
     return mp4Param || gifParam;
+}
+
+bool CapVideo::shouldShowSaveProgress(int durationSeconds) const
+{
+    const int sec = std::max(0, durationSeconds);
+    if (gifParam) {
+        // GIF 在录制时已边抓边用 cgif 压缩写盘，停止只剩极短的 flush；
+        // 只有 WebP / APNG 会把逐帧压缩结果全留在内存，收尾再整体写入文件。
+        return gifParam->format != 0 && sec >= 3 * 60;
+    }
+    if (!mp4Param)
+        return false;
+    // 明确的产品阈值：按录制时长和实际编码器类型，不再伪装成逐个文件的精确耗时预测。
+    const int thresholdSec = mp4Param->UsingHwEncoder.load(std::memory_order_relaxed)
+        ? 20 * 60 : 5 * 60;
+    return sec >= thresholdSec;
 }
 
 void CapVideo::setPaused(bool on)
@@ -398,7 +506,7 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
 {
     auto& cutMask = win->cutMask;
     auto* st = Setting::get();
-    mp4Param = std::make_unique<VideoMp4::DESKTOPCAPTUREPARAMS>();
+    mp4Param = std::make_shared<VideoMp4::DESKTOPCAPTUREPARAMS>();
     // 「局部放大」是否开启由 UI 侧统一判定（设置里的「局部放大」或录制中快捷键临时叠加）
     {
         mp4Param->LocalMagnifierOn.store(win && win->localMagnifierOn());
@@ -458,11 +566,12 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     // 质量分：只在编码器不支持恒定 QP 时的质量模式分支里用，按「屏幕内容」定
     // （文字边缘对量化最敏感，40/50/60 太软，实测 80 起步才不糊）。
     static const int kQuality[]{ 80, 88, 95 };
-    // 「编码质量」= 恒定 QP，和参考实现同一套口径：x264 用 CRF、NVENC 用 constqp、
-    // AMF 用 cqp(qp_i/qp_p)。之前走 Quality 模式让硬件 MFT 自己分配比特，拖动窗口
-    // 这种「大量块都要重画」的画面会被省比特，旧位置的擦除残差编不出来，就留在参考帧里
-    // 形成拖影/残影（要等下一个 I 帧才清）。QP 钉死后残差必须编出来，静止画面照样只花
-    // 几 KB，动态画面按需涨到几十 Mbps。数值参考 CRF 22/25/28 的观感档位。
+    // 「编码质量」对应恒定 QP：x264 使用 CRF，NVENC 使用 constqp，
+    // AMF 使用 cqp(qp_i/qp_p)。质量模式由硬件 MFT 自行分配比特率，
+    // 拖动窗口时大量块需要重画，编码器会降低比特数，旧位置的残差无法编码，
+    // 留在参考帧中形成拖影或残影（需等到下一个 I 帧才清除）。固定 QP 后残差会被编码；
+    // 静止画面通常仅需数 KB，动态画面可按需升至数十 Mbps。
+    // QP 档位对应 CRF 22/25/28 的画质档位。
     static const int kQP[]{ 28, 25, 22 };
     const int speed = std::clamp(st->getEncodeSpeed(), 0, 2);
     // BR 不再是质量旋钮，只做两件事：写进媒体类型（MF_MT_AVG_BITRATE 必填，播放器/编辑器
@@ -473,9 +582,19 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     mp4Param->vbrq = kQuality[speed];
     mp4Param->vbrm = 2;                                  // 质量模式：给不支持恒定 QP 的编码器兜底
     mp4Param->QP = kQP[speed];                           // 恒定 QP（MinQP==MaxQP），画质的主旋钮
-    mp4Param->Qu = 100;                                  // CODECAPI_AVEncCommonQualityVsSpeed：0=低画质/快，100=高画质/慢
+    // CODECAPI_AVEncCommonQualityVsSpeed：0=低画质/快，100=高画质/慢。
+    // 硬件编码取中快档；软件编码在 VideoMp4 里按实际编码器类型强制实时档，
+    // 不限制 worker 线程数，由编码器自动选择并发以优先保证速度。
+    static const int kQuHw[]{ 30, 50, 70 };
+    mp4Param->Qu = kQuHw[speed];
     mp4Param->HwTransforms = st->getHwAccel();
+    mp4Param->NumThreads = st->getSoftwareEncoderThreads();
     mp4Param->MustEnd = false;
+    RunLog::info(wfmt(L"record: start %ldx%ld fps=%d qp=%d qu=%d hw=%d selFollow=%d pierce=%d trail=%d click=%d",
+        rcW, rcH, mp4Param->fps, mp4Param->QP, mp4Param->Qu,
+        mp4Param->HwTransforms ? 1 : 0, st->getSelFollowMouse() ? 1 : 0,
+        st->getRecordDefaultPierce() ? 1 : 0, st->getMouseTrailEffect(),
+        st->getMouseClickEffect()));
     // 麦克风：设置为「关闭」时，无视工具条上的麦克风开关
     const bool mic = useMic && st->getRecordMic() != 1;
     VideoMp4::setAudio(mp4Param.get(), useSpeaker, mic);
@@ -491,13 +610,18 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     auto otherText = Lang::get(L"video.recordFailedOther");
     // 用户明确只选 H.265：失败时值得单独说明（本机缺少该编码器），避免其面对
     // 笼统的「录屏失败」去猜。自动 / H.264 档不提示，属于设计行为。
-    captureThread = std::jthread([this, errTitle, hevcText, hevcOnly, codec,
+    // 采集线程只捕获参数本身的 shared_ptr，不捕获 CapVideo*：
+    // 停止后 CapVideo 可以立刻释放引用，线程仍安全地把这一帧录制收完。
+    auto param = mp4Param;
+    captureThread = std::make_shared<std::jthread>([param, errTitle, hevcText, hevcOnly, codec,
         capText, fileText, encText, otherText](std::stop_token st2) {
         // COM 与 Media Foundation 的初始化/清理顺序必须相反：
         // 初始化先 CoInitializeEx 后 MFStartup，退出先 MFShutdown 后 CoUninitialize。
         // 否则 MF 的清理线程可能在 COM 已反初始化后访问 COM 状态。
         // 采集线程和 MediaWriter 线程都在 MTA：SinkWriter 由采集线程创建，
         // writer 线程直接使用同一个 MTA 接口，不需要跨 apartment marshal。
+        const ULONGLONG threadStartMs = GetTickCount64();
+        RunLog::info(L"record: capture thread enter");
         const HRESULT coHr = CoInitializeEx(0, COINIT_MULTITHREADED);
         if (FAILED(coHr)) {
             showRecordError(otherText, errTitle);
@@ -513,55 +637,59 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
         // 所以换个候选整个重来最省事，也不用为了预探测多建一次复制对象。
         // targets 得活到 DesktopCapture 返回：dp.ad 是裸指针，生命周期归我们管
         std::vector<DupTarget> targets;
-        collectDupTargets(mp4Param->rx, targets);
-        const RECT deskRx = mp4Param->rx; //每个候选都从桌面坐标重新换算
-        mp4Param->rxDesk = deskRx;
+        collectDupTargets(param->rx, targets);
+        const RECT deskRx = param->rx; //每个候选都从桌面坐标重新换算
+        param->rxDesk = deskRx;
         int code = 0;
         // 桌面复制在所有候选上都立不住（混合显卡 / 虚拟显示器 / 远程桌面 / 驱动限制）时，
         // 整体改用 GDI 抓屏接着录 —— 不要再把用户赶去「系统图形设置」里改省电模式。
         bool gdiOnly = false;
         // 编码器只按设置选一次（自动 / H.264 -> H.264，仅 H.265 -> HEVC）。
         // 这里不再有“换编码器重试”：自动档 0.1.29 起固定用兼容性最好的 H.264。
-        mp4Param->VIDEO_ENCODING_FORMAT = codec;
+        param->VIDEO_ENCODING_FORMAT = codec;
         code = -2;
         do {
             if (!gdiOnly) {
                 if (targets.empty()) {
-                    mp4Param->ad = nullptr;
-                    mp4Param->nOutput = 0;
-                    mp4Param->rx = deskRx;
-                    code = VideoMp4::DesktopCapture(*(mp4Param.get())); //一个都没匹配上，走库原来的默认行为
+                    param->ad = nullptr;
+                    param->nOutput = 0;
+                    param->rx = deskRx;
+                    code = VideoMp4::DesktopCapture(*param); //一个都没匹配上，走库原来的默认行为
                 }
                 for (auto& t : targets) {
-                    if (mp4Param->MustEnd) break; // 已请求停止，不再启动新的录制
+                    if (param->MustEnd) break; // 已请求停止，不再启动新的录制
                     if (code == 0) break;         //录完了
                     if (code != -1 && code != -2) break; //失败跟适配器/显示器无关，换候选也没用
-                    mp4Param->ad = t.ad;
-                    mp4Param->nOutput = t.output;
-                    mp4Param->rx = toLocalRect(deskRx, t.mon);
-                    code = VideoMp4::DesktopCapture(*(mp4Param.get()));
+                    param->ad = t.ad;
+                    param->nOutput = t.output;
+                    param->rx = toLocalRect(deskRx, t.mon);
+                    code = VideoMp4::DesktopCapture(*param);
                 }
-                if (mp4Param->MustEnd) break;
+                if (param->MustEnd) break;
                 if (code == -1 || code == -2) gdiOnly = true;
                 // HDR 帧已统一色调映射成 BGRA8；编码器仍失败时退回 GDI 再录一次
-                else if ((code == -5 || code == -10) && mp4Param->LastCapturedHdr) gdiOnly = true;
+                else if ((code == -5 || code == -10) && param->LastCapturedHdr) gdiOnly = true;
             }
             if (gdiOnly) {
-                mp4Param->GdiFallback = true;
-                mp4Param->ad = nullptr;
-                mp4Param->rxDesk = deskRx;
-                code = VideoMp4::DesktopCapture(*(mp4Param.get()));
-                mp4Param->GdiFallback = false;
-                if (mp4Param->MustEnd) break;
+                param->GdiFallback = true;
+                param->ad = nullptr;
+                param->rxDesk = deskRx;
+                code = VideoMp4::DesktopCapture(*param);
+                param->GdiFallback = false;
+                if (param->MustEnd) break;
             }
         } while (false);
-        // Finalize 失败时，即使已写入部分帧，输出文件也不完整。将结果回传给 stop()，
+        // Finalize 失败时，即使已写入部分帧，输出文件也不完整。结果由后台收尾回传，
         // 避免保存流程使用无效文件。
-        mp4Param->Failed = (code != 0);
+        param->Failed = (code != 0);
+        RunLog::info(wfmt(L"record: capture thread exit code=%d frames=%llu gdi=%d elapsed=%llums",
+            code, param->framesWritten,
+            param->ad ? 0 : 1,
+            GetTickCount64() - threadStartMs));
         // 用户主动取消（✕ / Esc / 退出）：这段录制本来就要丢弃，收尾失败（例如一帧都没写，
         // Finalize 会失败）不必再弹「录屏失败」—— 取消后弹报错既没用又吓人。
         // 只有"录制自己挂了"（没人点停止）才需要把失败原因告诉用户。
-        if (code != 0 && !mp4Param->UserAbort) {
+        if (code != 0 && !param->UserAbort) {
             // 以前不管停在哪一步都甩「请设为省电模式」，把编码器缺失、临时文件写不进去
             // 这类完全无关的失败也指到显卡设置上。按失败环节给不同的说明，并带上错误码，
             // 用户反馈时能直接看出停在哪一步。
@@ -584,7 +712,7 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
 void CapVideo::startGif()
 {
     auto& cutMask = win->cutMask;
-    gifParam = std::make_unique<VideoGif::GifParam>();
+    gifParam = std::make_shared<VideoGif::GifParam>();
     // 同 MP4：由 UI 侧统一判定（设置里的「局部放大」或录制中快捷键临时叠加）
     {
         gifParam->localMagnifierOn.store(win && win->localMagnifierOn());
@@ -629,14 +757,18 @@ void CapVideo::startGif()
         if (gifParam->outW > gifParam->w) gifParam->outW = gifParam->w;
         if (gifParam->outH > gifParam->h) gifParam->outH = gifParam->h;
     }
-    captureThread = std::jthread([this](std::stop_token st) {
-        VideoGif::createGif(gifParam.get());
+    auto param = gifParam;
+    captureThread = std::make_shared<std::jthread>([param](std::stop_token st) {
+        VideoGif::createGif(param.get());
     });
 }
 
 void CapVideo::requestStop()
 {
+    // 通知当前录制使用的后端结束采集，避免继续编码无效帧并延长 UI 等待。
+    if (mp4Param) mp4Param->MustEnd = true;
     if (gifParam) gifParam->isFinish = true;
+    RunLog::info(L"record: requestStop");
 }
 
 // 录制中选区被挪动：把「当前裁剪区左上角（虚拟桌面坐标）」交给采集线程。
@@ -669,50 +801,34 @@ bool CapVideo::onSaveKey(bool toClipboard)
     return tool ? tool->onSaveKey(toClipboard) : false;
 }
 
-std::wstring CapVideo::stop(bool hideHost, bool userAbort)
+void CapVideo::stopAsync(RecordFinishCallback cb, bool hideHost, bool userAbort)
 {
-    if (!mp4Param && !gifParam) return L"";
-    // 先摘掉预览取景源（会等镜头线程正在取景的那一次返回），再停采集线程：
+    if (!mp4Param && !gifParam)
+    {
+        RecordFinishResult empty{};
+        postResult(std::move(cb), empty);
+        return;
+    }
+    RunLog::info(wfmt(L"record: stop async begin userAbort=%d", userAbort ? 1 : 0));
+    // 先摘掉预览取景源（会等镜头线程正在取景的那一次返回），再收宿主：
     // 之后镜头回落到自己的抓屏兜底，不会去读一个正在销毁的采集帧。
     MagLens::get().setSceneProvider(nullptr);
     if (lensTap_) lensTap_->setLive(false);
     // 遮罩也别留在屏幕上，录完这一帧就该收工了（演示画布内录屏时不能隐藏宿主）
     if (hideHost) win->hide();
-    std::wstring filePath;
     if (mp4Param) {
         mp4Param->UserAbort = userAbort;
         mp4Param->MustEnd = true;
-        filePath = mp4Param->f;
     }
-    if (gifParam) {
-        gifParam->isFinish = true;
-        filePath = gifParam->path;
-    }
-    if (captureThread.joinable()) {
-        captureThread.join();
-    }
-    // 未写入任何帧时，Finalize 可能生成 0 字节文件，不进入保存流程。
-    // Finalize/WriteSample 失败时，即使已写入部分帧，MP4 仍不完整，同样删除。
-    if (mp4Param && (mp4Param->framesWritten == 0 || mp4Param->Failed)) {
-        DeleteFile(filePath.data());
-        filePath.clear();
-    }
-    // 动图：编码/抓帧失败或没抓到帧时只会留下 0 字节/半截文件，
-    // 交给保存流程还会再触发一次解码失败，这里直接丢弃。
-    if (gifParam) {
-        bool bad = gifParam->failed.load();
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!bad && (!GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)
-            || (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0))) {
-            bad = true;
-        }
-        if (bad) {
-            DeleteFile(filePath.c_str());
-            filePath.clear();
-        }
-    }
-    // 清空参数表示已停止；stopIfRecording / dispose 再次调用时不会重复 join。
-    mp4Param.reset();
-    gifParam.reset();
-    return filePath;
+    if (gifParam) gifParam->isFinish = true;
+
+    // 把这次录制的全部运行期资源移交给后台收尾对象，成员立刻置空：
+    // isRecording() 随即返回 false，16ms 轮询/鼠标跟随不会再碰正在收尾的参数。
+    auto finisher = std::make_shared<RecordFinisher>();
+    finisher->mp4Param = std::move(mp4Param);
+    finisher->gifParam = std::move(gifParam);
+    finisher->captureThread = std::move(captureThread);
+    finisher->cb = std::move(cb);
+    finisher->userAbort = userAbort;
+    std::thread([finisher]() { finisher->run(); }).detach();
 }

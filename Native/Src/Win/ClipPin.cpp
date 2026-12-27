@@ -855,7 +855,7 @@ void ClipPin::onOpenWatchTimer()
 	if (foreground) GetWindowThreadProcessId(foreground, &pid);
 	// 前台要换成"别的程序的窗口"才算接住了（还是我们自己 / 还没有窗口都不算）
 	if (foreground && foreground != hwnd && pid != 0 && pid != GetCurrentProcessId()
-		&& IsWindowVisible(foreground) && GetWindowTextLengthW(foreground) > 0) {
+		&& IsWindowVisible(foreground) && !Util::windowTitle(foreground).empty()) {
 		if ((size_t)pendingOpenIndex_ < openedWnds_.size())
 			openedWnds_[pendingOpenIndex_] = foreground;
 		pendingOpenIndex_ = -1;
@@ -1337,14 +1337,18 @@ void ClipPin::buildColorRows(Ling::Node* card)
 			cell->setBorderRadius(8.f);
 			cell->setBg(0);
 
-			// 左：色块（带一圈细描边，白色 / 浅色也能看出边界）；单击复制、按住可拖出去
+			// 左：色块（和卡片底对比度不足时才加细描边，白色 / 浅色也能看出边界）；
+			// 单击复制、按住可拖出去
 			auto* swatch = cell->makeChild<Ling::Node>();
 			swatch->setSize(kThumb, kThumb);
 			swatch->setFlexShrink(0.f);
 			swatch->setMarginRight(kCellGap);
 			swatch->setBorderRadius(6.f);
 			swatch->setBg((rgb << 8) | 0xFFu);
-			swatch->setBorder(1.f, SettingTheme::isDark() ? 0xFFFFFF33u : 0x00000026u);
+			if (ColorText::SwatchNeedsBorder(static_cast<uint32_t>(rgb), SettingTheme::card))
+				swatch->setBorder(1.f, SettingTheme::ring);
+			else
+				swatch->setBorder(0.f, 0);
 
 			// 右：两行 —— 第一行是"复制时那种格式"，第二行是另一种格式。
 			// 所以 rgb(…) 复制的就把 RGB 放上面（点哪行复制哪种格式）
@@ -1667,4 +1671,3 @@ void ClipPin::onClosed()
 		if (g_clipPins.empty() && !WinPin::hasWindow()) App::scheduleIdleRelease();
 		});
 }
-

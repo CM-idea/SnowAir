@@ -9,9 +9,11 @@
 #include "../History.h"
 #include "../Shape/ShapeBase.h"
 #include "../Shape/ShapeText.h"
+#include "../Shape/ShapeWatermark.h"
 #include "AnnotHost.h"
 #include "WinPin.h"
 #include "ImageTransform.h"
+#include "PinShadow.h"
 #include "WinCap.h"
 #include "ClipPin.h"
 #include "PinMenu.h"
@@ -98,6 +100,7 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 		props.dpiX = 96.0f;
 		props.dpiY = 96.0f;
 		Ling::D2D::get()->deviceContext->CreateBitmap(D2D1::SizeU(w, h), data->data(), w * 4, &props, screenImg.GetAddressOf());
+		syncContentRect(data->data(), w, h);
 	}
 	else {
 		screenImg = WinCap::get()->getCutImg();
@@ -152,8 +155,15 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 	});
 	onMouseWheel.add([this](POINT pos, float space) {
 		if (locked || thumbnail) return;
-		if (GetKeyState(VK_CONTROL) & 0x8000) {
-			applyScale(scale * (space > 0 ? 1.1f : 1.f / 1.1f), pos);
+		const int wheelAction = Setting::get()->getPinWheelAction();
+		const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		const float steps = space / 60.f;   // space = 格数 * 60 * dpi
+		const float factor = std::pow(1.1f, steps);
+		if (ctrl) {
+			// Ctrl+滚轮是普通滚轮之外的第二种操作：缩放模式下快速调透明度（10%/格，
+			// 高精度滚轮 / 触摸板按比例累加余量）；透明模式下改为以光标为中心缩放。
+			if (wheelAction == 2) applyScale(scale * factor, pos);
+			else adjustOpacityByWheel(space, 10.f);
 			return;
 		}
 		if (editing) {
@@ -170,13 +180,10 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 		//   1 对向边缘缩放：锚点取**离鼠标最近的那条边**上的点，那条边固定、对面那条边伸缩
 		//     （鼠标靠左 ⇒ 像在拖右边；靠下 ⇒ 像在拖上边），适合"贴着某条边对齐"的用法。
 		//   2 调整透明度：滚一格 ±5%，并在左下角胶囊里给出当前百分比。
-		const int wheelAction = Setting::get()->getPinWheelAction();
 		if (wheelAction == 2) {
-			adjustOpacityByWheel(space);
+			adjustOpacityByWheel(space, 5.f);
 			return;
 		}
-		const float steps = space / 60.f;   // space = 格数 * 60 * dpi
-		const float factor = std::pow(1.1f, steps);
 		if (zoomMode == ZoomMode::Crop) {
 			cropScale = std::clamp(cropScale * factor, 1.f, 10.f);
 			refresh();
@@ -211,6 +218,7 @@ void WinPin::onClosed()
 {
 	if (isClosed) return;
 	isClosed = true;
+	persistPinPosition();   // 误关后从历史再贴出来要回到原位
 	// 还在后台识别的直接作废：结果回来时按句柄已经找不到这个贴图了，gen 再兜一层
 	++ocrGen_;
 	ocrPending_ = false;
@@ -320,6 +328,7 @@ void WinPin::refreshBorderAppearance()
 	for (auto& p : winPins) {
 		if (!p || !p->hwnd) continue;
 		if (p->borderBrush) p->borderBrush->SetColor(color);
+		p->applyPinShadowAppearance();
 		p->refresh();
 	}
 }
@@ -328,6 +337,123 @@ D2D1_SIZE_U WinPin::getImgSize() const
 {
 	if (!screenImg) return D2D1::SizeU(0, 0);
 	return screenImg->GetPixelSize();
+}
+
+void WinPin::syncContentRect(const BYTE* bgra, int width, int height)
+{
+	const auto r = ImageTransform::opaqueContentRect(bgra, width, height);
+	contentRect_ = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
+	contentCornerRadius_ = r.cornerRadius;
+}
+
+D2D1_RECT_F WinPin::annotContentRect() const
+{
+	if (contentRect_.right > contentRect_.left && contentRect_.bottom > contentRect_.top)
+		return contentRect_;
+	return AnnotHost::annotContentRect();
+}
+
+void WinPin::setBakedContent(const ImageTransform::PixelRect& content)
+{
+	if (content.width() < 1 || content.height() < 1) return;
+	const auto sz = getImgSize();
+	if ((UINT32)content.right > sz.width || (UINT32)content.bottom > sz.height) return;
+	contentRect_ = D2D1::RectF((float)content.left, (float)content.top,
+		(float)content.right, (float)content.bottom);
+	contentCornerRadius_ = std::max(0.f, content.cornerRadius);
+	if (hwnd) refresh();
+}
+
+void WinPin::setPinShadowSource(std::vector<BYTE> pixels, int width, int height,
+	const ImageTransform::PixelRect& content)
+{
+	if (width <= 0 || height <= 0 || pixels.size() < (size_t)width * height * 4u) return;
+	pinShadowSource_ = std::move(pixels);
+	pinShadowSourceW_ = width;
+	pinShadowSourceH_ = height;
+	pinShadowSourceContent_ = content;
+	pinRestImg_ = screenImg;          // setPinShadowSource 之前 screenImg 是无投影的原始内容
+	pinShadowImg_.Reset();
+	pinShadowImgRadius_ = -1.f;
+	pinHoverShadowVisible_ = false;
+	showingRebuiltShadow_ = false;
+	rebuiltShadowRadius_ = 0.f;
+	contentRect_ = D2D1::RectF((float)content.left, (float)content.top,
+		(float)content.right, (float)content.bottom);
+	contentCornerRadius_ = content.cornerRadius;
+}
+
+void WinPin::applyPinShadowAppearance()
+{
+	if (pinShadowSource_.empty() || pinShadowSourceW_ <= 0 || pinShadowSourceH_ <= 0 || !hwnd) return;
+	auto* st = Setting::get();
+	if (!st) return;
+	// 与 layout 的 drawBorder 同一判定：边框不显示（含粗细 0）就显示无投影的原图。
+	// 无边框时投影只作为悬停反馈：鼠标进入才显示，锁定或缩略图态都不显示。
+	const bool drawBorder = borderVisible && st->getPinBorderWidth() > 0;
+	const float pinRadiusPx = drawBorder ? DpiUtil::px((float)st->getPinBorderRadius(), dpi) : 0.f;
+	const float finalRadius = std::max(pinShadowSourceContent_.cornerRadius, pinRadiusPx);
+	const bool drawHoverShadow = !drawBorder && !locked && !thumbnail && isMouseIn;
+	const bool withShadow = drawBorder || drawHoverShadow;
+	if (!withShadow) {
+		if (pinRestImg_ && screenImg.Get() != pinRestImg_.Get()) {
+			screenImg = pinRestImg_;
+			contentCornerRadius_ = pinShadowSourceContent_.cornerRadius;
+			pinHoverShadowVisible_ = false;
+			refresh();
+		}
+		pinHoverShadowVisible_ = false;
+		showingRebuiltShadow_ = false;
+		return;
+	}
+	// 有投影时按圆角从「无投影底图」重建：设置页放大边框圆角、无边框悬停用源图圆角。
+	const float shadowRadius = drawBorder ? finalRadius : pinShadowSourceContent_.cornerRadius;
+	ID2D1Bitmap1* target = nullptr;
+	if (pinShadowImg_ && std::fabs(pinShadowImgRadius_ - shadowRadius) < 0.01f) {
+		target = pinShadowImg_.Get();
+	}
+	else {
+		PinShadow::Result rebuilt = PinShadow::rebuild(pinShadowSource_, pinShadowSourceW_, pinShadowSourceH_,
+			pinShadowSourceContent_, shadowRadius);
+		if (rebuilt.pixels.empty()) return;
+		D2D1_BITMAP_PROPERTIES1 props{};
+		props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+		props.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+		props.dpiX = 96.f;
+		props.dpiY = 96.f;
+		Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp;
+		if (FAILED(Ling::D2D::get()->deviceContext->CreateBitmap(
+			D2D1::SizeU((UINT32)rebuilt.width, (UINT32)rebuilt.height),
+			rebuilt.pixels.data(), (UINT32)rebuilt.width * 4u, &props, bmp.GetAddressOf())) || !bmp) return;
+		pinShadowImg_ = bmp;
+		pinShadowImgRadius_ = shadowRadius;
+		target = pinShadowImg_.Get();
+	}
+	const bool changed = !screenImg || screenImg.Get() != target;
+	const bool hoverChanged = pinHoverShadowVisible_ != drawHoverShadow;
+	screenImg = target;
+	contentCornerRadius_ = shadowRadius;
+	pinHoverShadowVisible_ = drawHoverShadow;
+	showingRebuiltShadow_ = true;
+	rebuiltShadowRadius_ = shadowRadius;
+	if (changed || hoverChanged) refresh();
+}
+
+D2D1_RECT_F WinPin::contentClientFrame() const
+{
+	const D2D1_RECT_F whole = D2D1::RectF(0.f, 0.f, w, h);
+	if (thumbnail || !screenImg || w <= 0.f || h <= 0.f) return whole;
+	const D2D1_RECT_F content = annotContentRect();
+	if (content.right <= content.left || content.bottom <= content.top) return whole;
+	const D2D1_POINT_2F p0 = annotToClientPt(content.left, content.top);
+	const D2D1_POINT_2F p1 = annotToClientPt(content.right, content.bottom);
+	D2D1_RECT_F frame = D2D1::RectF(
+		std::clamp((std::min)(p0.x, p1.x), 0.f, w),
+		std::clamp((std::min)(p0.y, p1.y), 0.f, h),
+		std::clamp((std::max)(p0.x, p1.x), 0.f, w),
+		std::clamp((std::max)(p0.y, p1.y), 0.f, h));
+	if (frame.right - frame.left < 1.f || frame.bottom - frame.top < 1.f) return whole;
+	return frame;
 }
 
 void WinPin::applyWinSize()
@@ -395,7 +521,9 @@ void WinPin::paintScaleTip(ID2D1DeviceContext* ctx)
 	// 左下角胶囊：高度的一半作圆角
 	const float tipW = tm.width + padX * 2.f;
 	const float tipH = tm.height + padY * 2.f;
-	const D2D1_RECT_F bgRect{ margin, h - margin - tipH, margin + tipW, h - margin };
+	const auto frame = contentClientFrame();
+	const D2D1_RECT_F bgRect{ frame.left + margin, frame.bottom - margin - tipH,
+		frame.left + margin + tipW, frame.bottom - margin };
 	ctx->FillRoundedRectangle(D2D1::RoundedRect(bgRect, tipH * 0.5f, tipH * 0.5f), brushTipBg.Get());
 	ctx->DrawTextLayout({ bgRect.left + padX, bgRect.top + padY }, scaleTip.Get(), brushTipText.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
@@ -498,6 +626,33 @@ void WinPin::clearEditBaseline()
 	editBaselineUndo.clear();
 }
 
+void WinPin::adoptShapes(std::vector<std::unique_ptr<ShapeBase>> shapes, float dx, float dy)
+{
+	if (shapes.empty()) return;
+	ensureHistory();
+	// 同一张底图已有一张带矢量标注的贴图（例如被最小化后重复贴图把它还原）：
+	// 保留原对象上的编辑，不把另一轮截图里的标注叠上去。
+	if (!history->shapes.empty()) return;
+	for (auto& s : shapes) {
+		if (!s) continue;
+		s->win = this;
+		s->isUndo = false;
+		if (dx != 0.f || dy != 0.f) s->translateBy(dx, dy);
+		history->shapes.push_back(std::move(s));
+	}
+	// 水印等视口滤镜按新宿主的内容范围重铺；同时把原水印状态载入工具栏，
+	// 这样进入贴图编辑后点“水印”看到的是原文字/字号/角度，而不是默认草稿。
+	const auto content = annotContentRect();
+	for (auto& s : history->shapes) {
+		if (auto* wm = castAs<ShapeWatermark>(s.get())) {
+			wm->setViewport(content);
+			wm->syncToolFromShape();
+		}
+	}
+	onHistoryChanged();
+	refresh();
+}
+
 void WinPin::setEditing(bool on)
 {
 	if (on == editing) return;
@@ -566,7 +721,25 @@ void WinPin::finishEditing(bool apply)
 void WinPin::toggleBorderVisible()
 {
 	borderVisible = !borderVisible;
+	applyPinShadowAppearance();
 	refresh();
+}
+
+void WinPin::persistPinPosition()
+{
+	if (pinHistoryId.empty()) return;
+	if (auto* s = Setting::get())
+		s->setPinHistoryPosition(pinHistoryId, x, y);
+}
+
+void WinPin::destroyPin()
+{
+	if (isClosed) return;
+	if (!pinHistoryId.empty()) {
+		if (auto* s = Setting::get()) s->removeHistoryItem(pinHistoryId, true);
+		pinHistoryId.clear();   // onClosed 不再把位置写回已销毁的记录
+	}
+	close();
 }
 
 WinPin::~WinPin()
@@ -665,6 +838,7 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 	// 贴图历史：有源文件就引用；没有源文件（截图直接贴图）在 PinHistory 里按内容去重存一份
 	if (Setting::get())
 		ptr->pinHistoryId = Setting::get()->addPinHistory(sourcePath, w, h, data);
+	ptr->persistPinPosition();
 	winPins.push_back(std::move(winPin));
 	RunLog::info(wfmt(L"pin: created %dx%d at %d,%d", w, h, x, y));
 	return ptr;
@@ -720,13 +894,17 @@ void WinPin::showOpacityTip()
 	refreshTip();
 }
 
-void WinPin::adjustOpacityByWheel(float space)
+void WinPin::adjustOpacityByWheel(float space, float percentPerNotch)
 {
-	// 一格滚轮 = 5%：space 一格为 60*dpi（见 WinBase::mouseWheel），即 delta/WHEEL_DELTA * 5。
-	// 用"在现值上叠加"而不是"按方向 ±5"：高精度滚轮 / 触摸板的 delta 不一定是 120 的整数倍，
-	// 按比例叠加后取整，连续小步也能顺滑变化。
-	const int next = std::clamp(
-		opacityPercent + (int)std::lround(space / (60.f * dpi) * 5.f), 5, 100);
+	// 一格滚轮对应的 space 为 60*dpi（见 WinBase::mouseWheel）。高精度滚轮 / 触摸板
+	// 的 delta 不一定是整格，累计小数余量后再取整，才能连续微调到每一档。
+	const float delta = space / (60.f * dpi) * percentPerNotch + opacityWheelRemainder_;
+	const int whole = static_cast<int>(std::trunc(delta));
+	opacityWheelRemainder_ = delta - whole;
+	if (whole == 0) return;
+	const int raw = opacityPercent + whole;
+	const int next = std::clamp(raw, 5, 100);
+	if (next != raw) opacityWheelRemainder_ = 0.f;   // 到边界后不积压无效行程
 	// 改的就是贴图自己的不透明度（与编辑工具栏里的「透明度」同一个值；每张贴图独立，不落盘）。
 	// 悬停时画面本会抬到 100%（见 effectiveOpacity）：这次悬停期间要按设定值绘制，
 	// 否则滚轮在转、画面却一直是实的，看不出调了多少；鼠标移出后恢复常规悬停显示。
@@ -802,16 +980,20 @@ void WinPin::onCreated()
 
 D2D1_RECT_F WinPin::lockBtnRect() const
 {
+	const auto frame = contentClientFrame();
 	const float s = kBtn * dpi;
 	const float inset = kBtnInset * dpi;
-	return D2D1::RectF(inset, inset, inset + s, inset + s);
+	return D2D1::RectF(frame.left + inset, frame.top + inset,
+		frame.left + inset + s, frame.top + inset + s);
 }
 
 D2D1_RECT_F WinPin::closeBtnRect() const
 {
+	const auto frame = contentClientFrame();
 	const float s = kBtn * dpi;
 	const float inset = kBtnInset * dpi;
-	return D2D1::RectF(w - inset - s, inset, w - inset, inset + s);
+	return D2D1::RectF(frame.right - inset - s, frame.top + inset,
+		frame.right - inset, frame.top + inset + s);
 }
 
 D2D1_RECT_F WinPin::editBtnRect() const
@@ -827,14 +1009,18 @@ bool WinPin::hidesHoverChrome() const
 	// 太小的贴图上三个 32px 控件会互相压住（还会盖掉半张图），索性全部收起；
 	// 右键菜单仍走 showContextMenu，功能不会被小尺寸锁住。
 	// 阈值乘 dpi：控件本身按 dpi 放大，判断标准也跟着走，逻辑尺寸始终是 50。
-	return w < kChromeMinSide * dpi || h < kChromeMinSide * dpi;
+	const auto frame = contentClientFrame();
+	return frame.right - frame.left < kChromeMinSide * dpi
+		|| frame.bottom - frame.top < kChromeMinSide * dpi;
 }
 
 bool WinPin::hidesEditClose() const
 {
 	// 小贴图只留左上角锁按钮：编辑/关闭在右键菜单里都有，
 	// 这两个按钮靠右排开，尺寸一小就把画面挡掉大半。
-	return w < kEditCloseMinWidth * dpi || h < kEditCloseMinHeight * dpi;
+	const auto frame = contentClientFrame();
+	return frame.right - frame.left < kEditCloseMinWidth * dpi
+		|| frame.bottom - frame.top < kEditCloseMinHeight * dpi;
 }
 
 // 锁定 + 半透明 = 当参考图用：整窗鼠标穿透，能直接操作贴图下面的内容。
@@ -885,6 +1071,8 @@ void WinPin::syncClickThrough()
 		SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	}
+	// 锁定/解锁会改变“悬停是否显示投影”，穿透样式变化后同步一次底图。
+	applyPinShadowAppearance();
 	refresh();
 }
 
@@ -1001,7 +1189,7 @@ WinPin::HoverBtn WinPin::hitHoverBtn(POINT pos) const
 void WinPin::syncHoverChrome(POINT pos)
 {
 	const auto hit = hitHoverBtn(pos);
-	const bool show = isMouseIn;
+	const bool show = isMouseIn && ptInRect(contentClientFrame(), pos);
 	if (hit == hoverBtn && show == hoverChromeVisible) return;
 	hoverBtn = hit;
 	hoverChromeVisible = show;
@@ -1033,8 +1221,7 @@ WinPin::HoverBtn WinPin::hitHoverBtnAt(POINT pos) const
 void WinPin::pinChromeHover(POINT pos)
 {
 	if (editing || thumbnail || !toolOcr || !toolOcr->hwnd) return;
-	const bool inside = pos.x >= 0 && pos.x < (int)std::lround(w)
-		&& pos.y >= 0 && pos.y < (int)std::lround(h);
+	const bool inside = ptInRect(contentClientFrame(), pos);
 	const auto hit = inside ? hitHoverBtnAt(pos) : HoverBtn::None;
 	if (hit == hoverBtn && inside == hoverChromeVisible) return;
 	hoverBtn = hit;
@@ -1168,11 +1355,28 @@ void WinPin::layout()
 	const bool drawBorder = borderVisible && bw > 0;
 	const float sw = (bw > 0 ? (float)bw : 0.f) * dpi;
 	const float hw = sw * 0.5f;
-	const float borderRad = (float)Setting::get()->getPinBorderRadius() * dpi;
 
 	// 取景映射只有 annotToClientPt() 一份（内部走 cropSourceRect）：
 	// 底图、标注、命中检测、文字插入符全部用同一个变换。
 	const D2D1::Matrix3x2F contentXform = annotToClientMatrix();
+	// 截图圆角/阴影是烘焙在位图里的；贴图描边要贴着真实内容走的：
+	//   内容矩形由宿主统一提供（导出方回传实际值），半径乘同一个取景倍率；
+	//   以前按窗口外沿 + 设置项另画一圈，会把阴影留白也框进去、圆角也对不上原图。
+	const D2D1_RECT_F contentAnnot = annotContentRect();
+	const D2D1_RECT_F contentClient = contentClientFrame();
+	const float contentScale = sz.width > 0.f ? w / sz.width : 1.f;
+	const bool hasBakedFrame = zoomMode == ZoomMode::Direct && !thumbnail
+		&& contentAnnot.right > contentAnnot.left && contentAnnot.bottom > contentAnnot.top
+		&& (contentAnnot.left > 0.5f || contentAnnot.top > 0.5f
+			|| contentAnnot.right < sz.width - 0.5f || contentAnnot.bottom < sz.height - 0.5f
+			|| contentCornerRadius_ > 0.5f);
+	const bool bakedRounded = hasBakedFrame && contentCornerRadius_ > 0.5f;
+	// 贴图边框圆角是独立的外观设置；截图的烘焙圆角只有比它更大时才覆盖描边圆角。
+	// 两边都换算到当前客户区物理像素再比较：设置值 * 贴图所在屏 DPI，
+	// 截图值 * 当前贴图缩放倍率（原圆角半径随贴图同比缩放）。
+	const float settingRad = (float)Setting::get()->getPinBorderRadius() * dpi;
+	const float screenshotRad = bakedRounded ? contentCornerRadius_ * contentScale : 0.f;
+	const float borderRad = bakedRounded ? std::max(settingRad, screenshotRad) : settingRad;
 
 	// 画面层不透明度（最外层）：淡「底图 + 标注 + 边框」三者；
 	// 悬停按钮 / 缩放提示留在图层外（不变淡）。
@@ -1189,7 +1393,8 @@ void WinPin::layout()
 	// 圆角裁剪：边框开启且圆角 > 0 时，把画面裁进与边框外缘一致的圆角形状。
 	// 裁剪层在「单位变换」下推入 —— 蒙版按窗口坐标（不受随后的取景/缩放变换影响），
 	// 再把取景变换设回去、在层内绘制，于是画面四角随边框一起变圆而不是方角。
-	const bool clipRound = drawBorder && borderRad > 0.f;
+	// 已烘焙圆角/阴影的底图自带真实 Alpha 轮廓，不能再按设置项半径裁窗口（会把阴影裁掉）。
+	const bool clipRound = drawBorder && !hasBakedFrame && borderRad > 0.f;
 	if (clipRound) {
 		ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 		if (!clipLayer) ctx->CreateLayer(nullptr, clipLayer.GetAddressOf());
@@ -1218,8 +1423,20 @@ void WinPin::layout()
 	// 边框：不参与圆角裁剪（画在圆角形状的外缘），但在透明度层内 → 随画面一起变淡。
 	ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 	if (drawBorder) {
-		ctx->DrawRoundedRectangle(
-			D2D1::RoundedRect(D2D1::RectF(hw, hw, w - hw, h - hw), borderRad, borderRad), borderBrush.Get(), sw);
+		if (hasBakedFrame) {
+			// 描边画在真实内容的边缘内：外缘圆角 = 本次采用的 borderRad，
+			// 所以中线半径要减去半线宽；截图圆角覆盖时外缘贴住原图圆角。
+			const float drawRad = borderRad > 0.f ? std::max(0.f, borderRad - hw) : 0.f;
+			ctx->DrawRoundedRectangle(D2D1::RoundedRect(
+				D2D1::RectF(contentClient.left + hw, contentClient.top + hw,
+					contentClient.right - hw, contentClient.bottom - hw), drawRad, drawRad),
+				borderBrush.Get(), sw);
+		}
+		else {
+			ctx->DrawRoundedRectangle(
+				D2D1::RoundedRect(D2D1::RectF(hw, hw, w - hw, h - hw), borderRad, borderRad),
+				borderBrush.Get(), sw);
+		}
 	}
 	if (useLayer) ctx->PopLayer();
 	if (!editing && !thumbnail) paintScaleTip(ctx);
@@ -1337,7 +1554,9 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 		annotLastDownTime = now;
 		annotLastDownPos = screenPos;
 		if (dbl) {
-			if (Setting::get()->getPinDoubleClickAction() == 1) close();
+			const int action = Setting::get()->getPinDoubleClickAction();
+			if (action == 1) close();
+			else if (action == 2) destroyPin();
 			else if (thumbnail) exitThumbnail();
 			else enterThumbnail(pos);
 			return;
@@ -1367,9 +1586,14 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 void WinPin::onMove(POINT pos)
 {
 	updateHoverEsc();
+	// 无边框贴图的投影是悬停装饰：WinBase 已先更新 isMouseIn，这里即时切换底图。
+	applyPinShadowAppearance();
 	// 鼠标移出贴图（mouseLeave 以 INT_MAX 回调进来）：结束这次的"滚轮调透明度"会话，
 	// 下次重新悬停仍按常规显示原图（见 effectiveOpacity）。
-	if (!isMouseIn) opacityWheelShown = false;
+	if (!isMouseIn) {
+		opacityWheelShown = false;
+		opacityWheelRemainder_ = 0.f;
+	}
 	// 兜底：鼠标已松开却未收到 up（系统对话框 / 捕获丢失）时，避免贴图继续跟随鼠标
 	const bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 	if ((annotMouseDown || edgeResize) && pos.x != INT_MAX && !lbtnDown) {
@@ -1403,9 +1627,11 @@ void WinPin::onMove(POINT pos)
 		const bool horiz = (edgeResize & (1 | 4)) != 0;
 		const float ratio = horiz ? newW / std::max(1.f, (float)edgeStartW)
 								  : newH / std::max(1.f, (float)edgeStartH);
-		// 锚点 = 对边/对角（拖动边之外的那一侧固定）
-		POINT anchor{ (edgeResize & 1) ? (LONG)std::lround(w) : 0,
-					  (edgeResize & 2) ? (LONG)std::lround(h) : 0 };
+		// 锚点 = 对边/对角（拖动边之外的那一侧固定）。热区属于真实内容，
+		// 所以固定的是内容对边，而不是包含阴影的外窗边。
+		const auto frame = contentClientFrame();
+		POINT anchor{ (edgeResize & 1) ? (LONG)std::lround(frame.right) : (LONG)std::lround(frame.left),
+					  (edgeResize & 2) ? (LONG)std::lround(frame.bottom) : (LONG)std::lround(frame.top) };
 		applyScale(edgeStartScale * ratio, anchor);
 		return;
 	}
@@ -1431,6 +1657,7 @@ void WinPin::onUp(POINT pos, BOOL isRight)
 	if (edgeResize) {
 		edgeResize = 0;
 		ReleaseCapture();
+		persistPinPosition();
 		return;
 	}
 	if (!editing) {
@@ -1440,6 +1667,7 @@ void WinPin::onUp(POINT pos, BOOL isRight)
 		if (GetCapture() == hwnd) ReleaseCapture();
 		// 拖动期间控件是收起的：松手后按当前光标位置重新决定显隐，不用等下一次移动
 		if (wasDragging && pos.x != INT_MAX && pos.y != INT_MAX) this->syncHoverChrome(pos);
+		if (wasDragging) persistPinPosition();
 		return;
 	}
 	annotUp(pos, isRight);
@@ -1627,6 +1855,9 @@ void WinPin::importToImageEditor()
 	// 贴图上的矢量标注：全部克隆一份交给图片编辑器继续编辑
 	std::vector<std::unique_ptr<ShapeBase>> shapes;
 	if (history) shapes = cloneShapesForHost(nullptr, history->shapes);
+	// 底图连同已烘焙的圆角/阴影整张交给编辑器；真实内容矩形另传，用于水印等内容裁剪。
+	const D2D1_RECT_F content = annotContentRect();
+	if (content.right - content.left < 1.f || content.bottom - content.top < 1.f) return;
 
 	std::vector<BYTE> pixels;
 	D2D1_SIZE_U size{};
@@ -1643,7 +1874,8 @@ void WinPin::importToImageEditor()
 	WinImageEdit::init();
 	auto* editor = WinImageEdit::get();
 	if (!editor) return;
-	editor->importImageWithShapes(path, std::move(shapes), (int)size.width, (int)size.height);
+	editor->importImageWithShapes(path, std::move(shapes), (int)size.width, (int)size.height,
+		&content, annotContentCornerRadius());
 }
 
 void WinPin::saveToFile()
@@ -1759,12 +1991,16 @@ void WinPin::applyEmptyToolCursor()
 int WinPin::hitResizeEdges(POINT pos) const
 {
 	if (thumbnail) return 0;
+	const auto frame = contentClientFrame();
+	if (!ptInRect(frame, pos)) return 0;
 	const int m = (int)std::lround(7 * dpi);
+	const int l = (int)std::lround(frame.left), t = (int)std::lround(frame.top);
+	const int r = (int)std::lround(frame.right), b = (int)std::lround(frame.bottom);
 	int e = 0;
-	if (pos.x <= m) e |= 1;
-	if (pos.y <= m) e |= 2;
-	if (pos.x >= (int)std::lround(w) - m) e |= 4;
-	if (pos.y >= (int)std::lround(h) - m) e |= 8;
+	if (pos.x <= l + m) e |= 1;
+	if (pos.y <= t + m) e |= 2;
+	if (pos.x >= r - m) e |= 4;
+	if (pos.y >= b - m) e |= 8;
 	return e;
 }
 
@@ -1921,7 +2157,15 @@ void WinPin::applyImageTransform(int quarterTurns, bool flipH, bool flipV)
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp;
 	Ling::D2D::get()->deviceContext->CreateBitmap(D2D1::SizeU(W, H), px.data(), W * 4, &props, bmp.GetAddressOf());
 	if (!bmp) return;
+	// 旋转/镜像把当前选定外观烘焙进新底图；原始方向的备份不再可安全换回。
+	pinShadowSource_.clear();
+	pinRestImg_.Reset();
+	pinShadowImg_.Reset();
+	pinShadowImgRadius_ = -1.f;
+	pinHoverShadowVisible_ = false;
+	showingRebuiltShadow_ = false;
 	screenImg = bmp;
+	syncContentRect(px.data(), W, H);
 	// 底图已经旋/翻过了：指纹跟着新像素走，之后贴原图（未旋转的）不会被误判成重复
 	contentHash = hashPixels(W, H, px.data(), px.size());
 	clearAllShapes();   // 标注已烘焙进底图，清掉矢量层
@@ -1981,6 +2225,13 @@ void WinPin::applyPinAnimationFrame(size_t index)
 		return;
 	}
 	screenImg = bmp;
+	pinShadowSource_.clear();
+	pinRestImg_.Reset();
+	pinShadowImg_.Reset();
+	pinShadowImgRadius_ = -1.f;
+	pinHoverShadowVisible_ = false;
+	showingRebuiltShadow_ = false;
+	syncContentRect(frame.bgra.data(), pinAnimation->width, pinAnimation->height);
 	pinAnimFrame = index;
 	if (hwnd) refresh();
 }
@@ -2185,6 +2436,7 @@ void WinPin::showContextMenu(POINT screenPt)
 		sub(Lang::get(L"pin.zoomCrop"), [this]() { setZoomMode(ZoomMode::Crop); }, true, zoomMode == ZoomMode::Crop),
 	});
 	sep();
+	add(Lang::get(L"pin.menuDestroy"), [this]() { destroyPin(); });
 	add(Lang::get(L"pin.menuClose"), [this]() { close(); });
 
 	PinMenu::popup(std::move(items), screenPt);

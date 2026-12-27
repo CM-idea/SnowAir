@@ -4,6 +4,8 @@
 #include <functional>
 #include "../Tool/ToolbarTheme.h"
 
+namespace ImageTransform { struct PixelRect; }
+
 // 光标落在哪一块。边/角用环带命中，远离选区为 None
 enum class MaskHit { None, Inside, Left, Top, Right, Bottom, TopLeft, TopRight, BottomRight, BottomLeft };
 
@@ -106,10 +108,15 @@ public:
 	bool infoInteracting() const { return infoDrag_ != InfoHit::None; }
 	// 信息栏悬停 tip 锚点（屏幕物理像素）
 	bool infoTipAnchor(InfoHit hit, float& screenX, float& screenY) const;
+	// 主工具栏、属性栏等独立窗口占用的区域（宿主客户区物理像素）。
+	// 信息栏定位时把这些当作障碍；窗口移动/显隐后由宿主回灌。
+	void setInfoBarAvoidRects(std::vector<D2D1_RECT_F> rects);
 	float selRadius() const { return selRadius_; }
 	int selShadowW() const { return selShadowW_; }
-	// 导出时套圆角裁切 + 外阴影；无效果则原样返回 true
-	bool applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) const;
+	// 导出时套圆角裁切 + 外阴影；无效果则原样返回 true。
+	// exportedContent 回传烘焙后位图里的真实内容矩形与实际圆角半径，供贴图描边/内容裁剪复用。
+	bool applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch,
+		ImageTransform::PixelRect* exportedContent = nullptr) const;
 	// —— 自动识别出来的码的角标 ——
 	// 只画在 chrome 层：导出是 screenImg + 标注合成，不含 chrome，所以这些按钮永远不会进截图。
 	void setCodeBadges(std::vector<CodeBadge> badges);
@@ -155,6 +162,12 @@ private:
 	void toggleAspectLock();
 	void toggleSelRadius();
 	void toggleSelShadow();
+	// 当前选区实际能支持的最大圆角（逻辑值）：物理短边一半 → 按选区 DPI 换算回逻辑值。
+	// 不设固定 255/256 上限；选区尺寸/所在屏变化后自动跟随。
+	float maxSelRadius() const;
+	// selRadius_ 是用户期望的逻辑值；绘制/导出都只认按当前选区夹紧后的有效值。
+	float effectiveSelRadius() const;
+	float effectiveRadiusPx(float w, float h) const;
 	void setRadiusFromSliderX(float x);
 	void pickShadowColor();
 	// 「记忆工具样式」：选区信息栏的圆角 / 投影（开关、大小、颜色）
@@ -186,7 +199,6 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushSliderTrack;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushSliderFill;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushSliderThumb;
-	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushSelShadow;
 	Microsoft::WRL::ComPtr<IDWriteTextLayout> layoutPos;
 	Microsoft::WRL::ComPtr<IDWriteTextLayout> layoutSize;
 	Microsoft::WRL::ComPtr<IDWriteTextLayout> radiusValueLayout;
@@ -232,6 +244,12 @@ private:
 	mutable float dpiSel_{ 0.f };
 	mutable RECT dpiSelScreenRect_{};
 	mutable bool dpiSelValid_{ false };
+	// 选区阴影预览的柔化位图缓存：几何/宽度/颜色没变就复用，拖动选区只换绘制原点。
+	mutable Microsoft::WRL::ComPtr<ID2D1Bitmap1> selShadowBitmap_;
+	mutable int selShadowCacheW_{ 0 }, selShadowCacheH_{ 0 };
+	mutable int selShadowCacheStrength_{ -1 };
+	mutable float selShadowCacheRadius_{ -1.f };
+	mutable uint32_t selShadowCacheColor_{ 0 };
 	float lockRatio_{ 0.f }; // h/w；0 = 未锁定
 	float selRadius_{ 0.f };
 	float lastSelRadius_{ 20.f };
@@ -250,6 +268,7 @@ private:
 	D2D1_RECT_F posYEditRect_{};      // 「Y:」的数字区域
 	D2D1_RECT_F sizeWEditRect_{};     // 「宽」的数字区域
 	D2D1_RECT_F sizeHEditRect_{};     // 「高」的数字区域
+	std::vector<D2D1_RECT_F> infoBarAvoidRects_;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushHandleFill;
 	// 查找元素：逻辑目标 + 指数追赶（避免 Out 缓动反复重开导致发冲）
 	D2D1_RECT_F hoverTarget_{};

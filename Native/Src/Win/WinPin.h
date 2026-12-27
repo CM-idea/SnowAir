@@ -2,6 +2,7 @@
 #include "AnnotHost.h"
 #include "PinShake.h"
 #include "../Image/AnimatedImage.h"
+#include "../Win/ImageTransform.h"
 
 class ShapeText;
 class ToolOcr;
@@ -31,13 +32,28 @@ public:
 	// 命中 / 拖拽 / 文字编辑 / 滚轮都走这里，不再用单独的一套 scale 换算。
 	D2D1_POINT_2F annotToClientPt(float ax, float ay) const override;
 	D2D1_POINT_2F clientToAnnotPt(float cx, float cy) const override;
+	// 可编辑内容范围（底图像素坐标），不包含截图导出阴影烘焙出的透明边。
+	// 水印/包浆/高亮都从这里取内容矩形，不再用“整张 screenImg”冒充内容本身。
+	D2D1_RECT_F annotContentRect() const override;
+	float annotContentCornerRadius() const override { return contentCornerRadius_; }
 	void copyToClipboard();
 	void saveToFile();
+	// 接管从截图/其它宿主克隆来的矢量标注，并把标注坐标系平移到本贴图的底图像素坐标。
+	void adoptShapes(std::vector<std::unique_ptr<ShapeBase>> shapes, float dx, float dy);
+	// 截图导出直接回传的烘焙内容帧（真实边界 + 实际圆角半径）；描边与内容裁剪共用。
+	void setBakedContent(const ImageTransform::PixelRect& content);
+	// 保留未加贴图边框时的原始截图外观；之后边框开关/圆角变化可即时换回或重建。
+	void setPinShadowSource(std::vector<BYTE> pixels, int width, int height,
+		const ImageTransform::PixelRect& content);
+	// 按当前边框显隐/圆角切换“源截图外观”或“贴图圆角重建外观”。
+	void applyPinShadowAppearance();
 	void bindToolChrome();
 	void raiseToolChrome();
 	void setEditing(bool on);
 	void finishEditing(bool apply);
 	void toggleBorderVisible();
+	// 右键“销毁贴图”：关闭当前窗口并从贴图历史里移除，不删除原截图文件。
+	void destroyPin();
 	// 同一张图已经贴在桌面上：不再新建，把它抬到最前并抖动提示
 	void pulseDuplicate();
 	// 太小的贴图放不下悬停控件（锁/编辑/关闭），只保留右键菜单
@@ -77,6 +93,10 @@ private:
 	void applyWinSize();
 	void adoptMonitorDpi();
 	D2D1_SIZE_U getImgSize() const;
+	void syncContentRect(const BYTE* bgra, int width, int height);
+	// 控件专用客户区坐标框：真实内容矩形经宿主取景变换后，再裁到可见窗口内。
+	// 锁/编辑/关闭按钮、悬停显隐、拖边热区和缩放提示共用；阴影留白不参与。
+	D2D1_RECT_F contentClientFrame() const;
 	void applyScale(float newScale, POINT anchor);
 	void paintScaleTip(ID2D1DeviceContext* ctx);
 	void paintHoverChrome(ID2D1DeviceContext* ctx);
@@ -85,7 +105,8 @@ private:
 	void refreshScaleTip();
 	void refreshTip();                             // 按 tipKind 重建左下角胶囊文字（缩放 / 透明度共用）
 	void showOpacityTip();
-	void adjustOpacityByWheel(float space);        // 滚轮调透明度（5%/格，夹在 5%~100%）
+	void adjustOpacityByWheel(float space, float percentPerNotch);
+	void persistPinPosition();        // 滚轮调透明度（5%/格，夹在 5%~100%）
 	void paintHoverBtn(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, IDWriteTextLayout* icon, uint32_t iconColor,
 		bool hovered, bool solid = false);
 	D2D1_RECT_F lockBtnRect() const;
@@ -158,6 +179,22 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer;                    // 圆角裁剪层（边框开启且圆角>0）
 	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;  // 与边框外缘一致的圆角形状
 	float clipGeoW{ -1.f }, clipGeoH{ -1.f }, clipGeoRad{ -1.f };    // clipGeo 对应的窗口尺寸/圆角（变了才重建）
+	// screenImg 是“展示用底图”，可能含导出效果加出的透明阴影边；这里才是实际图像内容。
+	// 两者都在底图像素坐标里，只差一个裁切矩形，不再另建一套 DPI/缩放坐标。
+	D2D1_RECT_F contentRect_{};
+	float contentCornerRadius_{ 0.f };
+	// 贴图自己的两种外观：无边框时用源截图原貌（源图直角就保持直角）；
+	// 显示边框时按贴图圆角重建。两者像素尺寸相同，只是轮廓/阴影不同。
+	std::vector<BYTE> pinShadowSource_;
+	int pinShadowSourceW_{ 0 }, pinShadowSourceH_{ 0 };
+	ImageTransform::PixelRect pinShadowSourceContent_{};
+	bool showingRebuiltShadow_{ false };
+	float rebuiltShadowRadius_{ 0.f };
+	// 无边框时只在悬停显示投影：rest 图常驻，投影图按需从同一底图重建并缓存。
+	Microsoft::WRL::ComPtr<ID2D1Bitmap1> pinRestImg_;
+	Microsoft::WRL::ComPtr<ID2D1Bitmap1> pinShadowImg_;
+	float pinShadowImgRadius_{ -1.f };
+	bool pinHoverShadowVisible_{ false };
 	bool isClosed{ false };
 	bool dpiChanged{ false };
 	float appliedDpi_{ 0.f };
@@ -217,6 +254,7 @@ private:
 	int tipKind{ 0 };                 // 左下角胶囊内容：0 缩放百分比 / 1 透明度
 	// 本次悬停期间用滚轮调过透明度：期间按设定值绘制（不被"悬停显示原图"盖掉），鼠标移出即复位
 	bool opacityWheelShown{ false };
+	float opacityWheelRemainder_{ 0.f };   // 高精度滚轮 / 触摸板的小数余量，实现连续微调
 	bool topMost{ true };
 	bool focusMode{ false };
 	bool hiddenByFocus{ false };

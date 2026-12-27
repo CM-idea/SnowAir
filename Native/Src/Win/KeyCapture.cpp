@@ -10,7 +10,7 @@
 namespace
 {
     constexpr UINT kSpinnerMs{ 100 };
-    constexpr uint32_t kCaptureBg{ 0x0FDC78FF };
+    constexpr uint32_t kCaptureBg{ SettingTheme::brandGreen };
     constexpr uint32_t kCaptureFg{ 0xFFFFFFFF };
 
     // 加载指示帧：按「加载 1 ~ 加载 8」顺时针轮换

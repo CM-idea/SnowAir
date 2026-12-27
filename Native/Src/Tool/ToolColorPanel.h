@@ -1,5 +1,7 @@
 #pragma once
 #include <include/Ling.h>
+#include <functional>
+#include <optional>
 #include "ToolbarTheme.h"
 
 class ToolSub;
@@ -15,6 +17,23 @@ class ToolColorPanel : public Ling::WinBase
 public:
 	explicit ToolColorPanel(ToolSub* owner);
 	~ToolColorPanel();
+	// 非工具栏宿主（如选区投影色块）也可复用同一个自绘取色窗：
+	// 无需伪造 ToolSub 状态，位置/初值/回写/关闭回调由调用方给出。
+	struct ExternalRequest {
+		uint32_t rgba{ 0x00000040u };
+		int percent{ 25 };
+		int minPercent{ 10 };
+		int maxPercent{ 100 };
+		float anchorCenterX{};
+		float refTop{};
+		float refBottom{};
+		bool preferBelow{ true };
+		std::function<void(uint32_t rgba, int percent)> onApply;
+		std::function<void()> onDismiss;
+		std::function<bool(POINT)> clickInsideBars;
+	};
+	bool openExternal(ExternalRequest request, const RECT& workArea);
+	bool isExternal() const { return external_.has_value(); }
 	void open(const RECT& workArea);
 	void closePanel();
 	bool isOpen() const { return open_; }
@@ -41,6 +60,7 @@ private:
 	bool borderless_{ false };
 	bool applying_{ false };
 	bool mouseDown_{ false };
+	std::optional<ExternalRequest> external_;
 	static constexpr UINT kOutsideClickTimerId{ 0x7A13 };
 	static constexpr float marginTop{ ToolbarTheme::caretSize };
 };

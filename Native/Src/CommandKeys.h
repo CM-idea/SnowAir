@@ -30,6 +30,22 @@ namespace CommandKeys
 		Global,  // 全局：焦点不在本软件时也要响应（录屏控制类，由全局热键代注册）
 	};
 
+	// 「系统按键 / 全局热键」录制到常用系统快捷键时的风险类别：
+	//   WindowsReserved：Windows 自己占用，全局热键无法可靠注册；系统按键只在本软件窗口内生效。
+	//   Common：各应用通用的编辑、导航、窗口快捷键；允许设置，但先提示可能覆盖原操作。
+	enum class ShortcutNoticeKind {
+		None,
+		WindowsReserved,
+		Common,
+	};
+	struct ShortcutNotice {
+		ShortcutNoticeKind kind{ ShortcutNoticeKind::None };
+		const wchar_t* descriptionKey{ nullptr };   // Lang 键：该组合通常执行什么操作
+	};
+	// 键位冲突提示的统一来源：两套热键设置页共用，避免各自维护一份不同的常用键表。
+	// 大小写、修饰键书写顺序与 canonicalChord 一致后比较。
+	ShortcutNotice shortcutNotice(const std::wstring& chord);
+
 	// 场景：这条命令会在**哪一种窗口**上被派发
 	enum class Scene {
 		None,       // 未归类（= 任意场景都能命中，通用绘图工具用这个）
@@ -84,6 +100,7 @@ namespace CommandKeys
 	// 固定键判定：chord 是否被**只读行**（设置页只展示的既有行为固定键）占用。
 	// 与 boundToOther 不同，此处**跨界面一律算占用**：固定键不允许被其他命令改绑。命中则回写占用者标签。
 	// forId：正在改绑的命令 —— 少数"分属不同阶段"的组合（切换色值 / 工具循环 都是 Tab）允许共存。
+	// 常用系统快捷键（Ctrl+C 等）由设置页先提示，用户确认覆盖后可不走这条拒绝。
 	bool reservedChord(const std::wstring& chord, std::wstring* ownerLabelKey, const std::wstring& forId = L"");
 
 	// 组合键规范化：修饰键按「Win → Ctrl → Alt → Shift」重排、Win 统一写成 Win，主键原样保留。

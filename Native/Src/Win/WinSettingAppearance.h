@@ -46,10 +46,10 @@ private:
 	void initPinBorderCtrls(Ling::Node* p);
 	void initTrayCtrls(Ling::Node* p);
 	void refreshPinPreview();      // 贴图边框预览：按当前颜色/粗细/圆角重绘
-	void pickPinColor();           // 贴图边框颜色：系统取色器
+	void pickPinColor();           // 贴图边框颜色：自绘取色板
 	void refreshTrayRadios();      // 托盘样式单选：按当前样式刷新选中态
 	void refreshTrayPreviews();    // 托盘图标预览：自定义颜色/自定义图标两格的刷新
-	void pickTrayColor();          // 自定义颜色：系统取色器
+	void pickTrayColor();          // 自定义颜色：自绘取色板
 	void pickTrayIcon();           // 自定义图标：选文件
 	void setAutoStartBtn(Ling::Button* btn);
 	void showSelectBox(Ling::Button* btn);
@@ -92,6 +92,10 @@ private:
 	void tbBuildInitialEditor(Ling::Node* wrap);
 	void tbRefreshInitialToolbar();
 	void tbStyleInitialToolBtn(InitialToolBtn& item);
+	// 「初始颜色」色块（工具行里紧跟「显示光标」的那一格）
+	void tbStyleInitialColorBtn();
+	void tbRefreshInitialColorRow();
+	void tbPickInitialColor();
 	void tbRefreshInitialEditor();
 	void tbSelectInitialSlot(const std::wstring& id);
 	// 形态"拖拽排序"：拖到目标位置松手，首个形态即默认形态（绿色插入提示）
@@ -103,7 +107,7 @@ private:
 	// —— 主题色板 ——
 	void tbBuildTheme(Ling::Node* host);
 	void tbRefreshTheme();
-	void tbPickColor(int slot);
+	void tbPickColor(int slot, Ling::Button* anchor);
 
 private:
 	Ling::Node* tabHost{ nullptr };
@@ -141,6 +145,15 @@ private:
 	std::vector<InitialToolBtn> tbInitialToolBtns;   // 工具行按钮（点选时只刷新样式）
 	Ling::Node* tbInitialEditorBox{ nullptr };   // 卡片2：选中工具的默认属性
 	std::wstring tbInitialSlot;                  // 当前工具 id
+	// 「初始颜色」：工具行里的色块 + 卡片2 里的联动开关 / 色值 + 百分比输入框
+	Ling::Button* tbInitColorBarBtn{ nullptr };
+	Ling::Node* tbInitColorBarRing{ nullptr };   // 色块外环：选中时描 1px 绿边
+	Ling::Node* tbInitColorBarRingInner{ nullptr };   // 外环内底（挖空出 1px 绿环）
+	Ling::Node* tbInitColorBarDot{ nullptr };
+	Ling::Button* tbInitColorSwatch{ nullptr };
+	Ling::TextBox* tbInitColorHex{ nullptr };
+	Ling::TextBox* tbInitColorAlpha{ nullptr };
+	bool tbInitColorUpdating{ false };   // 程序化回填色号/百分比时，输入框回调让路
 	// 形态拖拽替换的状态
 	Ling::Node* tbDragGhost{ nullptr };
 	Ling::Label* tbDragGhostIcon{ nullptr };

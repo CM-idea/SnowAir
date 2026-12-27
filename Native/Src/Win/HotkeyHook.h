@@ -35,6 +35,10 @@ namespace HotkeyHook
 	void setWindowKeyBindings(std::vector<Binding> bindings, std::function<bool()> allow);
 	void uninstall();
 	bool installed();
+	// 划词翻译/自动化工具用 SendInput/keybd_event 注入的 Ctrl+C 等按键也会进入前台窗口的
+	// 普通 WM_KEYDOWN；SnowAir 自己的命令表只应响应物理按键。低级钩子看到注入按键时记下时间，
+	// UI 线程按 vk 消费一次（250ms 内有效），避免外部工具把截图直接“完成”。
+	bool consumeInjectedKey(UINT vk);
 
 	// 有「Win + 键」形式的全局热键时设为 true：这类组合必须由钩子整条接管。
 	// 原因：RegisterHotKey 吞不掉 Win 键本身，松手时开始菜单照弹；而**只吞 Win 的抬起**

@@ -22,7 +22,8 @@ public:
 	void submitText(const std::wstring& text);      // 外部文字（热键取到的选区）直接翻译
 	bool busy() const { return anyBusy(); }
 	// 语言/服务下拉与页面同属一个 HWND；宿主 Esc 只收下拉，不关闭整个快捷翻译面板。
-	bool hasOptionsPopup() const { return optionsPopup != nullptr; }
+	bool hasOptionsPopup() const { return optionsPopup != nullptr || optionsPopupTop != nullptr; }
+	void dismissOptionsPopup() { hideOptionsBox(); restoreFocusAfterPopup(); }
 	// 浮层模式：历史卡展开/收起时通知宿主（expanded, extraLogical = 卡宽 + 与正文的缝）。
 	// 宿主只在开始/结束时**一次性**调整窗口宽度；动画期间窗口不动，正文卡因此不会抖动/闪烁。
 	std::function<void(bool expanded, float extraLogical)> onHistoryLayout;
@@ -47,6 +48,8 @@ private:
 		const std::wstring& placeholder = L"",
 		const std::vector<std::wstring>& searchKeys = {});
 	void hideOptionsBox();
+	// 再次点击当前展开下拉的触发按钮：收起并把焦点还回原处。true=这次点击已处理。
+	bool closeOptionsBoxFor(Ling::Button* btn);
 	// 弹层（带搜索框）会把键盘焦点接到自己身上：关闭后把焦点还给宿主；
 	// 浮层模式再把输入框重新聚焦，用户可以接着打字。
 	void restoreFocusAfterPopup();
@@ -60,14 +63,14 @@ private:
 	void showToneBox(Ling::Button* btn);       // 微软翻译语气下拉
 	void updateToneDdl();                    // 按当前服务显示/隐藏并刷新语气值
 	void doTranslate(const std::wstring& text);
-	Ling::Node* appendBubble(const std::wstring& role, const std::wstring& text);
-	void updateBubble(Ling::Node* bubble, const std::wstring& text);   // 回填某一条译文气泡
+	Ling::Node* appendBubble(const std::wstring& role, const std::wstring& text, bool loading = false);
 	void appendCopyButton(Ling::Node* bubble, const std::wstring& text);   // 在译文气泡右侧加复制按钮
 	// —— 字典模式（单击译文英文单词，于该条下方展开释义）——
 	bool dictModeOn() const;
 	void buildResultContent(Ling::Node* bubble, Ling::Node* block, const std::wstring& text);   // 词元流 + 隐藏释义卡
 	Ling::Label* makeSelectableText(Ling::Node* parent, const std::wstring& text,
 		float fontSize, uint32_t color);
+	void appendWrappedText(Ling::Node* bubble, const std::wstring& text, uint32_t color);
 	void onDictTextClicked(Ling::Node* block, Ling::Label* box, int textIndex);
 	void onDictWordClicked(Ling::Node* block, Ling::Label* box,
 		int start, int end, const std::wstring& word, int index);
@@ -76,9 +79,24 @@ private:
 	void fillDictCard(Ling::Node* card, const DictEntry& e);
 	void resetDictState();                // 消息列表重建时清掉选中态
 	void scrollToBottom();
+	void layout() override;
+	void clearMessageView();
+	void renderCurrentSession(bool scrollBottom = true);
+	bool isRequestPending(int reqId) const;
+	void startTranslatingAnimation();
+	void stopTranslatingAnimation();
+	void animateTranslating();
+	void reflowMessages();
+	void installCursorHandler();
+	void updateCursor(bool* handled);
 	void updateWelcome();                 // 无记录时显示居中提示语
 	void updateSendBtn();                 // 发送按钮：无输入或当前服务正在翻译时置灰，否则绿底白图标
 	bool canSendNow();                    // 现在能不能发送（有输入 + 当前服务不在翻）
+	// —— 输入框撤销 / 重做 ——
+	void setInputTextProgrammatic(const std::wstring& text, bool clearHistory);
+	void applyInputHistory(bool redo);
+	bool handleInputHistoryShortcut(UINT key);
+	void defer(std::function<void()> fn);
 	// —— 历史侧栏 ——
 	void toggleHistory();
 	void animateHistory();                // onTimer 单帧步进侧栏宽度
@@ -91,7 +109,6 @@ private:
 	void startNewSession();
 	// —— 工具 ——
 	static std::wstring trim(std::wstring s);
-	std::wstring wrapText(const std::wstring& text, float maxW);
 	struct Session;
 	Session* currentSession();
 	static std::wstring newId();
@@ -107,11 +124,15 @@ private:
 	bool histOnRight_{ false };           // 历史卡在正文右侧（RowReverse）
 	// 下拉是宿主窗口内的绝对定位层，搜索框直接使用真实键盘焦点和 IME。
 	std::unique_ptr<SettingUi::InlinePopup> optionsPopup;
+	// 非搜索型下拉用独立顶层窗承载：默认贴着触发按钮向下展开，屏幕底部放不下才上翻。
+	// 宿主窗口自身的底部边界不能限制它，否则位于页面底部的翻译服务下拉只能永远向上弹。
+	std::unique_ptr<SettingUi::Popup> optionsPopupTop;
 	// —— 翻译面板 ——
 	Ling::ScrollerBox* msgScroll{ nullptr };
 	Ling::Node* msgList{ nullptr };
 	Ling::TextBox* input{ nullptr };
 	Ling::Node* sendBtn{ nullptr };        // 发送按钮用普通 Node：置灰时不该带按钮的手型光标
+	SettingUi::SoftCircleCanvas* sendBg{ nullptr };   // 4× 超采样圆底（替代 1× Composition 圆角裁剪）
 	Ling::Label* sendIcon{ nullptr };
 	Ling::Node* welcomeWrap{ nullptr };    // 空态居中提示语
 	Ling::Button* srcLangBtn{ nullptr };
@@ -135,7 +156,9 @@ private:
 	winrt::event_token mouseDownTok;      // 窗口内点击：点侧栏外空白处收起历史侧栏
 	winrt::event_token mouseMoveTok;      // 鼠标移动：停悬结果时显示复制按钮
 	winrt::event_token cursorTok;         // 光标：发送按钮的箭头/手型由这里统一决定
+	bool cursorSubscribed_{ false };
 	winrt::event_token sendClickTok;      // 点击：发送按钮的鼠标点击
+	winrt::event_token keyDownTok;        // 输入框 Ctrl+Z / Ctrl+Y 撤销重做
 	// 记录「本次按下之前输入框是否聚焦」：TextBox 点到框外会先 blur，
 	// 语言下拉的 onClick 再读就已经是 false 了。订阅必须早于 input 的 TextBox 注册。
 	winrt::event_token inputFocusWatchTok;
@@ -143,6 +166,9 @@ private:
 	// 打开下拉前输入框是聚焦态：下拉关闭（选择 / Esc / 点外部）后要把焦点还回去；
 	// 打开前本来没聚焦则不要凭空把输入框激活。
 	bool restoreInputFocusAfterPopup_{ false };
+	std::vector<std::wstring> undoStack_, redoStack_;
+	std::wstring lastInputText_;
+	bool suppressUndoRecord_{ false };
 	bool histAnimRunning{ false };
 	float histAnimW{ 0.f };
 	bool histOpen{ false };
@@ -161,14 +187,30 @@ private:
 	std::vector<Session> sessions;
 	std::wstring curId;
 	// 正在翻译的请求：按**服务**区分 —— 同一服务同时只允许一条（发送按钮对它置灰），
-	// 换到别的服务可以并行再发一条，互不影响（旧请求继续跑，结果回填到自己的气泡）。
+	// 换到别的服务可以并行再发一条，互不影响（旧请求继续跑，结果按会话 id 回填）。
+	// 不保存气泡指针：新建会话、切换会话或按新宽度重排会重建界面节点。
 	struct PendingReq {
 		int id{ 0 };
 		std::wstring provider;
-		Ling::Node* bubble{ nullptr };
+		std::wstring sessionId;
 	};
 	std::vector<PendingReq> pending;
 	int nextReqId{ 1 };
+	struct LoadingView {
+		Ling::Label* dots[3]{ nullptr, nullptr, nullptr };
+		std::weak_ptr<bool> alive;
+	};
+	std::vector<LoadingView> loadingViews;   // 当前可见的“翻译中”标签；切换会话时重新收集
+	bool loadingAnimRunning_{ false };
+	ULONGLONG loadingAnimStart_{ 0 };
+	// 宽度连续变化时只更新这些正文标签的换行，不重建整个消息树。
+	struct ReflowText {
+		Ling::Label* label{ nullptr };
+		float naturalWidth{ 0.f };
+		std::weak_ptr<bool> alive;
+	};
+	std::vector<ReflowText> reflowTexts;
+	bool reflowScheduled_{ false };
 	bool providerBusy(const std::wstring& provider) const;
 	bool anyBusy() const { return !pending.empty(); }
 	// —— 结果复制按钮 ——
@@ -181,8 +223,14 @@ private:
 		std::weak_ptr<bool> btnAlive;
 	};
 	std::vector<CopyHost> copyHosts;
-	// 历史条目：悬停该行时显示行尾删除键
-	struct HistRow { Ling::Node* row{ nullptr }; Ling::Button* del{ nullptr }; };
+	// 历史条目：行尾按钮平时显示相对时间，悬停整行时变成删除键
+	struct HistRow {
+		Ling::Node* row{ nullptr };
+		Ling::Button* tail{ nullptr };
+		std::wstring timeText;
+		bool selected{ false };
+		bool hovered{ false };
+	};
 	std::vector<HistRow> histRows;
 	// —— 字典模式 ——
 	Ling::Node* dictCard{ nullptr };        // 当前显示的释义卡（同一时刻只显示一张）

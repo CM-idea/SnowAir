@@ -29,7 +29,7 @@ namespace SettingUi {
 
 // 版本标记：免费版在版本号后面带「Lite」，与将来的专业版区分。改这一处，全局生效。
 // 只影响「显示用」的版本串（设置页左下角 / 关于页）；exe 的数字版本(0.1.0.0)不带它，更新器要靠它比对。
-inline constexpr const wchar_t* kEditionTag{ L" - Lite beta" };
+inline constexpr const wchar_t* kEditionTag{ L" - Lite" };
 
 // ─── 浮层管理（所有下拉/弹层共享同一个 gPopup，互斥显示） ──────────────
 void closePopup(Ling::WinBase* win);
@@ -49,7 +49,9 @@ public:
     // （全局 gPopup 设为 destroyPopup，页面成员弹层设为 reset 对应 unique_ptr）。
     std::function<void()> onDismiss;
     // 内容容器：调用方往里面挂子节点（选项列表 / 色板 / 自定义面板）。
-    Ling::ScrollerBox* box() const { return listBox; }
+    // 需要自定义外框时可在 body 下另建内容根并 setContentRoot()，之后 box() 返回该内容根。
+    Ling::Node* box() const { return contentRoot ? contentRoot : listBox; }
+    void setContentRoot(Ling::Node* node) { contentRoot = node; }
     // 宿主窗口（供 closePopup(host) 判断归属）。
     Ling::WinBase* hostWindow() const { return host; }
     // 指定锚定按钮：place() 会把浮层定到按钮正下方（不因靠近底部而上拉）。
@@ -93,9 +95,50 @@ private:
     float attachInset{ 1.f };   // 一体式展开时窗口相对锚点的回退量（面板外环宽度）
     float hitTransparentTop{ 0.f };   // >0：该高度（物理像素）内对命中测试返回 HTTRANSPARENT
     Ling::ScrollerBox* listBox{ nullptr };
+    Ling::Node* contentRoot{ nullptr };
     float pw, totalH;
     winrt::event_token mouseTok{}, wheelTok{};
 };
+
+// 统一下拉弹层外观：outer 铺卡片描边色作 1px 外环，内层铺 popover 底并留同心圆角。
+// 返回的节点是真正放搜索框/选项的内容根；InlinePopup 调用方接着 setContentRoot() 即可。
+// 普通设置项下拉、快捷翻译下拉都走这一份，避免各写一套描边/底色/圆角。
+Ling::Node* frameDropdownBox(Ling::Node* outer, float dpi);
+
+// 下拉菜单统一度量（逻辑像素）：普通下拉行高 / 紧凑下拉行高、行距、菜单内边距、
+// 选项文字左右内边距。设置项与快捷翻译的下拉都从这里取，避免各自微调后对不齐。
+inline constexpr float kDdlItemH{ 32.f };
+inline constexpr float kDdlCompactItemH{ 24.f };
+inline constexpr float kDdlItemGap{ 4.f };
+inline constexpr float kDdlCompactItemGap{ 2.f };
+inline constexpr float kDdlListPad{ 4.f };
+inline constexpr float kDdlItemPadX{ 8.f };
+
+// 4× 超采样圆形底：圆按钮/胶囊开关用 Composition 圆角裁剪时，1× 圆边抗锯齿会有明显台阶。
+// 这里在 4× D2D 位图上画实心圆，再高质量缩小贴回，边缘过渡与胶囊开关一致。
+// 只负责画底圆，图标由调用方叠在 Canvas 上方（Canvas 设为绝对铺满即可）。
+class SoftCircleCanvas : public Ling::Canvas
+{
+public:
+    explicit SoftCircleCanvas(Ling::WinBase* w) : Ling::Canvas(w) {}
+    uint32_t fillColor{ 0x34C759FF };
+    void layout() override;
+    void paint();
+};
+
+// ─── 自绘颜色选择器浮层 ──────────────────────────────────────────────────
+//   设置页 / 演示画布里的「自定义颜色」统一走这一套：复用图片编辑器的取色板
+//   （色板 / 色相 / 透明度 / 色号 / 吸管 / 预设色），独立 WS_POPUP 顶层窗口，
+//   锚定到触发的色块；点浮层外 / Esc / 再次点同一色块即关闭。
+//   与 SettingUi::Popup 同一套宿主归属、不抢激活策略；色板内改动实时回调 onApply。
+//   返回值：true=已打开；false=这次调用把同一个色块上已打开的浮层关掉了（开关切换）。
+bool openColorPicker(Ling::WinBase* host, Ling::Button* anchor,
+    uint32_t rgba, int percent, int minPercent, int maxPercent,
+    std::function<void(uint32_t rgba, int percent)> onApply);
+// 关闭浮层。host 非空时只在浮层属于该宿主时关闭（切页 / 关窗清理用）。
+void closeColorPicker(Ling::WinBase* host = nullptr);
+// 是否有取色浮层打开（可只判断指定宿主 / 指定触发色块）。
+bool isColorPickerOpen(Ling::WinBase* host = nullptr, Ling::Button* anchor = nullptr);
 
 // 窗口内下拉层：与触发按钮同属一个 HWND，搜索框可直接获得真实键盘焦点，
 // 因而 TextBox 的光标、选区和 IME 候选框都按正常输入框工作。
@@ -103,7 +146,10 @@ class InlinePopup {
 public:
     InlinePopup(Ling::WinBase* host, Ling::Node* anchor, float pw, float totalH);
     ~InlinePopup();
-    Ling::Node* box() const { return panel; }
+    // 默认直接返回外层承载面板；需要「描边外环 + 内底」时，调用方可在 panel 下再建一层
+    // 并调用 setContentRoot()，此后 box() 与选项构建都落到内层。
+    Ling::Node* box() const { return contentRoot ? contentRoot : panel; }
+    void setContentRoot(Ling::Node* node) { contentRoot = node; }
     Ling::WinBase* hostWindow() const { return host; }
     Ling::Node* anchorNode() const { return anchor; }
     void setAttachTop(bool on) { attachTop = on; }
@@ -122,6 +168,7 @@ private:
     Ling::WinBase* host{ nullptr };
     Ling::Node* anchor{ nullptr };
     Ling::Node* panel{ nullptr };
+    Ling::Node* contentRoot{ nullptr };
     float pw{ 0.f }, totalH{ 0.f };
     float attachInset{ 1.f };
     bool attachTop{ false };
@@ -145,6 +192,13 @@ struct PopupOptionList {
 // extraH：除「搜索框 + 列表」之外的高度（首行 + 内边距），过滤后算总高用。
 // onPick：点击 / 回车选中；onCancel：Esc（可为空）。
 PopupOptionList popupOptionList(InlinePopup* popup, float extraH,
+    const std::vector<std::wstring>& items, int current,
+    float itemH, float itemGap, int maxRows, bool searchable,
+    const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
+    std::function<void(int)> onPick, std::function<void()> onCancel,
+    float searchRowH = 0.f, float searchArrowSize = 0.f);
+// 独立顶层下拉窗（可越出宿主窗口，按屏幕工作区自适应上/下展开）复用同一套选项列表。
+PopupOptionList popupOptionList(Popup* popup, float extraH,
     const std::vector<std::wstring>& items, int current,
     float itemH, float itemGap, int maxRows, bool searchable,
     const std::wstring& placeholder, const std::vector<std::wstring>& searchKeys,
@@ -405,6 +459,11 @@ OptionRowRef optionRow(Ling::Node* parent,
 //     模型规格」那套写法，用 halfRow + halfCol(..., false) 让它只占单栏（半栏）宽度。
 Ling::Node* grid2(Ling::Node* parent);
 void grid2Cells(Ling::Node* grid);
+
+// 半栏布局：整行 100%，列固定 50% − 半个列距；落单时也保持半宽
+//（grid2Cells 按 flex 分配，单项会被拉满整行）
+Ling::Node* halfRow(Ling::Node* parent);
+Ling::Node* halfCol(Ling::Node* row, bool right);
 
 // ─── Toggle Row：Switch 行 ──────────────────────────────────────────────
 // 胶囊开关高度（比 ctrlH 矮，行的右内边距要按它算才与上下留白一致）

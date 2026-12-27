@@ -49,6 +49,8 @@ public:
 		const std::wstring& ocrText);
 	// 截图历史的隐藏搜索数据更新了：面板开着就重读历史条目，让刚识别的文字马上能搜到。
 	static void onHistoryOcrUpdated();
+	// 软件主题切换：浮窗开着就立即换色重绘（常驻的 Ling 控件也要同步换色）。
+	static void onAppThemeChanged();
 
 private:
 	WinClipboard();
@@ -71,6 +73,7 @@ private:
 	void RestorePreviousFocus();
 	void InstallHooks();
 	void UninstallHooks();
+	void applyThemeToControls();
 
 	// —— 数据 ——
 	void ReloadItems();
@@ -398,6 +401,9 @@ private:
 	// 剪贴板文件条目是否已被历史条目覆盖（本软件产出的截图 / 录屏）：
 	// 是则面板不再重复显示文件名卡，只保留历史中带缩略图的那一张。
 	bool ClipboardFileCoveredByHistory(const Entry& item) const;
+	// 只把下一页原始条目追加到 clipStore_（不重建列表），供滚动加载和
+	// 清空搜索后的批量回补复用；没有新增行时返回 false。
+	bool AppendClipboardPage();
 	void MaybeLoadMore();
 	void RefreshForQueryChange();
 
@@ -430,6 +436,9 @@ private:
 	bool searchFavorites_{ false };   // 命中「收藏」
 	bool syncingSearch_{ false };
 	float scrollY_{ 0.f };            // 物理像素
+	// 搜索前的滚动位置：<0 = 当前不在搜索会话中。进入搜索时暂存并临时滚到顶部，
+	// 清空搜索词后恢复到用户原来的位置（见 RefreshForQueryChange）。
+	float preSearchScrollY_{ -1.f };
 	int sel_{ -1 };
 	int hover_{ -1 };
 	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发

@@ -27,6 +27,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <imm.h>
+#include <limits>
 #include <set>
 
 namespace { std::wstring CategoryKey(const std::wstring& name, int builtin);
@@ -274,36 +275,64 @@ namespace
 
 	uint32_t CardBgColor()
 	{
-		return SettingTheme::isDark() ? 0x1E1E1EFFu : 0xF6F5F5FFu;
+		// 浮层底是 #262626 深色时，卡片要比它更深一档（neutral900 #171717），
+		// 不是反过来让卡片比面板更亮；浅色仍用 neutral100 #F5F5F5。
+		return SettingTheme::isDark() ? SettingTheme::card : SettingTheme::secondary;
 	}
 	uint32_t SearchBgColor()
 	{
-		return SettingTheme::isDark() ? 0x1A1A1AFFu : 0xF5F4F4FFu;
+		// 搜索框和卡片同属内嵌层：深色 neutral900 #171717 / 浅色 neutral100 #F5F5F5。
+		return SettingTheme::isDark() ? SettingTheme::card : SettingTheme::accent;
 	}
 	uint32_t ChipSelectedColor()
 	{
-		return SettingTheme::isDark() ? 0x424242FFu : 0xE5E5E5FFu;
+		return SettingTheme::contentBorderHover; // 比悬停强一档：浅 #D4D4D4 / 深 #404040
 	}
 	uint32_t ChipHoverColor()
 	{
-		return SettingTheme::isDark() ? 0x2E2E2EFFu : 0xEDECECFFu;
+		// 悬停必须同时和「卡片底」「标签常态底」拉开，不能用和卡片同色的 #F5F5F5。
+		// 取 neutral 的中灰档：浅色 #D4D4D4（比卡片 #F5F5F5、标签 #E7E4E4 都深），
+		// 深色 #525252（比卡片 #171717、标签 #333333 都亮）。
+		return SettingTheme::isDark() ? SettingTheme::chart3 : SettingTheme::chart1;
 	}
 	uint32_t TagBgColor()
 	{
-		return SettingTheme::isDark() ? 0x333333FFu : 0xE9E7E7FFu;
+		// 旧版标签胶囊的底色比卡片更明显：深色 neutral #333333 / 浅色 #E7E4E4。
+		return SettingTheme::sidebarBorder;
 	}
 
 	std::wstring PreviewText(const std::wstring& text)
 	{
+		// 卡片正文最多显示 3 行：真实换行必须保留（代码 / 列表 / 分段文字按原结构显示），
+		// 而不是将 \n 替换为空格，导致所有行连成一段。制表符按 4 列展开，保留缩进。
 		std::wstring out;
 		out.reserve(std::min<size_t>(text.size(), kPreviewCap));
-		for (wchar_t ch : text)
+		int column = 0;
+		for (size_t i = 0; i < text.size(); )
 		{
 			if (out.size() >= static_cast<size_t>(kPreviewCap)) break;
-			if (ch == L'\r') continue;
-			if (ch == L'\n' || ch == L'\t') ch = L' ';
+			wchar_t ch = text[i++];
+			if (ch == L'\r')
+			{
+				if (i < text.size() && text[i] == L'\n') ++i;
+				ch = L'\n';
+			}
+			if (ch == L'\t')
+			{
+				int spaces = 4 - column % 4;
+				while (spaces-- > 0 && out.size() < static_cast<size_t>(kPreviewCap))
+				{
+					out.push_back(L' ');
+					++column;
+				}
+				continue;
+			}
 			out.push_back(ch);
+			if (ch == L'\n') column = 0;
+			else ++column;
 		}
+		// 末尾换行只是行终止符，不要因此在小小卡片里多出一条空行。
+		while (!out.empty() && out.back() == L'\n') out.pop_back();
 		return out;
 	}
 
@@ -611,11 +640,22 @@ public:
 		if (hwnd) ShowWindow(hwnd, SW_HIDE);
 	}
 
+	void refreshTheme()
+	{
+		// 主题切换后，已建好的提示气泡也换成新主题的前景 / 背景色。
+		const uint32_t bg = SettingTheme::primary;
+		const uint32_t fg = SettingTheme::primaryForeground;
+		if (brushBg_)
+			brushBg_->SetColor(Ling::Color(bg).getD2DColor());
+		if (label_) label_->setColor(Ling::Color(fg));
+		refresh();
+	}
+
 protected:
 	void onCreated() override
 	{
-		const uint32_t bg = SettingTheme::isDark() ? 0xE5E5E5FFu : 0x262626FFu;
-		const uint32_t fg = SettingTheme::isDark() ? 0x262626FFu : 0xFFFFFFFFu;
+		const uint32_t bg = SettingTheme::primary;            // 浅色 #171717 / 深色 #E5E5E5
+		const uint32_t fg = SettingTheme::primaryForeground;  // 浅色 #FAFAFA / 深色 #171717
 		if (auto* d2d = Ling::D2D::get())
 		{
 			if (d2d->deviceContext)
@@ -1873,6 +1913,40 @@ void WinClipboard::onHistoryOcrUpdated()
 	gClip->refresh();
 }
 
+void WinClipboard::onAppThemeChanged()
+{
+	if (!gClip || !gClip->hwnd) return;
+	SettingTheme::apply(Setting::get() ? Setting::get()->getAppTheme() : 0);
+	gClip->applyThemeToControls();
+}
+
+void WinClipboard::applyThemeToControls()
+{
+	// 面板主体由 PaintPanel() 自绘，重绘时直接读取新主题；这里只需重新设置创建时
+	// 使用固定颜色的常驻 Ling 控件。
+	if (search_) {
+		search_->setBg(SearchBgColor());
+		search_->setColor(SettingTheme::foreground);
+		search_->setCaretColor(SettingTheme::foreground);
+		search_->setPlaceholderColor(SettingTheme::mutedForeground);
+	}
+	if (managerGhost_) {
+		managerGhost_->setBg(SettingTheme::secondary);
+		managerGhost_->setBorder(1.f, SettingTheme::accentGreen);
+	}
+	if (managerGhostLabel_) managerGhostLabel_->setColor(SettingTheme::foreground);
+	if (modalEdit_) {
+		modalEdit_->setBg(SearchBgColor());
+		modalEdit_->setColor(SettingTheme::foreground);
+		modalEdit_->setCaretColor(SettingTheme::foreground);
+		modalEdit_->setPlaceholderColor(SettingTheme::mutedForeground);
+	}
+	if (modalSwitchBtn_) SettingUi::styleToggle(modalSwitchBtn_, !modalShowTitle_, kModalSwitchH);
+	if (tagEditor_) tagEditor_->refreshTheme();
+	if (tip_) tip_->refreshTheme();
+	refresh();
+}
+
 void WinClipboard::toggle()
 {
 	if (gClip && gClip->hwnd)
@@ -2608,9 +2682,13 @@ void WinClipboard::ReloadClipboardPage()
 
 	std::vector<Setting::ClipboardItem> page;
 	size_t raw = 0;
+	const int configuredPageSize = setting->getClipboardFloatPageSize();
+	const size_t pageLimit = configuredPageSize < 0
+		? (std::numeric_limits<size_t>::max)() / 2
+		: static_cast<size_t>(configuredPageSize);
 	const long long qStart = ClipPerfOn() ? ClipPerfNowUs() : 0;
 	const bool ok = setting->clipboardDbQueryPage(
-		clipQuery_, clipScanOffset_, Setting::kClipboardPageSize, page, &raw, kPreviewLoadChars);
+		clipQuery_, clipScanOffset_, pageLimit, page, &raw, kPreviewLoadChars);
 	if (qStart) ClipPerf(L"clipboardPage.query=%lldus rows=%zu", ClipPerfNowUs() - qStart, page.size());
 	if (!ok)
 	{
@@ -2735,29 +2813,75 @@ bool WinClipboard::ClipboardFileCoveredByHistory(const Entry& item) const
 	return true;
 }
 
-void WinClipboard::MaybeLoadMore()
+bool WinClipboard::AppendClipboardPage()
 {
-	if (!clipPaged_ || !clipHasMore_ || clipLoading_) return;
+	if (!clipPaged_ || !clipHasMore_ || clipLoading_) return false;
 	auto* setting = Setting::get();
-	if (!setting) return;
+	if (!setting) return false;
 	clipLoading_ = true;
 	std::vector<Setting::ClipboardItem> page;
 	size_t raw = 0;
-	if (setting->clipboardDbQueryPage(clipQuery_, clipScanOffset_, Setting::kClipboardPageSize, page, &raw, kPreviewLoadChars))
+	const int configuredPageSize = setting->getClipboardFloatPageSize();
+	const size_t pageLimit = configuredPageSize < 0
+		? (std::numeric_limits<size_t>::max)() / 2
+		: static_cast<size_t>(configuredPageSize);
+	const bool ok = setting->clipboardDbQueryPage(
+		clipQuery_, clipScanOffset_, pageLimit, page, &raw, kPreviewLoadChars);
+	if (ok)
 	{
 		for (auto& it : page) clipStore_.push_back(std::move(it));
 		clipScanOffset_ += raw;
-		clipHasMore_ = clipScanOffset_ < clipTotal_;
-		RebuildEntries();
-		RebuildShown();
+		// raw 是本次扫描过的库行数（含被过滤掉的）。查成功但没有扫描进度时
+		// 必须结束分页，否则调用方会一直以为还有下一页。
+		clipHasMore_ = raw > 0 && clipScanOffset_ < clipTotal_;
 	}
 	clipLoading_ = false;
+	return ok && raw > 0;
+}
+
+void WinClipboard::MaybeLoadMore()
+{
+	if (!AppendClipboardPage()) return;
+	RebuildEntries();
+	RebuildShown();
 }
 
 void WinClipboard::RefreshForQueryChange()
 {
+	// 搜索时临时滚到顶部，并记录进入搜索前的滚动位置；清空搜索词后恢复该位置。
+	const float restoreY = query_.empty() ? preSearchScrollY_ : -1.f;
+	if (!query_.empty()) {
+		// 进入搜索（或继续改关键词）：只记第一次进入时的位置，并临时滚到顶部
+		if (preSearchScrollY_ < 0.f) preSearchScrollY_ = scrollY_;
+	}
+	else {
+		// 清空搜索：本次会话结束，准备恢复
+		preSearchScrollY_ = -1.f;
+	}
+
 	ReloadClipboardPage();
 	RebuildShown();
+	if (restoreY >= 0.f) {
+		// 清空搜索后重新按分页加载，必要时补几页，保证能回到离开时的位置
+		const float d = (dpi > 0.f) ? dpi : 1.f;
+		const float viewport = listRect_.bottom - listRect_.top;
+		const float need = restoreY + (viewport > 0.f ? viewport : 0.f);
+		constexpr int pagesPerBatch{ 8 };
+		for (;;) {
+			if (!clipHasMore_ || cardsContentH_ * d >= need) break;
+			// 每批只重建一次列表：回补多页时不能每页都 Sort/Relayout 整份数据。
+			int loaded = 0;
+			while (loaded < pagesPerBatch && AppendClipboardPage()) ++loaded;
+			if (loaded == 0) break;
+			RebuildEntries();
+			RebuildShown();
+		}
+		scrollY_ = restoreY;
+		ClampScroll();
+	}
+	else if (!query_.empty()) {
+		scrollY_ = 0.f;
+	}
 	refresh();
 }
 
@@ -2789,6 +2913,8 @@ void WinClipboard::RefreshAfterClipboardContentAdded()
 	RebuildShown();
 	// 新内容固定出现在顶部：回到列表顶部，用户不用再滚回去找。
 	scrollY_ = 0.f;
+	// 搜索中仍要保留进入搜索前的滚动位置，清空关键词后才有位置可回。
+	if (query_.empty()) preSearchScrollY_ = -1.f;
 	// 新卡片插在最前面，原下标会整体后移：清掉键盘选中，避免 Enter 误贴到别的条目。
 	sel_ = -1;
 	refresh();
@@ -2852,7 +2978,7 @@ int WinClipboard::EstimatePreviewLines(const std::wstring& text, float contentW)
 {
 	// 只按字符宽度粗估：13px 微软雅黑下全角≈13px、半角≈6.5px，栏宽取当前
 	// 卡片内容宽（多栏时比单栏窄，估出来的行数会相应变多）。最多算到 3 行就停 ——
-	// 超过 3 行的正文本来也只显示 3 行。
+	// 超过 3 行的正文本来也只显示 3 行。显式换行也占一行，且行宽从新行重新算。
 	if (text.empty()) return 1;
 	const float lineW = (std::max)(40.f, contentW);
 	float width = 0.f;
@@ -2861,9 +2987,10 @@ int WinClipboard::EstimatePreviewLines(const std::wstring& text, float contentW)
 	{
 		const wchar_t ch = text[i];
 		if (ch == L'\r') continue;
+		if (ch == L'\n') { ++lines; width = 0.f; continue; }
 		width += (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xA000 && ch <= 0xFFEF)
 			? 13.f : 6.5f;
-		while (width >= lineW * lines && lines < kCardMaxLines) ++lines;
+		while (width >= lineW && lines < kCardMaxLines) { ++lines; width -= lineW; }
 	}
 	return lines;
 }
@@ -3404,6 +3531,7 @@ void WinClipboard::SelectCategory(int chip)
 	ReloadClipboardPage();
 	RebuildShown();
 	scrollY_ = 0.f;
+	preSearchScrollY_ = -1.f;
 }
 
 int WinClipboard::ChipAt(POINT pos) const
@@ -6598,8 +6726,10 @@ void WinClipboard::PaintPanel()
 	ctx->Clear(0);
 
 	const bool dark = SettingTheme::isDark();
-	const uint32_t panelBg = SettingTheme::popover;
-	const uint32_t borderColor = dark ? 0x3A3A3AFFu : 0xE6E3E3FFu;
+	// 浮窗保留旧版层次：深色面板 neutral800 #262626（高亮卡片 #171717 / 悬停 #404040），
+	// 浅色返回白色 popover。不是设置页的内容底。
+	const uint32_t panelBg = dark ? SettingTheme::canvas : SettingTheme::popover;
+	const uint32_t borderColor = SettingTheme::sidebarBorder;
 	const uint32_t cardBg = CardBgColor();
 	const uint32_t fg = SettingTheme::foreground;
 	const uint32_t muted = SettingTheme::mutedForeground;
@@ -6607,7 +6737,7 @@ void WinClipboard::PaintPanel()
 	const uint32_t chipHover = ChipHoverColor();
 	const uint32_t tagBg = TagBgColor();
 	const uint32_t danger = SettingTheme::destructive;
-	const uint32_t scrollColor = dark ? 0x5A5A5AFFu : 0xC9C5C5FFu;
+	const uint32_t scrollColor = dark ? SettingTheme::chart3 : SettingTheme::chart1;
 
 	auto makeBrush = [&](uint32_t color)
 	{
@@ -6626,8 +6756,8 @@ void WinClipboard::PaintPanel()
 	auto dangerBrush = makeBrush(danger);
 	auto scrollBrush = makeBrush(scrollColor);
 	auto successBrush = makeBrush(SettingTheme::accentGreen);
-	auto iconBgBrush = makeBrush(dark ? 0x3A3A3AFFu : 0xF5F4F4FFu);
-	auto iconHoverBrush = makeBrush(dark ? 0x4A4A4AFFu : 0xE5E5E5FFu);
+	auto iconBgBrush = makeBrush(dark ? SettingTheme::sidebarBorder : SettingTheme::accent);
+	auto iconHoverBrush = makeBrush(dark ? SettingTheme::chart4 : SettingTheme::contentBorderHover);
 
 	const float s = dpi;
 	const float W = w;
@@ -7423,7 +7553,8 @@ void WinClipboard::PaintPanel()
 		}
 		else if (item.isColor)
 		{
-			// 与贴屏的色值卡同款：左侧 36 圆角色块（带 1px 细描边，浅色/白色也看得出边界），
+			// 与贴屏的色值卡同款：左侧 36 圆角色块。只有色块和卡片底对比度不足
+			// （对比度 3:1，比如浅色主题下的白色 / 浅色）时才描边；足够时就不画边。
 			// 右侧两行 —— 上面是复制进来时的格式，下面是另一种格式（HEX ↔ RGB）
 			const float slot = 36.f * s;
 			const float slotTop = contentTop + (kColorContentH * s - slot) * 0.5f;
@@ -7432,9 +7563,10 @@ void WinClipboard::PaintPanel()
 			if (auto swatchBrush = makeBrush((item.colorRgb << 8) | 0xFFu))
 				ctx->FillRoundedRectangle(
 					D2D1::RoundedRect(swatch, 6.f * s, 6.f * s), swatchBrush.Get());
-			if (auto edgeBrush = makeBrush(SettingTheme::isDark() ? 0xFFFFFF33u : 0x00000026u))
-				ctx->DrawRoundedRectangle(
-					D2D1::RoundedRect(swatch, 6.f * s, 6.f * s), edgeBrush.Get(), 1.f);
+			if (ColorText::SwatchNeedsBorder(item.colorRgb, cardBg))
+				if (auto edgeBrush = makeBrush(SettingTheme::ring))
+					ctx->DrawRoundedRectangle(
+						D2D1::RoundedRect(swatch, 6.f * s, 6.f * s), edgeBrush.Get(), 1.f);
 
 			const std::wstring hex = ColorText::FormatHex(item.colorRgb);
 			const std::wstring rgb = ColorText::FormatRgb(item.colorRgb);
@@ -7626,14 +7758,16 @@ void WinClipboard::PaintPanel()
 			const float chipW = MeasureTextWidth(text, tagFormat_.Get()) + 10.f * s;
 			if (tagX + chipW > tagLimit) return;
 			const D2D1_RECT_F chip = D2D1::RectF(tagX, tagTop, tagX + chipW, tagTop + tagH);
+			const bool chipHovered = (hoverTagChip_ == static_cast<int>(rowTagRects_.size()));
 			rowTagRects_.push_back(chip);
 			rowTagOwners_.push_back(shownIndex);
-			if (tagBgBrush)
+			ID2D1Brush* chipBg = chipHovered ? chipHoverBrush.Get() : tagBgBrush.Get();
+			if (chipBg)
 				ctx->FillRoundedRectangle(
-					D2D1::RoundedRect(chip, 4.f * s, 4.f * s), tagBgBrush.Get());
+					D2D1::RoundedRect(chip, 4.f * s, 4.f * s), chipBg);
 			DrawTextInRect(ctx, text, tagFormat_.Get(),
 				D2D1::RectF(chip.left + 5.f * s, chip.top, chip.right - 4.f * s, chip.bottom),
-				mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+				chipHovered ? fgBrush.Get() : mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
 				DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 			tagX += chipW + 5.f * s;
 		};
@@ -7833,7 +7967,7 @@ void WinClipboard::PaintPanel()
 				const bool hovered = static_cast<int>(tagFilterRects_.size()) == hoverTagFilterRow_;
 				const bool active = (tagFilterTag_ == tagFilterNames_[i]);
 				const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(chip, 4.f * s, 4.f * s);
-				auto hoverFill = makeBrush(dark ? 0x3A3A3AFFu : 0xE5E5E5FFu);
+				auto hoverFill = makeBrush(dark ? SettingTheme::chart4 : SettingTheme::contentBorderHover);
 				if (active && successBrush) ctx->FillRoundedRectangle(rounded, successBrush.Get());
 				else if (hovered && hoverFill) ctx->FillRoundedRectangle(rounded, hoverFill.Get());
 				else if (tagBgBrush) ctx->FillRoundedRectangle(rounded, tagBgBrush.Get());
@@ -7881,7 +8015,7 @@ void WinClipboard::PaintPanel()
 				const float cy = (card.top + card.bottom) * 0.5f - ch * 0.5f;
 				tagDeleteCardRect_ = D2D1::RectF(cx, cy, cx + cw, cy + ch);
 
-				auto popBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+				auto popBg = makeBrush(dark ? SettingTheme::canvas : SettingTheme::popover);
 				if (popBg)
 					ctx->FillRoundedRectangle(
 						D2D1::RoundedRect(tagDeleteCardRect_, 10.f * s, 10.f * s), popBg.Get());
@@ -7949,7 +8083,7 @@ void WinClipboard::PaintPanel()
 	// 「分类与标签」已经搬到面板外的独立窗（ClipTagWindow），这里只画小号输入弹窗。
 	if (popupOpen)
 	{
-		auto modalBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+		auto modalBg = makeBrush(dark ? SettingTheme::canvas : SettingTheme::popover);
 		if (modalBg)
 			ctx->FillRoundedRectangle(
 				D2D1::RoundedRect(modalCardRect_, 10.f * s, 10.f * s), modalBg.Get());
@@ -7990,7 +8124,7 @@ void WinClipboard::PaintPanel()
 		// 图标选择层：禁止/无图标排第一个，后面按组列常用 emoji（滚轮滚动）
 		if (modalEmojiOpen_ && modalEmojiPanelRect_.right > modalEmojiPanelRect_.left)
 		{
-			auto pickerBg = makeBrush(dark ? 0x232323FFu : 0xF3F2F2FFu);
+			auto pickerBg = makeBrush(dark ? SettingTheme::border : SettingTheme::secondary);
 			if (pickerBg)
 				ctx->FillRoundedRectangle(
 					D2D1::RoundedRect(modalEmojiPanelRect_, 8.f * s, 8.f * s), pickerBg.Get());
@@ -8080,7 +8214,7 @@ void WinClipboard::PaintPanel()
 		const float top = (H - cardH) * 0.5f;
 		categoryDeleteCardRect_ = D2D1::RectF(left, top, left + cardW, top + cardH);
 
-		auto cardBg = makeBrush(dark ? 0x2C2C2CFFu : 0xFFFFFFFFu);
+		auto cardBg = makeBrush(dark ? SettingTheme::canvas : SettingTheme::popover);
 		if (cardBg)
 			ctx->FillRoundedRectangle(
 				D2D1::RoundedRect(categoryDeleteCardRect_, 10.f * s, 10.f * s), cardBg.Get());

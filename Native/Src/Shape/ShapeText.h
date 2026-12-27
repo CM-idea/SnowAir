@@ -60,6 +60,10 @@ public:
 	void deleteForward();
 	void moveCaret(int delta);
 	void moveCaretTo(bool end);
+	// 编辑中复制/剪切：当前自绘编辑器只有「全选」这一种选区（selectAll_），
+	// 取选中的文字（未全选时为空），以及删除选中的文字。剪贴板读写由宿主负责。
+	std::wstring selectedText() const;
+	void eraseSelectedText();
 	// 编辑中单击文字：把插入符挪到点击处（多行 / 气泡居中 / 旋转文字都走 DWrite 自己的命中）
 	void placeCaretAt(float x, float y);
 	// 插入符在标注坐标里的位置（含文字自身的旋转），供宿主摆输入法组字/候选框。

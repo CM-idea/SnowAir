@@ -5,11 +5,8 @@
 #include <memory>
 #include <vector>
 
-// 图片编辑器内嵌取色板（设计稿 1239_3297）：不是独立弹窗，而是挂进编辑器浮层容器的
-// 绝对定位节点 —— 跟着编辑窗口一起裁剪/移动，输入框直接用宿主窗口的键盘焦点。
-// 200×292 面板 = 174×140 圆角色板 + 吸管 + 色相条 + 透明度条 + 色值行（#RRGGBB）
-// + 透明度百分比输入 + 6 个预设色；色值、百分比与色板/滑条双向联动。
-// 位置：浮在画布内容区里，右缘距内容区右缘 12，纵向以锚定行居中，并夹在窗口内。
+// 图片编辑器内嵌取色板：挂在编辑器浮层里的绝对定位节点，跟随窗口移动和裁剪，
+// 输入框共用宿主窗口的键盘焦点。色值、百分比与色板/滑条双向联动。
 class ImageEditColorPicker : public Ling::Node
 {
 public:
@@ -27,9 +24,12 @@ public:
         std::function<void()> dismiss);
     // 独立浮窗模式（截图工具栏）：面板铺在弹出窗口的 body 里。
     // ownChrome=false 时底板改画截图属性栏的气泡（描边 + 箭头），窗口高度多出箭头区。
+    // followSoftwareTheme=true 时（设置页用）：保留气泡外壳，但色板配色跟随软件外观主题，
+    // 而不是截图工具栏的配色；不传则保持原有行为（截图工具栏跟随工具栏主题）。
     void startFloating(uint32_t rgba, int percent, int minPercent, int maxPercent,
         std::function<void(uint32_t rgba, int percent)> apply,
-        std::function<void()> dismiss, bool ownChrome = false);
+        std::function<void()> dismiss, bool ownChrome = false,
+        bool followSoftwareTheme = false);
     // 外部（例如属性栏换色）同步当前颜色，不触发 apply 回调，也不打断输入/吸色。
     void setFloatingColor(uint32_t rgba, int percent);
     // 截图浮窗模式下更新气泡箭头位置 / 朝向 / 是否隐藏描边。

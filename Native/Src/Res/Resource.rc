@@ -14,7 +14,7 @@ icon.ttf RCDATA "SnowAirIcons.ttf"
 // 语言文件内嵌为资源；MSBuild 不把 RCDATA 的数据文件当作输入依赖，
 // 所以改动 lang.*.json 后需要让本 .rc 重新编译才能生效。
 // 2026-11-30：外观设置-晾衣架新增「隐藏信封 / 隐藏置物篮」，改这一行强制 rc 重编译。
-// LANG_BUILD_STAMP 2026-12-19.16（晾衣架在线更新重启提示）
+// LANG_BUILD_STAMP 2026-12-25.1（初始属性：初始颜色块 / 颜色跟随开关 / 色值与百分比输入）
 zh-CN RCDATA "lang.zh-CN.json"
 en-US RCDATA "lang.en-US.json"
 // 关于页顶部配图（520×176 展示位）。源图放在仓库根目录 images/About.png，
@@ -25,13 +25,13 @@ about RCDATA "About.png"
 // 关于页彩蛋：悬停「Liuyiran」时气泡左侧的二维码。源图在仓库根目录 images/，
 // 同样由 CopyAboutImage 拷到本目录再打包。两种配色各一张：
 // 深色主题的气泡是浅色底 → 用黑码；浅色主题的气泡是深色底 → 用白码。
-// QR_BUILD_STAMP 2026-12-07.1（无损换成精确调色板版，需重新打包）
+// QR_BUILD_STAMP 2026-12-26.2（无损换成精确调色板版，需重新打包）
 qrcode_black RCDATA "QRCodeBlack.png"
 qrcode_white RCDATA "QRCodeWhite.png"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,35,0
- PRODUCTVERSION 0,1,35,0
+ FILEVERSION 0,1,36,0
+ PRODUCTVERSION 0,1,36,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -46,14 +46,15 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "CM-idea"
+            VALUE "CompanyName", "城迷工坊"
+            VALUE "Comments", "城迷出品的效率工具，提供截图、录屏、演示、剪切板、图片编辑等功能。"
             VALUE "FileDescription", "SnowAir 轻雪"
-            VALUE "FileVersion", "0.1.35.0"
-            VALUE "InternalName", "SnowAir.exe"
-            VALUE "LegalCopyright", "Copyright (C) CM-idea"
-            VALUE "OriginalFilename", "SnowAir.exe"
+            VALUE "FileVersion", "0.1.36.0"
+            VALUE "InternalName", "SnowAir-Lite.exe"
+            VALUE "LegalCopyright", "Copyright (C) 城迷工坊"
+            VALUE "OriginalFilename", "SnowAir-Lite.exe"
             VALUE "ProductName", "SnowAir 轻雪"
-            VALUE "ProductVersion", "0.1.35.0"
+            VALUE "ProductVersion", "0.1.36.0 Lite"
         END
     END
     BLOCK "VarFileInfo"

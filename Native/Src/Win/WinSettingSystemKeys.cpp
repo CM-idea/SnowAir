@@ -37,9 +37,9 @@ namespace {
 
 	// 配色与「全局热键」页同款：
 	//   常态 = 白底 + 1px 描边 + 深字（悬停变 accent）
-	//   录制中 = #0FDC78 底 + 白字/白转圈，去掉描边，悬停也取同值
+	//   录制中 = 官方绿底 + 白字/白转圈，去掉描边，悬停也取同值
 	// 只读 / 未实装行不走这里 —— 它们的键位框不是按钮（见 readOnlyKeyBox）
-	constexpr uint32_t kCaptureBg{ 0x0FDC78FF };
+	constexpr uint32_t kCaptureBg{ SettingTheme::brandGreen };
 	constexpr uint32_t kCaptureFg{ 0xFFFFFFFF };
 	void styleKeyBtn(Ling::Button* btn, bool capturing)
 	{
@@ -79,6 +79,7 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 			this->capture_.end();          // 正在录制键位时先收尾（清掉转圈、恢复热键）
 			CommandKeys::resetBindings();
 			for (auto& row : this->rows) this->refreshRow(row.id);
+			for (auto& row : this->staticRows) this->refreshRow(row.id);
 			this->syncRestoreState();
 		}, Lang::get(L"setting.restoreDefault"));
 		restoreBtn->setMarginLeft(SettingTheme::sp3);
@@ -113,7 +114,13 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 				SettingUi::helpTipButton(r.labRow, Lang::get(L"cmdkey.localMagnifierKeyTip"));
 			// 只读 / 未实装行：键位框换成只读展示框（不给手型、不可点），行名称保持正常色
 			if (!editable) {
-				SettingUi::staticBox(r.ctrlBox, chordDisplay(chord), kKeyBoxW);
+				const std::wstring shown = ro && chord.empty()
+					? Lang::get(L"shortcut.overridden") : chordDisplay(chord);
+				auto* box = SettingUi::staticBox(r.ctrlBox, shown, kKeyBoxW);
+				Ling::Label* label = nullptr;
+				if (box && !box->children.empty())
+					label = static_cast<Ling::Label*>(box->children.front().get());   // staticBox 内固定只建一个 Label
+				staticRows.push_back({ id, label });
 				continue;
 			}
 
@@ -132,7 +139,18 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 			key->onClick.add([this](Ling::Button* b) { this->onBtnClick(b); });
 			rows.push_back({ id, key });
 		}
+		// grid2Cells 会把落单的最后一格拉满整行；条目为奇数时先把它摘出来，
+		// 用与「识别模型 → 自动复制结果」相同的 halfRow + halfCol 半栏写法单独放一行。
+		std::unique_ptr<Ling::Node> loneRow;
+		if (keyRows.size() % 2 != 0) loneRow = grid->detachChild(keyRows.back());
 		SettingUi::grid2Cells(grid);
+		if (loneRow) {
+			auto* half = SettingUi::halfRow(this);
+			// 半栏行接在网格后面；网格最后一行没有下边距，这里补上同样的行间距
+			half->setMarginTop(SettingTheme::optionGap);
+			auto* col = SettingUi::halfCol(half, false);
+			SettingUi::adoptChild(col, loneRow.release());
+		}
 		// grid2Cells 会把每格高度统一成 gridItemH(44)：键位框 32 → 上下留白 6，
 		// 右侧也取 6（不再沿用 50 行高的 9），三边一致；行高保持双栏原本的 44。
 		const float rowPad = (SettingTheme::gridItemH - SettingTheme::ctrlH) * 0.5f;
@@ -214,6 +232,13 @@ void WinSettingSystemKeys::refreshRow(const std::wstring& id)
 		row.btn->setHoverColor(color);
 		return;
 	}
+	// 固定只读键被常用系统快捷键流程覆盖后，它的展示框也要更新；
+	// 否则页面上还会显示 Ctrl+C，看起来像旧绑定仍然有效。
+	for (auto& row : staticRows) {
+		if (row.id != id || !row.label) continue;
+		row.label->setText(chord.empty() ? Lang::get(L"shortcut.overridden") : text);
+		return;
+	}
 }
 
 void WinSettingSystemKeys::onBtnClick(Ling::Button* btn)
@@ -233,15 +258,40 @@ void WinSettingSystemKeys::applyChord(const std::wstring& id, const std::vector<
 	// 只是书写顺序不同时仍应视为"没变化"。
 	if (_wcsicmp(CommandKeys::canonicalChord(chord).c_str(),
 		CommandKeys::canonicalChord(CommandKeys::binding(id)).c_str()) == 0) return;
-	std::wstring otherLabel, otherId;
+	const auto notice = CommandKeys::shortcutNotice(chord);
 	// 只读行占用的固定键不让其他命令改绑（也即不提供"覆盖"），直接拒绝并说明被哪条占用
+	// 但常用系统快捷键（Ctrl+C / Ctrl+X 等）按用户要求可以继续，
+	// 由下面的通用提示 + 同页覆盖确认走完整流程，确认后解绑旧的只读项。
 	std::wstring ownerLabel;
-	if (CommandKeys::reservedChord(chord, &ownerLabel, id)) {
+	if (notice.kind == CommandKeys::ShortcutNoticeKind::None
+		&& CommandKeys::reservedChord(chord, &ownerLabel, id)) {
 		SettingUi::ConfirmDialog::ask(win,
 			KeyCapture::fillMessage(L"cmdkey.reserved", chord, Lang::get(ownerLabel)),
 			[](bool) {});
 		return;
 	}
+	if (notice.kind != CommandKeys::ShortcutNoticeKind::None) {
+		// 系统按键虽然是窗口内的映射，但绑成 Ctrl+C / Alt+F4 这类常用键后，
+		// 会先于本软件自身操作或窗口的默认行为被处理。允许用户设置，但需先明确提示。
+		auto weakThis = getWeakThis();
+		SettingUi::ConfirmDialog::ask(win,
+			KeyCapture::fillMessage(L"shortcut.systemKeyCommon", chord,
+				Lang::get(notice.descriptionKey)),
+			[this, weakThis, id, keys](bool yes) {
+				if (!weakThis.lock() || !yes) return;
+				this->commitSystemChord(id, keys);
+			},
+			Lang::get(L"setting.confirm"), Lang::get(L"setting.cancel"));
+		return;
+	}
+	commitSystemChord(id, keys);
+}
+
+void WinSettingSystemKeys::commitSystemChord(
+	const std::wstring& id, const std::vector<std::wstring>& keys)
+{
+	const std::wstring chord = KeyCapture::joinKeys(keys);
+	std::wstring otherLabel, otherId;
 	if (CommandKeys::boundToOther(chord, id, &otherLabel, &otherId)) {
 		// 与同一界面上其他命令撞键：先问「是否覆盖」，确认才解绑旧主再落值
 		auto weakThis = getWeakThis();
