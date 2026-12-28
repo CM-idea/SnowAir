@@ -4,21 +4,14 @@
 #include "../Tool/IconCodes.h"
 #include "HotkeyHook.h"
 #include "KeyCapture.h"
+#include "SpinLabel.h"
 #include "SettingTheme.h"
 #include <algorithm>
 
 namespace
 {
-    constexpr UINT kSpinnerMs{ 100 };
     constexpr uint32_t kCaptureBg{ SettingTheme::brandGreen };
     constexpr uint32_t kCaptureFg{ 0xFFFFFFFF };
-
-    // 加载指示帧：按「加载 1 ~ 加载 8」顺时针轮换
-    const wchar_t* kSpinnerFrames[] = {
-        Icon::Loading1, Icon::Loading2, Icon::Loading3, Icon::Loading4,
-        Icon::Loading5, Icon::Loading6, Icon::Loading7, Icon::Loading8,
-    };
-    constexpr int kSpinnerFramesCount = 8;
 
     // 修饰键 vk → MOD_* 位。钩子那边已把左右修饰键归一成 VK_CONTROL / VK_SHIFT / VK_MENU，
     // 这里仍把左右写法一并认下，免得换条输入路径就漏
@@ -52,11 +45,10 @@ KeyCapture::~KeyCapture()
     shutdown();
 }
 
-void KeyCapture::init(Ling::WinBase* win, UINT timerId,
+void KeyCapture::init(Ling::WinBase* win,
     RefreshFn refresh, CommitFn commit, ClearFn clear, ValidFn valid)
 {
     win_ = win;
-    timerId_ = timerId;
     refresh_ = std::move(refresh);
     commit_ = std::move(commit);
     clear_ = std::move(clear);
@@ -84,8 +76,8 @@ void KeyCapture::begin(Ling::Button* btn, const std::wstring& id, StyleFn style)
     // Button 默认 column：改成 row 后转圈居左、文案居右
     btn_->setFlexDirection(Ling::FlexDirection::Row);
 
-    spinner_ = btn_->makeChild<Ling::Label>();
-    spinner_->setText(kSpinnerFrames[0]);
+    spinner_ = btn_->makeChild<SpinLabel>();
+    spinner_->setText(Icon::Loading1);
     spinner_->setFontFamily(Icon::Family);
     spinner_->setFontSize(16.f);
     spinner_->setColor(kCaptureFg);
@@ -96,6 +88,7 @@ void KeyCapture::begin(Ling::Button* btn, const std::wstring& id, StyleFn style)
     label_->setFontSize(SettingTheme::fontBase);
     label_->setColor(kCaptureFg);
     preview(0);
+    spinner_->startSpin();
 
     // 录制期间挂起全局热键：否则按下的组合键会先被全局热键（RegisterHotKey / 低级钩子）
     // 消费，传不到设置窗口，导致无法录制。
@@ -110,17 +103,14 @@ void KeyCapture::begin(Ling::Button* btn, const std::wstring& id, StyleFn style)
         onKeyDown(vk, mods);
     });
 
-    spinIdx_ = 0;
-    win_->setTimer(kSpinnerMs, timerId_);
 }
 
 void KeyCapture::end()
 {
     if (id_.empty()) return;
     const std::wstring id = id_;
-    if (win_) win_->killTimer(timerId_);
     if (btn_) {
-        if (spinner_) { btn_->removeChild(spinner_); spinner_ = nullptr; }
+        if (spinner_) { spinner_->stopSpin(); btn_->removeChild(spinner_); spinner_ = nullptr; }
         if (label_) { btn_->removeChild(label_); label_ = nullptr; }
         if (style_) style_(btn_, false);   // 结束录制：恢复常态配色
     }
@@ -135,7 +125,7 @@ void KeyCapture::end()
 void KeyCapture::shutdown()
 {
     const bool wasActive = !id_.empty();
-    if (win_ && wasActive) win_->killTimer(timerId_);
+    if (wasActive && spinner_) spinner_->stopSpin();
     // 页面正在销毁：控件会随之释放，不再调用 removeChild、修改样式或刷新文案
     btn_ = nullptr;
     spinner_ = nullptr;
@@ -175,13 +165,6 @@ void KeyCapture::handleMouseDown(POINT pos)
 void KeyCapture::handleBlur()
 {
     if (active()) end();
-}
-
-void KeyCapture::handleTimer(UINT timerId)
-{
-    if (!active() || timerId != timerId_ || !spinner_) return;
-    spinIdx_ = (spinIdx_ + 1) % kSpinnerFramesCount;
-    spinner_->setText(kSpinnerFrames[spinIdx_]);
 }
 
 void KeyCapture::onKeyDown(UINT key, UINT mods)

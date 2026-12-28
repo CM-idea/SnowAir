@@ -10,6 +10,7 @@
 #include "PixLens.h"
 #include "CursorImage.h"
 #include "MagLens.h"
+#include "KeySimManager.h"
 #include "WinPin.h"
 #include "CutMask.h"
 #include "../App.h"
@@ -374,6 +375,7 @@ namespace
 		}
 		return CallNextHookEx(g_mouseHook, code, wp, lp);
 	}
+
 }
 
 std::unique_ptr<WinCap> winCap;
@@ -531,6 +533,10 @@ void WinCap::init(StartMode mode)
         enterArg.clear();
     }
 
+    // 抓截图底图前先让鼠标状态模拟避开这次像素捕获（录屏/演示不受影响）。
+    // 普通截图抓完后在 initNow 恢复显示；此后画面以这份干净的底图为准。
+    if (mode != StartMode::Demo) KeySimManager::get().beginCaptureExclusion();
+
     // 抢在铺盾牌 / 建覆盖窗之前，抓一次"鼠标下真实窗口此刻的光标"（见 primeCursorForCapture）
     primeCursorForCapture();
 
@@ -558,6 +564,8 @@ void WinCap::init(StartMode mode)
 void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
     const std::wstring& enterArg)
 {
+    // 与 init() 里截图底图抓取时的 begin 配对；报告演示画布不抓底图、没有 begin。
+    if (mode != StartMode::Demo) KeySimManager::get().endCaptureExclusion();
     if (winCap) return;   // 抓屏这段空窗里已经开过了
     auto ptr = new WinCap();
     winCap.reset(ptr);
@@ -626,6 +634,7 @@ void WinCap::initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
         // 必须在这里（会话真正建立之后）同步：beginDemoCanvas() 中的 init() 会命中"会话已开"
         //   会直接 return，同步却照做，会把手上那个会话的临时全局键换成演示画布这一组。
         syncGlobalCommandKeys(CommandKeys::SurfaceFullscreen);
+        KeySimManager::get().setSceneActive(true);
     }
     else if (mode == StartMode::Record) {
         ptr->pendingRecord = true;
@@ -3002,6 +3011,25 @@ bool WinCap::magnifierVisible() const
 	return framing || resizing || elementHover || colorFlash;
 }
 
+bool WinCap::screenshotMagnifierScreenRect(RECT& out) const
+{
+	if (!hwnd || !IsWindow(hwnd) || !magnifierVisible()) return false;
+	float d = pixLensDpi_;
+	if (d <= 0.f) {
+		POINT f{ pixFocus.x, pixFocus.y };
+		if (!ClientToScreen(hwnd, &f)) return false;
+		d = DpiUtil::dpiForPoint(f);
+	}
+	POINT tl{ pixPos.x, pixPos.y };
+	if (!ClientToScreen(hwnd, &tl)) return false;
+	const int sw = (int)std::lround(kShellW * d);
+	const int sh = (int)std::lround(kShellH * d);
+	if (sw <= 0 || sh <= 0) return false;
+	// 外壳下沿还有 1 逻辑像素的投影，一并算进避让范围。
+	out = RECT{ tl.x, tl.y, tl.x + sw, tl.y + sh + (LONG)std::lround(d) };
+	return out.right > out.left && out.bottom > out.top;
+}
+
 void WinCap::paintPix(ID2D1DeviceContext* ctx)
 {
 	if (!magnifierVisible()) return;
@@ -4528,6 +4556,9 @@ void WinCap::onClosed()
     killTimer(demoMagnifierTimerId);
     killTimer(demoRecTickTimerId);
     killTimer(codeScanTimerId);
+    KeySimManager::get().setSceneActive(false);
+    // 长截图期间一直保持的抓屏排除（普通截图/录屏没有这项引用，安全空操作）。
+    KeySimManager::get().endCaptureExclusion();
     ensureMagHook(false);
     demoMagnifierTemp_ = false;
     magnifierOverride_ = -1;
@@ -4953,10 +4984,15 @@ void WinCap::updateDemoClickFx()
 
 	if (clickMode != Setting::kMouseClickNone) {
 		const int vks[3]{ VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+		const UINT32 baseColor = s->getMouseHighlightColor();
 		for (int i = 0; i < 3; ++i) {
 			const bool down = (GetAsyncKeyState(vks[i]) & 0x8000) != 0;
 			if (down && !mouseBtnDown_[i]) {
-				mouseClicks_.push_back({ cur, now });
+				// 开启「鼠标模拟」时，右键波纹使用和鼠标图标一致的红色；
+				// 左键/中键仍沿用设置里的单色波纹颜色。
+				const UINT32 color = (i == 1 && s->getKeySimulationMode() != Setting::kKeySimOff)
+					? MouseFx::rightClickColor : baseColor;
+				mouseClicks_.push_back({ cur, now, i, color });
 				if (mouseClicks_.size() > 8) mouseClicks_.erase(mouseClicks_.begin());
 				dirty = true;
 			}
@@ -5183,7 +5219,10 @@ void WinCap::onGlobalMouseDown(WPARAM msg, POINT screenPt)
 	}
 	POINT p = screenPt;
 	ScreenToClient(hwnd, &p);
-	mouseClicks_.push_back({ p, GetTickCount64() });
+	const int button = (msg == WM_LBUTTONDOWN) ? 0 : (msg == WM_RBUTTONDOWN ? 1 : 2);
+	const UINT32 color = (button == 1 && s->getKeySimulationMode() != Setting::kKeySimOff)
+		? MouseFx::rightClickColor : s->getMouseHighlightColor();
+	mouseClicks_.push_back({ p, GetTickCount64(), button, color });
 	if (mouseClicks_.size() > 8) mouseClicks_.erase(mouseClicks_.begin());
 	refresh();
 }
@@ -5353,17 +5392,32 @@ void WinCap::paintClickRipple(ID2D1DeviceContext* ctx)
 	auto* brush = ensureMouseFxBrush();
 	if (!brush) return;
 
+	const UINT32 baseColor = s->getMouseHighlightColor();
+	auto setBrushColor = [&](UINT32 rgba) {
+		brush->SetColor(D2D1::ColorF(
+			((rgba >> 24) & 0xFFu) / 255.f, ((rgba >> 16) & 0xFFu) / 255.f,
+			((rgba >> 8) & 0xFFu) / 255.f, 1.f));
+	};
+	UINT32 brushColor = baseColor;
 	const ULONGLONG now = GetTickCount64();
 	for (const auto& fx : mouseClicks_) {
 		const ULONGLONG age = now - fx.t;
 		if (age >= MouseFx::rippleLifeMs) continue;
 		const float k = (float)age / (float)MouseFx::rippleLifeMs;
 		const float r = MouseFx::rippleRadius(k) * dpi;
+		const UINT32 color = fx.color ? fx.color : baseColor;
+		if (color != brushColor) {
+			setBrushColor(color);
+			brushColor = color;
+		}
 		brush->SetOpacity(MouseFx::rippleAlpha(k));
 		ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F((float)fx.pt.x, (float)fx.pt.y), r, r),
 			brush, MouseFx::rippleWidth(k) * dpi);
 	}
 	brush->SetOpacity(1.f);
+	// ensureMouseFxBrush() 的缓存色仍是 baseColor；用过右键红色后必须把实际笔刷调回来，
+	// 否则下一帧轨迹/左键波纹会沿用上一个右键留下的颜色。
+	if (brushColor != baseColor) setBrushColor(baseColor);
 }
 
 // 选区被挪动（拖拽 / 鼠标跟随 / 方向键 / 滚轮）后由 CutMask 回调。
@@ -5650,6 +5704,9 @@ void WinCap::startPin(const std::wstring& /*toolId*/)
 {
 	if (!cutMask->hasRect()) return;
 	if (editingText) editingText->finishEdit();   // 正在输入的文字先提交到 history，才能一起交给贴图
+	// 点按落笔的箭头/线段还没右键收笔时点「贴图」：只提交已经落下的锚点，
+	// 不能把跟随光标的预览尾巴一起克隆进贴图（那会变成一条无限延长的末段）。
+	if (pendingPen) finalizePendingPen();
 	std::vector<BYTE> pixels;
 	int cw = 0, ch = 0;
 	bool editableSource = false;
@@ -5674,8 +5731,8 @@ void WinCap::startPin(const std::wstring& /*toolId*/)
 	const D2D1_RECT_U pr = pixelAlignedRect(cutMask->maskRect);
 	int px = x + (int)pr.left;
 	int py = y + (int)pr.top;
-	// 截图转贴图：始终预留悬停投影的透明边，底图本身不带投影。
-	// 无边框时悬停才显示投影，有边框时沿用同一份投影底图；窗口尺寸/内容位置保持一致。
+	// 截图转贴图：预留悬停投影的透明边，底图本身不带投影。
+	// 只有无边框贴图在悬停时才显示投影；有边框时不画投影，窗口尺寸/内容位置保持一致。
 	if (hasExportedContent) {
 		const int contentW = exportedContent.width();
 		const int contentH = exportedContent.height();
@@ -5915,6 +5972,7 @@ void WinCap::clearLongAnnotTool()
 void WinCap::hideRecordOverlay()
 {
     setSelChrome(SelChrome::InHost);
+    KeySimManager::get().setSceneActive(false);
     hide();
 }
 
@@ -5991,6 +6049,9 @@ void WinCap::startLong()
     if (stage != CapStage::Adjust || !cutMask->hasRect()) return;
     captureTrailAbandon();
     stage = CapStage::Long;
+    // 长截图的抓帧发生在独立线程，无法在每次抓帧前同步隐藏图标；
+    // 整个长截图会话期间保持隐藏，关闭会话时在 onClosed 里恢复。
+    KeySimManager::get().beginCaptureExclusion();
     enterLiveStage();
     ensureNoMousePierce(); // 长截图全程不允许鼠标穿透
     // 真正开始滚动前仍可二次调整选区：把尺寸标签放出来（开始滚动时再隐藏）
@@ -6043,6 +6104,8 @@ void WinCap::startVideo()
     // 录制时焦点通常在被录的程序上，而「开始/暂停录制」是同一条命令键 —— 若只挂"开录之后"，
     // 用该键开始录制这一步永远无法命中（键位那时尚未上钩子）。会话结束时统一撤销（见 dtor）。
     syncGlobalCommandKeys(CommandKeys::SurfaceRecord);
+    // 进入录屏模式（查找元素/框选不算）即通知鼠标模拟；不要求已经按下开始录制。
+    KeySimManager::get().setSceneActive(true);
 }
 
 void WinCap::startMp4(bool useSpeaker, bool useMic)
@@ -6079,6 +6142,7 @@ void WinCap::stopRecordAsync(RecordFinishCallback cb, bool userAbort)
 	annotLive = false;
 	stopKeyOverlay();
 	killTimer(recCursorTimerId);
+	KeySimManager::get().setSceneActive(false);
 	if (zoomCursorHidden_) { ShowCursor(TRUE); zoomCursorHidden_ = false; }
 	if (capVideo) capVideo->setCursorHidden(false);
 	ensureMagHook(false);

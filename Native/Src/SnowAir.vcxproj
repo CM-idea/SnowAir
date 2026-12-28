@@ -72,6 +72,10 @@
   <PropertyGroup>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\'))</RepoRoot>
   </PropertyGroup>
+  <!-- 本地自检构建：默认关闭，显式 /p:SnowAirSelfTest=true 时生成独立测试 exe，不覆盖发布版。 -->
+  <PropertyGroup>
+    <SnowAirSelfTest Condition="'$(SnowAirSelfTest)' == ''">false</SnowAirSelfTest>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <OutDir>$(RepoRoot)$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(RepoRoot)$(Platform)\$(Configuration)Temp\</IntDir>
@@ -82,6 +86,13 @@
     <IntDir>$(RepoRoot)$(Platform)\$(Configuration)Temp\</IntDir>
     <TargetName>SnowAir</TargetName>
   </PropertyGroup>
+  <!-- 必须放在上面的按配置 OutDir/IntDir 之后，否则会被覆盖。 -->
+  <PropertyGroup Condition="'$(SnowAirSelfTest)' == 'true'">
+    <OutDir>$(RepoRoot)$(Platform)\$(Configuration)SelfTest\</OutDir>
+    <IntDir>$(RepoRoot)$(Platform)\$(Configuration)SelfTestTemp\</IntDir>
+    <TargetName>SnowAir-selftest</TargetName>
+    <SnowAirSelfTestDefine>SNOWAIR_SELFTEST</SnowAirSelfTestDefine>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
 			<RuntimeTypeInfo>false</RuntimeTypeInfo>
@@ -89,7 +100,7 @@
       <SDLCheck>true</SDLCheck>
       <Optimization>Disabled</Optimization>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
-      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -120,7 +131,7 @@
       <SDLCheck>true</SDLCheck>
       <Optimization>Disabled</Optimization>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
-      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -152,7 +163,7 @@
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -187,7 +198,8 @@
       <Optimization>MinSpace</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <!-- _HAS_STATIC_RTTI=0：STL 的 std::function::target/target_type 当前无人调用，去掉逐 lambda 生成的类型描述符（—约 60 KB .data）。 -->
+      <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);_HAS_STATIC_RTTI=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -225,7 +237,7 @@
     <ClCompile Include="History.cpp" />
     <ClCompile Include="Lang.cpp" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="SelfTest.cpp" />
+    <ClCompile Include="SelfTest.cpp" Condition="'$(SnowAirSelfTest)' == 'true'" />
     <ClCompile Include="Net\HttpClient.cpp" />
     <ClCompile Include="Ocr\OcrModelManager.cpp" />
     <ClCompile Include="Ocr\OcrRuntimeManager.cpp" />
@@ -326,6 +338,7 @@
     <ClCompile Include="Win\CutMask.cpp" />
     <ClCompile Include="Win\HotkeyHook.cpp" />
     <ClCompile Include="Win\KeyCapture.cpp" />
+    <ClCompile Include="Win\KeySimManager.cpp" />
     <ClCompile Include="Win\HotkeyToast.cpp" />
     <ClCompile Include="Win\ScreenCapture.cpp" />
     <ClCompile Include="Win\SettingWidgets.cpp" />
@@ -472,7 +485,10 @@
     <ClInclude Include="Win\DibUtil.h" />
     <ClInclude Include="Win\HotkeyHook.h" />
     <ClInclude Include="Win\KeyCapture.h" />
+    <ClInclude Include="Win\SpinLabel.h" />
     <ClInclude Include="Win\HotkeyToast.h" />
+    <ClInclude Include="Win\KeySimBadge.h" />
+    <ClInclude Include="Win\KeySimManager.h" />
     <ClInclude Include="Win\ScreenCapture.h" />
     <ClInclude Include="Win\SettingTheme.h" />
     <ClInclude Include="Win\ImageEditTheme.h" />
@@ -564,6 +580,10 @@
       <_StaleExeOld2 Include="$(OutDir)$(TargetName)$(TargetExt).old-*" />
     </ItemGroup>
     <Delete Files="@(_StaleExeOld2)" ContinueOnError="true" />
+  </Target>
+  <!-- 语言包：明文 JSON 保留在 Res；ResourceCompile 之前无损压成 XPRESS 再嵌入，生成物变化时脚本会 touch .rc 触发重编。 -->
+  <Target Name="PackLanguageResources" BeforeTargets="ResourceCompile">
+    <Exec Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\tools\pack-lang.ps1&quot;" />
   </Target>
   <!-- 关于页配图：源图在仓库根 images/About.png，编译资源前拷到 Res/ 供 Resource.rc 打包。
        放成目标而不是手工拷贝，是为了「改图 → 直接编译」就能生效（SkipUnchangedFiles 避免每次重复写）。 -->

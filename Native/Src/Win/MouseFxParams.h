@@ -24,6 +24,10 @@ namespace MouseFx
 	// 线条跟随：整条渐隐笔迹 50% 半透明（与演示画布的渐隐画笔同形）
 	constexpr float trailOpacity{ 0.5f };
 
+	// 鼠标模拟的右键状态色。开启鼠标模拟时，右键波纹也使用这个红色；
+	// 其余点击仍沿用用户设置的单色波纹色。
+	constexpr UINT32 rightClickColor{ 0xFF383CFFu };
+
 	// k = 已过时间 / rippleLifeMs，范围 0..1
 	inline float rippleRadius(float k) { return rippleRadiusStart + (rippleRadiusEnd - rippleRadiusStart) * k; }
 	inline float rippleWidth(float k) { return (std::max)(1.f, rippleWidthStart + (rippleWidthEnd - rippleWidthStart) * k); }

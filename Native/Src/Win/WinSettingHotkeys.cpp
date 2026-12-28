@@ -190,7 +190,7 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
     SettingUi::trimTrailingGap(this);
 
     // 录制交互统一交由 KeyCapture；本页只负责校验录制结果、写入配置与冲突提示。
-    capture_.init(win, kSpinnerTimerId,
+    capture_.init(win,
         [this](const std::wstring& id) {                 // 收尾后把该框恢复成已落盘的值
             for (auto* b : btns) {
                 if (b->id == id) { applyShortcutLabel(b, id); break; }
@@ -223,10 +223,6 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
         // 避免光标落在数字左边时变成「追加」，把输入拼成意料之外的秒数。
         if (this->delaySecondsBox && this->delaySecondsBox->isFocused())
             this->delaySecondsBox->selectAll();
-        });
-    onTimerToken = win->onTimer.add([this, weakThis](UINT id) {
-        if (!weakThis.lock()) return;
-        capture_.handleTimer(id);
         });
     // 等待按键期间窗口失焦（前台切换到其他进程）→ 直接取消这次录制，不留悬挂状态。
     onBlurToken = win->onBlur.add([this, weakThis]() {
@@ -410,7 +406,6 @@ WinSettingHotkeys::~WinSettingHotkeys()
     win->onMouseDown.remove(onMouseDownToken);
     win->onKeyDown.remove(onKeyDownToken);
     win->onKeyUp.remove(onKeyUpToken);
-    win->onTimer.remove(onTimerToken);
     win->onBlur.remove(onBlurToken);
 }
 

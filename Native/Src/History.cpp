@@ -267,6 +267,7 @@ ShapeBase* History::createShape(const std::wstring& state, const int& x, const i
     if (!result) return nullptr;
     // 白板「编辑背景」时画的标注归入背景层：关掉编辑背景后不参与点选/擦除
     result->backgroundLayer = win->boardBackgroundEditing();
+    result->isDraft = true;
     result->mouseDown((float)x, (float)y);
     win->onHistoryChanged();
     return result;
@@ -475,7 +476,7 @@ bool History::canUndo() const
 {
 	if (clearBatchTop_ && !clearBatch_.empty()) return true;   // 清空本身可撤销
 	for (auto& s : shapes) {
-		if (s && !s->isUndo && !s->isEphemeral()) return true;
+		if (s && !s->isUndo && !s->isEphemeral() && !s->isDraft) return true;
 	}
 	return false;
 }

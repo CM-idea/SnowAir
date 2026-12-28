@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+class SpinLabel;
+
 // 键位录制交互：点键位框 → 挂起全局热键 + 低级键盘钩子 → 转圈等按键 → 主键落下即结束。
 //
 // 这里只负责"怎么录"：预览、转圈、钩子生命周期、键码转字符串、组合拼装。
@@ -24,8 +26,7 @@ public:
     KeyCapture(const KeyCapture&) = delete;
     KeyCapture& operator=(const KeyCapture&) = delete;
 
-    // timerId 由页面给（两页的定时器 id 必须错开）
-    void init(Ling::WinBase* win, UINT timerId,
+    void init(Ling::WinBase* win,
         RefreshFn refresh, CommitFn commit, ClearFn clear, ValidFn valid);
 
     bool active() const { return !id_.empty(); }
@@ -43,7 +44,6 @@ public:
     void handleKeyUp();
     void handleMouseDown(POINT pos);
     void handleBlur();
-    void handleTimer(UINT timerId);
 
     // 两页共用的键名与组合工具（此前各自维护一份实现）
     static std::wstring keyToStr(UINT vkCode);
@@ -69,7 +69,6 @@ private:
     std::vector<std::wstring> orderedModifiers(UINT mods) const;
 
     Ling::WinBase* win_{ nullptr };
-    UINT timerId_{ 0 };
     RefreshFn refresh_;
     CommitFn commit_;
     ClearFn clear_;
@@ -78,9 +77,8 @@ private:
 
     Ling::Button* btn_{ nullptr };
     std::wstring id_;
-    Ling::Label* spinner_{ nullptr };
+    SpinLabel* spinner_{ nullptr };
     Ling::Label* label_{ nullptr };
-    int spinIdx_{ 0 };
     // 录制期间按住的修饰键（MOD_*）：纯修饰键落盘时按它拼组合
     UINT heldMods_{ 0 };
 };

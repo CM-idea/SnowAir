@@ -162,7 +162,7 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 
 	// —— 录制交互：与「全局热键」页同款（点框录制 / 点别处或失焦取消）——
 	// 录制过程统一交由 KeyCapture；本页只负责判定录制结果与写入配置。
-	capture_.init(win, kSpinnerTimerId,
+	capture_.init(win,
 		[this](const std::wstring& id) { refreshRow(id); },       // 收尾后把框恢复成已落盘的值
 		[this](const std::wstring& id, const std::vector<std::wstring>& keys) { applyChord(id, keys); },
 		[this](const std::wstring& id) { CommandKeys::setBinding(id, L""); },
@@ -181,10 +181,6 @@ WinSettingSystemKeys::WinSettingSystemKeys(Ling::WinBase* parent) : Ling::Node(p
 	onMouseDownToken = win->onMouseDown.add([this, weakThis](POINT pos, bool) {
 		if (!weakThis.lock()) return;
 		capture_.handleMouseDown(pos);
-		});
-	onTimerToken = win->onTimer.add([this, weakThis](UINT id) {
-		if (!weakThis.lock()) return;
-		capture_.handleTimer(id);
 		});
 	onBlurToken = win->onBlur.add([this, weakThis]() {
 		if (!weakThis.lock()) return;
@@ -215,7 +211,6 @@ WinSettingSystemKeys::~WinSettingSystemKeys()
 	win->onMouseDown.remove(onMouseDownToken);
 	win->onKeyDown.remove(onKeyDownToken);
 	win->onKeyUp.remove(onKeyUpToken);
-	win->onTimer.remove(onTimerToken);
 	win->onBlur.remove(onBlurToken);
 }
 

@@ -30,6 +30,7 @@
 #include "Util.h"
 #include "Lang.h"
 #include "Win/WinCap.h"
+#include "Win/KeySimManager.h"
 #include "Win/WinPin.h"
 #include "Win/ClipPin.h"
 #include "Win/WinClipboard.h"
@@ -3106,7 +3107,7 @@ void Setting::setFeatArray(const wchar_t* key, const JsonArray& arr)
 
 int Setting::getOcrEngine() { return featInt(L"ocrEngine", 0); }
 void Setting::setOcrEngine(int v) { setFeatInt(L"ocrEngine", v); }
-int Setting::getOcrPackVariant() { return std::clamp(featInt(L"ocrPackVariant", 0), 0, 1); }
+int Setting::getOcrPackVariant() { return std::clamp(featInt(L"ocrPackVariant", 1), 0, 1); }
 void Setting::setOcrPackVariant(int v) { setFeatInt(L"ocrPackVariant", std::clamp(v, 0, 1)); }
 int Setting::getOcrResultMode() { return featInt(L"ocrResultMode", 0); }
 void Setting::setOcrResultMode(int v) { setFeatInt(L"ocrResultMode", std::clamp(v, 0, 1)); }
@@ -3145,6 +3146,24 @@ bool Setting::getHotkeyTip() { return featBool(L"hotkeyTip", false); }
 void Setting::setHotkeyTip(bool on) { setFeatBool(L"hotkeyTip", on); }
 bool Setting::getCaptureGuideLines() { return featBool(L"captureGuideLines", false); }
 void Setting::setCaptureGuideLines(bool on) { setFeatBool(L"captureGuideLines", on); }
+int Setting::getKeySimulationMode()
+{
+	const int v = featInt(L"keySimulationMode", -1);
+	if (v >= kKeySimGlobal && v <= kKeySimOff) return v;
+	// 旧配置兼容：旧布尔 true 等价于「场景开启」；false/缺失等价于关闭。
+	return featBool(L"keySimulation", false) ? kKeySimScene : kKeySimOff;
+}
+void Setting::setKeySimulationMode(int mode)
+{
+	const int v = std::clamp(mode, kKeySimGlobal, kKeySimOff);
+	setFeatInt(L"keySimulationMode", v);
+	auto f = featuresObj();
+	if (f.HasKey(L"keySimulation")) {
+		f.Remove(L"keySimulation");
+		save();
+	}
+	KeySimManager::get().onModeChanged();
+}
 
 bool Setting::getFindWindowElements() { return featBool(L"findWindowElements", true); }
 void Setting::setFindWindowElements(bool on) { setFeatBool(L"findWindowElements", on); }
@@ -3524,11 +3543,11 @@ void Setting::restoreFunctionOutputDefaults()
 	setDisableCaptureHistory(false);
 }
 
-// 文本识别：回到默认的离线 PP-OCRv6（未安装时运行时会自动回落系统 OCR）
+// 文本识别：回到默认的离线 PP-OCRv6 标准（未安装时运行时会自动回落轻量/系统 OCR）
 void Setting::restoreFunctionOcrDefaults()
 {
 	setOcrEngine(0);
-	setOcrPackVariant(0);
+	setOcrPackVariant(1);
 	setOcrResultMode(0);
 	setOcrAutoCopyResult(true);
 	setPinCopyOcrText(false);
@@ -3557,6 +3576,7 @@ void Setting::restoreFunctionOtherDefaults()
 	setClipboardAutoOcr(true);
 	setTranslateCopyImage(false);
 	setSaveWindowName(false);
+	setKeySimulationMode(kKeySimOff);
 }
 
 // —— 与上面的 restore* 成对：判断该子页是否**仍是出厂值**（供「恢复默认」按钮置灰）——
@@ -3607,7 +3627,7 @@ bool Setting::functionOutputAtDefaults()
 
 bool Setting::functionOcrAtDefaults()
 {
-	return getOcrEngine() == 0 && getOcrPackVariant() == 0
+	return getOcrEngine() == 0 && getOcrPackVariant() == 1
 		&& getOcrResultMode() == 0 && getOcrAutoCopyResult() && !getPinCopyOcrText();
 }
 
@@ -3623,7 +3643,8 @@ bool Setting::functionOtherAtDefaults()
 		&& !getRememberToolStyle() && !getCaptureGuideLines()
 		&& getSilentCapture() && getCaptureToolbarAlign() == 0
 		&& !getPauseHotkeysFullscreen() && getClipboardAutoOcr()
-		&& !getTranslateCopyImage() && !getSaveWindowName();
+		&& !getTranslateCopyImage() && !getSaveWindowName()
+		&& getKeySimulationMode() == kKeySimOff;
 }
 
 int Setting::getVideoQuality() { return featInt(L"videoQuality", 4); }

@@ -483,6 +483,15 @@ std::wstring AnnotHost::dimensionTextFor(ShapeBase* host) const
 	return buf;
 }
 
+void AnnotHost::updateDimensionPenLabel(ShapeBase* shape)
+{
+	auto* arrow = castAs<ShapeArrow>(shape);
+	if (!arrow || !arrow->isDimension()) return;
+	const std::wstring label = dimensionTextFor(arrow);
+	if (auto* text = ensureShaftText(arrow, label, 24.f * dpi))
+		text->setAutoText(label);
+}
+
 ShapeBase* AnnotHost::hitShapeAt(float x, float y)
 {
 	if (!history) return nullptr;
@@ -1928,6 +1937,10 @@ void AnnotHost::syncViewportFilters()
 
 void AnnotHost::onToolStyleChanged()
 {
+	// 形态（箭头头型/线段、矩形形态等）切换时立刻收掉上一形态留下的待收笔箭头，
+	// 不等下一次鼠标移动；颜色/粗细等不改变形态指纹，不会误收正在画的箭头。
+	if (pendingPen && toolSub && pendingPenFormKey_ != toolSub->multiFormKey())
+		finalizePendingPen();
 	onToolChanged();
 	dropStaleEditingText();
 	// 多选：按"一致属性才下发"的规则批量应用，混合属性保留各标注自己的值
@@ -2562,8 +2575,14 @@ bool AnnotHost::penPendingAlive() const
 
 bool AnnotHost::penToolActive() const
 {
+	if (!pendingPen || !toolSub) return false;
+	// 待收笔形状只能由“启动它的那个工具形态”继续落点。
+	// 换形态后在这里返回 false，调用处会先收掉旧箭头，再让新形态正常落笔。
+	if (pendingPenFormKey_ != toolSub->multiFormKey()) return false;
 	const auto t = getCurToolId();
 	if (t == L"arrow") return true;
+	// 「标注」组的尺寸标注：固定两点一次成型，也属于可继续点按落笔的形态
+	if (t == L"line" && toolSub->lineKind == ToolSub::LineDimension) return true;
 	// 形状工具的「自定义形状」复用同一套钢笔点按
 	return t == L"rect" && toolSub && toolSub->rectKind == ToolSub::CustomShape;
 }
@@ -2576,7 +2595,10 @@ void AnnotHost::finalizePendingPen()
 	shape->penClearPreview();
 	// 点数不够（箭头 2 点 / 闭合形状 3 点）时不保留退化形状
 	if (shape->penPointCount() < shape->penMinPoints() && history) history->removeShapeGroup(shape);
-	else shape->penFinish();
+	else {
+		shape->penFinish();
+		updateDimensionPenLabel(shape);
+	}
 	refresh();
 }
 
@@ -2619,7 +2641,10 @@ bool AnnotHost::finishPenStroke(const POINT& pos)
 	pendingPen = nullptr;
 	shape->penClearPreview();
 	if (shape->penPointCount() < shape->penMinPoints() && history) history->removeShapeGroup(shape);
-	else shape->penFinish();   // 闭合类形状在这里首尾相连
+	else {
+		shape->penFinish();   // 闭合类形状在这里首尾相连
+		updateDimensionPenLabel(shape);
+	}
 	refresh();
 	applyAnnotCursor();
 	return true;
@@ -3122,6 +3147,9 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 void AnnotHost::annotMove(POINT pos)
 {
 	if (!history) return;
+	// Ling 的 mouseLeave 用 INT_MAX 哨兵表示“光标已离开窗口”。不能把它当真实坐标：
+	// 钢笔点按/箭头预览会把最后一段拉到无穷远（贴图编辑时尤其明显）。
+	if (pos.x == INT_MAX || pos.y == INT_MAX) return;
 	if (toolSub) toolSub->blurInputs();
 	if (editingText && textBox && textBox->isPosIn(pos)) return;
 	auto imgPos = toImgPos(pos);
@@ -3139,6 +3167,7 @@ void AnnotHost::annotMove(POINT pos)
 		else {
 			pendingPen->penPreviewPoint((float)imgPos.x, (float)imgPos.y,
 				(GetKeyState(VK_SHIFT) & 0x8000) != 0);
+			updateDimensionPenLabel(pendingPen);
 			refresh();
 		}
 	}
@@ -3287,9 +3316,12 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 			const auto penPos = toImgPos(annotPressPos);
 			if (shapeHover->penBegin((float)penPos.x, (float)penPos.y)) {
 				pendingPen = shapeHover;
+				pendingPenFormKey_ = toolSub ? toolSub->multiFormKey() : 0;
+				if (justCreated) justCreated->isDraft = false;
 				lastCreatedShape_ = shapeHover;
 				shapeHover = nullptr;
 				newShape = nullptr;
+				onHistoryChanged();
 				refresh();
 				applyAnnotCursor();
 				return;
@@ -3317,9 +3349,12 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 		const auto penPos = toImgPos(pos);
 		if (shapeHover->penBegin((float)penPos.x, (float)penPos.y)) {
 			pendingPen = shapeHover;
+			pendingPenFormKey_ = toolSub ? toolSub->multiFormKey() : 0;
+			justCreated->isDraft = false;
 			lastCreatedShape_ = shapeHover;
 			prevPressCreatedShape = false;   // 形状已经进入点按流程，不再算"刚建好待撤销"
 			shapeHover = nullptr;
+			onHistoryChanged();
 			refresh();
 			applyAnnotCursor();
 			return;
@@ -3365,6 +3400,8 @@ void AnnotHost::annotUp(POINT pos, BOOL isRight)
 	if (justCreated) {
 		lastCreatedShape_ = justCreated;
 		shapeHover = nullptr;
+		justCreated->isDraft = false;
+		onHistoryChanged();
 	}
 	// 仅纯点选（无拖动）才载入标注样式；拖动 / 缩放 / 旋转只修改几何，不影响工具默认值。
 	// 交由定时器延后一拍执行，避免在鼠标抬起消息中重排属性栏。
@@ -3569,7 +3606,41 @@ bool AnnotHost::getAnnotPixels(std::vector<BYTE>& pixels, D2D1_SIZE_U& size,
 	d2d->deviceContext->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy));
 	d2d->deviceContext->DrawBitmap(screenImg.Get(),
 		D2D1::RectF(0, 0, (float)imgSize.width, (float)imgSize.height));
+	// 贴图等带透明留白的宿主：离屏导出的标注也限制在真实内容区内；
+	// 裁剪层在单位变换下按目标图像坐标推入，导出完立即弹出。
+	bool exportClipRound = false;
+	bool exportClipAxis = false;
+	Microsoft::WRL::ComPtr<ID2D1Layer> exportClipLayer;
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> exportClipGeo;
+	D2D1_RECT_F exportClip{};
+	float exportClipRadius = 0.f;
+	if (includeShapes && annotShapeClip(exportClip, exportClipRadius)) {
+		exportClip = D2D1::RectF(exportClip.left - (float)srcX, exportClip.top - (float)srcY,
+			exportClip.right - (float)srcX, exportClip.bottom - (float)srcY);
+		const float half = (std::min)(exportClip.right - exportClip.left,
+			exportClip.bottom - exportClip.top) * 0.5f;
+		const float rad = std::clamp(exportClipRadius, 0.f, half);
+		d2d->deviceContext->SetTransform(D2D1::Matrix3x2F::Identity());
+		if (rad > 0.5f && d2d->d2dFactory
+			&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(
+				D2D1::RoundedRect(exportClip, rad, rad), exportClipGeo.GetAddressOf()))
+			&& SUCCEEDED(d2d->deviceContext->CreateLayer(nullptr, exportClipLayer.GetAddressOf()))) {
+			D2D1_LAYER_PARAMETERS clp = D2D1::LayerParameters();
+			clp.contentBounds = D2D1::InfiniteRect();
+			clp.geometricMask = exportClipGeo.Get();
+			clp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+			d2d->deviceContext->PushLayer(clp, exportClipLayer.Get());
+			exportClipRound = true;
+		}
+		else {
+			d2d->deviceContext->PushAxisAlignedClip(exportClip, D2D1_ANTIALIAS_MODE_ALIASED);
+			exportClipAxis = true;
+		}
+		d2d->deviceContext->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy));
+	}
 	if (includeShapes) paintShapes(d2d->deviceContext.Get(), false, true);
+	if (exportClipRound) d2d->deviceContext->PopLayer();
+	if (exportClipAxis) d2d->deviceContext->PopAxisAlignedClip();
 	d2d->deviceContext->SetTransform(D2D1::Matrix3x2F::Identity());
 	if (FAILED(d2d->deviceContext->EndDraw())) {
 		d2d->deviceContext->SetTarget(nullptr);

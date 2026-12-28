@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 // 轻雪图标字码（字体族名 font_family）。
-// 字库是全集：这里列出全部码点，当前 UI 只用到一部分，其余留给后续功能。
+// 只列当前代码用到的字形；其余方向通过旋转或镜像得到（如右上旋转、向左旋转）。
 namespace Icon
 {
 	inline constexpr const wchar_t* Family = L"font_family";
@@ -22,7 +22,6 @@ namespace Icon
 	inline constexpr const wchar_t* DragHandle = L"\ue640"; // 拖拽（工具栏左侧手柄）
 	inline constexpr const wchar_t* Lock = L"\ue641";           // 锁定
 	inline constexpr const wchar_t* Unlock = L"\ue643";         // 解锁
-	inline constexpr const wchar_t* UnlockAlt = L"\ue642";      // 解锁2
 	inline constexpr const wchar_t* Top = L"\ue695";            // 置顶（图层移到最上层）
 	inline constexpr const wchar_t* PinTop = L"\ue69c";         // 顶部（新字库 e69c：卡片标签行置顶按钮）
 	inline constexpr const wchar_t* Artboard = L"\ue696";       // 画板
@@ -58,7 +57,6 @@ namespace Icon
 	inline constexpr const wchar_t* Done = L"\ue616";           // 完成
 	inline constexpr const wchar_t* Copy = L"\ue647";           // 复制
 	inline constexpr const wchar_t* CopyOk = L"\ue648";         // 复制成功
-	inline constexpr const wchar_t* Success = L"\ue693";        // 成功
 	inline constexpr const wchar_t* SuccessTip = L"\ue694";     // 成功提醒
 	inline constexpr const wchar_t* Pin = L"\ue612";            // 贴图
 	inline constexpr const wchar_t* Fill = L"\ue629";           // 填充
@@ -66,16 +64,11 @@ namespace Icon
 	inline constexpr const wchar_t* Italic = L"\ue625";         // 斜体
 	inline constexpr const wchar_t* Underline = L"\ue69f";      // 下划线（新字库）
 	inline constexpr const wchar_t* Stroke = L"\ue687";         // 文字描边（新字库）
-	inline constexpr const wchar_t* Pierce = L"\ue634";         // 穿透模式：沿用「显示光标」的光标图标
 	inline constexpr const wchar_t* Opacity = L"\ue66b";        // 透明度
 	inline constexpr const wchar_t* MicOn = L"\ue63b";          // 打开麦克风
-	inline constexpr const wchar_t* MicOff = L"\ue62a";         // 关闭麦克风
 
 	// —— 字库其余（后续功能） ——
-	inline constexpr const wchar_t* Drag = L"\ue610";           // 拖动（旧字形，手柄用 DragHandle）
-	inline constexpr const wchar_t* Hand = L"\ue614";           // 抓手
 	inline constexpr const wchar_t* Shadow = L"\ue61b";         // 阴影
-	inline constexpr const wchar_t* Html = L"\ue639";           // HTML
 	inline constexpr const wchar_t* Gif = L"\ue6a3";            // 录制动图：GIF
 	inline constexpr const wchar_t* Png = L"\ue6a5";            // 录制动图：APNG（用 PNG 字形）
 	inline constexpr const wchar_t* Webp = L"\ue6a6";           // 录制动图：WebP
@@ -89,13 +82,10 @@ namespace Icon
 	inline constexpr const wchar_t* ArrowBoth = L"\ue61f";      // 双向箭头
 	inline constexpr const wchar_t* Right = L"\ue620";          // 右
 	inline constexpr const wchar_t* AnnotBoth = L"\ue621";      // 双向标注
-	inline constexpr const wchar_t* TranslateGoogle = L"\ue623";// 谷歌翻译
 	inline constexpr const wchar_t* Angle = L"\ue683";          // 角度（新字库 e683）
 	inline constexpr const wchar_t* Blur = L"\ue627";           // 模糊（模糊1）
 	inline constexpr const wchar_t* Blur2 = L"\ue633";          // 模糊2（与 Blur 叠加成复合图标）
 	inline constexpr const wchar_t* PatinaWatermark = L"\ue62b";// 包浆水印
-	inline constexpr const wchar_t* Markdown = L"\ue62c";       // MD文件
-	inline constexpr const wchar_t* TranslateMs = L"\ue62d";    // 微软翻译
 	inline constexpr const wchar_t* Translate = L"\ue631";      // 翻译
 	inline constexpr const wchar_t* SoftPen = L"\ue64f";        // 软笔（字库码位 0xE64F）
 	inline constexpr const wchar_t* Cursor = L"\ue634";         // 光标
@@ -131,28 +121,16 @@ namespace Icon
 	inline constexpr const wchar_t* Expand = L"\ue651";         // 展开
 	inline constexpr const wchar_t* SystemKeys = L"\ue66f";     // 系统快捷键（设置页「系统按键」）
 
-	// —— 加载动画（热键设置「转圈圈」，8 帧顺时针，加载1→加载8）——
+	// —— 加载图标（热键设置等待录入时由 SpinLabel 旋转）——
 	inline constexpr const wchar_t* Loading1 = L"\ue663";       // 加载1
-	inline constexpr const wchar_t* Loading2 = L"\ue662";       // 加载2
-	inline constexpr const wchar_t* Loading3 = L"\ue661";       // 加载3
-	inline constexpr const wchar_t* Loading4 = L"\ue660";       // 加载4
-	inline constexpr const wchar_t* Loading5 = L"\ue65f";       // 加载5
-	inline constexpr const wchar_t* Loading6 = L"\ue65e";       // 加载6
-	inline constexpr const wchar_t* Loading7 = L"\ue65d";       // 加载7
-	inline constexpr const wchar_t* Loading8 = L"\ue65c";       // 加载8
 
 	// —— 快速翻译顶栏（新字库 e664）——
 	inline constexpr const wchar_t* Swap = L"\ue664";           // 切换（源/目标语言互换）
 
 	// —— 设置页 / 快速功能（新字库 e652-e65b）——
 	inline constexpr const wchar_t* Add = L"\ue652";            // 加号
-	inline constexpr const wchar_t* Frame = L"\ue653";          // 翻译2
-	inline constexpr const wchar_t* Send = L"\ue654";           // 发送
 	inline constexpr const wchar_t* Send2 = L"\ue655";          // 发送2
-	inline constexpr const wchar_t* Fast = L"\ue656";           // 快速
 	inline constexpr const wchar_t* Problem = L"\ue657";        // 问题
-	inline constexpr const wchar_t* Youdao = L"\ue658";         // 有道
-	inline constexpr const wchar_t* Baidu = L"\ue659";          // 百度
 	inline constexpr const wchar_t* Download = L"\ue65a";       // 下载
 	inline constexpr const wchar_t* Remove = L"\ue65b";         // 删除
 
@@ -164,16 +142,9 @@ namespace Icon
 	inline constexpr const wchar_t* ImageBackground = L"\ue675";    // 图片背景
 	inline constexpr const wchar_t* FunArrow = L"\ue676";           // 趣味箭头
 	inline constexpr const wchar_t* Compare = L"\ue677";            // 对比
-	inline constexpr const wchar_t* Audio2 = L"\ue670";             // 音频2
-	inline constexpr const wchar_t* Mirror = L"\ue66c";             // 镜像模式
 	inline constexpr const wchar_t* Filter = L"\ue66d";             // 筛选
 	inline constexpr const wchar_t* Crop = L"\ue66e";               // 裁剪
-	inline constexpr const wchar_t* RotateNW = L"\ue667";           // 左上旋转
 	inline constexpr const wchar_t* RotateNE = L"\ue668";           // 右上旋转
-	inline constexpr const wchar_t* RotateSE = L"\ue669";           // 右下旋转
-	inline constexpr const wchar_t* RotateSW = L"\ue66a";           // 左下旋转
-	inline constexpr const wchar_t* UserActive = L"\ue665";         // 用户已激活
-	inline constexpr const wchar_t* User = L"\ue666";               // 用户
 
 	// —— 新字库 5228143 增补（e67a、e680-e685）——
 	inline constexpr const wchar_t* Github = L"\ue67b";             // GitHub
@@ -181,11 +152,9 @@ namespace Icon
 	inline constexpr const wchar_t* Star = L"\ue681";               // 星形（轮廓）
 	inline constexpr const wchar_t* Favorite = L"\ue69b";           // 收藏（实心星）
 	inline constexpr const wchar_t* Bubble = L"\ue682";             // 气泡
-	inline constexpr const wchar_t* Bubble2 = L"\ue67a";            // 气泡（另一款）
 	inline constexpr const wchar_t* WaveLine = L"\ue684";           // 波浪线
 	inline constexpr const wchar_t* Marker = L"\ue685";             // 马克笔
 	// —— 新字库 5228143 追加（e67c、e67d、e67e、e67f、e686）——
-	inline constexpr const wchar_t* Dimension = L"\ue67c";          // 尺寸
 	inline constexpr const wchar_t* ExplosionCloud = L"\ue67d";     // 爆裂（标注形态）
 	inline constexpr const wchar_t* Magnifier = L"\ue6a7";          // 放大镜（标注形态）
 	inline constexpr const wchar_t* ClipLink = L"\ue67e";           // 链接（剪切板类别）
@@ -211,5 +180,12 @@ namespace Icon
 	inline constexpr const wchar_t* RotateLeft = L"\ue68f";         // 向左旋转
 	inline constexpr const wchar_t* MirrorVertical = L"\ue690";     // 垂直镜像
 	inline constexpr const wchar_t* MirrorHorizontal = L"\ue691";   // 水平镜像
-	inline constexpr const wchar_t* RotateRight = L"\ue692";        // 向右旋转
+
+	// —— 鼠标模拟（新字库 5228143 增补 e6aa-e6af）：鼠标图标的六个叠加部件 ——
+	inline constexpr const wchar_t* Mouse1 = L"\ue6af";             // 鼠标外轮廓
+	inline constexpr const wchar_t* Mouse2 = L"\ue6aa";             // 中轴 + 空心滚轮
+	inline constexpr const wchar_t* Mouse3 = L"\ue6ad";             // 左上按键填充区
+	inline constexpr const wchar_t* Mouse4 = L"\ue6ab";             // 中键实心胶囊
+	inline constexpr const wchar_t* Mouse5 = L"\ue6ac";             // 向上滚动箭头
+	inline constexpr const wchar_t* Mouse6 = L"\ue6ae";             // 向下滚动箭头
 }

@@ -4,9 +4,19 @@
 #include "Util.h"
 #include "Setting.h"
 
+// ntdll 的原生解压 API（winnt.h 有 COMPRESSION_FORMAT_XPRESS，但不声明该函数）。
+extern "C" __declspec(dllimport) LONG NTAPI RtlDecompressBuffer(
+    USHORT CompressionFormat, PUCHAR UncompressedBuffer, ULONG UncompressedBufferSize,
+    PUCHAR CompressedBuffer, ULONG CompressedBufferSize, PULONG FinalUncompressedSize);
+
 std::unique_ptr<Lang> lang;
 
 namespace {
+	// 构建脚本 tools/pack-lang.ps1 生成的资源头：'SLZ1' + 原始 JSON 字节数（小端）。
+	constexpr DWORD kLangPackMagic = 0x315A4C53u;
+	constexpr DWORD kLangPackHeader = 8;
+	constexpr DWORD kLangPackMaxRaw = 16u * 1024u * 1024u;
+
 	// 语言文件优先从 exe 同目录的 Lang 子目录加载（绿色部署 / 调试方便），
 	// 那个目录不存在才退回 %appdata%\SnowAir\Lang。
 	// directory_iterator 碰到不存在的目录会抛 filesystem_error，
@@ -100,12 +110,42 @@ std::wstring Lang::get(const std::wstring& keyPath)
 	return text;
 }
 
-void Lang::initLang(const std::wstring& langCode)
+std::wstring Lang::loadBuiltinJson(const std::wstring& langCode)
 {
 	auto [pData, size] = Ling::Util::getRes(langCode);
-	std::wstring builtinJson;
-	if (pData && size > 0)
-		builtinJson = Ling::Util::readTextFromBytes(pData, size);
+	if (!pData || size == 0) return {};
+
+	// 新格式：8 字节头 + XPRESS 压缩的原始 UTF-8 JSON。
+	if (size >= kLangPackHeader)
+	{
+		DWORD magic{}, rawSize{};
+		memcpy(&magic, pData, sizeof(magic));
+		if (magic == kLangPackMagic)
+		{
+			memcpy(&rawSize, static_cast<const unsigned char*>(pData) + 4, sizeof(rawSize));
+			if (rawSize == 0 || rawSize > kLangPackMaxRaw) return {};
+			std::string raw(rawSize, '\0');
+			ULONG finalSize{};
+			const LONG status = RtlDecompressBuffer(
+				COMPRESSION_FORMAT_XPRESS,
+				reinterpret_cast<PUCHAR>(raw.data()), rawSize,
+				static_cast<PUCHAR>(pData) + kLangPackHeader, size - kLangPackHeader,
+				&finalSize);
+			if (status < 0 || finalSize != rawSize)
+			{
+				return {};
+			}
+			return Ling::Util::readTextFromBytes(raw.data(), raw.size());
+		}
+	}
+
+	// 兼容尚未重新打包的明文 RCDATA（旧资源 / 开发中直接替换的 JSON）。
+	return Ling::Util::readTextFromBytes(pData, size);
+}
+
+void Lang::initLang(const std::wstring& langCode)
+{
+	std::wstring builtinJson = loadBuiltinJson(langCode);
 	JsonObject builtinObj{ nullptr };
 	if (!builtinJson.empty())
 		builtinObj = JsonObject::Parse(builtinJson);

@@ -17,7 +17,10 @@ public:
 		auto p = std::make_unique<ShapeArrow>(*this);
 		p->win = host;
 		p->isUndo = false;
+		p->isDraft = false;
 		p->creating = false;
+		p->twoPointClickActive_ = false;
+		p->twoPointClickFinish_ = false;
 		return p;
 	}
 	void remapCloneRefs(const std::function<ShapeBase*(ShapeBase*)>& map) override
@@ -41,7 +44,13 @@ public:
 	void penAddPoint(float x, float y, bool straight) override;
 	void penPreviewPoint(float x, float y, bool straight) override;
 	void penClearPreview() override;
-	int penPointCount() const override { return (int)poly.pts.size(); }
+	void penFinish() override;
+	bool penWantsFinish() const override { return twoPointClickFinish_; }
+	int penPointCount() const override
+	{
+		if (twoPointClickActive_) return twoPointClickFinish_ ? 2 : 1;
+		return (int)poly.pts.size();
+	}
 	// 锚点模式：除趣味箭头外的箭头锚点可拖、可框选多个一起移动
 	bool anchorEditable() const override { return !isFun(); }
 	bool anchorMarqueeBegin(float x, float y) override;
@@ -117,6 +126,11 @@ private:
 	bool isDash{ false };
 	bool isRound{ false };
 	bool creating{ false };
+	// 趣味箭头/标注（尺寸）箭头点按绘制：固定 A → B 两点、一次成型，
+	// 不使用钢笔多点；预览只是把 B 临时放到鼠标处，第二次左键确定 B 并自动收笔。
+	bool twoPointClickActive_{ false };
+	bool twoPointClickFinish_{ false };
+	D2D1_POINT_2F twoPointClickStart_{ 0.f, 0.f };
 	bool isDimension_{ false };   // 尺寸：两点控件（不加折点）
 	bool curved_{ false };        // 曲线箭头：杆身打弯
 	int endKind_{ 0 };            // 线端：0 无 / 1 平头 / 2 圆点

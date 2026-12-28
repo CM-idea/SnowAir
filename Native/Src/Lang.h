@@ -13,6 +13,8 @@ public:
 	static void dispose();
 	static Lang* get();
 	static std::wstring get(const std::wstring& keyPath);
+	// 读取内置语言资源为 UTF-8 文本。新格式先经 ntdll 的 XPRESS 解压；旧明文资源仍兼容。
+	static std::wstring loadBuiltinJson(const std::wstring& langCode);
 	// 系统语言：中文（简/繁）→ zh-CN，其余 → en-US
 	static std::wstring systemLangCode();
 	std::vector<std::pair<std::wstring, std::wstring>> getSupportedLang();

@@ -3048,7 +3048,7 @@ void ImageEditCollage::paintQuickActions(ID2D1RenderTarget* rt)
     auto* d2d = D2D::get();
     if (!d2d) return;
     static const wchar_t* glyphs[5]{
-        Icon::RotateRight, Icon::RotateLeft, Icon::MirrorHorizontal, Icon::MirrorVertical, Icon::Top
+        Icon::RotateLeft, Icon::RotateLeft, Icon::MirrorHorizontal, Icon::MirrorVertical, Icon::Top
     };
     static Microsoft::WRL::ComPtr<IDWriteTextLayout> layouts[5];
     static D2D* layoutOwner = nullptr;
@@ -3075,8 +3075,14 @@ void ImageEditCollage::paintQuickActions(ID2D1RenderTarget* rt)
     if (auto brush = solidBrush(rt, ImageEditTheme::floatFg)) {
         for (int i = 0; i < 5; ++i) {
             if (!layouts[i]) continue;
+            // 新字库只保留「向左旋转」；向右旋转由它在按钮中心水平镜像得到。
+            if (i == 0) {
+                const float cx = (btns[i].left + btns[i].right) * 0.5f;
+                rt->SetTransform(D2D1::Matrix3x2F::Scale(-1.f, 1.f, D2D1::Point2F(cx, 0.f)));
+            }
             rt->DrawTextLayout(D2D1::Point2F(btns[i].left, btns[i].top), layouts[i].Get(),
                 brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if (i == 0) rt->SetTransform(D2D1::Matrix3x2F::Identity());
         }
     }
 }

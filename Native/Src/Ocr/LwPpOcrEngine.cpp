@@ -138,7 +138,7 @@ bool modelsReady(OcrPackVariant v)
 OcrPackVariant resolveVariant()
 {
 	auto* s = Setting::get();
-	const OcrPackVariant want = OcrPack::clampVariant(s ? s->getOcrPackVariant() : 0);
+	const OcrPackVariant want = OcrPack::clampVariant(s ? s->getOcrPackVariant() : 1);
 	if (modelsReady(want)) return want;
 	// 用户删除了所选档位：回退到另一档，避免整个 OCR 直接不可用
 	const OcrPackVariant other = want == OcrPackVariant::Small ? OcrPackVariant::Tiny : OcrPackVariant::Small;

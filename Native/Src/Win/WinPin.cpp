@@ -193,16 +193,19 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 			applyScale(scale * factor, pos);
 			return;
 		}
-		const float dL = (float)pos.x;
-		const float dR = this->w - (float)pos.x;
-		const float dT = (float)pos.y;
-		const float dB = this->h - (float)pos.y;
+		const auto frame = contentClientFrame();
+		const float px = std::clamp((float)pos.x, frame.left, frame.right);
+		const float py = std::clamp((float)pos.y, frame.top, frame.bottom);
+		const float dL = px - frame.left;
+		const float dR = frame.right - px;
+		const float dT = py - frame.top;
+		const float dB = frame.bottom - py;
 		const float nearest = (std::min)((std::min)(dL, dR), (std::min)(dT, dB));
 		POINT anchor{};
-		if (nearest == dL)      anchor = POINT{ 0, pos.y };
-		else if (nearest == dR) anchor = POINT{ (LONG)std::lround(this->w), pos.y };
-		else if (nearest == dT) anchor = POINT{ pos.x, 0 };
-		else                    anchor = POINT{ pos.x, (LONG)std::lround(this->h) };
+		if (nearest == dL)      anchor = POINT{ (LONG)std::lround(frame.left), (LONG)std::lround(py) };
+		else if (nearest == dR) anchor = POINT{ (LONG)std::lround(frame.right), (LONG)std::lround(py) };
+		else if (nearest == dT) anchor = POINT{ (LONG)std::lround(px), (LONG)std::lround(frame.top) };
+		else                    anchor = POINT{ (LONG)std::lround(px), (LONG)std::lround(frame.bottom) };
 		applyScale(scale * factor, anchor);
 	});
 	onTimer.add([this](UINT id) { this->onTimerCB(id); });
@@ -353,6 +356,15 @@ D2D1_RECT_F WinPin::annotContentRect() const
 	return AnnotHost::annotContentRect();
 }
 
+bool WinPin::annotShapeClip(D2D1_RECT_F& rect, float& radius) const
+{
+	if (contentRect_.right <= contentRect_.left || contentRect_.bottom <= contentRect_.top)
+		return false;
+	rect = contentRect_;
+	radius = contentCornerRadius_;
+	return true;
+}
+
 void WinPin::setBakedContent(const ImageTransform::PixelRect& content)
 {
 	if (content.width() < 1 || content.height() < 1) return;
@@ -388,26 +400,26 @@ void WinPin::applyPinShadowAppearance()
 	if (pinShadowSource_.empty() || pinShadowSourceW_ <= 0 || pinShadowSourceH_ <= 0 || !hwnd) return;
 	auto* st = Setting::get();
 	if (!st) return;
-	// 与 layout 的 drawBorder 同一判定：边框不显示（含粗细 0）就显示无投影的原图。
-	// 无边框时投影只作为悬停反馈：鼠标进入才显示，锁定或缩略图态都不显示。
+	// 与 layout 的 drawBorder 同一判定。投影只属于无边框贴图的悬停反馈：
+	// 有边框时不画投影，锁定或缩略图态也不画。
 	const bool drawBorder = borderVisible && st->getPinBorderWidth() > 0;
-	const float pinRadiusPx = drawBorder ? DpiUtil::px((float)st->getPinBorderRadius(), dpi) : 0.f;
-	const float finalRadius = std::max(pinShadowSourceContent_.cornerRadius, pinRadiusPx);
 	const bool drawHoverShadow = !drawBorder && !locked && !thumbnail && isMouseIn;
-	const bool withShadow = drawBorder || drawHoverShadow;
+	// 有边框时不需要投影：边框本身就是轮廓；只有无边框悬停时才显示投影。
+	const bool withShadow = drawHoverShadow;
 	if (!withShadow) {
 		if (pinRestImg_ && screenImg.Get() != pinRestImg_.Get()) {
 			screenImg = pinRestImg_;
 			contentCornerRadius_ = pinShadowSourceContent_.cornerRadius;
 			pinHoverShadowVisible_ = false;
+			showingRebuiltShadow_ = false;
 			refresh();
 		}
 		pinHoverShadowVisible_ = false;
 		showingRebuiltShadow_ = false;
 		return;
 	}
-	// 有投影时按圆角从「无投影底图」重建：设置页放大边框圆角、无边框悬停用源图圆角。
-	const float shadowRadius = drawBorder ? finalRadius : pinShadowSourceContent_.cornerRadius;
+	// 无边框悬停投影：按源图圆角从「无投影底图」重建。
+	const float shadowRadius = pinShadowSourceContent_.cornerRadius;
 	ID2D1Bitmap1* target = nullptr;
 	if (pinShadowImg_ && std::fabs(pinShadowImgRadius_ - shadowRadius) < 0.01f) {
 		target = pinShadowImg_.Get();
@@ -531,7 +543,13 @@ void WinPin::paintScaleTip(ID2D1DeviceContext* ctx)
 void WinPin::layoutTools()
 {
 	if (!editing || !toolCap || !toolSub) return;
-	RECT winRect{ x, y, x + static_cast<int>(w), y + static_cast<int>(h) };
+	// 按真实内容边界排工具栏，不按含悬停投影透明边的整窗外框排：
+	// 以前用 x+w/y+h 会把工具栏推远一整圈留白。
+	const auto frame = contentClientFrame();
+	RECT winRect{ x + static_cast<int>(std::lround(frame.left)),
+		y + static_cast<int>(std::lround(frame.top)),
+		x + static_cast<int>(std::lround(frame.right)),
+		y + static_cast<int>(std::lround(frame.bottom)) };
 	MONITORINFO mi{ .cbSize = sizeof(MONITORINFO) };
 	auto monitor = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
 	if (!monitor || !GetMonitorInfo(monitor, &mi)) {
@@ -1415,7 +1433,49 @@ void WinPin::layout()
 	ctx->SetTransform(contentXform);
 	D2D1_RECT_F destRect = D2D1::RectF(0, 0, sz.width, sz.height);
 	ctx->DrawBitmap(screenImg.Get(), destRect);
+	// 标注只画在真实内容区内。贴图窗口为了悬停投影带了一圈透明边，标注/控点
+	// 若按整窗绘制就会溢到留白里；这里在单位变换下把裁剪层包在 paintShapes 外面：
+	//   · 圆角内容按真实圆角裁；
+	//   · 直角内容用轴对齐裁剪（不额外创建图层）；
+	//   · 裁剪层在边框和悬停按钮之前弹出，后面的绘制状态保持干净。
+	bool shapeClipRound = false;
+	bool shapeClipAxis = false;
+	if (hasBakedFrame) {
+		const float half = (std::min)(contentClient.right - contentClient.left,
+			contentClient.bottom - contentClient.top) * 0.5f;
+		const float rad = std::clamp(screenshotRad, 0.f, half);
+		ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+		if (rad > 0.5f) {
+			if (!shapeClipLayer) ctx->CreateLayer(nullptr, shapeClipLayer.GetAddressOf());
+			const bool geoChanged = !shapeClipGeo
+				|| shapeClipGeoRect_.left != contentClient.left || shapeClipGeoRect_.top != contentClient.top
+				|| shapeClipGeoRect_.right != contentClient.right || shapeClipGeoRect_.bottom != contentClient.bottom
+				|| shapeClipGeoRad != rad;
+			if (geoChanged) {
+				shapeClipGeo = nullptr;
+				Ling::D2D::get()->d2dFactory->CreateRoundedRectangleGeometry(
+					D2D1::RoundedRect(contentClient, rad, rad), shapeClipGeo.GetAddressOf());
+				shapeClipGeoRect_ = contentClient;
+				shapeClipGeoRad = rad;
+			}
+			if (shapeClipLayer && shapeClipGeo) {
+				D2D1_LAYER_PARAMETERS slp = D2D1::LayerParameters();
+				slp.contentBounds = D2D1::InfiniteRect();
+				slp.geometricMask = shapeClipGeo.Get();
+				slp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+				ctx->PushLayer(slp, shapeClipLayer.Get());
+				shapeClipRound = true;
+			}
+		}
+		if (!shapeClipRound) {
+			ctx->PushAxisAlignedClip(contentClient, D2D1_ANTIALIAS_MODE_ALIASED);
+			shapeClipAxis = true;
+		}
+		ctx->SetTransform(contentXform);
+	}
 	paintShapes(ctx);
+	if (shapeClipRound) ctx->PopLayer();
+	if (shapeClipAxis) ctx->PopAxisAlignedClip();
 	if (sizePreviewHold || GetTickCount64() < sizePreviewPulseUntil)
 		paintSizePreview(ctx);
 	if (clipRound) ctx->PopLayer();

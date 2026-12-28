@@ -13,6 +13,7 @@
 #include "Update.h"
 #include "Util.h"
 #include "./Win/WinCap.h"
+#include "./Win/KeySimManager.h"
 #include "./Win/WinPin.h"
 #include "./Win/WinSetting.h"
 #include "./Win/HotkeyToast.h"
@@ -118,7 +119,9 @@ namespace {
         if (WinPin::hasWindow() || ClipPin::hasAny()) return;
         // 仍有其他 Ling 窗口（截图 / 设置 / 工具条 / 菜单）存在：暂不销毁图形设备
         auto* lingApp = Ling::App::get();
-        if (!lingApp || !lingApp->windows.empty()) return;
+        if (!lingApp) return;
+        const bool noWindows = lingApp->windows.empty();
+        if (!noWindows && !KeySimManager::get().isOnlyBadgeWindow()) return;
         // 识别 / 翻译引擎常驻几十到几百 MB，只有贴图和截图会用，这里一并还回去。
         // 识别可能还有贴图的后台任务在跑：不阻塞 UI（下次收工点再还）。
         LwPpOcrEngine::releaseIfIdle();
@@ -126,7 +129,8 @@ namespace {
         // 标注复制缓冲中的形状可能仍持有设备资源，释放设备前先清理
         AnnotHost::clearShapeClipboard();
         // 图形设备（D3D/D2D + 它内部的显存 / 内存分配池）：一个窗口都没有了就没有用处
-        Ling::D2D::dispose();
+        // 只剩常驻的鼠标状态图标时，D2D 设备还要给它绘制；工作集闲页照样可以回收。
+        if (noWindows) Ling::D2D::dispose();
         // 已释放的页还给系统，任务管理器里能直接看到内存回落
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     }
@@ -333,6 +337,7 @@ void App::init()
 
 void App::dispose()
 {
+    KeySimManager::get().shutdown();
     // 托盘单例的析构还会访问 Ling 的事件表、菜单窗口和图标缓存，必须在其之前完成销毁；
     // 若留到静态析构阶段，图标缓存（TrayIcon 中的 g_cache）可能已被提前销毁，导致退出时崩溃。
     Tray::dispose();
@@ -413,6 +418,7 @@ void App::createBitmapFromBGRA(int w, int h, const std::vector<BYTE>& data, ID2D
 
 void App::takeScreenShot(int x, int y, int w, int h, ID2D1Bitmap1** img)
 {
+    KeySimCaptureGuard captureGuard;
     // GDI 抓屏（BitBlt+GetDIBits）与建位图分开：前者可放工作线程（见 WinCap::init），
     // 这里保留同步实现作为备用路径。截图走 ScreenCapture（HDR 屏优先生效），失败时回退到 GDI。
     auto data = ScreenCapture::captureOrGdi(x, y, w, h);
@@ -457,6 +463,7 @@ void App::clearCaptureExclusion(HWND hwnd)
 // 托盘「截取全屏」：静默模式下直接抓图；关闭「静默截图」时带整屏选区进入工具栏，由用户手动完成。
 void App::captureFullScreenSilent()
 {
+	KeySimCaptureGuard captureGuard;
 	auto [sx, sy, sw, sh] = getScreenArea();
 	if (sw <= 0 || sh <= 0) return;
 	// 「静默截图」关闭：跳过框选直接带选区进标注，显示工具栏，由用户手动完成
@@ -492,6 +499,7 @@ void App::captureFullScreenSilent()
 // 「焦点窗口_<时间>」，关闭时仍跟「手动保存文件名格式」走。
 void App::captureFocusedWindowSilent()
 {
+	KeySimCaptureGuard captureGuard;
 	HWND fg = GetForegroundWindow();
 	if (!fg) return;
 	DWORD pid = 0;
@@ -560,6 +568,7 @@ void App::captureFocusedWindowSilent()
 // 全局热键「重复截图」：静默模式按上次选区直接再抓一次；关闭「静默截图」时带该选区进入工具栏。
 void App::captureLastRegionSilent()
 {
+	KeySimCaptureGuard captureGuard;
 	int rx = 0, ry = 0, rw = 0, rh = 0;
 	if (!Setting::get()->getLastCaptureRect(rx, ry, rw, rh)) return;
 
@@ -712,6 +721,8 @@ App::App()
     Setting::get()->takeOverAutoStart();
     stage(L"auto-start");
 
+    // 鼠标模拟的常驻控制器（全局模式不依赖任何 WinCap 会话；场景模式由 WinCap 通知开关）。
+    KeySimManager::get().init();
     if (autoQuit) {
         WinCap::init();
     }

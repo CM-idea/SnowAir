@@ -38,7 +38,5 @@ private:
 	std::wstring captureId_;
 	Ling::Button* restoreBtn{ nullptr };
 	winrt::event_token onMouseMoveToken{};
-	winrt::event_token onMouseDownToken, onKeyDownToken, onKeyUpToken, onTimerToken, onBlurToken;
-	// 与「全局热键」页(0x5000) / TextBox(0x4200+) 错开，避免同窗口定时器 id 冲突
-	static constexpr UINT kSpinnerTimerId{ 0x5100 };
+	winrt::event_token onMouseDownToken, onKeyDownToken, onKeyUpToken, onBlurToken;
 };

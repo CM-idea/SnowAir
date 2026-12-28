@@ -2,6 +2,7 @@
 #include <include/Ling.h>
 #include "CapVideo.h"
 #include "WinCap.h"
+#include "KeySimManager.h"
 #include "MagLens.h"
 #include "LensSceneTap.h"
 #include "CutMask.h"
@@ -114,6 +115,8 @@ CapVideo::CapVideo(WinCap* win) : win(win)
 
 CapVideo::~CapVideo()
 {
+	// 兜底：未走正常 stopAsync 收尾时也不能让图标停在“可被录屏捕获”状态。
+	KeySimManager::get().setRecordingCapture(false);
 }
 
 void CapVideo::makeTool()
@@ -276,6 +279,8 @@ void CapVideo::setPaused(bool on)
 	paused = on;
 	if (mp4Param) mp4Param->Pause = on;
 	if (gifParam) gifParam->isPaused = on;
+	if (mp4Param || gifParam)
+		KeySimManager::get().setRecordingCapture(!on);
 	// 暂停时不采帧，预览镜头不能继续拿着暂停前那一刻的旧画面：
 	// 先摘掉取景源，镜头回落到抓屏兜底；恢复后下一帧采集再自动接回来。
 	if (lensTap_) lensTap_->setLive(!on);
@@ -324,7 +329,7 @@ void CapVideo::syncClickOverlay()
 	for (const auto& fx : win->mouseClicks_) {
 		POINT p = fx.pt;
 		ClientToScreen(win->hwnd, &p);
-		frame.clicks.push_back({ p, fx.t });
+		frame.clicks.push_back({ p, fx.t, fx.color });
 	}
 	GetCursorPos(&frame.cursorPos);
 	if (frame.zoom && win->cursorValid) {
@@ -504,6 +509,9 @@ bool CapVideo::canSwitchToMonitor(const RECT& mon) const
 
 void CapVideo::startMp4(bool useSpeaker, bool useMic)
 {
+	// 真正开始录屏取帧：图标窗口恢复为系统捕获普通窗口，录屏自然包含它；
+	// 不再在采集线程里按光标位置重画。
+	KeySimManager::get().setRecordingCapture(true);
     auto& cutMask = win->cutMask;
     auto* st = Setting::get();
     mp4Param = std::make_shared<VideoMp4::DESKTOPCAPTUREPARAMS>();
@@ -711,6 +719,7 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
 
 void CapVideo::startGif()
 {
+	KeySimManager::get().setRecordingCapture(true);
     auto& cutMask = win->cutMask;
     gifParam = std::make_shared<VideoGif::GifParam>();
     // 同 MP4：由 UI 侧统一判定（设置里的「局部放大」或录制中快捷键临时叠加）
@@ -828,7 +837,13 @@ void CapVideo::stopAsync(RecordFinishCallback cb, bool hideHost, bool userAbort)
     finisher->mp4Param = std::move(mp4Param);
     finisher->gifParam = std::move(gifParam);
     finisher->captureThread = std::move(captureThread);
-    finisher->cb = std::move(cb);
+    // 采集线程还在输出最后几帧时图标仍应能被自然录进去；等收尾结束、回到 UI 再恢复
+    // 截图排除。即使调用方没给 cb，也要保留这个状态回收。
+    auto done = std::move(cb);
+    finisher->cb = [done = std::move(done)](const RecordFinishResult& r) {
+        KeySimManager::get().setRecordingCapture(false);
+        if (done) done(r);
+    };
     finisher->userAbort = userAbort;
     std::thread([finisher]() { finisher->run(); }).detach();
 }

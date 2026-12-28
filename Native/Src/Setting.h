@@ -98,7 +98,8 @@ public:
 
 	int getOcrEngine();
 	void setOcrEngine(int v);
-	// 离线 OCR 模型档位：0 = 轻量（默认，最快，不含日文假名），1 = 标准（支持日文）
+	// 离线 OCR 模型档位：0 = 轻量（最快，不含日文假名），1 = 标准（默认，支持日文）。
+	// 默认选中的档位没装时运行期回退到另一档；两档都没装再回退系统 OCR。
 	int getOcrPackVariant();
 	void setOcrPackVariant(int v);
 	// OCR 结果版式：0 = 原位覆盖（默认，截图按原位显示识别文字；贴图只叠透明选区），
@@ -146,6 +147,13 @@ public:
 	// 「全屏参考线」：开启后截图框选时在十字光标后面显示贯穿全屏的 1px 十字参考线。默认关闭
 	bool getCaptureGuideLines();
 	void setCaptureGuideLines(bool on);
+	// 「鼠标模拟」：0 = 全局开启，1 = 场景开启（仅录屏/演示），2 = 关闭（默认）。
+	// 旧版本只有布尔 keySimulation：true 迁移为场景开启，false/缺失为关闭。
+	static constexpr int kKeySimGlobal{ 0 };
+	static constexpr int kKeySimScene{ 1 };
+	static constexpr int kKeySimOff{ 2 };
+	int getKeySimulationMode();
+	void setKeySimulationMode(int mode);
 
 	bool getFindWindowElements();
 	void setFindWindowElements(bool on);

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "SelfTest.h"
+#include "Lang.h"
 #include "Setting.h"
 #include "Util.h"
 #include "CommandKeys.h"
@@ -13,6 +14,7 @@
 #include "Shape/ArrowPoly.h"
 #include "Win/PixLens.h"
 #include "Win/CursorImage.h"
+#include "Win/MagnifierDraw.h"
 #include "Win/LongMatch.h"
 #include "Translate/TranslateLangs.h"
 #include "ClipboardAlpha.h"
@@ -80,6 +82,26 @@ int RunSelfTest()
 	const auto slash = dir.find_last_of(L"\\/");
 	if (slash != std::wstring::npos) dir.resize(slash + 1);
 	_wfopen_s(&g_log, (dir + L"SnowAir-selftest.log").c_str(), L"w, ccs=UTF-8");
+
+	// —— 内嵌语言包：XPRESS 解压后必须仍能解析为原来的 JSON ——
+	{
+		const std::wstring zh = Lang::loadBuiltinJson(L"zh-CN");
+		const std::wstring en = Lang::loadBuiltinJson(L"en-US");
+		check(!zh.empty() && !en.empty(), L"内置语言包可解压");
+		bool bothParse{ false };
+		try
+		{
+			if (!zh.empty() && !en.empty())
+			{
+				const JsonObject zhObj = JsonObject::Parse(zh);
+				const JsonObject enObj = JsonObject::Parse(en);
+				bothParse = zhObj.GetNamedObject(L"cap", nullptr) != nullptr
+					&& enObj.GetNamedObject(L"cap", nullptr) != nullptr;
+			}
+		}
+		catch (...) {}
+		check(bothParse, L"内置语言包解压后为完整 JSON");
+	}
 
 	// —— RoundBox ——
 	const D2D1_RECT_F r10x4{ 0.f, 0.f, 10.f, 4.f };
@@ -1236,6 +1258,9 @@ int RunSelfTest()
 		check(KeyCapture::keyToStr(VK_SNAPSHOT) == L"PrintScreen"
 			&& Ling::Util::strToKey(L"printscreen") == VK_SNAPSHOT,
 			L"全局热键：PrintScreen 录制名称与解析往返一致");
+		check(CommandKeys::defaultBinding(L"cmd_toggle_magnifier") == L"Ctrl"
+			&& CommandKeys::allowModifierOnly(L"cmd_toggle_magnifier"),
+			L"系统按键：局部放大默认绑定为连按两次 Ctrl");
 	}
 
 	// —— 选区信息栏自适应避让 ——
@@ -1351,6 +1376,38 @@ int RunSelfTest()
 			L"剪贴板分页：0、低于 10、空值和非整数不生效");
 		check(Setting::kClipboardPageSize == 50 && ClipboardPaging::kDefaultPageSize == 100,
 			L"历史分页：每页 50，独立于快捷浮窗默认 100");
+	}
+
+	// —— 鼠标模拟：右键波纹的独立色号（录制侧重画用同一份） ——
+	{
+		auto countDominant = [](UINT32 clickColor, UINT32 layerColor, int& red, int& green) {
+			MagnifierDraw::ClickOverlayFrame f;
+			f.enabled = true;
+			f.ripple = true;
+			f.color = layerColor;
+			f.dpi = 1.f;
+			MagnifierDraw::ClickFx click;
+			click.screenPt = POINT{ 32, 26 };
+			click.t = GetTickCount64() - 40;
+			click.color = clickColor;
+			f.clicks.push_back(click);
+			std::vector<BYTE> px(64u * 64u * 4u, 0);
+			MagnifierDraw::drawClickOverlay(px, 64, 64, 0, 0, f, false);
+			red = 0;
+			green = 0;
+			for (size_t i = 0; i < (size_t)64 * 64; ++i) {
+				const BYTE* p = px.data() + i * 4;
+				if (p[3] == 0) continue;
+				const int r = p[2], g = p[1], b = p[0];
+				if (r > g && r > b) ++red;
+				else if (g > r && g > b) ++green;
+			}
+		};
+		int red = 0, green = 0;
+		countDominant(MouseFx::rightClickColor, 0x0FDC78FFu, red, green);
+		check(red > 0 && green == 0, L"鼠标模拟：右键波纹按 FF383C 单独着色，不混入原单色");
+		countDominant(0, 0x0FDC78FFu, red, green);
+		check(green > 0 && red == 0, L"鼠标模拟：没有独立色号的点击仍沿用整层单色");
 	}
 
 	if (g_log)

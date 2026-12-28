@@ -188,6 +188,9 @@ public:
 	// 底图内容外沿的圆角半径（标注坐标）。只用于把视口滤镜裁在真实内容里；
 	// 由透明导出效果包出的圆角由对应宿主报告，不在这里猜其它形状。
 	virtual float annotContentCornerRadius() const { return 0.f; }
+	// 宿主希望把标注/控点限制在真实内容区（含圆角）内时，返回内容矩形与圆角半径。
+	// 贴图的窗口为了悬停投影预留了透明边，必须限制；截图会话默认不限制。
+	virtual bool annotShapeClip(D2D1_RECT_F& rect, float& radius) const { (void)rect; (void)radius; return false; }
 	// 滤镜（马赛克/油画）取样用的底图：默认是会话底图 screenImg。
 	// 演示画布选中快照时覆盖为快照的冻结画面（见 WinCap）。
 	virtual ID2D1Bitmap* annotSampleBitmap() const { return screenImg.Get(); }
@@ -246,6 +249,10 @@ public:
 	ShapeLine* pendingAngle{ nullptr };
 	// 钢笔式点按：箭头/线段已经落下锚点、等下一次左键或右键收笔
 	ShapeBase* pendingPen{ nullptr };
+	// 启动这支待收笔箭头时的工具形态指纹（ToolSub::multiFormKey）。
+	// 点按状态属于具体形态：切到别的箭头形态后旧箭头必须自动收笔，
+	// 否则残余的待收笔形状会继续把后续左键当成锚点，其他箭头都画不出来。
+	int pendingPenFormKey_{ -1 };
 	// 按下后锁定的控点索引；拖动全程强制使用，避免重探命中把旋转/缩放打断成移动
 	int annotDragIndex{ -1 };
 	// 结束文字编辑后短暂吞掉下一次点选/落笔（失焦可能先于 annotDown）
@@ -284,6 +291,8 @@ protected:
 	ShapeText* ensureShaftText(ShapeBase* host, const std::wstring& text, float px);
 	// 尺寸自带文字：按屏幕 DPI 把线长换算成物理尺寸（cm）；用户双击改过之后不再自动改写
 	std::wstring dimensionTextFor(ShapeBase* host) const;
+	// 点按绘制尺寸标注时同步/刷新线上自动测量文字
+	void updateDimensionPenLabel(ShapeBase* shape);
 	void clearAnnotSelection(bool keepStylePreview = false);
 	// —— 多选：框选 / 组变换 ——
 	bool hasSelectableShapes() const;          // 有没有可被框选的标注（决定要不要起框）

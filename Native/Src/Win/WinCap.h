@@ -260,6 +260,8 @@ public:
 	// 设置页改了「鼠标轨迹效果」：临时叠加状态作废，按新选择来
 	void onTrailEffectChanged();
 	bool adjustMagnifierZoom(int wheelDelta);
+	// 「鼠标模拟」避让用：截图取景放大镜此刻可见时，返回它的屏幕坐标外壳矩形。
+	bool screenshotMagnifierScreenRect(RECT& out) const;
 	// 有没有未撤销的标注：长截图导出时用来判断能否跳过整张合成（省一次上百 MB 的拷贝）
 	bool hasAnnotShapes() const;
 	// 有没有"真正的标注"：视口滤镜（水印 / 包浆 / 高亮）是"开启的功能"，不算标注。
@@ -620,7 +622,7 @@ private:
 	void paintGuideLines(ID2D1DeviceContext* ctx);
 	ID2D1Bitmap1* ensureCursorBitmap();               // 延迟建光标位图（paintCursor / 单击放大共用）
 	ID2D1SolidColorBrush* ensureMouseFxBrush();       // 轨迹/波纹共用笔刷（颜色变了才重建）
-	struct MouseClickFx { POINT pt; ULONGLONG t; };
+	struct MouseClickFx { POINT pt; ULONGLONG t; int button{ 0 }; UINT32 color{ 0 }; };
 	LaserStroke::Trail mouseTrail_;
 	std::vector<MouseClickFx> mouseClicks_;
 	// 鼠标按键沿检测（左/右/中）：16ms 轮询，不依赖全局鼠标钩子是否安装成功

@@ -1,12 +1,16 @@
 #include "pch.h"
 #include "App.h"
 #include "RunLog.h"
+#ifdef SNOWAIR_SELFTEST
 #include "SelfTest.h"
+#endif
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPTSTR lpCmdLine, _In_ int nCmdShow)
 {
+#ifdef SNOWAIR_SELFTEST
     // 无窗口自检：不初始化 App / 图形设备
     if (std::wstring(GetCommandLineW()).find(L"--selftest") != std::wstring::npos)
         return RunSelfTest();
+#endif
     // 运行日志先起来：启动阶段（读配置 / 单实例 / 自启接管）出问题也要有记录
     RunLog::init();
     App::init();

@@ -16,6 +16,7 @@
 #include "ImageEditMerge.h"
 #include "ImageEditColorPopup.h"
 #include "WinImageEdit.h"
+#include "KeySimManager.h"
 #include "../Shape/ShapeBase.h"
 #include "../Tool/IconCodes.h"
 #include "../Tool/ToolbarTheme.h"
@@ -213,6 +214,10 @@ WinImageEdit::WinImageEdit() : Ling::WinBase()
             auto* app = Ling::App::get();
             if (app && app->windows.empty()) {
                 Ling::D2D::dispose();
+                SetProcessWorkingSetSize(GetCurrentProcess(),
+                    static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            }
+            else if (KeySimManager::get().isOnlyBadgeWindow()) {
                 SetProcessWorkingSetSize(GetCurrentProcess(),
                     static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
             }

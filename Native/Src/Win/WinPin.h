@@ -36,6 +36,7 @@ public:
 	// 水印/包浆/高亮都从这里取内容矩形，不再用“整张 screenImg”冒充内容本身。
 	D2D1_RECT_F annotContentRect() const override;
 	float annotContentCornerRadius() const override { return contentCornerRadius_; }
+	bool annotShapeClip(D2D1_RECT_F& rect, float& radius) const override;
 	void copyToClipboard();
 	void saveToFile();
 	// 接管从截图/其它宿主克隆来的矢量标注，并把标注坐标系平移到本贴图的底图像素坐标。
@@ -179,6 +180,11 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer;                    // 圆角裁剪层（边框开启且圆角>0）
 	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;  // 与边框外缘一致的圆角形状
 	float clipGeoW{ -1.f }, clipGeoH{ -1.f }, clipGeoRad{ -1.f };    // clipGeo 对应的窗口尺寸/圆角（变了才重建）
+	// 标注层的真实内容裁剪（只包住 paintShapes，边框/悬停按钮在它外面画）
+	Microsoft::WRL::ComPtr<ID2D1Layer> shapeClipLayer;
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> shapeClipGeo;
+	D2D1_RECT_F shapeClipGeoRect_{};
+	float shapeClipGeoRad{ -1.f };
 	// screenImg 是“展示用底图”，可能含导出效果加出的透明阴影边；这里才是实际图像内容。
 	// 两者都在底图像素坐标里，只差一个裁切矩形，不再另建一套 DPI/缩放坐标。
 	D2D1_RECT_F contentRect_{};

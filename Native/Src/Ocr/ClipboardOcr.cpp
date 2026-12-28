@@ -263,7 +263,7 @@ struct ClipboardOcr::Impl {
 	// 只装了标准（或只装了轻量）时也能用，不再硬编码只认轻量。
 	static std::vector<OcrPackVariant> installedVariants()
 	{
-		OcrPackVariant pref = OcrPackVariant::Tiny;
+		OcrPackVariant pref = OcrPackVariant::Small;
 		if (auto* s = Setting::get()) pref = OcrPack::clampVariant(s->getOcrPackVariant());
 		const OcrPackVariant other = pref == OcrPackVariant::Tiny
 			? OcrPackVariant::Small : OcrPackVariant::Tiny;

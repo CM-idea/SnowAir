@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "AnnotCursor.h"
 #include "../Win/DibUtil.h"
+#include "../Tool/IconCodes.h"
 #include <wincodec.h>
 #include <unordered_map>
 #include <vector>
@@ -11,9 +12,11 @@ using Microsoft::WRL::ComPtr;
 namespace AnnotCursor {
 namespace {
 
-// 图标字体里的四角旋转字形：左上 / 右上 / 右下 / 左下旋转
-// 按角槽位取值：slot 0..3 = TL / TR / BR / BL
-constexpr wchar_t kGlyph[4] = { L'\ue667', L'\ue668', L'\ue669', L'\ue66a' };
+// 所有角共用「右上旋转」字形；其余三个方向由现场旋转得到。
+// 按角槽位（0..3 = TL / TR / BR / BL）补基础角度，使最终朝向与原四角字形一致。
+constexpr float kTwoPi = 6.283185307179586f;
+constexpr float kCornerBaseAngle[4]{
+	kTwoPi * 0.75f, 0.f, kTwoPi * 0.25f, kTwoPi * 0.5f };
 
 // 角序号（0/2/4/6）→ 角槽位（0..3）
 int cornerSlot(int corner)
@@ -27,7 +30,6 @@ int cornerSlot(int corner)
 }
 
 constexpr int kAngleSteps = 24;                              // 15° 一档：够顺滑，缓存也有界
-constexpr float kTwoPi = 6.283185307179586f;
 // 位图按系统光标尺寸（通常 32×32），但字形只画这么点：
 // 图标字形的 em 盒几乎撑满字号，按 1.0 画会比系统光标胖一圈
 constexpr float kGlyphScale = 0.60f;                         // 32px 位图 → 字形约 19px
@@ -134,7 +136,7 @@ HCURSOR glyph(wchar_t code, float angleRad)
 
 HCURSOR rotate(int corner, float angleRad)
 {
-	return glyph(kGlyph[cornerSlot(corner)], angleRad);
+	return glyph(Icon::RotateNE[0], angleRad + kCornerBaseAngle[cornerSlot(corner)]);
 }
 
 } // namespace AnnotCursor

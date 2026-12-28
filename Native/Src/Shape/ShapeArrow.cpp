@@ -40,23 +40,41 @@ ShapeArrow::~ShapeArrow()
 
 bool ShapeArrow::penBegin(float x, float y)
 {
-	// 除趣味箭头外都支持"单击落点、逐点连成曲线"；
-	// 趣味箭头带手绘圈，只能两点拖拽；尺寸（标注）走自己的三点式
-	if (isDimension_) return false;
-	if (headStyle == ToolSub::ArrowFun) return false;
 	poly.endDrag();
 	poly.linkStart = ArrowLink{};
 	poly.linkEnd = ArrowLink{};
-	poly.pen = true;
 	poly.penStraight.clear();
 	poly.penPreview = false;
+	if (headStyle == ToolSub::ArrowFun || isDimension_) {
+		// 趣味箭头、标注（尺寸）箭头固定 A → B 两点、一次成型：不使用钢笔多点；
+		// 先只落 A，预览阶段把 B 临时放到鼠标处，第二次左键确定 B 并由宿主自动收笔。
+		poly.pen = false;
+		poly.pts.assign(1, D2D1::Point2F(x, y));
+		twoPointClickActive_ = true;
+		twoPointClickFinish_ = false;
+		twoPointClickStart_ = D2D1::Point2F(x, y);
+		creating = false;
+		rebuild();
+		return true;
+	}
+	poly.pen = true;
 	poly.pts.assign(1, D2D1::Point2F(x, y));
 	creating = false;
+	rebuild();
 	return true;
 }
 
 void ShapeArrow::penAddPoint(float x, float y, bool straight)
 {
+	if (!poly.pen && twoPointClickActive_) {
+		// 第二次左键就是 B 点：按拖拽绘制相同的收尾步骤（最短长度约束）成型。
+		poly.syncFromEnds(twoPointClickStart_.x, twoPointClickStart_.y, x, y);
+		twoPointClickFinish_ = true;
+		ensureMinLength();
+		ShapeLink::sync(win, poly);
+		rebuild();
+		return;
+	}
 	if (!poly.pen || poly.pts.empty()) return;
 	// 落点与预览共用同一套死区：按下瞬间指针与最后一帧预览的微小偏差被吸收，
 	// 落下的坐标就是屏幕上已经成型的那条曲线，不会因这一点偏差重解
@@ -68,17 +86,34 @@ void ShapeArrow::penAddPoint(float x, float y, bool straight)
 	poly.pts.push_back(D2D1::Point2F(x, y));
 	poly.penStraight.push_back(straight);
 	poly.penPreview = false;
+	rebuild();
 }
 
 void ShapeArrow::penPreviewPoint(float x, float y, bool straight)
 {
+	if (!poly.pen && twoPointClickActive_) {
+		poly.syncFromEnds(twoPointClickStart_.x, twoPointClickStart_.y, x, y);
+		rebuild();
+		return;
+	}
 	if (!poly.pen || poly.pts.empty()) return;
 	poly.penUpdatePreview(x, y, straight, win->dpi);
+	rebuild();
 }
 
 void ShapeArrow::penClearPreview()
 {
+	if (twoPointClickActive_) return;   // A→B 预览的 B 由第二下点击替换，不在收笔时清掉
 	poly.penPreview = false;
+	rebuild();
+}
+
+void ShapeArrow::penFinish()
+{
+	if (!twoPointClickActive_) return;
+	twoPointClickActive_ = false;
+	twoPointClickFinish_ = false;
+	rebuild();
 }
 
 // 二次选中后修改样式时，仅应用属性（线宽 / 虚线 / 圆头）。
@@ -245,8 +280,11 @@ void ShapeArrow::ensureStrokeStyle()
 void ShapeArrow::makeBigPath()
 {
 	bigPath.Reset();
-	if (poly.pts.size() < 2) return;
-	const auto outline = ArrowPolyState::buildBigArrowPolygon(poly.pts, arrowSize());
+	// 点按落笔时用钢笔采样点（含当前预览点），既跟上鼠标也沿锚点解出的曲线走；
+	// 普通两点拖拽保持原来的直线轮廓，不受曲线开关影响。
+	const auto pts = poly.pen ? poly.renderPoints() : poly.pts;
+	if (pts.size() < 2) return;
+	const auto outline = ArrowPolyState::buildBigArrowPolygon(pts, arrowSize());
 	if (outline.size() < 3) return;
 	auto d2d = Ling::D2D::get();
 	d2d->d2dFactory->CreatePathGeometry(bigPath.ReleaseAndGetAddressOf());

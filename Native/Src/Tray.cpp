@@ -7,6 +7,7 @@
 #include "Lang.h"
 #include "Win/WinCap.h"
 #include "Win/WinSetting.h"
+#include "Win/KeySimManager.h"
 #include "Win/WinImageEdit.h"
 #include "Win/WinClipboard.h"
 #include "Win/WinQuickTranslate.h"
@@ -239,7 +240,13 @@ private:
 	void trimIdleGraphics()
 	{
 		auto* app = Ling::App::get();
-		if (!app || !app->windows.empty()) return;
+		if (!app) return;
+		if (!app->windows.empty()) {
+			if (!KeySimManager::get().isOnlyBadgeWindow()) return;
+			// 只有常驻的鼠标状态图标：设备要留着显示图标，但闲页可以回收。
+			SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+			return;
+		}
 		Ling::D2D::dispose();
 		SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 	}

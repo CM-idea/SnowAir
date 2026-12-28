@@ -188,6 +188,7 @@ namespace MagnifierDraw
 	{
 		POINT screenPt{};
 		ULONGLONG t{ 0 };
+		UINT32 color{ 0 };   // 0 = 沿用整层 color；非 0 时该次波纹单独用这个 RGBA
 	};
 	// WinCap 的单击层被排除在桌面捕获外；采集侧用这份状态在镜头之后补画。
 	struct ClickOverlayFrame
@@ -211,13 +212,14 @@ namespace MagnifierDraw
 		if (!state.enabled || w <= 0 || h <= 0 || dst.size() < (size_t)w * h * 4) return;
 		const ULONGLONG now = GetTickCount64();
 		if (state.ripple) {
-			const BYTE b = (BYTE)((state.color >> 8) & 0xFFu);
-			const BYTE g = (BYTE)((state.color >> 16) & 0xFFu);
-			const BYTE r = (BYTE)((state.color >> 24) & 0xFFu);
 			for (const auto& fx : state.clicks) {
 				if (now < fx.t) continue;
 				const ULONGLONG age = now - fx.t;
 				if (age >= MouseFx::rippleLifeMs) continue;
+				const UINT32 rgba = fx.color ? fx.color : state.color;
+				const BYTE b = (BYTE)((rgba >> 8) & 0xFFu);
+				const BYTE g = (BYTE)((rgba >> 16) & 0xFFu);
+				const BYTE r = (BYTE)((rgba >> 24) & 0xFFu);
 				const float k = (float)age / (float)MouseFx::rippleLifeMs;
 				const float radius = MouseFx::rippleRadius(k) * state.dpi;
 				const float thickness = MouseFx::rippleWidth(k) * state.dpi;

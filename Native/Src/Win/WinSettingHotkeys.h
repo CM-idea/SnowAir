@@ -45,7 +45,5 @@ private:
 	bool delayTextSync{ false };
 	winrt::event_token onMouseMoveToken{};
 	winrt::event_token onMouseWheelToken{};
-	winrt::event_token onMouseDownToken, onKeyDownToken, onKeyUpToken, onTimerToken, onBlurToken;
-	// 与 TextBox(0x4200+) 错开，避免同窗口定时器 id 冲突
-	static constexpr UINT kSpinnerTimerId{ 0x5000 };
+	winrt::event_token onMouseDownToken, onKeyDownToken, onKeyUpToken, onBlurToken;
 };

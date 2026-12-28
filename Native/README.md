@@ -32,6 +32,24 @@ SnowAir Lite 本体以 **Apache License 2.0** 开源；运行依赖定制版 Lin
 
 需要运行请使用 [Releases](https://github.com/CM-idea/SnowAir/releases) 中的 `SnowAir-Lite.exe`。
 
+### 本地自检构建
+
+正式 Release 不再内嵌 `SelfTest.cpp`，也不再响应 `--selftest`。本地需要跑自检时，
+用同一个工程加 `SnowAirSelfTest=true` 另出一份测试 exe（输出到 `x64\ReleaseSelfTest\`，不会覆盖发布版）：
+
+```text
+MSBuild.exe Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SnowAirSelfTest=true /m
+Native\x64\ReleaseSelfTest\SnowAir-selftest.exe --selftest
+```
+
+自检日志写在测试 exe 同目录的 `SnowAir-selftest.log`；正常启动的用户运行日志仍在 `%LocalAppData%\SnowAir\Logs\`，两者互不影响。
+
+### 语言包
+
+`Src/Res/lang.zh-CN.json`、`lang.en-US.json` 明文是唯一可编辑源文件，始终保留在本地。
+编译资源前 `tools/pack-lang.ps1` 会无损压成同目录的 `*.json.xpress`（SLZ1 头 + Windows XPRESS），
+只有压缩版嵌进 exe；运行时由 `Lang::loadBuiltinJson` 解压回原始字节再解析。修改明文后直接重新构建即可，脚本会自动重打包并触发资源重编。
+
 ## 命令行
 
 不带参数启动时**只挂托盘图标待命**，不会自动进入截图模式：

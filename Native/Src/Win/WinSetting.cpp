@@ -14,6 +14,7 @@
 #include "../Util.h"
 #include "../RunLog.h"
 #include "WinSetting.h"
+#include "KeySimManager.h"
 #include "SettingTheme.h"
 #include "SettingWidgets.h"
 #include "WinClipboard.h"
@@ -61,6 +62,11 @@ WinSetting::WinSetting() : Ling::WinBase()
 			auto* app = Ling::App::get();
 			if (app && app->windows.empty()) {
 				Ling::D2D::dispose();
+				SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+			}
+			else if (KeySimManager::get().isOnlyBadgeWindow()) {
+				// 全局鼠标状态图标常驻时 D2D 设备还要留着画图标；但设置页关闭后仍应把
+				// 工作集里的闲页换出去，避免“开启图标后关设置页内存不回落”。
 				SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 			}
 			});

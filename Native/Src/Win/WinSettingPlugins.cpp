@@ -824,7 +824,7 @@ void WinSettingPlugins::build()
 	auto ocr = makePack(cardsHost, Lang::get(L"setting.plugOcrTitle"), Lang::get(L"setting.plugOcrDesc"));
 	ocrBadgeRow = ocr.badgeRow;
 	ocrProgress = ocr.progress;
-	ocrVariantIdx = Setting::get() ? Setting::get()->getOcrPackVariant() : 0;
+	ocrVariantIdx = Setting::get() ? Setting::get()->getOcrPackVariant() : 1;
 	{
 		auto* sel = SettingUi::selectDdl(ocr.titleRow,
 			{ Lang::get(L"setting.plugOcrTiny"), Lang::get(L"setting.plugOcrSmall") },

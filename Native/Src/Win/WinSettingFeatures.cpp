@@ -1954,7 +1954,7 @@ void WinSettingFeatures::buildQuickFloat(Ling::Node* p)
 
 
 // 其他功能：顺序按用户指定 —— 功能提示 / 快捷键提示 / 静默截图 / 记忆工具样式 /
-// 全屏参考线 / 全屏停用热键 / 以图片复制 / 图片自动识别 / 保存窗口名 / 截图回溯。
+// 全屏参考线 / 全屏停用热键 / 以图片复制 / 图片自动识别 / 保存窗口名 / 鼠标状态模拟 / 截图回溯。
 // 剪切板 / 浮窗尺寸 / 悬停预览相关项在「快捷浮窗」。
 void WinSettingFeatures::buildOther(Ling::Node* p)
 {
@@ -2027,7 +2027,7 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		L"setting.clipboardAutoOcrTip");
 	SettingUi::grid2Cells(grid);
 
-	// 最末一行：左「保存窗口名」，右「截图回溯」
+	// 倒数第二行：左「保存窗口名」，右「鼠标状态模拟」
 	{
 		auto* rowLast = halfRow(p);
 		rowLast->setMarginTop(SettingTheme::optionGap);
@@ -2036,88 +2036,106 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 			[] { return Setting::get()->getSaveWindowName(); },
 			[](bool on) { Setting::get()->setSaveWindowName(on); }, {},
 			L"setting.saveWindowNameTip");
-		// 10. 截图回溯
-		{
-			auto r = SettingUi::optionRow(halfCol(rowLast, true), Lang::get(L"setting.captureTrail"), L"", true,
-				SettingTheme::ctrlH, Lang::get(L"setting.captureTrailTip"));
-			r.row->setMarginBottom(0.f);
-			const std::vector<std::wstring> labels{
-				Lang::get(L"setting.captureTrailNone"),
-				Lang::get(L"setting.captureTrail3"),
-				Lang::get(L"setting.captureTrail5"),
-				Lang::get(L"setting.captureTrail10"),
-				Lang::get(L"setting.captureTrailCustom"),
-				Lang::get(L"setting.captureTrailUnlimited") };
-			const std::vector<int> values{ 0, 3, 5, 10, -2, -1 };
-			const auto init = trailDdlState(Setting::get()->getCaptureTrailDepth(), values, labels);
-			const int cur = init.first;
-			const std::wstring currentDisplay = init.second;
-			const std::wstring display = cur >= 0 ? L"" : currentDisplay;
-			auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
-			auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
-				[this, values, labels, ddlHolder](int i, const std::wstring&) {
-					if (i < 0 || i >= (int)values.size()) return;
-					const int v = values[i];
-					if (v == -2) {
-						// 下拉弹层自己会收回；排到当前事件之后再开输入卡片。
-						// 用当前设置实时算显示：取消 / 输入 0 时回到最新的值，而不是建页时的旧值。
-						const auto live = trailDdlState(
-							Setting::get()->getCaptureTrailDepth(), values, labels);
-						if (*ddlHolder) {
-							SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
-							SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
-						}
-						auto weak = this->getWeakThis();
-						if (auto* app = Ling::App::get()) {
-							app->dq.TryEnqueue([this, weak, ddlHolder, live, values, labels]() {
-								if (!weak.lock()) return;
-								showTrailDepthDialog(
-									[ddlHolder, values, labels](int n) {
-										if (!*ddlHolder) return;
-										if (n == 0) {
-											SettingUi::setSelectDdlCurrent(*ddlHolder, 0);
-											SettingUi::setSelectDdlDisplay(
-												*ddlHolder, Lang::get(L"setting.captureTrailNone"));
+		// 10. 鼠标状态模拟：全局开启 / 场景开启 / 关闭（默认关闭）
+		auto* keyCol = halfCol(rowLast, true);
+		SettingUi::selectRow(keyCol, Lang::get(L"setting.keySimulation"), L"", {
+				Lang::get(L"setting.keySimGlobal"),
+				Lang::get(L"setting.keySimScene"),
+				Lang::get(L"setting.keySimOff") },
+			Setting::get()->getKeySimulationMode(),
+			[this](int i, const std::wstring&) {
+				Setting::get()->setKeySimulationMode(i);
+				this->syncRestoreState();
+			}, true, Lang::get(L"setting.keySimulationTip"));
+		// optionRow 默认带一段 optionGap 的底边距；格子布局里这段由外层行间距负责。
+		// 不归零会和下一行（截图回溯）的 marginTop 叠加，出现双倍行距。
+		if (!keyCol->children.empty()) keyCol->children.front()->setMarginBottom(0.f);
+	}
+
+	// 最后一行只放左半栏：截图回溯（与鼠标状态模拟互换位置，不拉成整行）
+	{
+		auto* rowTrail = halfRow(p);
+		rowTrail->setMarginTop(SettingTheme::optionGap);
+		// 11. 截图回溯
+		auto r = SettingUi::optionRow(halfCol(rowTrail, false), Lang::get(L"setting.captureTrail"), L"", true,
+			SettingTheme::ctrlH, Lang::get(L"setting.captureTrailTip"));
+		r.row->setMarginBottom(0.f);
+		const std::vector<std::wstring> labels{
+			Lang::get(L"setting.captureTrailNone"),
+			Lang::get(L"setting.captureTrail3"),
+			Lang::get(L"setting.captureTrail5"),
+			Lang::get(L"setting.captureTrail10"),
+			Lang::get(L"setting.captureTrailCustom"),
+			Lang::get(L"setting.captureTrailUnlimited") };
+		const std::vector<int> values{ 0, 3, 5, 10, -2, -1 };
+		const auto init = trailDdlState(Setting::get()->getCaptureTrailDepth(), values, labels);
+		const int cur = init.first;
+		const std::wstring currentDisplay = init.second;
+		const std::wstring display = cur >= 0 ? L"" : currentDisplay;
+		auto ddlHolder = std::make_shared<Ling::Button*>(nullptr);
+		auto* ddl = SettingUi::selectDdl(r.ctrlBox, labels, cur,
+			[this, values, labels, ddlHolder](int i, const std::wstring&) {
+				if (i < 0 || i >= (int)values.size()) return;
+				const int v = values[i];
+				if (v == -2) {
+					// 下拉弹层自己会收回；排到当前事件之后再开输入卡片。
+					// 用当前设置实时算显示：取消 / 输入 0 时回到最新的值，而不是建页时的旧值。
+					const auto live = trailDdlState(
+						Setting::get()->getCaptureTrailDepth(), values, labels);
+					if (*ddlHolder) {
+						SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+						SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+					}
+					auto weak = this->getWeakThis();
+					if (auto* app = Ling::App::get()) {
+						app->dq.TryEnqueue([this, weak, ddlHolder, live, values, labels]() {
+							if (!weak.lock()) return;
+							showTrailDepthDialog(
+								[ddlHolder, values, labels](int n) {
+									if (!*ddlHolder) return;
+									if (n == 0) {
+										SettingUi::setSelectDdlCurrent(*ddlHolder, 0);
+										SettingUi::setSelectDdlDisplay(
+											*ddlHolder, Lang::get(L"setting.captureTrailNone"));
+									}
+									else if (n < 0) {
+										SettingUi::setSelectDdlCurrent(*ddlHolder, 5);
+										SettingUi::setSelectDdlDisplay(
+											*ddlHolder, Lang::get(L"setting.captureTrailUnlimited"));
+									}
+									else {
+										// 输入的正好是已有档位（3 / 5 / 10）时直接选中该选项，
+										// 不要落成「自定义」。
+										int preset = -1;
+										for (size_t k = 0; k < values.size(); ++k) {
+											if (values[k] == n) { preset = static_cast<int>(k); break; }
 										}
-										else if (n < 0) {
-											SettingUi::setSelectDdlCurrent(*ddlHolder, 5);
-											SettingUi::setSelectDdlDisplay(
-												*ddlHolder, Lang::get(L"setting.captureTrailUnlimited"));
+										if (preset >= 0) {
+											SettingUi::setSelectDdlCurrent(*ddlHolder, preset);
+											SettingUi::setSelectDdlDisplay(*ddlHolder, labels[preset]);
 										}
 										else {
-											// 输入的正好是已有档位（3 / 5 / 10）时直接选中该选项，
-											// 不要落成「自定义」。
-											int preset = -1;
-											for (size_t k = 0; k < values.size(); ++k) {
-												if (values[k] == n) { preset = static_cast<int>(k); break; }
-											}
-											if (preset >= 0) {
-												SettingUi::setSelectDdlCurrent(*ddlHolder, preset);
-												SettingUi::setSelectDdlDisplay(*ddlHolder, labels[preset]);
-											}
-											else {
-												SettingUi::setSelectDdlCurrent(*ddlHolder, -1);
-												SettingUi::setSelectDdlDisplay(
-													*ddlHolder, std::to_wstring(n) + L" 张");
-											}
+											SettingUi::setSelectDdlCurrent(*ddlHolder, -1);
+											SettingUi::setSelectDdlDisplay(
+												*ddlHolder, std::to_wstring(n) + L" 张");
 										}
-									},
-									[ddlHolder, live]() {
-										if (*ddlHolder) {
-											SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
-											SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
-										}
-									});
-							});
-						}
-						return;
+									}
+								},
+								[ddlHolder, live]() {
+									if (*ddlHolder) {
+										SettingUi::setSelectDdlCurrent(*ddlHolder, live.first);
+										SettingUi::setSelectDdlDisplay(*ddlHolder, live.second);
+									}
+								});
+						});
 					}
-					Setting::get()->setCaptureTrailDepth(v);
-					this->syncRestoreState();
-				}, false, {}, display);
-			*ddlHolder = ddl;
-			ddl->setWidth(SettingTheme::dropdownWidth);
-			ddl->setFlexShrink(0.f);
-		}
+					return;
+				}
+				Setting::get()->setCaptureTrailDepth(v);
+				this->syncRestoreState();
+			}, false, {}, display);
+		*ddlHolder = ddl;
+		ddl->setWidth(SettingTheme::dropdownWidth);
+		ddl->setFlexShrink(0.f);
 	}
 }
