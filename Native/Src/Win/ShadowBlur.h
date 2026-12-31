@@ -10,6 +10,12 @@ namespace ShadowBlur {
 	// 阴影外观的唯一参数口径：透明留白与向下偏移都由宽度值统一推导。
 	inline int padding(int shadowWidth) { return std::max(0, shadowWidth) * 2; }
 	inline float offsetY(int shadowWidth) { return std::max(1.f, shadowWidth * 0.15f); }
+	// 单次盒式模糊半径；三次同半径卷积的理论支持半径为 3k，九宫格拉伸的中段必须避开这段圆角影响。
+	inline int kernelRadius(int shadowWidth)
+	{
+		const float sigma = std::max(0.5f, shadowWidth * 0.5f);
+		return std::max(1, (int)std::lround(sigma - 0.5f));
+	}
 
 	struct Bitmap {
 		int width{};
@@ -81,8 +87,7 @@ namespace ShadowBlur {
 
 		// 三次同半径盒式模糊的方差 = k(k+1)，取 k≈sigma-0.5 近似高斯；
 		// 宽度 10 → sigma=5px、k=5，柔和过渡约 15px，固定 pad=20 足够容纳尾部。
-		const float sigma = std::max(0.5f, shadowWidth * 0.5f);
-		const int k = std::max(1, (int)std::lround(sigma - 0.5f));
+		const int k = kernelRadius(shadowWidth);
 		for (int pass = 0; pass < 3; ++pass) boxBlur(buf, tmp, w, h, k);
 
 		out.bgra.resize((size_t)w * h * 4);

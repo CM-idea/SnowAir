@@ -648,10 +648,23 @@ namespace {
     DWORD g_lastClipSeq{ 0 };
     constexpr UINT_PTR kClipPollTimer{ 1 };
     constexpr UINT_PTR kClipDebounceTimer{ 2 };
+    constexpr UINT_PTR kExplorerCopyTimer{ 3 };
     constexpr UINT kClipPollMs{ 1000 };
     // 剪贴板与输入法、设计软件共用：延迟读取，事件和轮询走同一条路径，
     // 不在通知或轮询里直接 OpenClipboard。
     constexpr UINT kClipDebounceMs{ 300 };
+    // 资源管理器 Ctrl+C 兜底：先等它自己的复制命令走完，再确认剪贴板没有被更新。
+    constexpr UINT kExplorerCopyDelayMs{ 120 };
+    struct ExplorerCopyAttempt
+    {
+        bool pending{ false };
+        DWORD clipboardSeq{ 0 };
+        size_t unsupported{ 0 };
+        std::vector<std::wstring> supported;
+        std::wstring sourceApp;
+    };
+    ExplorerCopyAttempt g_explorerCopyAttempt;
+    void onExplorerCopyAttempt(DWORD clipboardSeq);
     // 仅测试用：设置 SNOWAIR_CLIP_PROBE=1 时写 clip-probe 行，用于对比 UI 线程读取 / STA 线程读取的延迟。
     bool clipProbeEnabled()
     {
@@ -1554,6 +1567,18 @@ namespace {
         std::vector<Setting::ClipboardPartInput> parts;
     };
 
+    // 一次复制里可能混着磁盘文件和「此电脑」这类 Shell 命名空间项。后者无法作为
+    // 普通 CF_HDROP 写回，入库前统一剔除；调用方据返回结果决定是否提示。
+    std::vector<std::wstring> supportedClipboardFiles(const std::vector<std::wstring>& files)
+    {
+        std::vector<std::wstring> out;
+        out.reserve(files.size());
+        for (const auto& path : files) {
+            if (Util::isSupportedClipboardFile(path)) out.push_back(path);
+        }
+        return out;
+    }
+
     // 通过 OLE 数据对象读取，避免在读取期间独占系统剪贴板。
     bool readClipboardOle(ClipboardSnapshot& out)
     {
@@ -1731,7 +1756,25 @@ namespace {
         if (blocked) return;
 
         if (snap.hasFiles) {
-            s->addClipboardFiles(snap.files, source.imagePath);
+            const auto supported = supportedClipboardFiles(snap.files);
+            if (supported.empty()) {
+                // 整次复制都是不支持的虚拟项：不写历史，只弹一次错误提示。
+                if (clipProbeEnabled()) {
+                    RunLog::info(wfmt(L"clip-probe: seq=%lu kind=files-unsupported count=%llu",
+                        (unsigned long)result.seq, (unsigned long long)snap.files.size()));
+                }
+                HotkeyToast::notifyText(Lang::get(L"clip.unsupportedFileType"), false);
+                return;
+            }
+            if (supported.size() != snap.files.size()) {
+                // 混合复制：静默丢弃不支持项，其余照常写入历史，不打扰用户。
+                if (clipProbeEnabled()) {
+                    RunLog::info(wfmt(L"clip-probe: seq=%lu kind=files kept=%llu skipped=%llu",
+                        (unsigned long)result.seq, (unsigned long long)supported.size(),
+                        (unsigned long long)(snap.files.size() - supported.size())));
+                }
+            }
+            s->addClipboardFiles(supported, source.imagePath);
         }
         // 文字与图片同时存在（Office 表格、网页、聊天工具常见）：合成**一条**记录，
         // 卡片上带缩略图 —— 点缩略图复制图、点正文复制文字、点卡片其余部分两者一起复制。
@@ -1867,6 +1910,34 @@ namespace {
         g_clipWorkerCv.notify_one();
     }
 
+    // 资源管理器选区含不受支持的 Shell 项时，它自己的复制命令不会更新剪贴板。
+    // 已观察到的候选选区在这里收尾：系统若已经写入（序号变了）就交给正常剪贴板捕获；
+    // 否则只复制/记录支持项，全部不支持时只弹提示。
+    void applyExplorerCopyAttempt()
+    {
+        auto* s = Setting::get();
+        if (!s) return;
+        if (GetClipboardSequenceNumber() != g_explorerCopyAttempt.clipboardSeq) return;
+        if (g_explorerCopyAttempt.unsupported == 0) return;
+        if (g_explorerCopyAttempt.supported.empty()) {
+            RunLog::info(wfmt(L"clipboard: explorer selection all unsupported (%llu item(s))",
+                (unsigned long long)g_explorerCopyAttempt.unsupported));
+            HotkeyToast::notifyText(Lang::get(L"clip.unsupportedFileType"), false);
+            return;
+        }
+        std::vector<std::wstring> files = std::move(g_explorerCopyAttempt.supported);
+        if (!Util::addFilesToClipboard(files)) {
+            RunLog::warn(L"clipboard: explorer selection fallback could not write clipboard");
+            return;
+        }
+        s->addClipboardFiles(files, g_explorerCopyAttempt.sourceApp);
+        s->clipboardContentAdded();
+        RunLog::info(wfmt(L"clipboard: explorer selection kept=%llu skipped=%llu",
+            (unsigned long long)files.size(),
+            (unsigned long long)g_explorerCopyAttempt.unsupported));
+        g_explorerCopyAttempt.sourceApp.clear();
+    }
+
     LRESULT CALLBACK clipboardWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == WM_CLIPBOARDUPDATE) {
@@ -1888,6 +1959,14 @@ namespace {
                 if (clipProbeEnabled()) g_clipProbeNotifyTick = GetTickCount64();
                 takeClipboardSourceSnapshot();
                 SetTimer(hwnd, kClipDebounceTimer, kClipDebounceMs, nullptr);
+            }
+            return 0;
+        }
+        if (msg == WM_TIMER && wp == kExplorerCopyTimer) {
+            KillTimer(hwnd, kExplorerCopyTimer);
+            if (g_explorerCopyAttempt.pending) {
+                g_explorerCopyAttempt.pending = false;
+                applyExplorerCopyAttempt();
             }
             return 0;
         }
@@ -1920,11 +1999,15 @@ namespace {
         if (g_clipWnd) {
             KillTimer(g_clipWnd, kClipPollTimer);
             KillTimer(g_clipWnd, kClipDebounceTimer);
+            KillTimer(g_clipWnd, kExplorerCopyTimer);
             RemoveClipboardFormatListener(g_clipWnd);
             DestroyWindow(g_clipWnd);
             g_clipWnd = nullptr;
             UnregisterClassW(kClipWndClass, GetModuleHandleW(nullptr));
         }
+        g_explorerCopyAttempt.pending = false;
+        g_explorerCopyAttempt.supported.clear();
+        g_explorerCopyAttempt.sourceApp.clear();
         stopClipboardOleWorker();
     }
 }
@@ -2086,6 +2169,7 @@ void Setting::dispose()
 {
     // 先停掉图片自动识别后台线程，避免它在数据库关闭后还来写 searchTags。
     ClipboardOcr::instance().dispose();
+    HotkeyHook::setCopyAttemptObserver({});
     uninstallClipboardWatch();
     if (setting) setting->cancelCaptureDelay();   // 退出后不再迟弹区域截图
     if (setting) setting->closeClipboardDb();   // checkout WAL，退出后只剩单个 clipboard.db
@@ -4070,6 +4154,9 @@ void Setting::reinstallHotkeys(bool retryOnly)
 
     HotkeyHook::setWinDeferred(!winHotkeyKeys.empty());
     HotkeyHook::setBindings(std::move(hookBindings));
+    HotkeyHook::setCopyAttemptObserver([](DWORD clipboardSeq) {
+        onExplorerCopyAttempt(clipboardSeq);
+    });
     // 只有没被 RegisterHotKey 接管的项才需要定时重试注册。
     if (!hotkeyFallbackIds_.empty()) startHotkeyRetry();
     else stopHotkeyRetry();
@@ -4210,8 +4297,52 @@ namespace {
         ClipPin::showFiles(paths);
     }
 
-    // 从某个 shell 文件夹视图里取出选中项的磁盘路径
-    void appendSelectionPaths(IFolderView* folderView, std::vector<std::wstring>& out)
+    struct ExplorerSelection
+    {
+        std::vector<std::wstring> files;
+        size_t unsupported{ 0 };   // 桌面顶层无法作为普通文件写回的 Shell 命名空间项
+    };
+
+    // 压缩包内、搜索结果里的虚拟项也拿不到 SIGDN_FILESYSPATH，但它们通常仍能被
+    // 资源管理器正常复制；只把桌面顶层的「此电脑 / 控制面板 / 回收站」等算作不支持，
+    // 避免 Ctrl+C 兜底误伤那些仍能正常复制的虚拟视图。
+    bool isDesktopNamespaceItem(IShellItem* item)
+    {
+        if (!item) return false;
+        static const std::wstring desktopParsing = [] {
+            PIDLIST_ABSOLUTE pidl = nullptr;
+            if (FAILED(SHGetFolderLocation(nullptr, CSIDL_DESKTOP, nullptr, 0, &pidl)) || !pidl)
+                return std::wstring{};
+            PWSTR name = nullptr;
+            std::wstring out;
+            if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name)
+            {
+                out = name;
+                CoTaskMemFree(name);
+            }
+            CoTaskMemFree(pidl);
+            return out;
+        }();
+        if (desktopParsing.empty()) return false;
+
+        Microsoft::WRL::ComPtr<IShellItem> parent;
+        if (FAILED(item->GetParent(parent.GetAddressOf())) || !parent) return false;
+        PWSTR name = nullptr;
+        std::wstring parentParsing;
+        if (SUCCEEDED(parent->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name)
+        {
+            parentParsing = name;
+            CoTaskMemFree(name);
+        }
+        return !parentParsing.empty()
+            && _wcsicmp(desktopParsing.c_str(), parentParsing.c_str()) == 0;
+    }
+
+    // 从某个 shell 文件夹视图里取出选中项。unsupported 只统计桌面顶层的不支持项；
+    // 普通路径不在这里逐项解析快捷方式，只有确认存在不支持项后才做支持名单过滤，
+    // 避免普通 Ctrl+C 和快速贴屏为每个 .lnk 都走一次 Shell 解析。
+    void appendSelectionPaths(IFolderView* folderView, std::vector<std::wstring>& out,
+        size_t* unsupported = nullptr)
     {
         if (!folderView) return;
         Microsoft::WRL::ComPtr<IShellItemArray> items;
@@ -4227,13 +4358,16 @@ namespace {
                 out.emplace_back(path);
                 CoTaskMemFree(path);
             }
+            else if (unsupported && isDesktopNamespaceItem(item.Get())) {
+                ++*unsupported;
+            }
         }
     }
 
     // 桌面图标选区：桌面不是前台资源管理器窗口，按 SWC_DESKTOP 单独找桌面 shell 视图
-    std::vector<std::wstring> desktopSelection()
+    ExplorerSelection desktopSelectionInfo()
     {
-        std::vector<std::wstring> out;
+        ExplorerSelection out;
         Microsoft::WRL::ComPtr<IShellWindows> windows;
         if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
             IID_PPV_ARGS(windows.GetAddressOf()))) || !windows) return out;
@@ -4255,14 +4389,14 @@ namespace {
         if (FAILED(browser->QueryActiveShellView(view.GetAddressOf())) || !view) return out;
         Microsoft::WRL::ComPtr<IFolderView> folderView;
         if (FAILED(view.As(&folderView)) || !folderView) return out;
-        appendSelectionPaths(folderView.Get(), out);
+        appendSelectionPaths(folderView.Get(), out.files, &out.unsupported);
         return out;
     }
 
     // 资源管理器 / 桌面当前选中的项目
-    std::vector<std::wstring> explorerSelection()
+    ExplorerSelection explorerSelectionInfo()
     {
-        std::vector<std::wstring> out;
+        ExplorerSelection out;
         HWND fg = GetForegroundWindow();
         if (!fg) return out;
         wchar_t cls[64]{};
@@ -4270,7 +4404,7 @@ namespace {
         // 桌面（壁纸 / 图标）也算一次「选中文件」的来源
         if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0
             || _wcsicmp(cls, L"SysListView32") == 0)
-            return desktopSelection();
+            return desktopSelectionInfo();
         if (_wcsicmp(cls, L"CabinetWClass") != 0 && _wcsicmp(cls, L"ExploreWClass") != 0)
             return out;
 
@@ -4303,10 +4437,31 @@ namespace {
             if (FAILED(browser->QueryActiveShellView(view.GetAddressOf())) || !view) continue;
             Microsoft::WRL::ComPtr<IFolderView> folderView;
             if (FAILED(view.As(&folderView)) || !folderView) continue;
-            appendSelectionPaths(folderView.Get(), out);
+            appendSelectionPaths(folderView.Get(), out.files, &out.unsupported);
             break;
         }
         return out;
+    }
+
+    // Ctrl+C 按下时先记住选区；资源管理器自己的复制命令随后若无更新，就由这里兜底。
+    void onExplorerCopyAttempt(DWORD clipboardSeq)
+    {
+        auto* s = Setting::get();
+        if (!s || !g_clipWnd) return;
+        ExplorerSelection selection = explorerSelectionInfo();
+        if (selection.unsupported == 0) return;
+        const HWND fg = GetForegroundWindow();
+        if (!fg) return;
+        const Util::WindowIdentity source = Util::windowIdentity(fg);
+        if (s->isWindowBlacklisted(source.title, source.process, source.description)) return;
+        g_explorerCopyAttempt.pending = true;
+        g_explorerCopyAttempt.clipboardSeq = clipboardSeq;
+        g_explorerCopyAttempt.unsupported = selection.unsupported;
+        g_explorerCopyAttempt.supported = supportedClipboardFiles(selection.files);
+        g_explorerCopyAttempt.sourceApp = source.imagePath;
+        // 新的复制按键覆盖上一次等待；窗口销毁时也会清理。
+        KillTimer(g_clipWnd, kExplorerCopyTimer);
+        SetTimer(g_clipWnd, kExplorerCopyTimer, kExplorerCopyDelayMs, nullptr);
     }
 
     // 前台窗口里拖选的文字：UIA TextPattern 的当前选区（不改动剪贴板）。
@@ -4456,7 +4611,7 @@ namespace {
     void quickPinFromContext()
     {
         // ① 资源管理器选中项（单击选中，不需要复制）
-        auto files = explorerSelection();
+        auto files = explorerSelectionInfo().files;
         if (!files.empty()) { quickPinPaths(files); return; }
         // ② 前台窗口里拖选的文字
         const std::wstring selected = foregroundSelectedText();
@@ -5124,13 +5279,15 @@ std::vector<BYTE> downscaleBgra(const BYTE* src, int sw, int sh, int maxDim, int
 }
 }
 
-void Setting::writeHistoryThumb(const std::wstring& id, int w, int h, const BYTE* bgra)
+void Setting::writeHistoryThumb(const std::wstring& id, int w, int h, const BYTE* bgra,
+	bool premultipliedAlpha)
 {
     if (id.empty() || !bgra || w <= 0 || h <= 0) return;
     int tw = 0, th = 0;
     auto thumbPixels = downscaleBgra(bgra, w, h, kHistoryThumbMax, tw, th);
     if (thumbPixels.empty()) return;
-    Util::saveToFile((getHistoryThumbDir() / (id + L".png")).wstring(), tw, th, thumbPixels.data());
+    Util::saveToFile((getHistoryThumbDir() / (id + L".png")).wstring(), tw, th,
+        thumbPixels.data(), 0, premultipliedAlpha);
 }
 
 std::wstring Setting::ensureHistoryThumb(const std::wstring& id, const std::wstring& srcPath)
@@ -5648,7 +5805,7 @@ std::vector<std::wstring> Setting::getAllHistoryTags()
 // 历史只记真实路径，不再复制一份图像。返回条目 id。
 namespace { std::vector<std::wstring> detectImageSearchTags(int w, int h, const BYTE* bgra); }
 std::wstring Setting::addHistoryFile(const std::wstring& filePath, int width, int height,
-    const std::wstring& source, const std::vector<BYTE>* bgra)
+    const std::wstring& source, const std::vector<BYTE>* bgra, bool premultipliedAlpha)
 {
     if (filePath.empty()) return L"";
     std::error_code ec;
@@ -5672,7 +5829,7 @@ std::wstring Setting::addHistoryFile(const std::wstring& filePath, int width, in
 
     // 落盘时手里已经有像素：顺手生成网格用小图，历史页就不必每次整读原图
     if (bgra && width > 0 && height > 0 && bgra->size() >= (size_t)width * (size_t)height * 4)
-        writeHistoryThumb(it.id, width, height, bgra->data());
+        writeHistoryThumb(it.id, width, height, bgra->data(), premultipliedAlpha);
 
     JsonArray arr;
     arr.Append(historyItemToJson(it));   // 新的排在前面（与 getHistoryItems 的排序一致）
@@ -6274,7 +6431,9 @@ namespace {
             std::error_code ec;
             const std::filesystem::path p(path);
             const auto parent = p.parent_path();
-            if (parent.empty()) return std::filesystem::exists(p, ec);
+            // 盘符根目录（如 D:\）没有文件名，parent 又指向自身；不能拿空文件名到目录里查。
+            // 这类合法路径直接交给文件系统判断，否则复制驱动器后会被当成死行删掉。
+            if (parent.empty() || p.filename().empty()) return std::filesystem::exists(p, ec);
             const std::wstring key = lowerPathKey(parent.lexically_normal().wstring());
             auto found = dirs.find(key);
             if (found == dirs.end()) {
@@ -6288,7 +6447,11 @@ namespace {
                 bool failed = false;
                 for (const auto end = std::filesystem::directory_iterator{}; dit != end; ) {
                     std::error_code fec;
-                    if (dit->is_regular_file(fec))
+                    // 剪贴板文件列表既可能是文件，也可能是文件夹；两者都是有效条目。
+                    // 只收普通文件会把单文件夹记录当死行，在分页刷新时直接删掉。
+                    const bool regular = dit->is_regular_file(fec);
+                    const bool directory = !regular && dit->is_directory(fec);
+                    if (regular || directory)
                         names.insert(lowerPathKey(dit->path().filename().wstring()));
                     dit.increment(ec);
                     if (ec) { failed = true; break; }

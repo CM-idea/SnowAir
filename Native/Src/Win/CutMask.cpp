@@ -1829,7 +1829,10 @@ void CutMask::setRadiusFromSliderX(float x)
 void CutMask::pickShadowColor()
 {
 	auto* cap = castAs<WinCap>(win);
-	if (!cap || !cap->toolSub) return;
+	if (!cap) return;
+	// toolSub 是懒创建的：未选过标注工具时也要能打开投影取色面板
+	cap->ensureHistory();
+	if (!cap->toolSub) return;
 	// 再点同一色块 = 收起；投影色板与标注工具共用同一个自绘取色窗。
 	if (cap->toolSub->externalColorPanelOpen()) {
 		cap->toolSub->closeExternalColorPanel();
@@ -2493,24 +2496,33 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 	if (selShadowW_ <= 0 || adjustHit != MaskHit::None) return;
 	const float w = maskRect.right - maskRect.left;
 	const float h = maskRect.bottom - maskRect.top;
-	const float rad = effectiveRadiusPx(w, h);
+	const float rad = std::clamp(effectiveRadiusPx(w, h), 0.f, (std::min)(w, h) * 0.5f);
 	const float dy = ShadowBlur::offsetY(selShadowW_);
 
-	// 预览与导出共用同一个连续的柔化阴影位图；缓存按内容尺寸/圆角/宽度/颜色失效，
-	// 拖动选区位置不重算，拖边时本来就不画（调整结束后一次重建）。
+	// 预览与导出共用同一个连续的柔化阴影轮廓。选区足够大时只生成一张覆盖圆角与模糊
+	// 支持半径的九宫格母图，绘制时按当前尺寸拉伸中段；母图只随圆角/宽度/颜色变化，
+	// 与选区大小无关。选区本身小于两个圆角+模糊边时退回整张计算，此时面积很小、成本可控。
 	const int ix = (int)std::floor(maskRect.left);
 	const int iy = (int)std::floor(maskRect.top);
 	const int contentW = std::max(1, (int)std::ceil(maskRect.right) - ix);
 	const int contentH = std::max(1, (int)std::ceil(maskRect.bottom) - iy);
 	const int pad = ShadowBlur::padding(selShadowW_);
+	const int margin = 3 * ShadowBlur::kernelRadius(selShadowW_) + 2;
+	const float tileNeed = rad * 2.f + (float)margin * 2.f;
+	const bool slice = (float)contentW >= tileNeed && (float)contentH >= tileNeed;
+	const int refContent = std::max(2, (int)std::ceil(rad * 2.f) + margin * 2 + 2);
+	const int cacheW = slice ? 0 : contentW;
+	const int cacheH = slice ? 0 : contentH;
 	auto* d2d = Ling::D2D::get();
-	if (!selShadowBitmap_ || selShadowCacheW_ != contentW || selShadowCacheH_ != contentH
-		|| selShadowCacheStrength_ != selShadowW_ || std::fabs(selShadowCacheRadius_ - rad) > 0.01f
+	if (!selShadowBitmap_ || selShadowCacheW_ != cacheW || selShadowCacheH_ != cacheH
+		|| selShadowCacheStrength_ != selShadowW_
+		|| std::fabs(selShadowCacheRadius_ - rad) > 0.01f
 		|| selShadowCacheColor_ != selShadowColor_) {
 		selShadowBitmap_.Reset();
 		Ling::Color base(selShadowColor_);
-		auto pixels = ShadowBlur::make(contentW, contentH, pad, rad, dy, selShadowW_,
-			base.r, base.g, base.b, base.a);
+		auto pixels = slice
+			? ShadowBlur::make(refContent, refContent, pad, rad, dy, selShadowW_, base.r, base.g, base.b, base.a)
+			: ShadowBlur::make(contentW, contentH, pad, rad, dy, selShadowW_, base.r, base.g, base.b, base.a);
 		if (pixels.width <= 0 || pixels.height <= 0) return;
 		D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
 			D2D1_BITMAP_OPTIONS_NONE,
@@ -2519,8 +2531,8 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 		d2d->deviceContext->CreateBitmap(D2D1::SizeU((UINT32)pixels.width, (UINT32)pixels.height),
 			pixels.bgra.data(), (UINT32)pixels.width * 4u, &props, selShadowBitmap_.GetAddressOf());
 		if (!selShadowBitmap_) return;
-		selShadowCacheW_ = contentW;
-		selShadowCacheH_ = contentH;
+		selShadowCacheW_ = cacheW;
+		selShadowCacheH_ = cacheH;
 		selShadowCacheStrength_ = selShadowW_;
 		selShadowCacheRadius_ = rad;
 		selShadowCacheColor_ = selShadowColor_;
@@ -2553,10 +2565,38 @@ void CutMask::paintSelShadow(ID2D1DeviceContext* ctx) const
 	const auto oldAA = ctx->GetAntialiasMode();
 	ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 	ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), nullptr);
-	ctx->DrawBitmap(selShadowBitmap_.Get(),
-		D2D1::RectF((float)(ix - pad), (float)(iy - pad),
-			(float)(ix - pad + (int)selShadowBitmap_->GetPixelSize().width),
-			(float)(iy - pad + (int)selShadowBitmap_->GetPixelSize().height)));
+	if (!slice) {
+		ctx->DrawBitmap(selShadowBitmap_.Get(),
+			D2D1::RectF((float)(ix - pad), (float)(iy - pad),
+				(float)(ix - pad + contentW + 2 * pad),
+				(float)(iy - pad + contentH + 2 * pad)));
+	}
+	else {
+		// 九宫格：四角原尺寸，四边沿直边方向拉伸，中心填充；选区或悬停补间改尺寸时只重绘母图。
+		const float refBitmap = (float)(refContent + 2 * pad);
+		const float totalW = (float)(contentW + 2 * pad);
+		const float totalH = (float)(contentH + 2 * pad);
+		const float corner = (float)pad + rad + (float)margin;
+		const float top = (float)pad + dy + rad + (float)margin;
+		const float bottom = (float)pad - dy + rad + (float)margin;
+		const float centerDstW = std::max(0.f, totalW - 2.f * corner);
+		const float centerDstH = std::max(0.f, totalH - top - bottom);
+		const float originX = (float)(ix - pad);
+		const float originY = (float)(iy - pad);
+		const float srcX[4]{ 0.f, corner, refBitmap - corner, refBitmap };
+		const float srcY[4]{ 0.f, top, refBitmap - bottom, refBitmap };
+		const float dstX[4]{ originX, originX + corner, originX + corner + centerDstW, originX + totalW };
+		const float dstY[4]{ originY, originY + top, originY + top + centerDstH, originY + totalH };
+		for (int row = 0; row < 3; ++row) {
+			if (dstY[row + 1] - dstY[row] <= 0.01f) continue;
+			for (int col = 0; col < 3; ++col) {
+				if (dstX[col + 1] - dstX[col] <= 0.01f) continue;
+				const D2D1_RECT_F src{ srcX[col], srcY[row], srcX[col + 1], srcY[row + 1] };
+				const D2D1_RECT_F dst{ dstX[col], dstY[row], dstX[col + 1], dstY[row + 1] };
+				ctx->DrawBitmap(selShadowBitmap_.Get(), dst, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+			}
+		}
+	}
 	ctx->PopLayer();
 	ctx->SetAntialiasMode(oldAA);
 }

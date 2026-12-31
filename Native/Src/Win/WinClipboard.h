@@ -90,6 +90,8 @@ private:
 	bool InBuiltinCategory(const Entry& item, int builtin) const;
 	bool MatchesQuery(const Entry& item, const std::wstring& needleLower) const;
 	bool CopyItem(const Entry& item);
+	int InternalItemCount(const Entry& item) const;
+	bool CopyEntryItem(const Entry& item, size_t index);
 	// 分区输出：part 0 = 整体（文字 + 图），1 = 只要文字，2 = 只要图。
 	// 只有「文字条目附带一张图」才有分区，其余条目一律按整体处理。
 	bool CopyItemPart(const Entry& item, int part);
@@ -106,7 +108,7 @@ private:
 	// 有些接收端一次粘贴只认图片或只认文字，分开两次粘两边都能收到。
 	void BeginPaste(int secondShown = -1, std::vector<int> secondParts = {});
 	void PasteShown(int shownIndex, bool flash = true);
-	void PasteShownPart(int shownIndex, int part);
+	void PasteShownPart(int shownIndex, int part, bool flash = true);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
 	// 卡片内容的点击入口：单击输出模式下直接输出；双击输出模式下判断双击输出还是单击切换临时预览。
 	// part 0 = 整体，1 = 文字，2 = 图片；line >= 0 表示点中色值行。
@@ -232,6 +234,7 @@ private:
 	// 搜索防抖到点时真正执行查询；回车 / 点击卡片前也会先调一次，保证用的是最新关键词
 	void FlushPendingQuery();
 	void MoveSelection(int delta);
+	bool MoveInternalSelection(int delta);
 	// 方向键 / Home / End 选中的条目：显示绿色描边并启动自动退出定时器。
 	void SetKeyboardSelection(int index);
 	// 退出键盘选中。restoreHover=true 时把选中项交还给鼠标当前悬停的卡片。
@@ -262,6 +265,10 @@ private:
 	void DrawIconGlyph(ID2D1DeviceContext* ctx, const wchar_t* glyph,
 		const D2D1_RECT_F& rect, ID2D1Brush* brush, float size);
 	ID2D1Bitmap* ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path, int& outW, int& outH);
+	// .lnk 按真实目标判断类型/画缩略图；原始名称仍用于显示。结果按快捷方式路径缓存。
+	std::wstring ResolvedFileTarget(const std::wstring& path);
+	// 复制文件列表前把有效快捷方式替换成目标路径，避免把无用的 .lnk 本体贴出去。
+	std::vector<std::wstring> ResolvedFileList(const std::vector<std::wstring>& paths);
 	// 来源应用图标（按 exe 路径缓存；取不到返回 nullptr）
 	ID2D1Bitmap* SourceIconFor(ID2D1DeviceContext* ctx, const std::wstring& path);
 
@@ -452,6 +459,7 @@ private:
 	// 清空搜索词后恢复到用户原来的位置（见 RefreshForQueryChange）。
 	float preSearchScrollY_{ -1.f };
 	int sel_{ -1 };
+	int selItem_{ -1 };                // 当前键盘选中的卡内项目下标（-1 = 整卡）
 	int hover_{ -1 };
 	bool pastePending_{ false };      // 已排好一次 Ctrl+V，等前台窗口切过去再发
 	int pasteRetries_{ 0 };          // 前台仍是面板时的重试次数（有限次，超时放弃）
@@ -461,6 +469,7 @@ private:
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
 	int copiedShown_{ -1 };           // 刚复制过的行（绿描边，1.2s 后清掉）
+	int copiedItem_{ -1 };            // 刚复制的卡内单项（>=0 时只闪该项；-1 = 整卡）
 	bool keyboardSelActive_{ false }; // 方向键选中（绿色实心描边；闲置后自动退出）
 	int hoverAction_{ 0 };            // 0 无 / 1 复制 / 2 收藏 / 3 置顶 / 4 删除
 	int hoverChip_{ -1 };
@@ -564,6 +573,11 @@ private:
 	std::vector<D2D1_RECT_F> rowPartRects_;
 	std::vector<int> rowPartOwners_;
 	std::vector<int> rowPartIndices_;
+	// 多文件/多图卡的单个项目命中区（缩略图与文件名的实际范围）：
+	// 点中只输出这一项，点卡片其余空白仍输出整卡。
+	std::vector<D2D1_RECT_F> rowFileItemRects_;
+	std::vector<int> rowFileItemOwners_;
+	std::vector<int> rowFileItemIndices_;
 	// 色值卡里的两行（HEX / RGB）：点哪行就输出哪一行的格式
 	std::vector<D2D1_RECT_F> colorLineRects_;
 	std::vector<std::wstring> colorLineTexts_;
@@ -634,6 +648,7 @@ private:
 		int height{ 0 };
 	};
 	std::unordered_map<std::wstring, ThumbEntry> thumbs_;
+	std::unordered_map<std::wstring, std::wstring> resolvedFileTargets_;
 	std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> sourceIcons_;   // 来源应用图标
 
 	Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;

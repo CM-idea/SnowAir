@@ -8114,10 +8114,10 @@ void WinCap::saveToFile(bool keepOpen)
         if (!keepOpen) close();
         return;
     }
-    if (Util::saveToFile(path, cw, ch, pixels.data())) {
+    if (Util::saveToFile(path, cw, ch, pixels.data(), 0, true)) {
         const ULONGLONG savedAt = GetTickCount64();
         Util::rememberSaveDir(false, path);
-        Setting::get()->addHistoryFile(path, cw, ch, L"capture", &pixels);
+        Setting::get()->addHistoryFile(path, cw, ch, L"capture", &pixels, true);
         RunLog::info(wfmt(L"output: manual save size=%dx%d save=%llu history=%llums total=%llums",
             cw, ch, (unsigned long long)(savedAt - probeStart),
             (unsigned long long)(GetTickCount64() - savedAt),
@@ -8283,15 +8283,15 @@ void WinCap::finishImageCopy(std::vector<BYTE>& pixels, int cw, int ch, bool kee
     std::wstring saved;
     const ULONGLONG saveStart = GetTickCount64();
     if (saveFile)
-        saved = useFocusedWindowSaveName() ? Util::saveFocusedWindowCapture(pixels, cw, ch)
-                                           : Util::saveCompletedCapture(pixels, cw, ch, focusAppName_);
+        saved = useFocusedWindowSaveName() ? Util::saveFocusedWindowCapture(pixels, cw, ch, true)
+                                           : Util::saveCompletedCapture(pixels, cw, ch, focusAppName_, true);
     const ULONGLONG savedAt = GetTickCount64();
     const ULONGLONG clipStart = savedAt;
     if (!saved.empty() && copyAsFile) Util::addFileToClipboard(saved);
     else if (!saved.empty() && cutFile) Util::addFileToClipboardCut(saved);
     else Util::saveToClipboard(cw, ch, pixels.data(), false, true);
     const ULONGLONG clipDone = GetTickCount64();
-    if (!saved.empty()) st->addHistoryFile(saved, cw, ch, L"capture", &pixels);
+    if (!saved.empty()) st->addHistoryFile(saved, cw, ch, L"capture", &pixels, true);
     const ULONGLONG historyDone = GetTickCount64();
     RunLog::info(wfmt(L"output: file ready size=%dx%d save=%llu clipboard=%llu history=%llu total=%llums",
         cw, ch, (unsigned long long)(savedAt - saveStart),
@@ -8328,7 +8328,7 @@ void WinCap::saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, boo
         const ULONGLONG workerStart = GetTickCount64();
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(hr)) return;
-        const bool ok = Util::saveToFile(path, cw, ch, px->data());
+        const bool ok = Util::saveToFile(path, cw, ch, px->data(), 0, true);
         const ULONGLONG savedAt = GetTickCount64();
         CoUninitialize();
         RunLog::info(wfmt(L"output: background save %s %s encodeWrite=%llums sinceAction=%llums",
@@ -8342,7 +8342,7 @@ void WinCap::saveImageInBackground(std::vector<BYTE> pixels, int cw, int ch, boo
         app->dq.TryEnqueue([path, cw, ch, px, savedAt, actionStart]() {
             const ULONGLONG historyStart = GetTickCount64();
             if (auto* s = Setting::get())
-                s->addHistoryFile(path, cw, ch, L"capture", px.get());
+                s->addHistoryFile(path, cw, ch, L"capture", px.get(), true);
             const ULONGLONG historyDone = GetTickCount64();
             RunLog::info(wfmt(L"output: background ready size=%dx%d queue=%llums history=%llums total=%llums",
                 cw, ch, (unsigned long long)(historyStart - savedAt),
@@ -8393,10 +8393,10 @@ void WinCap::closeByUser()
                 // 焦点窗口会话 + 开着「保存窗口名」：固定「焦点窗口_<时间>」；
                 // 否则照旧走「自动保存文件名格式」
                 const auto path = useFocusedWindowSaveName()
-                    ? Util::saveFocusedWindowCapture(pixels, cw, ch)
-                    : Util::quietSaveCapture(pixels, cw, ch, focusAppName_);
+                    ? Util::saveFocusedWindowCapture(pixels, cw, ch, true)
+                    : Util::quietSaveCapture(pixels, cw, ch, focusAppName_, true);
                 if (!path.empty()) {
-                    s->addHistoryFile(path, cw, ch, L"autosave", &pixels);
+                    s->addHistoryFile(path, cw, ch, L"autosave", &pixels, true);
                     savedOk = true;
                 }
             }

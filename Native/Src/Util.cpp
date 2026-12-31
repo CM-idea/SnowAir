@@ -324,9 +324,19 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append,
 	// 都能粘；不再生成 PNG 和 24bpp 两份大副本。
 	// 但这份 32bpp CF_DIB 是 BI_RGB（不是带 alpha 的 V5），很多接收端忽略第 4 字节，
 	// 半透明圆角/投影会被当成黑色。画面真有非不透明像素时改走完整路径：
-	// 保住 PNG / CF_DIBV5 的透明度，24bpp CF_DIB 也按白底铺平（#256）。
-	const bool largeFast = isLargeImage(w, h)
-		&& !ClipboardAlpha::hasTransparency(data, (size_t)w * (size_t)h);
+	// 保住 PNG 的透明度，24bpp CF_DIB 按白底铺平（#256）；透明图不再写 CF_DIBV5，
+	// 避免 Windows Win+V 优先读取 32 位 DIBV5 且忽略 alpha 后圆角/阴影变黑（#318）。
+	const bool hasTransparency = ClipboardAlpha::hasTransparency(data, (size_t)w * (size_t)h);
+	const bool largeFast = isLargeImage(w, h) && !hasTransparency;
+	// PNG 是直通 alpha：D2D 预乘结果不能原样写进去，否则查看器再次乘 alpha，
+	// 圆角/投影的半透明轮廓会变暗成描边。只在确有半透明像素时复制一次。
+	std::vector<BYTE> straightPng;
+	const BYTE* pngData = data;
+	if (!largeFast && hasTransparency && premultipliedAlpha) {
+		straightPng.assign(data, data + (size_t)w * (size_t)h * 4u);
+		ClipboardAlpha::unpremultiplyInPlace(straightPng.data(), (size_t)w * (size_t)h);
+		pngData = straightPng.data();
+	}
 
 	HGLOBAL hPng{ nullptr };
 	HGLOBAL hDibV5{ nullptr };
@@ -337,7 +347,7 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append,
 		// ---------- 1) PNG 编码（普通尺寸走 fpng，特别小的图仍用 WIC） ----------
 		if (useFpngForImage(w, h)) {
 			std::vector<uint8_t> png;
-			if (!encodePngFpngToMemory(w, h, data, png)) return false;
+			if (!encodePngFpngToMemory(w, h, pngData, png)) return false;
 			hPng = GlobalAlloc(GMEM_MOVEABLE, png.size());
 			if (!hPng) return false;
 			auto dstPtr = GlobalLock(hPng);
@@ -348,7 +358,7 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append,
 		else {
 			ComPtr<IStream> pngStream;
 			if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, pngStream.GetAddressOf()))) return false;
-			if (!encodePng(pngStream.Get(), w, h, data)) return false;
+			if (!encodePng(pngStream.Get(), w, h, const_cast<BYTE*>(pngData))) return false;
 			// 流内部的 HGLOBAL 尺寸可能大于实际字节数，拷一份精确大小的出来给剪切板
 			STATSTG stat{};
 			if (FAILED(pngStream->Stat(&stat, STATFLAG_NONAME))) return false;
@@ -368,27 +378,30 @@ bool Util::saveToClipboard(const int w, const int h, BYTE* data, bool append,
 		}
 
 		// ---------- 2) 构造 CF_DIBV5（带 alpha） ----------
-		hDibV5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + (SIZE_T)imgBytes);
-		if (!hDibV5) { GlobalFree(hPng); return false; }
-		auto pv5 = static_cast<BYTE*>(GlobalLock(hDibV5));
-		if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return false; }
-		auto bv5 = reinterpret_cast<BITMAPV5HEADER*>(pv5);
-		*bv5 = {};
-		bv5->bV5Size = sizeof(BITMAPV5HEADER);
-		bv5->bV5Width = w;
-		bv5->bV5Height = -h;                  // 负 = top-down
-		bv5->bV5Planes = 1;
-		bv5->bV5BitCount = 32;
-		bv5->bV5Compression = BI_BITFIELDS;   // 让接收端识别 alpha
-		bv5->bV5SizeImage = imgBytes;
-		bv5->bV5RedMask = 0x00FF0000;
-		bv5->bV5GreenMask = 0x0000FF00;
-		bv5->bV5BlueMask = 0x000000FF;
-		bv5->bV5AlphaMask = 0xFF000000;
-		bv5->bV5CSType = LCS_sRGB;
-		bv5->bV5Intent = LCS_GM_GRAPHICS;
-		CopyMemory(pv5 + sizeof(BITMAPV5HEADER), data, imgBytes);
-		GlobalUnlock(hDibV5);
+		// 有透明像素时不写 DIBV5：只保留 PNG 与白底铺平的 24bpp CF_DIB（#318）。
+		if (!hasTransparency) {
+			hDibV5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + (SIZE_T)imgBytes);
+			if (!hDibV5) { GlobalFree(hPng); return false; }
+			auto pv5 = static_cast<BYTE*>(GlobalLock(hDibV5));
+			if (!pv5) { GlobalFree(hDibV5); GlobalFree(hPng); return false; }
+			auto bv5 = reinterpret_cast<BITMAPV5HEADER*>(pv5);
+			*bv5 = {};
+			bv5->bV5Size = sizeof(BITMAPV5HEADER);
+			bv5->bV5Width = w;
+			bv5->bV5Height = -h;                  // 负 = top-down
+			bv5->bV5Planes = 1;
+			bv5->bV5BitCount = 32;
+			bv5->bV5Compression = BI_BITFIELDS;   // 让接收端识别 alpha
+			bv5->bV5SizeImage = imgBytes;
+			bv5->bV5RedMask = 0x00FF0000;
+			bv5->bV5GreenMask = 0x0000FF00;
+			bv5->bV5BlueMask = 0x000000FF;
+			bv5->bV5AlphaMask = 0xFF000000;
+			bv5->bV5CSType = LCS_sRGB;
+			bv5->bV5Intent = LCS_GM_GRAPHICS;
+			CopyMemory(pv5 + sizeof(BITMAPV5HEADER), data, imgBytes);
+			GlobalUnlock(hDibV5);
+		}
 
 		// ---------- 3) 构造 CF_DIB（24bpp、BI_RGB、自下而上） ----------
 		// 部分老软件只认最传统的这一种 DIB：注册格式 PNG 它不查，
@@ -848,11 +861,31 @@ bool Util::isLargeImage(const int w, const int h)
 	return w > 0 && h > 0 && (long long)w * (long long)h >= 8'000'000ll;
 }
 
-bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* data, int qualityPercent)
+bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* data,
+	int qualityPercent, bool premultipliedAlpha)
 {
 	if (path.empty() || w <= 0 || h <= 0 || !data) return false;
 	std::wstring ext = std::filesystem::path(path).extension().wstring();
 	for (auto& c : ext) c = (wchar_t)towlower(c);
+	// 外部图片格式有自己的 alpha 约定，D2D 的预乘 BGRA 不能直接落进编码器：
+	// PNG / WebP 保留透明但要求直通 RGB；JPEG / BMP 没有 alpha，先铺白底。
+	std::vector<BYTE> normalized;
+	const size_t pixelCount = (size_t)w * (size_t)h;
+	if (pixelCount > 0 && pixelCount <= SIZE_MAX / 4u) {
+		const bool flattensAlpha = ext == L".jpg" || ext == L".jpeg" || ext == L".bmp";
+		const bool hasAlpha = ClipboardAlpha::hasTransparency(data, pixelCount);
+		if (hasAlpha && (flattensAlpha || premultipliedAlpha)) {
+			normalized.resize(pixelCount * 4u);
+			if (flattensAlpha)
+				ClipboardAlpha::flattenOverWhiteBgra(data, (int)pixelCount, normalized.data(),
+					premultipliedAlpha);
+			else {
+				CopyMemory(normalized.data(), data, normalized.size());
+				ClipboardAlpha::unpremultiplyInPlace(normalized.data(), pixelCount);
+			}
+			data = normalized.data();
+		}
+	}
 	// WebP 走内置编码器（libwebp）：系统 WIC 不一定带 WebP 编码器，不能再依赖它。
 	// data 是 top-down BGRA，stride = w * 4。
 	if (ext == L".webp") {
@@ -1819,6 +1852,40 @@ namespace {
 	}
 }
 
+std::wstring Util::resolveFileTarget(const std::wstring& path)
+{
+	if (path.empty()) return path;
+	const std::filesystem::path file(path);
+	if (_wcsicmp(file.extension().c_str(), L".lnk") != 0) return path;
+
+	ComPtr<IShellLinkW> link;
+	if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+		IID_PPV_ARGS(link.GetAddressOf()))) || !link) return path;
+	ComPtr<IPersistFile> persist;
+	if (FAILED(link.As(&persist)) || !persist) return path;
+	if (FAILED(persist->Load(path.c_str(), STGM_READ))) return path;
+
+	wchar_t target[32768]{};
+	if (FAILED(link->GetPath(target, ARRAYSIZE(target), nullptr, 0)) || !target[0]) return path;
+	return target;
+}
+
+bool Util::isShellNamespacePath(const std::wstring& path)
+{
+	if (path.size() >= 2 && path[0] == L':' && path[1] == L':') return true;
+	return _wcsnicmp(path.c_str(), L"shell:", 6) == 0;
+}
+
+bool Util::isSupportedClipboardFile(const std::wstring& path)
+{
+	if (path.empty() || isShellNamespacePath(path)) return false;
+	std::error_code ec;
+	if (!std::filesystem::exists(path, ec) || ec) return false;
+	// 快捷方式输出的是解析后的目标；目标若是 Shell 命名空间，仍无法写回普通文件列表。
+	const std::wstring target = resolveFileTarget(path);
+	return target.empty() || !isShellNamespacePath(target);
+}
+
 std::wstring Util::typeIconPng(const std::wstring& path, bool isDir)
 {
 	auto* s = Setting::get();
@@ -2489,7 +2556,7 @@ bool Util::moveToRecycleBin(const std::wstring& path)
 namespace {
 std::wstring saveCaptureWithFormat(const std::vector<BYTE>& bgra, const int w, const int h,
 	const std::wstring& format, const std::wstring& fallbackFormat,
-	const std::wstring& focusAppName = L"")
+	const std::wstring& focusAppName = L"", bool premultipliedAlpha = false)
 {
 	if (w <= 0 || h <= 0 || bgra.empty()) return {};
 	auto* s = Setting::get();
@@ -2497,7 +2564,7 @@ std::wstring saveCaptureWithFormat(const std::vector<BYTE>& bgra, const int w, c
 	const std::wstring ext = Util::extensionFromSaveFormat(s->getSaveFormat());
 	const std::wstring path = Util::buildSavePath(format, fallbackFormat, ext, focusAppName);
 	if (path.empty()) return {};
-	if (!Util::saveToFile(path, w, h, const_cast<BYTE*>(bgra.data()))) return {};
+	if (!Util::saveToFile(path, w, h, const_cast<BYTE*>(bgra.data()), 0, premultipliedAlpha)) return {};
 	return path;
 }
 }
@@ -2505,40 +2572,41 @@ std::wstring saveCaptureWithFormat(const std::vector<BYTE>& bgra, const int w, c
 // 自动落盘（取消退出共用）：用「自动保存文件名格式」+「保存格式」写到截图目录。
 // 返回落盘路径（空 = 失败）。
 std::wstring Util::saveAutoCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-	const std::wstring& focusAppName)
+	const std::wstring& focusAppName, bool premultipliedAlpha)
 {
 	auto* s = Setting::get();
 	if (!s) return {};
 	return saveCaptureWithFormat(bgra, w, h, s->getAutoSaveFormat(),
-		Setting::defaultAutoSaveFormat(), focusAppName);
+		Setting::defaultAutoSaveFormat(), focusAppName, premultipliedAlpha);
 }
 
 // 正常完成截图落盘：用「手动保存文件名格式」（和“自动保存”文件名区分开，
 // 历史页就能按文件名把两种来源分开）。
 std::wstring Util::saveCompletedCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-	const std::wstring& focusAppName)
+	const std::wstring& focusAppName, bool premultipliedAlpha)
 {
 	auto* s = Setting::get();
 	if (!s) return {};
 	return saveCaptureWithFormat(bgra, w, h, s->getManualSaveFormat(),
-		Setting::defaultManualSaveFormat(), focusAppName);
+		Setting::defaultManualSaveFormat(), focusAppName, premultipliedAlpha);
 }
 
 // 「截取焦点窗口」（全局热键）落盘：文件名固定「焦点窗口_<时间>」，
 // 不读「手动/自动保存文件名格式」；格式本身没有设置入口，是否使用由「保存窗口名」开关决定。
-std::wstring Util::saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h)
+std::wstring Util::saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h,
+	bool premultipliedAlpha)
 {
 	const std::wstring format = Setting::focusedWindowSaveFormat();
-	return saveCaptureWithFormat(bgra, w, h, format, format);
+	return saveCaptureWithFormat(bgra, w, h, format, format, L"", premultipliedAlpha);
 }
 
 // 用户主动退出截图（Esc / 关闭）时按「截图自动保存」静默落盘（不弹对话框、不进剪贴板）。
 std::wstring Util::quietSaveCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-	const std::wstring& focusAppName)
+	const std::wstring& focusAppName, bool premultipliedAlpha)
 {
 	auto* s = Setting::get();
 	if (!s || !s->getAutoSaveAfterCapture()) return {};
-	return saveAutoCapture(bgra, w, h, focusAppName);
+	return saveAutoCapture(bgra, w, h, focusAppName, premultipliedAlpha);
 }
 
 

@@ -1551,7 +1551,7 @@ namespace
 	bool WriteClipboardSpec(const ClipboardWriteSpec& spec, std::wstring& error)
 	{
 		if (spec.hasImage) {
-			// 图片统一走 Util::saveToClipboard（PNG + CF_DIBV5 + 24bpp CF_DIB）。它会清空并打开剪贴板。
+			// 图片统一走 Util::saveToClipboard（PNG + 24bpp CF_DIB，不透明图另含 CF_DIBV5）。它会清空并打开剪贴板。
 			if (!Util::saveToClipboard(spec.imageW, spec.imageH, const_cast<BYTE*>(spec.pixels.data()), false, false)) {
 				error = L"Could not write the image to the clipboard.";
 				return false;

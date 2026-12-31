@@ -22,6 +22,10 @@ namespace HotkeyHook
 	// 全局热键全部经此接管（注册成功的也传进来），RegisterHotKey 只作钩子缺失时的备用通道。
 	// 回调都在 UI 线程上跑（内部收在钩子线程的按键，PostMessage 回 UI 线程再调）。
 	void setBindings(std::vector<Binding> bindings);
+	// 观察资源管理器/桌面里按下的 Ctrl+C，不消费按键。clipboardSeq 是按下前的剪贴板序号：
+	// 若之后序号变化，调用方据此判断系统已经完成复制，避免重复覆盖剪贴板。
+	using CopyAttemptCallback = std::function<void(DWORD clipboardSeq)>;
+	void setCopyAttemptObserver(CopyAttemptCallback cb);
 	// 会话期间**临时追加**的绑定（「系统按键」里 Scope::Global 的那三条：开始/暂停录制、
 	// 鼠标穿透、隐藏/显示工具栏）。只在对应会话期间存在，会话结束传空表即撤。
 	// 实现上是与主绑定**合并**后整体重装 —— 同一条钩子，不另起一个。

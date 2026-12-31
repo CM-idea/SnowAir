@@ -493,9 +493,11 @@ public:
 	bool isOwnHistoryFile(const std::wstring& filePath);
 	// 登记一条已落盘的历史文件；文件不存在则不登记。返回条目 id。
 	// bgra 可选：给了就顺手在 ThumbCache 写一张小缩略图，历史页直接读小图，
-	// 不再每次刷新都把整张 2K/3K 原图读进内存再解码。
+	// 不再每次刷新都把整张 2K/3K 原图读进内存再解码。premultipliedAlpha 表示 bgra 是
+	// D2D 预乘结果（截图圆角/投影），缩略图写 PNG 前会还原直通 alpha。
 	std::wstring addHistoryFile(const std::wstring& filePath, int width, int height,
-		const std::wstring& source, const std::vector<BYTE>* bgra = nullptr);
+		const std::wstring& source, const std::vector<BYTE>* bgra = nullptr,
+		bool premultipliedAlpha = false);
 	// 历史页用：保证 ThumbCache 里有这条目的小缩略图，返回小图路径；不适用/失败返回空。
 	// 老条目没有缩略图时首次访问补生成一次，之后都走小图。
 	std::wstring ensureHistoryThumb(const std::wstring& id, const std::wstring& srcPath);
@@ -790,7 +792,8 @@ private:
 	JsonObject loadHistoryStore();
 	bool saveHistoryStore(const JsonObject& store);
 	// 把 BGRA 缩到 ≤512 px 写进 ThumbCache\<id>.png（失败静默）
-	void writeHistoryThumb(const std::wstring& id, int w, int h, const BYTE* bgra);
+	void writeHistoryThumb(const std::wstring& id, int w, int h, const BYTE* bgra,
+		bool premultipliedAlpha = false);
 	// 历史页目录扫描缓存：鼠标移动/滚动会频繁取列表，不能每次都遍历目录
 	std::vector<HistoryItem> historyUiCache_;
 	std::vector<std::wstring> favoriteCache_;

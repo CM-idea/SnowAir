@@ -22,11 +22,12 @@ public:
 	// 打开剪贴板；被其他进程（Win11 剪贴板历史 / 云同步、输入法、资源管理器等）短暂占用时
 	// 有限次重试。默认 15 次 × 10ms（约 150ms），失败返回 false。
 	static bool openClipboardWithRetry(HWND owner = nullptr, int attempts = 15, DWORD delayMs = 10);
-	// 小图写 CF_DIBV5 + 24bpp CF_DIB + "PNG" 注册格式（兼容老软件 / 浏览器）；
+	// 小图写 PNG 与 24bpp CF_DIB；PNG 始终是直通 alpha，透明图跳过 DIBV5 以避免 Win+V 变黑；
 	// 大图（>=8MP，含 4K）若不透明只写一份 32bpp CF_DIB，避免大图三份拷贝拖慢复制；
 	// 带透明/半透明像素的大图仍走完整格式，否则忽略 alpha 的接收端会把圆角/投影显示成黑块。
 	// 24bpp CF_DIB 没有 alpha，会先按白底铺平；premultipliedAlpha 指明 data 是 D2D 预乘 BGRA
-	// （截图导出/贴图合成）还是直通 BGRA（文件解码/剪贴板历史），两种合成公式不同。
+	// （截图导出/贴图合成）还是直通 BGRA（文件解码/剪贴板历史）。预乘输入编码 PNG 前会先
+	// 还原为直通 alpha，否则查看器再次乘 alpha 会把圆角/投影的半透明边压成一圈暗描边。
 	// append=true 时不清空现有剪贴板，只把图片格式追加进去 —— 用于「保存并复制文件」档：
 	// 文件（CF_HDROP）已经在剪贴板里，再把位图补上，聊天窗口就能直接粘图而不是只认文件。
 	static bool saveToClipboard(const int w, const int h, BYTE* data, bool append = false,
@@ -45,8 +46,10 @@ public:
 	// qualityPercent：1..100 覆盖该格式的默认编码质量（JPEG / WebP 生效；PNG 的 1~99 色深量化
 	// 只有图片编辑的合并导出会传）；0 = 默认质量，截图保存与剪贴板都固定走 0。
 	// 1080×1080 以上的 PNG 自动走 fpng，小图仍用 WIC。
+	// premultipliedAlpha：data 是 D2D 预乘 BGRA（如截图圆角/投影）。PNG/WebP 编码前还原直通
+	// alpha；JPEG/BMP 不支持透明度，按白底铺平，避免半透明边写成暗线或黑块。
 	static bool saveToFile(const std::wstring& path, const int w, const int h, BYTE* data,
-		int qualityPercent = 0);
+		int qualityPercent = 0, bool premultipliedAlpha = false);
 	// 写单张 32 位图标（.ico，内部放一张 PNG 压缩图像）。系统 WIC 不能编码 .ico，
 	// 容器自己拼；边长超过 256 时先按比例缩到 256 以内（图标格式上限）。
 	static bool saveIcoFile(const std::wstring& path, const int w, const int h, BYTE* data);
@@ -104,6 +107,13 @@ public:
 	static MediaInfo mediaInfo(const std::wstring& path);
 	// 文件夹的直接子项数量（不递归）：数到 cap 就停并返回 cap，避免大目录拖慢贴屏。
 	static int folderItemCount(const std::wstring& path, int cap = 1000);
+	// 解析 .lnk 的实际目标；非快捷方式或无法解析时原样返回路径。
+	// 文件列表据此按目标类型显示：指向文件夹的快捷方式用文件夹图标，指向图片的用图片缩略图。
+	static std::wstring resolveFileTarget(const std::wstring& path);
+	// Shell 命名空间路径（如 "::{20D04FE0-…}" 的「此电脑」）：不是可写入 CF_HDROP 的文件。
+	static bool isShellNamespacePath(const std::wstring& path);
+	// 能否作为普通文件项记入剪贴板历史：磁盘上实际存在，且不是 Shell 命名空间项。
+	static bool isSupportedClipboardFile(const std::wstring& path);
 	// 系统「文件类型图标」：按「文件夹 / 扩展名」向 Shell 取一次图标，转成 PNG 缓存到数据目录，
 	// 返回缓存文件路径（失败返回空）。同一类型只取一次，不逐个文件问 Shell。
 	static std::wstring typeIconPng(const std::wstring& path, bool isDir);
@@ -202,16 +212,17 @@ public:
 	static bool moveToRecycleBin(const std::wstring& path);
 	// 自动落盘（取消/退出截图用）：用「自动保存文件名格式」+「保存格式」写到截图目录
 	static std::wstring saveAutoCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-		const std::wstring& focusAppName = L"");
+		const std::wstring& focusAppName = L"", bool premultipliedAlpha = false);
 	// 正常完成截图落盘：用「手动保存文件名格式」+「保存格式」写到截图目录
 	static std::wstring saveCompletedCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-		const std::wstring& focusAppName = L"");
+		const std::wstring& focusAppName = L"", bool premultipliedAlpha = false);
 	// 「截取焦点窗口」（全局热键）落盘：文件名固定为「焦点窗口_<时间>」（格式不可设置，
 	// 由「保存窗口名」开关决定是否使用），扩展名取「保存格式」写到截图目录
-	static std::wstring saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h);
+	static std::wstring saveFocusedWindowCapture(const std::vector<BYTE>& bgra, const int w, const int h,
+		bool premultipliedAlpha = false);
 	// 用户主动退出截图时按「截图自动保存」开关决定是否落盘（不弹对话框、不进剪贴板）
 	static std::wstring quietSaveCapture(const std::vector<BYTE>& bgra, const int w, const int h,
-		const std::wstring& focusAppName = L"");
+		const std::wstring& focusAppName = L"", bool premultipliedAlpha = false);
 
 	// —— 文字 / 底色可读性 ——
 	// OCR 结果要按原文颜色重绘，就必须同时回答两个问题：底色是什么、字色在它上面看不看得清。

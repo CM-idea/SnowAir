@@ -252,6 +252,7 @@
   },
   "clip": {
     "searchPlaceholder": "搜索剪切板…",
+    "unsupportedFileType": "不支持的文件类型",
     "noMatch": "没有匹配的内容",
     "noFavorite": "没有收藏的内容",
     "categorySettings": "分类设置",

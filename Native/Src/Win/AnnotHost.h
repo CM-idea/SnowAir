@@ -251,6 +251,8 @@ public:
 	bool annotDraggingNow() const { return annotMouseDown; }
 	std::unique_ptr<ToolCap> toolCap;
 	std::unique_ptr<ToolSub> toolSub;
+	// 标注历史与属性栏按需初始化；截图的选区色彩入口等也要先调用它再使用 toolSub。
+	void ensureHistory();
 	ShapeBase* shapeHover{ nullptr };
 	ShapeBase* newShape{ nullptr };
 	// 拖动期间从包浆位图里排除的标注（见 patinaSkipShape）
@@ -276,7 +278,6 @@ public:
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> screenImg;
 protected:
 	AnnotHost();
-	void ensureHistory();
 	void paintShapes(ID2D1DeviceContext* ctx);
 	void paintShapes(ID2D1DeviceContext* ctx, bool withChrome); // 预览条可关控点/序号跟手
 	// skipEphemeral：离屏导出时跳过渐隐画笔等临时笔迹

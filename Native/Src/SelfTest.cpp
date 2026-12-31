@@ -91,6 +91,7 @@ int RunSelfTest()
 		const std::wstring en = Lang::loadBuiltinJson(L"en-US");
 		check(!zh.empty() && !en.empty(), L"内置语言包可解压");
 		bool bothParse{ false };
+		bool bothToast{ false };
 		try
 		{
 			if (!zh.empty() && !en.empty())
@@ -99,10 +100,48 @@ int RunSelfTest()
 				const JsonObject enObj = JsonObject::Parse(en);
 				bothParse = zhObj.GetNamedObject(L"cap", nullptr) != nullptr
 					&& enObj.GetNamedObject(L"cap", nullptr) != nullptr;
+				const JsonObject zhClip = zhObj.GetNamedObject(L"clip", nullptr);
+				const JsonObject enClip = enObj.GetNamedObject(L"clip", nullptr);
+				bothToast = zhClip && enClip
+					&& std::wstring{ zhClip.GetNamedString(L"unsupportedFileType", L"") }
+						== L"不支持的文件类型"
+					&& std::wstring{ enClip.GetNamedString(L"unsupportedFileType", L"") }
+						== L"Unsupported file type";
 			}
 		}
 		catch (...) {}
 		check(bothParse, L"内置语言包解压后为完整 JSON");
+		check(bothToast, L"剪贴板不支持项提示：中英文文案齐全");
+	}
+
+	// —— 剪贴板文件项：命名空间虚拟项不能入库；真实文件与文件夹可以 ——
+	{
+		check(Util::isShellNamespacePath(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+			L"剪贴板文件项：「此电脑」识别为 Shell 命名空间");
+		check(Util::isShellNamespacePath(L"shell:RecycleBinFolder"),
+			L"剪贴板文件项：shell: 开头识别为 Shell 命名空间");
+		check(!Util::isSupportedClipboardFile(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+			L"剪贴板文件项：「此电脑」不予入库");
+
+		const std::wstring probeDir = dir + L"selftest-clipboard-support";
+		const std::wstring probeFile = probeDir + L"\\file.txt";
+		std::error_code ec;
+		std::filesystem::create_directories(probeDir, ec);
+		FILE* f = nullptr;
+		_wfopen_s(&f, probeFile.c_str(), L"wb");
+		if (f) fclose(f);
+		check(Util::isSupportedClipboardFile(probeDir),
+			L"剪贴板文件项：真实文件夹可以入库");
+		check(Util::isSupportedClipboardFile(probeFile),
+			L"剪贴板文件项：真实文件可以入库");
+		wchar_t winDir[MAX_PATH]{};
+		if (GetWindowsDirectoryW(winDir, MAX_PATH)) {
+			const std::wstring root = std::filesystem::path(winDir).root_path().wstring();
+			check(!root.empty() && Util::isSupportedClipboardFile(root),
+				L"剪贴板文件项：盘符根目录可以入库");
+		}
+		std::filesystem::remove(probeFile, ec);
+		std::filesystem::remove(probeDir, ec);
 	}
 
 	// —— RoundBox ——
@@ -1010,6 +1049,42 @@ int RunSelfTest()
 		check(!ClipboardAlpha::hasTransparency(both, 1)
 			&& ClipboardAlpha::hasTransparency(both, 2),
 			L"剪贴板透明：大图快路径只在全不透明时启用");
+
+		// 文件编码前的 alpha 归一化：预乘边缘必须还原成直通色，不能把暗边写进 PNG。
+		BYTE pngEdge[4]{ 128, 64, 32, 128 };   // 预乘 BGRA，对应直通 (B,G,R,A)=(255,128,64,128)
+		ClipboardAlpha::unpremultiplyInPlace(pngEdge, 1);
+		check(pngEdge[0] == 255 && pngEdge[1] == 128 && pngEdge[2] == 64 && pngEdge[3] == 128,
+			L"PNG 透明：预乘边缘还原直通 alpha，避免圆角/投影出现暗描边");
+		BYTE clearEdge[4]{ 9, 8, 7, 0 };
+		ClipboardAlpha::unpremultiplyInPlace(clearEdge, 1);
+		check(clearEdge[0] == 0 && clearEdge[1] == 0 && clearEdge[2] == 0 && clearEdge[3] == 0,
+			L"PNG 透明：全透明像素的 RGB 不保留无意义的预乘残留");
+		BYTE flatBgra[4]{};
+		ClipboardAlpha::flattenOverWhiteBgra(both + 4, 1, flatBgra, true);
+		check(flatBgra[0] == 131 && flatBgra[1] == 132 && flatBgra[2] == 133 && flatBgra[3] == 255,
+			L"JPEG/BMP 透明：无 alpha 容器按白底铺平为不透明 BGRA");
+		BYTE straightEdge[4]{ 50, 100, 150, 128 };
+		ClipboardAlpha::flattenOverWhiteBgra(straightEdge, 1, flatBgra, false);
+		check(flatBgra[0] == (BYTE)((50 * 128 + 255 * 127 + 127) / 255)
+			&& flatBgra[1] == (BYTE)((100 * 128 + 255 * 127 + 127) / 255)
+			&& flatBgra[2] == (BYTE)((150 * 128 + 255 * 127 + 127) / 255)
+			&& flatBgra[3] == 255,
+			L"JPEG/BMP 透明：直通输入按标准 alpha 合成铺白底");
+
+		// 走一遍真实的 PNG 写盘/解码：2×1 预乘像素写盘后，半透明边必须仍是直通颜色。
+		const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const std::wstring probe = dir + L"selftest-premult.png";
+		DeleteFileW(probe.c_str());
+		BYTE two[8]{ 128, 64, 32, 128, 10, 20, 30, 255 };
+		bool roundTrip = Util::saveToFile(probe, 2, 1, two, 0, true);
+		if (roundTrip) {
+			auto [rw, rh, back] = Util::loadImagePixels(probe);
+			roundTrip = rw == 2 && rh == 1 && back.size() >= 8
+				&& back[0] == 255 && back[1] == 128 && back[2] == 64 && back[3] == 128
+				&& back[4] == 10 && back[5] == 20 && back[6] == 30 && back[7] == 255;
+		}
+		if (SUCCEEDED(com)) CoUninitialize();
+		check(roundTrip, L"PNG 写盘：预乘输入还原直通 alpha 后落盘，解码边缘不再二次压暗");
 	}
 
 	// —— OCR 小图：行框收边 / 背景取色 / 行字高 / 译文定字号 / 合并分段 ——

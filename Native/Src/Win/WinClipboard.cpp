@@ -195,6 +195,12 @@ namespace
 	constexpr float kCardBaseH{ kCardHeaderTop + kCardHeaderH + kCardHeaderGap
 		+ kCardTagGap + kCardTagH + kCardBottomPad };   // 70（与信封气泡一致）
 	constexpr float kFilesContentH{ 44.f };   // 与贴屏的文件行同高（36 图标槽 + 上下各 4）
+	// 一次复制多项文件/图片：逐行显示小缩略图或系统图标 + 文件名；超过上限时追加数量提示。
+	constexpr float kMultiFileRowH{ 44.f };
+	constexpr float kMultiFileRowGap{ 6.f };
+	constexpr float kMultiFileMoreH{ 18.f };
+	constexpr float kMultiFileTextGap{ 10.f };
+	constexpr size_t kMultiFileLimit{ 8 };
 	constexpr float kColorContentH{ 44.f };   // 色值卡：色块 + HEX/RGB 两行，同贴屏色值行
 	constexpr int kCardMaxLines{ 3 };
 	constexpr float kPanelRadius{ 12.f };
@@ -848,10 +854,15 @@ void WinClipboard::onCreated()
 		// 不要求搜索框已聚焦：打开面板时故意不预置光标，方向键仍要能选列表。
 		if (search_ && !IsImeComposing())
 		{
+			const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 			switch (vk)
 			{
-			case VK_UP: MoveSelection(-1); return;
-			case VK_DOWN: MoveSelection(1); return;
+			case VK_UP:
+				if (alt) MoveInternalSelection(-1); else MoveSelection(-1);
+				return;
+			case VK_DOWN:
+				if (alt) MoveInternalSelection(1); else MoveSelection(1);
+				return;
 			case VK_PRIOR: MoveSelection(-5); return;
 			case VK_NEXT: MoveSelection(5); return;
 			case VK_HOME:
@@ -1389,6 +1400,19 @@ void WinClipboard::onCreated()
 			ScrollBy(pos.y < scrollThumbRect_.top ? -viewport * 0.9f : viewport * 0.9f);
 			return;
 		}
+		// 多图片/多文件卡：点中某一项的缩略图或文件名只输出这一项；
+		// 没点中项目才继续走后面的整卡输出。
+		for (size_t i = 0; i < rowFileItemRects_.size(); ++i)
+		{
+			if (!PtInRectF(rowFileItemRects_[i], pos)) continue;
+			const int owner = (i < rowFileItemOwners_.size()) ? rowFileItemOwners_[i] : -1;
+			const int item = (i < rowFileItemIndices_.size()) ? rowFileItemIndices_[i] : -1;
+			if (owner >= 0 && item >= 0)
+			{
+				HandleCardOutputClick(owner, 2 + item, -1, nullptr, pos);
+				return;
+			}
+		}
 		// 图文卡按块点击：文字块 → 只输出这段文字；图片块 → 只输出这张图；
 		// 其余部分（含标题行 / 空白）→ 按原始顺序整体输出。
 		for (size_t i = 0; i < rowPartRects_.size(); ++i)
@@ -1699,6 +1723,7 @@ void WinClipboard::onCreated()
 			killTimer(kCopiedTimerId);
 			if (copiedShown_ < 0) return;
 			copiedShown_ = -1;
+			copiedItem_ = -1;
 			refresh();
 			return;
 		}
@@ -2485,7 +2510,8 @@ WinClipboard::Entry WinClipboard::MakeClipboardEntry(const Setting::ClipboardIte
 			// 来源标签单独放第二枚，和「图片」并列显示（例如「图片」「贴图」），
 			// 不能像以前那样用来源标签顶掉「图片」——否则同一个图片有贴图记录时，
 			// 卡片上就只剩「贴图」了。
-			const bool animated = !c.files.empty() && Util::isAnimatedImage(c.files.front());
+			// 多张图片可能是不同类型，标签统一「图片」；单张才细分为「动图」。
+			const bool animated = c.files.size() == 1 && Util::isAnimatedImage(c.files.front());
 			e.typeTag = animated ? Lang::get(L"setting.tagAnimated") : tags.image;
 			e.imagePath = c.files.front();
 			e.item.filePath = c.files.front();
@@ -2798,6 +2824,7 @@ void WinClipboard::RebuildEntries()
 {
 	ClipPerfScope entriesScope(L"rebuildEntries.total");
 	TagCache tags = MakeTagCache();
+	resolvedFileTargets_.clear();   // 快捷方式目标可能已改动，重载列表时重新解析
 
 	droppedClipboardDupes_ = 0;
 	auto* setting = Setting::get();
@@ -3016,6 +3043,7 @@ void WinClipboard::RebuildShown()
 	rowTops_.clear();
 	rowTextH_.clear();
 	copiedShown_ = -1;   // 下标会变，绿描边不再指向原来那条
+	copiedItem_ = -1;
 
 	// 搜索已经在 SQL 里过滤过；这里只对当前已加载的条目做一次内存兜底。
 	const std::wstring needle = query_.empty() ? std::wstring{} : LowerCopy(query_);
@@ -3298,6 +3326,14 @@ float WinClipboard::CardHeightLogical(const Entry& item, float textContentH) con
 	if (item.isColor)
 	{
 		contentH = kColorContentH;
+	}
+	else if ((item.kind == L"files" || item.kind == L"image") && item.item.files.size() > 1)
+	{
+		const size_t visible = (std::min)(item.item.files.size(), kMultiFileLimit);
+		contentH = static_cast<float>(visible) * kMultiFileRowH
+			+ static_cast<float>(visible - 1) * kMultiFileRowGap;
+		if (item.item.files.size() > visible)
+			contentH += kMultiFileRowGap + kMultiFileMoreH;
 	}
 	else if (item.kind == L"files")
 	{
@@ -3663,7 +3699,7 @@ float WinClipboard::ColorLineFlashFactor() const
 namespace
 {
 	// 把一张 BGRA（top-down、行紧凑）位图放进剪贴板：
-	// 走统一的 Util::saveToClipboard —— PNG + CF_DIBV5 + 24bpp 自下而上 CF_DIB。
+	// 走统一的 Util::saveToClipboard —— PNG + 24bpp 自下而上 CF_DIB，不透明图另含 CF_DIBV5。
 	// 之前这里只写一份 32bpp 自上而下的 CF_DIB，部分聊天/办公软件不认，
 	// 表现为「点图片卡片/缩略图后粘贴不出图片」。
 	bool PutBgraOnClipboard(int width, int height, const BYTE* bgra)
@@ -3672,10 +3708,65 @@ namespace
 		return Util::saveToClipboard(width, height, const_cast<BYTE*>(bgra));
 	}
 }
+int WinClipboard::InternalItemCount(const Entry& entry) const
+{
+	if ((entry.kind != L"files" && entry.kind != L"image") || entry.item.files.size() <= 1)
+		return 0;
+	return static_cast<int>((std::min)(entry.item.files.size(), kMultiFileLimit));
+}
+
+bool WinClipboard::CopyEntryItem(const Entry& entry, size_t index)
+{
+	if (index >= entry.item.files.size()) return false;
+	const std::wstring& path = entry.item.files[index];
+	const std::wstring target = ResolvedFileTarget(path);
+	std::wstring outputPath = target;
+	if (target != path)
+	{
+		std::error_code ec;
+		if (!std::filesystem::exists(target, ec) || ec) outputPath = path;
+	}
+	auto* setting = Setting::get();
+	// 图片项按单张图片输出位图；文件夹和其他文件按解析后的目标本体输出，
+	// 只有快捷方式损坏/目标不存在时才退回 .lnk 本体。
+	if (LooksLikeImage(outputPath))
+	{
+		auto [width, height, pixels] = Util::loadImagePixels(outputPath);
+		if (width > 0 && height > 0 && !pixels.empty()
+			&& PutBgraOnClipboard(width, height, pixels.data()))
+		{
+			if (setting)
+			{
+				setting->markOwnClipboardWrite();
+				setting->markOwnClipboardImage(width, height, pixels.data());
+				if (entry.clipboard) setting->touchClipboardItem(entry.item.id);
+			}
+			return true;
+		}
+	}
+	if (Util::addFilesToClipboard(std::vector<std::wstring>{ outputPath }))
+	{
+		if (setting && entry.clipboard) setting->touchClipboardItem(entry.item.id);
+		return true;
+	}
+	return false;
+}
+
 bool WinClipboard::CopyItem(const Entry& entry)
 {
 	// 带图的文字卡：整体 = 按原始顺序排列的文字 / 图片块（见 CopyItemPart）
 	if (HasImageParts(entry)) return CopyItemPart(entry, 0);
+	// 多张图片文件：卡片按图片分类展示，但整体复制仍是一组文件（CF_HDROP），
+	// 才能和复制文件一样一次粘出多张，而不是退化成只复制第一张位图。
+	if (entry.kind == L"image" && entry.item.files.size() > 1)
+	{
+		if (Util::addFilesToClipboard(ResolvedFileList(entry.item.files)))
+		{
+			if (auto* setting = Setting::get(); setting && entry.clipboard)
+				setting->touchClipboardItem(entry.item.id);
+			return true;
+		}
+	}
 	// 图片 / 截图：把像素放进剪贴板，粘贴到对话框就是图片本身。
 	// 图片不存在或解码失败时返回失败，不回退成「把路径当文字贴出去」——
 	// 那会让用户以为截图只复制出了一串路径。
@@ -3699,6 +3790,7 @@ bool WinClipboard::CopyItem(const Entry& entry)
 	{
 		std::vector<std::wstring> paths = entry.item.files;
 		if (paths.empty() && !entry.item.filePath.empty()) paths.push_back(entry.item.filePath);
+		paths = ResolvedFileList(paths);
 		if (!paths.empty() && Util::addFilesToClipboard(paths))
 		{
 			// Util::addFilesToClipboard() 内部已 markOwnClipboardWrite()，这里只更新索引。
@@ -3737,6 +3829,13 @@ bool WinClipboard::CopyItem(const Entry& entry)
 // 只有带图的文字卡才有分区；其余条目一律按整体处理。
 bool WinClipboard::CopyItemPart(const Entry& entry, int part)
 {
+	const int itemCount = InternalItemCount(entry);
+	if (itemCount > 0 && part >= 2)
+	{
+		const int index = part - 2;
+		if (index < 0 || index >= itemCount) return false;
+		return CopyEntryItem(entry, static_cast<size_t>(index));
+	}
 	if (!HasImageParts(entry))
 	{
 		if (part == 2) return false;
@@ -3885,6 +3984,7 @@ bool WinClipboard::CopyShown(int shownIndex, bool flash)
 	if (flash)
 	{
 		copiedShown_ = shownIndex;
+		copiedItem_ = -1;
 		flashStart_ = GetTickCount64();
 		if (hwnd)
 		{
@@ -3896,6 +3996,7 @@ bool WinClipboard::CopyShown(int shownIndex, bool flash)
 	{
 		// 方向键选中后回车：不再补一次复制闪绿；之前残留的同一张卡高亮也一并收掉。
 		copiedShown_ = -1;
+		copiedItem_ = -1;
 		if (hwnd)
 		{
 			killTimer(kCopiedTimerId);
@@ -3914,6 +4015,8 @@ bool WinClipboard::CopyShownPart(int shownIndex, int part, bool flash)
 	if (flash)
 	{
 		copiedShown_ = shownIndex;
+		const auto& entry = items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])];
+		copiedItem_ = (part >= 2 && InternalItemCount(entry) > 0) ? part - 2 : -1;
 		flashStart_ = GetTickCount64();
 		if (hwnd)
 		{
@@ -3924,6 +4027,7 @@ bool WinClipboard::CopyShownPart(int shownIndex, int part, bool flash)
 	else if (copiedShown_ == shownIndex)
 	{
 		copiedShown_ = -1;
+		copiedItem_ = -1;
 		if (hwnd)
 		{
 			killTimer(kCopiedTimerId);
@@ -3934,9 +4038,9 @@ bool WinClipboard::CopyShownPart(int shownIndex, int part, bool flash)
 	return true;
 }
 
-void WinClipboard::PasteShownPart(int shownIndex, int part)
+void WinClipboard::PasteShownPart(int shownIndex, int part, bool flash)
 {
-	if (!CopyShownPart(shownIndex, part)) return;
+	if (!CopyShownPart(shownIndex, part, flash)) return;
 	BeginPaste();
 }
 
@@ -4074,11 +4178,16 @@ void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineI
 void WinClipboard::PasteSelected()
 {
 	const bool keyboardConfirm = keyboardSelActive_;
+	const int item = selItem_;
 	// 刚打完字就回车：先把防抖里的关键词查出来，粘的才是当前列表里的那一条
 	FlushPendingQuery();
 	// 回车确认后方向选择结束；方向键选中后的回车不再补一次卡片闪绿。
 	ClearKeyboardSelection(false);
-	if (sel_ >= 0) PasteShown(sel_, !keyboardConfirm);
+	if (sel_ < 0) return;
+	if (item >= 0 && item < InternalItemCount(items_[static_cast<size_t>(shown_[static_cast<size_t>(sel_)])]))
+		PasteShownPart(sel_, 2 + item, !keyboardConfirm);
+	else
+		PasteShown(sel_, !keyboardConfirm);
 }
 
 void WinClipboard::DeleteShown(int shownIndex)
@@ -5692,6 +5801,35 @@ void WinClipboard::MoveSelection(int delta)
 	SetKeyboardSelection(next);
 }
 
+bool WinClipboard::MoveInternalSelection(int delta)
+{
+	if (shown_.empty()) return false;
+	if (sel_ < 0 || sel_ >= static_cast<int>(shown_.size()))
+	{
+		// Alt 直接进入时，落到第一张有多个项目的卡片上。
+		int first = -1;
+		for (size_t i = 0; i < shown_.size(); ++i)
+		{
+			const auto& entry = items_[static_cast<size_t>(shown_[i])];
+			if (InternalItemCount(entry) > 0) { first = static_cast<int>(i); break; }
+		}
+		if (first < 0) return false;
+		SetKeyboardSelection(first);
+	}
+	const auto& entry = items_[static_cast<size_t>(shown_[static_cast<size_t>(sel_)])];
+	const int count = InternalItemCount(entry);
+	if (count <= 0) return false;
+	if (selItem_ < 0)
+		selItem_ = delta > 0 ? 0 : count - 1;
+	else
+		selItem_ = std::clamp(selItem_ + delta, 0, count - 1);
+	keyboardSelActive_ = true;
+	if (hwnd) setTimer(kKeyboardSelIdleMs, kKeyboardSelTimerId);
+	EnsureSelectionVisible();
+	refresh();
+	return true;
+}
+
 void WinClipboard::SetKeyboardSelection(int index)
 {
 	if (shown_.empty())
@@ -5706,6 +5844,7 @@ void WinClipboard::SetKeyboardSelection(int index)
 	keyboardSelActive_ = true;
 	if (hwnd) setTimer(kKeyboardSelIdleMs, kKeyboardSelTimerId);
 	sel_ = index;
+	selItem_ = -1;
 	EnsureSelectionVisible();
 	refresh();
 }
@@ -5713,6 +5852,7 @@ void WinClipboard::SetKeyboardSelection(int index)
 void WinClipboard::ClearKeyboardSelection(bool restoreHover)
 {
 	keyboardSelActive_ = false;
+	selItem_ = -1;
 	if (hwnd) killTimer(kKeyboardSelTimerId);
 	if (restoreHover)
 		sel_ = (hover_ >= 0 && hover_ < static_cast<int>(shown_.size())) ? hover_ : -1;
@@ -6185,6 +6325,13 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 	const bool ctrl = (liveMods_ & MOD_CONTROL) != 0;
 	const bool alt = (liveMods_ & MOD_ALT) != 0;
 	const bool win = (liveMods_ & MOD_WIN) != 0;
+	// Alt+上下只细化到当前多项目卡片内部；普通上下仍整卡切换。
+	if (alt && !ctrl && !win && (vk == VK_UP || vk == VK_DOWN))
+	{
+		MoveInternalSelection(vk == VK_DOWN ? 1 : -1);
+		consumedKey_[vk] = true;
+		return true;
+	}
 	if (ctrl || alt || win) return false;
 
 	if (TagEditorOpen()) return false;   // 标签编辑窗接管键盘
@@ -6794,6 +6941,32 @@ ID2D1Bitmap* WinClipboard::SourceIconFor(ID2D1DeviceContext* ctx, const std::wst
 	// 只有成功拿到位图才缓存；失败下次重试（避免一次临时失败把图标永久钉成空）
 	if (bitmap) sourceIcons_[path] = bitmap;
 	return bitmap.Get();
+}
+
+std::wstring WinClipboard::ResolvedFileTarget(const std::wstring& path)
+{
+	auto found = resolvedFileTargets_.find(path);
+	if (found != resolvedFileTargets_.end()) return found->second;
+	std::wstring target = Util::resolveFileTarget(path);
+	resolvedFileTargets_.emplace(path, target);
+	return target;
+}
+
+std::vector<std::wstring> WinClipboard::ResolvedFileList(const std::vector<std::wstring>& paths)
+{
+	std::vector<std::wstring> out;
+	out.reserve(paths.size());
+	for (const auto& path : paths)
+	{
+		std::wstring target = ResolvedFileTarget(path);
+		if (target != path)
+		{
+			std::error_code ec;
+			if (!std::filesystem::exists(target, ec) || ec) target = path;
+		}
+		out.push_back(std::move(target));
+	}
+	return out;
 }
 
 ID2D1Bitmap* WinClipboard::ThumbnailFor(ID2D1DeviceContext* ctx, const std::wstring& path,
@@ -7421,6 +7594,9 @@ void WinClipboard::PaintPanel()
 	rowPartRects_.clear();
 	rowPartOwners_.clear();
 	rowPartIndices_.clear();
+	rowFileItemRects_.clear();
+	rowFileItemOwners_.clear();
+	rowFileItemIndices_.clear();
 	colorLineRects_.clear();
 	colorLineTexts_.clear();
 	colorLineOwners_.clear();
@@ -7467,7 +7643,7 @@ void WinClipboard::PaintPanel()
 			cardBrush.Get());
 		// 刚复制过的那条：绿描边，透明度按 50ms 缓入 / 100ms 缓出逐帧算（总 300ms）
 		const float flashA = (copiedShown_ == shownIndex) ? FlashAlpha() : 0.f;
-		if (flashA > 0.01f)
+		if (flashA > 0.01f && copiedItem_ < 0)
 		{
 			// 矩形先吸附到整像素、内收 1px、线宽 2px：直边正好盖满像素列，不会忽明忽暗
 			const float inset = 1.f * s;
@@ -7512,7 +7688,7 @@ void WinClipboard::PaintPanel()
 
 		// 方向键选中的卡片：整张卡片一圈 1px 实心绿边（与置顶环同一套内缩口径，
 		// 整条描边都落在卡片内侧，不被圆角裁掉）。超时或鼠标接管后由定时器清掉。
-		if (keyboardSelActive_ && sel_ == shownIndex)
+		if (keyboardSelActive_ && sel_ == shownIndex && selItem_ < 0)
 		{
 			const uint32_t selectedRgba = (SettingTheme::accentGreen & 0xFFFFFF00u) | 0xFFu;
 			if (auto selectedRing = makeBrush(selectedRgba))
@@ -7559,7 +7735,14 @@ void WinClipboard::PaintPanel()
 			else
 				info = FormatTextByteSize(item.body());
 		}
-		if (info.empty() && (item.kind == L"screenshot" || item.kind == L"image")
+		if (info.empty() && (item.kind == L"files" || item.kind == L"image")
+			&& item.item.files.size() > 1)
+		{
+			// 多文件/多图卡：时间后面显示这次复制了多少项；每行第二个数字仍是文件夹内部数量。
+			info = FmtOne(L"clip.itemCount", std::to_wstring(item.item.files.size()));
+		}
+		else if (info.empty() && (item.kind == L"screenshot" || item.kind == L"image")
+			&& item.item.files.size() <= 1
 			&& item.item.width > 0 && item.item.height > 0)
 			info = std::to_wstring(item.item.width) + L"×" + std::to_wstring(item.item.height);
 		if (!info.empty())
@@ -7611,7 +7794,146 @@ void WinClipboard::PaintPanel()
 			+ (kCardHeaderTop + kCardHeaderH + kCardHeaderGap) * s;
 		const float contentLeft = card.left + kCardPadX * s;
 		const float contentWidth = card.right - card.left - 2.f * kCardPadX * s;
-		if (item.kind == L"image" || item.kind == L"screenshot" || item.kind == L"record")
+		if ((item.kind == L"files" || item.kind == L"image") && item.item.files.size() > 1)
+		{
+			// 一次复制多项：逐行画小缩略图（非图片用系统图标）+ 文件名。
+			// 不再把整组折叠成“第一项 + N 项”，文件夹和图片都按实际内容逐行展示。
+			// 缩略图与详情卡共用同一份 WIC 缓存；超过上限的尾部只显示剩余数量。
+			const size_t total = item.item.files.size();
+			const size_t visible = (std::min)(total, kMultiFileLimit);
+			const float rowH = kMultiFileRowH * s;
+			const float rowGap = kMultiFileRowGap * s;
+			auto* d2d = Ling::D2D::get();
+			float rowTop = contentTop;
+			for (size_t i = 0; i < visible; ++i)
+			{
+				const std::wstring& path = item.item.files[i];
+				const D2D1_RECT_F slot = D2D1::RectF(contentLeft, rowTop,
+					contentLeft + rowH, rowTop + rowH);
+				// .lnk 按解析后的目标判断图标/缩略图；文件名仍取快捷方式自身的名字。
+				const std::wstring target = ResolvedFileTarget(path);
+				std::error_code ec;
+				const bool isDir = std::filesystem::is_directory(target, ec);
+				const bool isImage = LooksLikeImage(target);
+				int iw = 0, ih = 0;
+				ID2D1Bitmap* thumb = isImage ? ThumbnailFor(ctx, target, iw, ih) : nullptr;
+				if (!thumb)
+				{
+					const std::wstring iconPng = Util::typeIconPng(target, isDir);
+					if (!iconPng.empty()) thumb = ThumbnailFor(ctx, iconPng, iw, ih);
+				}
+				if (thumb && iw > 0 && ih > 0)
+				{
+					// 保持宽高比放在 44px 槽内；小图不放大，避免糊成一团。
+					const float fit = (std::min)({ 1.f, rowH / static_cast<float>(iw),
+						rowH / static_cast<float>(ih) });
+					const float dw = static_cast<float>(iw) * fit;
+					const float dh = static_cast<float>(ih) * fit;
+					const D2D1_RECT_F dest = D2D1::RectF(
+						slot.left + (rowH - dw) * 0.5f,
+						slot.top + (rowH - dh) * 0.5f,
+						slot.left + (rowH + dw) * 0.5f,
+						slot.top + (rowH + dh) * 0.5f);
+					Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> geo;
+					Microsoft::WRL::ComPtr<ID2D1Layer> layer;
+					const bool masked = d2d && d2d->d2dFactory
+						&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(
+							D2D1::RoundedRect(dest, kThumbRadius * s, kThumbRadius * s),
+							geo.GetAddressOf()))
+						&& geo && SUCCEEDED(ctx->CreateLayer(nullptr, layer.GetAddressOf())) && layer;
+					if (masked)
+					{
+						const D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
+							D2D1::InfiniteRect(), geo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+						ctx->PushLayer(params, layer.Get());
+						ctx->DrawBitmap(thumb, dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+						ctx->PopLayer();
+					}
+					else
+					{
+						ctx->DrawBitmap(thumb, dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+					}
+				}
+				else
+				{
+					DrawIconGlyph(ctx, isImage ? Icon::ImageBackground
+						: (isDir ? Icon::Folder : Icon::Plugin),
+						slot, mutedBrush.Get(), 20.f * s);
+				}
+				const std::wstring name = FileNameOf(path.c_str());
+				const std::wstring display = name.empty() ? path : name;
+				const float nameLeft = slot.right + kMultiFileTextGap * s;
+				const float nameAvail = (std::max)(0.f, contentLeft + contentWidth - nameLeft);
+				const std::wstring folderPath = isDir ? target : std::wstring{};
+				const float titleW = (std::min)(nameAvail, MeasureTextWidth(display, bodyFormat_.Get()));
+				const float metaW = folderPath.empty() ? 0.f
+					: (std::min)(nameAvail, MeasureTextWidth(folderPath, metaFormat_.Get()));
+				const D2D1_RECT_F nameRect = D2D1::RectF(
+					nameLeft, rowTop, nameLeft + (std::max)(titleW, metaW), rowTop + rowH);
+				// 只把缩略图和实际文字宽度作为单项命中区；行尾留白仍属于整卡。
+				rowFileItemRects_.push_back(slot);
+				rowFileItemOwners_.push_back(shownIndex);
+				rowFileItemIndices_.push_back(static_cast<int>(i));
+				if (nameRect.right > nameRect.left)
+				{
+					rowFileItemRects_.push_back(nameRect);
+					rowFileItemOwners_.push_back(shownIndex);
+					rowFileItemIndices_.push_back(static_cast<int>(i));
+				}
+				if (isDir)
+				{
+					// 文件夹两行：名称 + 路径。只展示路径，不遍历目录统计内部数量。
+					const float line1H = 18.f * s;
+					const float line2H = 15.f * s;
+					const float textTop = rowTop + (rowH - (line1H + line2H)) * 0.5f;
+					DrawTextInRect(ctx, display, bodyFormat_.Get(),
+						D2D1::RectF(nameLeft, textTop, contentLeft + contentWidth, textTop + line1H),
+						fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+						DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+					DrawTextInRect(ctx, folderPath, metaFormat_.Get(),
+						D2D1::RectF(nameLeft, textTop + line1H, contentLeft + contentWidth,
+							textTop + line1H + line2H),
+						mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+						DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+				}
+				else
+				{
+					DrawTextInRect(ctx, display, bodyFormat_.Get(),
+						D2D1::RectF(nameLeft, rowTop, contentLeft + contentWidth, rowTop + rowH),
+						fgBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+						DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+				}
+				// 卡内单项的选中框/复制闪烁都只框当前缩略图和文件名，不闪整张卡。
+				const D2D1_RECT_F focus = D2D1::RectF(
+					slot.left - 2.f * s, rowTop - 1.f * s,
+					(std::max)(slot.right, nameRect.right) + 2.f * s, rowTop + rowH + 1.f * s);
+				if (keyboardSelActive_ && sel_ == shownIndex && selItem_ == static_cast<int>(i))
+				{
+					if (auto itemRing = makeBrush((SettingTheme::accentGreen & 0xFFFFFF00u) | 0xFFu))
+						ctx->DrawRoundedRectangle(
+							D2D1::RoundedRect(focus, 6.f * s, 6.f * s), itemRing.Get(), 1.5f * s);
+				}
+				if (flashA > 0.01f && copiedItem_ == static_cast<int>(i))
+				{
+					const uint32_t rgba = (SettingTheme::accentGreen & 0xFFFFFF00u)
+						| static_cast<uint32_t>(std::lround(flashA * 255.f));
+					if (auto itemFlash = makeBrush(rgba))
+						ctx->DrawRoundedRectangle(
+							D2D1::RoundedRect(focus, 6.f * s, 6.f * s), itemFlash.Get(), 2.f * s);
+				}
+				rowTop += rowH + rowGap;
+			}
+			if (total > visible)
+			{
+				DrawTextInRect(ctx, L"+ " + FmtOne(L"clip.itemCount", std::to_wstring(total - visible)),
+					metaFormat_.Get(),
+					D2D1::RectF(contentLeft, rowTop, contentLeft + contentWidth,
+						rowTop + kMultiFileMoreH * s),
+					mutedBrush.Get(), DWRITE_TEXT_ALIGNMENT_LEADING,
+					DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+			}
+		}
+		else if (item.kind == L"image" || item.kind == L"screenshot" || item.kind == L"record")
 		{
 			const float contentH = (std::max)(24.f * s, itemH - kCardBaseH * s);
 			int iw = 0, ih = 0;
@@ -7641,9 +7963,8 @@ void WinClipboard::PaintPanel()
 						D2D1::RoundedRect(dest, kThumbRadius * s, kThumbRadius * s), roundGeo.GetAddressOf()))
 					&& roundGeo
 					&& SUCCEEDED(ctx->CreateLayer(nullptr, roundLayer.GetAddressOf())) && roundLayer;
-				if (tagBgBrush)
-					ctx->FillRoundedRectangle(
-						D2D1::RoundedRect(dest, kThumbRadius * s, kThumbRadius * s), tagBgBrush.Get());
+				// 不在缩略图后面额外铺底色：透明 PNG / 圆角截图的透明区应直接透出卡片底色，
+				// 否则会被误看成给图片加了一块背景。图片本身不透明时自然覆盖卡片底色。
 				if (masked)
 				{
 					const D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters(
@@ -7671,27 +7992,20 @@ void WinClipboard::PaintPanel()
 		{
 			const std::wstring first = item.item.files.empty() ? std::wstring{} : item.item.files.front();
 			const std::wstring name = FileNameOf(first.c_str());
-			const std::wstring parent = ParentNameOf(first.c_str());
-			std::wstring sub;
-			if (item.item.files.size() > 1)
-			{
-				sub = FmtOne(L"clip.itemCount", std::to_wstring(item.item.files.size()));
-			}
-			else
-			{
-				sub = parent;
-			}
-			// 与贴屏的文件行同款：左边系统图标（36 槽 / 34 图标），右边文件名 + 目录（或「N 项」）
+			// 与贴屏的文件行同款：左边系统图标（36 槽 / 34 图标），右边文件名 + 目录
 			const float slot = 36.f * s;
 			const float iconSize = 34.f * s;
 			const float slotTop = contentTop + (kFilesContentH * s - slot) * 0.5f;
+			const std::wstring target = first.empty() ? first : ResolvedFileTarget(first);
 			bool isDir = false;
-			if (!first.empty())
+			if (!target.empty())
 			{
 				std::error_code ec;
-				isDir = std::filesystem::is_directory(first, ec);
+				isDir = std::filesystem::is_directory(target, ec);
 			}
-			const std::wstring iconPng = first.empty() ? std::wstring{} : Util::typeIconPng(first, isDir);
+			// 文件夹第二行显示目标路径，不遍历目录；普通文件仍显示所在目录名。
+			const std::wstring sub = isDir ? target : ParentNameOf(first.c_str());
+			const std::wstring iconPng = target.empty() ? std::wstring{} : Util::typeIconPng(target, isDir);
 			int iw = 0, ih = 0;
 			ID2D1Bitmap* icon = iconPng.empty() ? nullptr : ThumbnailFor(ctx, iconPng, iw, ih);
 			if (icon && iw > 0 && ih > 0)

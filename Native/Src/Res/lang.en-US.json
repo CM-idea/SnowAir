@@ -252,6 +252,7 @@
   },
   "clip": {
     "searchPlaceholder": "Search clipboard…",
+    "unsupportedFileType": "Unsupported file type",
     "noMatch": "No matching items",
     "noFavorite": "No favorites yet",
     "categorySettings": "Category settings",

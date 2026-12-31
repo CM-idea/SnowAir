@@ -7,6 +7,7 @@ namespace
 	constexpr const wchar_t* kHookClass{ L"SnowAirHotkeyHook" };
 	constexpr UINT kMsgFire{ WM_APP + 0x422 };
 	constexpr UINT kMsgCapture{ WM_APP + 0x423 };
+	constexpr UINT kMsgCopyAttempt{ WM_APP + 0x424 };
 	constexpr UINT kModifierMask{ MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN };
 	// 低级钩子重装的节奏。Windows 按「最后安装的先调用」排序，所以前台切换后的一小段时间
 	// 要高频重装（和抢占型工具在焦点落定后补装钩子的窗口对齐），其余时间低频兜底即可。
@@ -88,6 +89,10 @@ namespace
 	std::atomic<bool> g_capturing{ false };
 	std::atomic<unsigned> g_captureGen{ 0 };
 	HotkeyHook::CaptureCallback g_captureCb;
+	// Ctrl+C 观察（资源管理器选区兜底）：只观察不吞键。回调只在 UI 线程跑。
+	HotkeyHook::CopyAttemptCallback g_copyAttemptCb;
+	std::atomic<bool> g_copyAttemptOn{ false };
+	bool g_copyKeyDown{ false };   // 钩子线程独占：按住 Ctrl+C 的自动重复只报一次
 
 	// 与 Ling::App::regHotKey 同一套键名解析口径，且**不要求带修饰键**：
 	// 只挡 keyCode == 0。F1、` 等裸键（三条临时全局键即为此形态）必须能被装进钩子，
@@ -334,6 +339,21 @@ namespace
 			}
 			break;
 		}
+		// 资源管理器/桌面在选区含「此电脑」等虚拟项时会禁用复制，Ctrl+C 不写剪贴板。
+		// 这里只把按下的时刻和按键前的剪贴板序号交给 UI 线程，由它读选区决定是否兜底；
+		// 不消费 Ctrl+C，所有能正常复制的场景仍由资源管理器自己完成。
+		if (kb->vkCode == 'C') {
+			if (up) {
+				g_copyKeyDown = false;
+			}
+			else if (!swallowed && !g_copyKeyDown
+				&& (g_liveMods & kModifierMask) == MOD_CONTROL
+				&& g_copyAttemptOn.load(std::memory_order_relaxed) && g_wnd) {
+				g_copyKeyDown = true;
+				PostMessageW(g_wnd, kMsgCopyAttempt,
+					static_cast<WPARAM>(GetClipboardSequenceNumber()), 0);
+			}
+		}
 		return swallowed ? 1 : CallNextHookEx(nullptr, code, wp, lp);
 	}
 
@@ -377,6 +397,7 @@ namespace
 		t_gen = g_generation.load(std::memory_order_relaxed);
 		g_hook = nullptr;
 		g_hookOk = false;
+		g_copyKeyDown = false;
 		if (!renewHook()) {
 			if (g_ready) SetEvent(g_ready);
 			return 0;
@@ -452,6 +473,11 @@ namespace
 			}
 			return 0;
 		}
+		if (msg == kMsgCopyAttempt) {
+			auto cb = g_copyAttemptCb;
+			if (cb) cb(static_cast<DWORD>(wp));
+			return 0;
+		}
 		return DefWindowProcW(hwnd, msg, wp, lp);
 	}
 
@@ -518,7 +544,7 @@ namespace
 		// 会话绑定在前：录屏时的 F1 必须先归"开始/暂停录制"，不能被全局热键的"区域截图"截走
 		add(g_session, false, true);
 		add(g_main, false, false, true);
-		if (parsed.empty()) return;
+		if (parsed.empty() && !g_copyAttemptOn.load(std::memory_order_relaxed)) return;
 
 		g_liveMods = 0;
 		// 先换代、再换表：这时若上一轮的钩子线程还活着，它下一次按键就会看到代号不符、
@@ -538,6 +564,19 @@ namespace HotkeyHook
 	{
 		g_main = std::move(bindings);
 		installMerged();
+	}
+
+	void setCopyAttemptObserver(CopyAttemptCallback cb)
+	{
+		g_copyAttemptCb = std::move(cb);
+		const bool on = static_cast<bool>(g_copyAttemptCb);
+		g_copyAttemptOn.store(on, std::memory_order_relaxed);
+		if (g_thread) {
+			if (!on && g_bindings.empty()) uninstall();
+		}
+		else if (on) {
+			installMerged();
+		}
 	}
 
 	void setSessionBindings(std::vector<Binding> bindings, std::function<bool()> allow)
@@ -636,7 +675,8 @@ namespace HotkeyHook
 		g_captureGen.fetch_add(1, std::memory_order_relaxed);
 		g_captureCb = nullptr;
 		// 没有常驻绑定就把临时钩子线程一并收掉；有绑定则留着（录制结束后马上会重装）
-		if (g_thread && g_bindings.empty()) uninstall();
+		if (g_thread && g_bindings.empty()
+			&& !g_copyAttemptOn.load(std::memory_order_relaxed)) uninstall();
 	}
 
 }

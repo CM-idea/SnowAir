@@ -244,8 +244,10 @@ private:
 	mutable float dpiSel_{ 0.f };
 	mutable RECT dpiSelScreenRect_{};
 	mutable bool dpiSelValid_{ false };
-	// 选区阴影预览的柔化位图缓存：几何/宽度/颜色没变就复用，拖动选区只换绘制原点。
+	// 选区阴影预览的九宫格母图缓存：只和圆角/宽度/颜色有关，与选区大小无关；
+	// 交互中绘制时按当前选区尺寸拉伸九宫格，不再按选区面积同步重算阴影。
 	mutable Microsoft::WRL::ComPtr<ID2D1Bitmap1> selShadowBitmap_;
+	// 0/0 表示九宫格母图；非零表示选区太小、直接按实际尺寸生成的整张阴影。
 	mutable int selShadowCacheW_{ 0 }, selShadowCacheH_{ 0 };
 	mutable int selShadowCacheStrength_{ -1 };
 	mutable float selShadowCacheRadius_{ -1.f };
