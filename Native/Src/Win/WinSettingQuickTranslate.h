@@ -8,7 +8,7 @@ struct DictEntry;
 /**
  * 快捷翻译 (Section 1)：
  *   输入/粘贴文本 → 选源语言与目标语言 → 立即翻译；带翻译历史侧栏（本地持久化）。
- *   翻译引擎只使用非 AI 的在线免费接口（微软/谷歌/有道/百度）与离线 Bergamot。
+ *   翻译引擎只使用非 AI 的在线免费接口（微软/谷歌/Yandex/有道）与离线 Bergamot。
  */
 class WinSettingQuickTranslate : public Ling::Node
 {
@@ -79,6 +79,7 @@ private:
 	void fillDictCard(Ling::Node* card, const DictEntry& e);
 	void resetDictState();                // 消息列表重建时清掉选中态
 	void scrollToBottom();
+	void syncFollowFromScroll();          // 用户滚动后更新“是否跟随最新”
 	void layout() override;
 	void clearMessageView();
 	void renderCurrentSession(bool scrollBottom = true);
@@ -130,6 +131,11 @@ private:
 	// —— 翻译面板 ——
 	Ling::ScrollerBox* msgScroll{ nullptr };
 	Ling::Node* msgList{ nullptr };
+	// 消息区的阅读意图：true = 贴底跟随最新内容，false = 用户向上翻看、保持当前阅读位置。
+	// 它由用户滚动（syncFollowFromScroll）和显式动作（新会话 / 发送 / 译文到达）更新，
+	// 而滚动定位统一在 layout() 里、按内容与视口的最新几何结算。
+	bool followBottom_{ true };
+	bool syncingScroll_{ false };         // 布局/程序性滚动期间不把位置变化当成用户滚动
 	Ling::TextBox* input{ nullptr };
 	Ling::Node* sendBtn{ nullptr };        // 发送按钮用普通 Node：置灰时不该带按钮的手型光标
 	SettingUi::SoftCircleCanvas* sendBg{ nullptr };   // 4× 超采样圆底（替代 1× Composition 圆角裁剪）

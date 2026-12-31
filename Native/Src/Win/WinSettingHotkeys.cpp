@@ -172,6 +172,10 @@ WinSettingHotkeys::WinSettingHotkeys(Ling::WinBase* parent) :Ling::Node(parent)
                    { { L"rack_quick_hang", Lang::get(L"shortcut.rack_quick_hang") },
                      { L"rack_toggle", Lang::get(L"shortcut.rack_toggle") } } });
     }
+    if (FeatureDemo::isEnabled()) {
+        groups.push_back(Group{ L"功能演示",
+            { { L"feature_demo", L"功能演示" } } });
+    }
 
     // 「停用截图历史」开启时，隐藏「打开截图历史」这一行的键位设置
     bool firstGroup = true;

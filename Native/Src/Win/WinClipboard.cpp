@@ -242,6 +242,9 @@ namespace
 	// 点卡片内容输出后会先让这圈绿描边走完，再自动收面板）。
 	constexpr UINT kCopiedTimerId{ 7 };
 	constexpr UINT kCopiedFlashMs{ 300 };    // 绿描边总时长：快速一闪就收
+	// 方向键选中：卡片保持 1px 实心绿边；最后一次按键 1.2 秒后自动退出方向选择。
+	constexpr UINT kKeyboardSelTimerId{ 14 };
+	constexpr UINT kKeyboardSelIdleMs{ 1200 };
 	// 绿描边的缓入缓出：50ms 渐显 + 保持 + 100ms 渐隐，用 16ms 的节拍器重绘
 	constexpr UINT kFlashTickId{ 10 };
 	constexpr UINT kFlashTickMs{ 16 };
@@ -852,14 +855,10 @@ void WinClipboard::onCreated()
 			case VK_PRIOR: MoveSelection(-5); return;
 			case VK_NEXT: MoveSelection(5); return;
 			case VK_HOME:
-				sel_ = shown_.empty() ? -1 : 0;
-				EnsureSelectionVisible();
-				refresh();
+				SetKeyboardSelection(0);
 				return;
 			case VK_END:
-				sel_ = shown_.empty() ? -1 : static_cast<int>(shown_.size()) - 1;
-				EnsureSelectionVisible();
-				refresh();
+				SetKeyboardSelection(static_cast<int>(shown_.size()) - 1);
 				return;
 			default:
 				break;
@@ -918,8 +917,24 @@ void WinClipboard::onCreated()
 	search_->setVerticalCenter(true);
 	// 占位文字的左边距要和「分类设置」页里 Canvas 补画的那份对齐（那里是 +10px），
 	// 否则两种状态下同一句「搜索剪切板…」会左右跳 4px（TextBox 默认内边距是 6）
-	search_->setPadding(10.f, 0.f, 10.f, 0.f);
+	// 右侧给清除按钮留位，文字输入到这里也不会被按钮压住。
+	search_->setPadding(10.f, 0.f, 34.f, 0.f);
 	markCreated(L"searchBox");
+
+	// 复用设置页下拉的搜索清除按钮（同一套尺寸、图标、悬停配色），
+	// 只在输入框有内容时出现；点击后清空并保持搜索框焦点。
+	searchClear_ = SettingUi::makeSearchClearButton(body.get(), kSearchH, 34.f);
+	// 这个按钮挂在整块面板上，而 makeSearchClearButton 默认按“搜索行容器”给 Top；
+	// 必须补成搜索框当前行的垂直居中位置，否则会落在标题栏上。
+	searchClear_->setPosition(Ling::Edge::Top, kSearchTop + (kSearchH - 18.f) * 0.5f);
+	searchClear_->onClick.add([this](Ling::Button*)
+	{
+		if (!search_) return;
+		search_->setText(L"");
+		search_->focus();
+		SyncSearchClearVisibility();
+	});
+	markCreated(L"searchClear");
 
 	// 分类拖拽 ghost：和设置页外观拖拽一样用独立 Ling 节点，
 	// 鼠标移动只改这个节点的位置，不重绘整张 Canvas，避免卡顿。
@@ -1002,6 +1017,12 @@ void WinClipboard::onCreated()
 			HideTip();
 		}
 		if (closeQueued_) return;
+		// 鼠标参与后方向键选中立即结束，后续 Enter / 点击仍按原来的鼠标逻辑工作。
+		if (keyboardSelActive_)
+		{
+			ClearKeyboardSelection(false);
+			refresh();
+		}
 		// 打完字马上点卡片：先让防抖里的搜索落地，接下来命中的才是新列表里的那张卡
 		FlushPendingQuery();
 		// 自适应托边：窗口四周 4px 命中优先于卡片/标题拖动。弹窗 / 标签编辑 / 删除确认
@@ -1319,6 +1340,7 @@ void WinClipboard::onCreated()
 						scrollY_ = 0.f;
 						hover_ = -1;
 						hoverTagPin_ = -1;
+						ClearKeyboardSelection(false);
 						sel_ = -1;
 						refresh();
 					}
@@ -1680,6 +1702,18 @@ void WinClipboard::onCreated()
 			refresh();
 			return;
 		}
+		if (id == kKeyboardSelTimerId)
+		{
+			if (!keyboardSelActive_)
+			{
+				killTimer(kKeyboardSelTimerId);
+				return;
+			}
+			// 超时后退出方向选择：鼠标在卡片上就交还给悬停，否则清空选中。
+			ClearKeyboardSelection(true);
+			refresh();
+			return;
+		}
 		if (id == kFlashTickId)
 		{
 			if (!hwnd) { killTimer(kFlashTickId); return; }
@@ -1930,6 +1964,11 @@ void WinClipboard::applyThemeToControls()
 		search_->setCaretColor(SettingTheme::foreground);
 		search_->setPlaceholderColor(SettingTheme::mutedForeground);
 	}
+	if (searchClear_) {
+		searchClear_->setColor(SettingTheme::textMuted);
+		searchClear_->setHoverColor(SettingTheme::popupFg);
+		searchClear_->setHoverBg(SettingTheme::border);
+	}
 	if (managerGhost_) {
 		managerGhost_->setBg(SettingTheme::secondary);
 		managerGhost_->setBorder(1.f, SettingTheme::accentGreen);
@@ -1962,6 +2001,18 @@ void WinClipboard::toggle()
 		if (!gClip->hwnd) { gClip.reset(); return; }
 	}
 	gClip->OpenPanel();
+}
+
+void WinClipboard::warmupOnce()
+{
+	if (gClip && gClip->hwnd) return;
+	ClipPerfScope totalScope(L"warmup.total");
+	auto warm = std::unique_ptr<WinClipboard>(new WinClipboard());
+	if (!warm->hwnd) return;
+	warm->LoadCategoryPrefs();
+	warm->filter_ = warm->FirstVisibleCategory();
+	warm->ReloadItems();
+	ClipPerf(L"warmup.done items=%zu shown=%zu", warm->items_.size(), warm->shown_.size());
 }
 
 void WinClipboard::closeIfOpenUnlessPinned()
@@ -2008,8 +2059,9 @@ void WinClipboard::OpenPanel()
 	StartFadeIn();
 	InstallHooks();
 	mark(L"hooks");
-	// 呼出时不激活窗口：前台仍是原来的程序，输入光标也不移动（见文件头）。
-	// 需要真实键盘焦点（中文输入法 / 弹窗输入）时，由点击搜索框或 ActivateForInput() 显式激活。
+	// 固定与不固定统一处理：呼出后都拿到键盘焦点，方向键/回车直接走窗口的 onKeyDown。
+	// 不固定面板在失焦时照旧自动收起；固定面板失焦后仍常驻，不抢别的程序的键盘。
+	ActivateForInput(false);
 	refresh();
 	mark(L"refresh");
 	ClipPerf(L"openPanel.items=%zu shown=%zu clipStore=%zu history=%zu",
@@ -2089,8 +2141,20 @@ void WinClipboard::ActivateForInput(bool focusInput)
 	activated_ = true;
 	// 每次「从面板以外的前台切回来」都重新记下目标窗口：固定面板可能开着很久，
 	// 只记第一次会把内容贴回很久以前那个窗口（用户就会觉得要再点一下对话框才行）。
+	// 顶层窗口之外再记一份真正拥有输入焦点的子窗口：浏览器的输入框是子窗口，
+	// 只恢复顶层窗口时若焦点被菜单/地址栏拿走，Ctrl+V 就进不了原来的输入框。
 	const HWND fgNow = GetForegroundWindow();
-	if (fgNow && fgNow != hwnd) prevForeground_ = fgNow;
+	if (fgNow && fgNow != hwnd) {
+		prevForeground_ = fgNow;
+		prevFocus_ = fgNow;
+		const DWORD fgTid = GetWindowThreadProcessId(fgNow, nullptr);
+		GUITHREADINFO gi{};
+		gi.cbSize = sizeof(gi);
+		if (fgTid && GetGUIThreadInfo(fgTid, &gi) && gi.hwndFocus
+			&& gi.hwndFocus != hwnd && IsWindow(gi.hwndFocus)
+			&& (gi.hwndFocus == fgNow || IsChild(fgNow, gi.hwndFocus)))
+			prevFocus_ = gi.hwndFocus;
+	}
 	// 激活这一下 Windows 会在同一拍里做焦点切换：面板从"不激活"变成前台窗口时，
 	// onBlur 可能被先投递过来（尤其是点搜索框首次激活）。这不是用户切走，
 	// 若按失焦处理会把面板直接收掉，所以激活期间给 onBlur 一段豁免。
@@ -2148,10 +2212,24 @@ void WinClipboard::RestorePreviousFocus()
 	// 否则下一次点击卡片时 Windows 会先激活面板，Ctrl+V 将落到面板而不是原输入框，
 	// 表现为点击无响应，需要再次点击目标窗口才能粘贴。
 	if (hwnd && GetForegroundWindow() == hwnd && wasActivated
-		&& prevForeground_ && IsWindow(prevForeground_))
+		&& prevForeground_ && IsWindow(prevForeground_)) {
 		SetForegroundWindow(prevForeground_);
+		// 顶层窗口恢复前台后，再把焦点交还给原来的输入子窗口。跨线程 SetFocus
+		// 需要先 AttachThreadInput，否则调用会失败，粘贴仍会落到浏览器菜单或地址栏。
+		const HWND focus = prevFocus_;
+		if (focus && IsWindow(focus)
+			&& (focus == prevForeground_ || IsChild(prevForeground_, focus))) {
+			const DWORD targetTid = GetWindowThreadProcessId(prevForeground_, nullptr);
+			const DWORD myTid = GetCurrentThreadId();
+			const bool attached = targetTid && targetTid != myTid
+				&& AttachThreadInput(targetTid, myTid, TRUE) != FALSE;
+			SetFocus(focus);
+			if (attached) AttachThreadInput(targetTid, myTid, FALSE);
+		}
+	}
 	SetNoActivate(true);
 	prevForeground_ = nullptr;
+	prevFocus_ = nullptr;
 }
 
 void WinClipboard::CancelOutputClose()
@@ -2916,6 +2994,7 @@ void WinClipboard::RefreshAfterClipboardContentAdded()
 	// 搜索中仍要保留进入搜索前的滚动位置，清空关键词后才有位置可回。
 	if (query_.empty()) preSearchScrollY_ = -1.f;
 	// 新卡片插在最前面，原下标会整体后移：清掉键盘选中，避免 Enter 误贴到别的条目。
+	ClearKeyboardSelection(false);
 	sel_ = -1;
 	refresh();
 }
@@ -3333,6 +3412,16 @@ void WinClipboard::UpdateMetrics()
 		{
 			searchNodeW_ = nodeW;
 			search_->setSize(nodeW, kSearchH);
+		}
+	}
+	// 清除按钮压在搜索框右侧内沿；父容器是整块面板，所以按搜索框右缘反算右边距。
+	if (searchClear_)
+	{
+		const float clearRight = L - searchRect_.right / s + 6.f;
+		if (std::fabs(clearRight - searchClearRightPad_) > 0.01f)
+		{
+			searchClearRightPad_ = clearRight;
+			searchClear_->setPosition(Ling::Edge::Right, clearRight);
 		}
 	}
 }
@@ -3788,33 +3877,58 @@ bool WinClipboard::PinItem(const Entry& entry)
 	return false;
 }
 
-bool WinClipboard::CopyShown(int shownIndex)
+bool WinClipboard::CopyShown(int shownIndex, bool flash)
 {
 	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return false;
 	if (!CopyItem(items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])])) return false;
 	sel_ = shownIndex;
-	copiedShown_ = shownIndex;
-	flashStart_ = GetTickCount64();
-	if (hwnd)
+	if (flash)
 	{
-		setTimer(kCopiedFlashMs, kCopiedTimerId);
-		setTimer(kFlashTickMs, kFlashTickId);
+		copiedShown_ = shownIndex;
+		flashStart_ = GetTickCount64();
+		if (hwnd)
+		{
+			setTimer(kCopiedFlashMs, kCopiedTimerId);
+			setTimer(kFlashTickMs, kFlashTickId);
+		}
+	}
+	else if (copiedShown_ == shownIndex)
+	{
+		// 方向键选中后回车：不再补一次复制闪绿；之前残留的同一张卡高亮也一并收掉。
+		copiedShown_ = -1;
+		if (hwnd)
+		{
+			killTimer(kCopiedTimerId);
+			if (colorFlashLine_ < 0) killTimer(kFlashTickId);
+		}
 	}
 	refresh();
 	return true;
 }
 
-bool WinClipboard::CopyShownPart(int shownIndex, int part)
+bool WinClipboard::CopyShownPart(int shownIndex, int part, bool flash)
 {
 	if (shownIndex < 0 || shownIndex >= static_cast<int>(shown_.size())) return false;
 	if (!CopyItemPart(items_[static_cast<size_t>(shown_[static_cast<size_t>(shownIndex)])], part)) return false;
 	sel_ = shownIndex;
-	copiedShown_ = shownIndex;
-	flashStart_ = GetTickCount64();
-	if (hwnd)
+	if (flash)
 	{
-		setTimer(kCopiedFlashMs, kCopiedTimerId);
-		setTimer(kFlashTickMs, kFlashTickId);
+		copiedShown_ = shownIndex;
+		flashStart_ = GetTickCount64();
+		if (hwnd)
+		{
+			setTimer(kCopiedFlashMs, kCopiedTimerId);
+			setTimer(kFlashTickMs, kFlashTickId);
+		}
+	}
+	else if (copiedShown_ == shownIndex)
+	{
+		copiedShown_ = -1;
+		if (hwnd)
+		{
+			killTimer(kCopiedTimerId);
+			if (colorFlashLine_ < 0) killTimer(kFlashTickId);
+		}
 	}
 	refresh();
 	return true;
@@ -3899,7 +4013,7 @@ void WinClipboard::BeginPaste(int secondShown, std::vector<int> secondParts)
 	if (hwnd) setTimer(kPasteDelayMs, kPasteTimerId);
 }
 
-void WinClipboard::PasteShown(int shownIndex)
+void WinClipboard::PasteShown(int shownIndex, bool flash)
 {
 	// 图文卡整体输出：合并模式一次粘出完整富文本；连续模式按原始顺序逐块补粘，
 	// 这样只认文字或只认图片的接收端也都能按 [文字 / 图片 / 文字] 的顺序收到。
@@ -3914,7 +4028,7 @@ void WinClipboard::PasteShown(int shownIndex)
 			{
 				// 合并输出：文字 + 图片放进同一次剪贴板，一次 Ctrl+V 完成
 				// （富文本里仍按最初复制顺序排列）。
-				if (!CopyShown(shownIndex)) return;
+				if (!CopyShown(shownIndex, flash)) return;
 				BeginPaste();
 				return;
 			}
@@ -3926,13 +4040,13 @@ void WinClipboard::PasteShown(int shownIndex)
 					codes.push_back(2 + static_cast<int>(i));
 			}
 			if (codes.empty()) return;
-			if (!CopyShownPart(shownIndex, codes.front())) return;
+			if (!CopyShownPart(shownIndex, codes.front(), flash)) return;
 			std::vector<int> rest(codes.begin() + 1, codes.end());
 			BeginPaste(shownIndex, std::move(rest));
 			return;
 		}
 	}
-	if (!CopyShown(shownIndex)) return;
+	if (!CopyShown(shownIndex, flash)) return;
 	BeginPaste();
 }
 
@@ -3959,9 +4073,12 @@ void WinClipboard::PasteText(const std::wstring& text, int shownIndex, int lineI
 
 void WinClipboard::PasteSelected()
 {
+	const bool keyboardConfirm = keyboardSelActive_;
 	// 刚打完字就回车：先把防抖里的关键词查出来，粘的才是当前列表里的那一条
 	FlushPendingQuery();
-	if (sel_ >= 0) PasteShown(sel_);
+	// 回车确认后方向选择结束；方向键选中后的回车不再补一次卡片闪绿。
+	ClearKeyboardSelection(false);
+	if (sel_ >= 0) PasteShown(sel_, !keyboardConfirm);
 }
 
 void WinClipboard::DeleteShown(int shownIndex)
@@ -5028,7 +5145,7 @@ void WinClipboard::OpenCategoryModal()
 	hoverModalSwitch_ = false;
 	hoverModalEmoji_ = -1;
 	LayoutModal();
-	if (search_) search_->setVisible(false);
+	SetSearchVisible(false);
 	if (modalEdit_)
 	{
 		modalEdit_->setPlaceholder(Lang::get(L"clip.categoryPlaceholder"));
@@ -5066,7 +5183,8 @@ void WinClipboard::OpenTagEditor(int shownIndex)
 	HideTip();
 	HideHoverPreview();
 	if (TagEditorOpen()) CloseTagEditor(false, false);
-	if (search_) { search_->blur(); search_->setVisible(false); }
+	if (search_) search_->blur();
+	SetSearchVisible(false);
 
 	// 「标签」区：所有条目上用过的标签（分类名除外），带「有多少条内容」
 	std::set<std::wstring> seen;
@@ -5122,7 +5240,7 @@ void WinClipboard::OpenTagEditor(int shownIndex)
 			// 编辑窗属于面板：收起时不还原焦点，并给这次焦点切换一个 onBlur 豁免，
 			// 避免面板被连带关掉。
 			suppressBlurUntil_ = GetTickCount64() + kEditorDismissBlurGraceMs;
-			if (search_) search_->setVisible(!settingsOpen_);
+			SetSearchVisible(!settingsOpen_);
 			refresh();
 		});
 	refresh();
@@ -5290,7 +5408,7 @@ void WinClipboard::CloseModal(bool save)
 	HideTip();
 	if (modalEdit_) { modalEdit_->blur(); modalEdit_->hide(); }
 	if (modalSwitchBtn_) modalSwitchBtn_->hide();
-	if (search_) search_->setVisible(!settingsOpen_);
+	SetSearchVisible(!settingsOpen_);
 	// 「新建分类 / 重命名」是盖在「分类设置」上的一层小弹窗，和标签编辑窗同一套语义：
 	// 收弹窗只回到分类设置页，面板和键盘焦点都留在面板里。
 	// 以前这里会把焦点还给原窗口，面板紧接着收到 onBlur → 整个剪切板被收掉，
@@ -5451,11 +5569,8 @@ void WinClipboard::SetFilterOpen(bool open)
 	}
 	tagFilterOpen_ = open;
 	// 筛选打开时搜索框也收起，标题位置改画「标签筛选」。
-	if (search_)
-	{
-		if (open) { search_->blur(); search_->setVisible(false); }
-		else search_->setVisible(!settingsOpen_);
-	}
+	if (open && search_) search_->blur();
+	SetSearchVisible(!open && !settingsOpen_);
 	hoverTagFilter_ = false;
 	hoverTagFilterRow_ = -1;
 	tagDeleteName_.clear();
@@ -5489,11 +5604,8 @@ void WinClipboard::ToggleCategorySettings()
 	hoverChip_ = -1;
 	hoverAction_ = 0;
 	hoverFilterButton_ = settingsOpen_;
-	if (search_)
-	{
-		if (settingsOpen_) search_->blur();
-		search_->setVisible(!settingsOpen_);
-	}
+	if (settingsOpen_ && search_) search_->blur();
+	SetSearchVisible(!settingsOpen_);
 	refresh();
 }
 
@@ -5511,6 +5623,19 @@ void WinClipboard::TogglePin()
 //  交互
 // ========================================================================
 
+void WinClipboard::SetSearchVisible(bool visible)
+{
+	searchShown_ = visible;
+	if (search_) search_->setVisible(visible);
+	SyncSearchClearVisibility();
+}
+
+void WinClipboard::SyncSearchClearVisibility()
+{
+	if (!searchClear_) return;
+	searchClear_->setVisible(searchShown_ && search_ && !search_->getText().empty());
+}
+
 void WinClipboard::SetQuery(const std::wstring& query)
 {
 	std::wstring next = query.substr(0, kQueryCap);
@@ -5519,6 +5644,7 @@ void WinClipboard::SetQuery(const std::wstring& query)
 		queryPending_ = false;
 		pendingQuery_.clear();
 		killTimer(kSearchTimerId);
+		SyncSearchClearVisibility();
 		return;
 	}
 	// 输入框立刻跟上（连打 / 输入法组字时要跟手）；查库 + 重建整张列表最费时间，
@@ -5530,6 +5656,7 @@ void WinClipboard::SetQuery(const std::wstring& query)
 		search_->setText(pendingQuery_);
 		syncingSearch_ = false;
 	}
+	SyncSearchClearVisibility();
 	setTimer(kSearchDelayMs, kSearchTimerId);
 }
 
@@ -5542,6 +5669,7 @@ void WinClipboard::FlushPendingQuery()
 	std::wstring next = std::move(pendingQuery_);
 	pendingQuery_.clear();
 	if (next == query_) return;
+	ClearKeyboardSelection(false);
 	query_ = std::move(next);
 	SyncSearchText();
 	// 搜索在 SQL 里做：回到第一页，后续滚动继续按页取
@@ -5561,10 +5689,33 @@ void WinClipboard::MoveSelection(int delta)
 	if (shown_.empty()) return;
 	const int current = sel_ < 0 ? -1 : sel_;
 	const int next = std::clamp(current + delta, 0, static_cast<int>(shown_.size()) - 1);
-	if (next == sel_) return;
-	sel_ = next;
+	SetKeyboardSelection(next);
+}
+
+void WinClipboard::SetKeyboardSelection(int index)
+{
+	if (shown_.empty())
+	{
+		ClearKeyboardSelection(false);
+		sel_ = -1;
+		refresh();
+		return;
+	}
+	index = std::clamp(index, 0, static_cast<int>(shown_.size()) - 1);
+	// 同一个条目也要重新计时：连续按方向键时绿色描边不能在第一次按键后 1.2 秒消失。
+	keyboardSelActive_ = true;
+	if (hwnd) setTimer(kKeyboardSelIdleMs, kKeyboardSelTimerId);
+	sel_ = index;
 	EnsureSelectionVisible();
 	refresh();
+}
+
+void WinClipboard::ClearKeyboardSelection(bool restoreHover)
+{
+	keyboardSelActive_ = false;
+	if (hwnd) killTimer(kKeyboardSelTimerId);
+	if (restoreHover)
+		sel_ = (hover_ >= 0 && hover_ < static_cast<int>(shown_.size())) ? hover_ : -1;
 }
 
 void WinClipboard::EnsureSelectionVisible()
@@ -5619,6 +5770,10 @@ void WinClipboard::UpdateHover(POINT pos)
 		}
 		return;
 	}
+	// 鼠标移动即退出方向选择；下面末尾会把选中项同步成鼠标悬停项。
+	const bool wasKeyboardSelection = keyboardSelActive_;
+	if (wasKeyboardSelection) ClearKeyboardSelection(false);
+
 	const bool overPin = PtInRectF(pinButtonRect_, pos);
 	const bool overClose = PtInRectF(closeButtonRect_, pos);
 
@@ -5697,7 +5852,7 @@ void WinClipboard::UpdateHover(POINT pos)
 		}
 	}
 
-	const bool changed = overPin != hoverPin_ || overClose != hoverClose_
+	const bool changed = overPin != hoverPin_ || overClose != hoverClose_ || wasKeyboardSelection
 		|| overFilter != hoverFilterButton_ || overTagFilter != hoverTagFilter_ || managerChip != hoverManagerChip_
 		|| managerDelete != hoverManagerDelete_
 		|| overAdd != hoverAddCategory_ || tagPlus != hoverTagPlus_ || tagPin != hoverTagPin_
@@ -6148,15 +6303,11 @@ bool WinClipboard::HandleCapturedKey(UINT vk, bool down, bool repeat)
 		consumedKey_[vk] = true;
 		return true;
 	case VK_HOME:
-		sel_ = shown_.empty() ? -1 : 0;
-		EnsureSelectionVisible();
-		refresh();
+		SetKeyboardSelection(0);
 		consumedKey_[vk] = true;
 		return true;
 	case VK_END:
-		sel_ = shown_.empty() ? -1 : static_cast<int>(shown_.size()) - 1;
-		EnsureSelectionVisible();
-		refresh();
+		SetKeyboardSelection(static_cast<int>(shown_.size()) - 1);
 		consumedKey_[vk] = true;
 		return true;
 	case VK_BACK:
@@ -7356,6 +7507,23 @@ void WinClipboard::PaintPanel()
 				const float ringRadius = (std::max)(0.f, kCardRadius * s - hw);
 				ctx->DrawRoundedRectangle(
 					D2D1::RoundedRect(ringRect, ringRadius, ringRadius), pinnedRing.Get(), bw);
+			}
+		}
+
+		// 方向键选中的卡片：整张卡片一圈 1px 实心绿边（与置顶环同一套内缩口径，
+		// 整条描边都落在卡片内侧，不被圆角裁掉）。超时或鼠标接管后由定时器清掉。
+		if (keyboardSelActive_ && sel_ == shownIndex)
+		{
+			const uint32_t selectedRgba = (SettingTheme::accentGreen & 0xFFFFFF00u) | 0xFFu;
+			if (auto selectedRing = makeBrush(selectedRgba))
+			{
+				const float bw = 1.f * s;
+				const float hw = bw * 0.5f;
+				const D2D1_RECT_F ringRect{ card.left + hw, card.top + hw,
+					card.right - hw, card.bottom - hw };
+				const float ringRadius = (std::max)(0.f, kCardRadius * s - hw);
+				ctx->DrawRoundedRectangle(
+					D2D1::RoundedRect(ringRect, ringRadius, ringRadius), selectedRing.Get(), bw);
 			}
 		}
 

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "LaserStroke.h"
+#include "InkNib.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -22,6 +23,9 @@ struct Vertex
 	float x{ 0.f };
 	float y{ 0.f };
 	float r{ 0.f };
+	float nibMajor{ 1.f };
+	float nibMinor{ 1.f };
+	float nibAngle{ 0.f };
 };
 
 Vertex vertexAt(const Trail& trail, size_t i, int64_t now)
@@ -32,7 +36,11 @@ Vertex vertexAt(const Trail& trail, size_t i, int64_t now)
 	const float elapsed = (float)std::min<int64_t>(age, life) / (float)life;
 	// 半径只随时间衰减：拖尾长度等于寿命内的位移，与采样率无关
 	const float base = std::max(1.f, trail.width) * 0.5f;
-	return { p.x, p.y, base * (1.f - elapsed * elapsed) };
+	// 压感只改半径：最轻约 35% 宽度，保证轻触仍然可见
+	const float pressureScale = 0.35f + 0.65f * std::clamp(p.pressure, 0.f, 1.f);
+	const InkNib::Shape nib = InkNib::shape(p.tiltX, p.tiltY, p.rotation, trail.hasTilt, trail.hasRotation);
+	return { p.x, p.y, base * pressureScale * (1.f - elapsed * elapsed),
+		nib.major, nib.minor, nib.angle };
 }
 
 // 轮廓点作控制点、相邻中点作曲线点，闭合后一次填充，边缘保持连续曲率
@@ -75,6 +83,11 @@ std::vector<D2D1_POINT_2F> buildOutline(const std::vector<Vertex>& vs)
 		oy = dy / len;
 	};
 
+	auto effR = [](const Vertex& v, float nx, float ny) {
+		const InkNib::Shape nib{ v.nibMajor, v.nibMinor, v.nibAngle };
+		return std::max(0.01f, v.r * InkNib::support(nib, nx, ny));
+	};
+
 	for (int i = 0; i < n; ++i) {
 		const Vertex& p = vs[(size_t)i];
 		const Vertex& a = vs[(size_t)std::max(0, i - 1)];
@@ -82,7 +95,7 @@ std::vector<D2D1_POINT_2F> buildOutline(const std::vector<Vertex>& vs)
 		float ux = 1.f, uy = 0.f;
 		unit(b.x - a.x, b.y - a.y, ux, uy);
 		const float nx = -uy, ny = ux;
-		const float r = std::max(0.01f, p.r);
+		const float r = effR(p, nx, ny);
 		left[(size_t)i] = D2D1::Point2F(p.x - nx * r, p.y - ny * r);
 		right[(size_t)i] = D2D1::Point2F(p.x + nx * r, p.y + ny * r);
 	}
@@ -98,7 +111,7 @@ std::vector<D2D1_POINT_2F> buildOutline(const std::vector<Vertex>& vs)
 		float ux = 1.f, uy = 0.f;
 		unit(e.x - prev.x, e.y - prev.y, ux, uy);
 		const float nx = -uy, ny = ux;
-		const float r = std::max(0.01f, e.r);
+		const float r = effR(e, nx, ny);
 		for (int k = 1; k < kCapSegments; ++k) {
 			const float th = kPi * (float)k / (float)kCapSegments;
 			const float c = std::cos(th), s = std::sin(th);
@@ -115,7 +128,7 @@ std::vector<D2D1_POINT_2F> buildOutline(const std::vector<Vertex>& vs)
 		float ux = 1.f, uy = 0.f;
 		unit(next.x - f.x, next.y - f.y, ux, uy);
 		const float nx = -uy, ny = ux;
-		const float r = std::max(0.01f, f.r);
+		const float r = effR(f, nx, ny);
 		for (int k = 1; k < kCapSegments; ++k) {
 			const float th = kPi * (float)k / (float)kCapSegments;
 			const float c = std::cos(th), s = std::sin(th);
@@ -127,7 +140,8 @@ std::vector<D2D1_POINT_2F> buildOutline(const std::vector<Vertex>& vs)
 
 } // namespace
 
-void addPoint(Trail& trail, float x, float y, int64_t now)
+void addPoint(Trail& trail, float x, float y, int64_t now, float pressure,
+	float tiltX, float tiltY, float rotation)
 {
 	auto& ps = trail.points;
 	const int64_t life = std::max<int64_t>(1, trail.lifeMs);
@@ -141,7 +155,7 @@ void addPoint(Trail& trail, float x, float y, int64_t now)
 	trail.lastX = x;
 	trail.lastY = y;
 
-	Point p{ x, y, now, !ps.empty() };
+	Point p{ x, y, now, !ps.empty(), pressure, tiltX, tiltY, rotation };
 	if (p.connected) {
 		const Point& prev = ps.back();
 		p.x = prev.x + (p.x - prev.x) * kFollow;

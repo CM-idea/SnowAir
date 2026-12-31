@@ -40,6 +40,7 @@ using namespace Microsoft::WRL;
 namespace {
 	// 正在编辑属性栏输入框的属性栏数量；>0 时窗口内 / 会话临时系统按键都要让给输入法。
 	std::atomic<int> g_textInputFocusCount{ 0 };
+	std::atomic<int> g_auxTextInputFocusCount{ 0 };
 }
 
 namespace {
@@ -298,9 +299,10 @@ namespace {
 	}
 }
 
-ToolSub::ToolSub(AnnotHost* win) : ToolbarWindow(), win(win)
+ToolSub::ToolSub(AnnotHost* win, bool headless) : ToolbarWindow(), win(win), headless_(headless)
 {
 	dpi = win->dpi;
+	if (headless) return;
 	const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
 	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 38.f : 42.f);
 	iconInner = btnSize - 8.f;
@@ -377,6 +379,7 @@ void ToolSub::commitEmbedContent()
 
 ToolSub::~ToolSub()
 {
+	if (headless_) return;
 	endTextInputMode();
 	flushRememberedSize();   // 会话直接结束时也把当前工具的粗细/字号落盘
 	bindEmbedCursor(nullptr);   // 宿主窗口比属性栏活得久：析构前摘掉光标回调
@@ -7105,7 +7108,18 @@ void ToolSub::endTextInputMode()
 
 bool ToolSub::textInputActive()
 {
-	return g_textInputFocusCount.load(std::memory_order_relaxed) > 0;
+	return g_textInputFocusCount.load(std::memory_order_relaxed) > 0
+		|| g_auxTextInputFocusCount.load(std::memory_order_relaxed) > 0;
+}
+
+void ToolSub::setAuxTextInputActive(bool active)
+{
+	if (active) g_auxTextInputFocusCount.fetch_add(1, std::memory_order_relaxed);
+	else {
+		int old = g_auxTextInputFocusCount.load(std::memory_order_relaxed);
+		while (old > 0 && !g_auxTextInputFocusCount.compare_exchange_weak(
+			old, old - 1, std::memory_order_relaxed)) {}
+	}
 }
 
 void ToolSub::suspendChrome()

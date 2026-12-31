@@ -76,6 +76,7 @@ namespace {
         { L"open_clipboard",         115 },
         { L"quick_translate",        116 },
         { L"toggle_hotkeys",         118 },
+        { L"feature_demo",           119 },
     };
     bool isGlobalHotkeyId(const std::wstring& id)
     {
@@ -94,10 +95,8 @@ namespace {
         return L"";
     }
     constexpr UINT_PTR kHotkeyRetryTimerId{ 0x5A18 };
-    // 兜底模式下的自动恢复周期：只要仍有热键落在钩子上，就按该间隔重新执行一遍
-    // 「注册 + 重装钩子」流程。该流程不设重试次数上限，原因是：钩子会被系统静默摘除（回调超时），
-    // 也可能被其他程序后安装的热键抢占；一旦放弃重试，这些热键将长期失效，
-    // 只能通过重启程序或开关一次截图会话来恢复。
+    // 自动恢复周期：只要还有没被 RegisterHotKey 接管的项，就按该间隔「补注册 + 重建钩子绑定」。
+    // 不设重试次数上限：别的程序可能过一会儿才释放组合；顺带也让钩子绑定整体重建一次。
     constexpr UINT kHotkeyRetryMs{ 30000 };
     // 配置文件的默认内容。空文件、坏 JSON、缺键都拿它兜底，所以这里列出的每一项
     // 都是代码里会直接按名字取的（见 getLang / getAutoStart）。
@@ -382,8 +381,10 @@ namespace {
 }
 
 
-Setting::Setting() :dataPath{ initDataPath() }, configPath{ initConfigPath() }, cachePath{ initCachePath() }
+Setting::Setting(bool headless) :dataPath{ initDataPath() }, configPath{ initConfigPath() }, cachePath{ initCachePath() }
 {
+    headlessInit_ = headless;
+    if (headlessInit_) configReadOnly = true;
     if (std::filesystem::exists(configPath)) {
         std::wstring content;
         if (!readConfigContentRetry(configPath, content)) {
@@ -391,6 +392,7 @@ Setting::Setting() :dataPath{ initDataPath() }, configPath{ initConfigPath() }, 
             configReadOnly = true;
             configObj = JsonObject::Parse(defaultConfig);
             RunLog::warn(L"config: read failed, running with defaults (read-only)");
+            if (headlessInit_) return;
             MessageBox(nullptr,
                 L"config.json 读取失败（文件被占用或没有权限）。\n"
                 L"本次使用默认设置，原文件已保留、不会被覆盖。\n\n"
@@ -401,7 +403,7 @@ Setting::Setting() :dataPath{ initDataPath() }, configPath{ initConfigPath() }, 
         if (isBlankConfig(content)) {
             // 真空文件（首次安装 / 上次写到一半）：补一份默认配置
             configObj = JsonObject::Parse(defaultConfig);
-            save();
+            if (!headlessInit_) save();
             return;
         }
         JsonObject obj{ nullptr };
@@ -409,14 +411,19 @@ Setting::Setting() :dataPath{ initDataPath() }, configPath{ initConfigPath() }, 
             configObj = obj;
             // 记录已保存内容，供 save() 跳过无变化的写入（后续启动清理步骤也会调用 save()）
             lastSavedConfig = content;
-            // 留一份可用配置：下次真解析失败时用它恢复，而不是把设置清成默认值
-            backupConfigFile();
+            // 备份不是启动关键路径：放到 App 就绪后的延后维护里（见 startDeferredMaintenance），
+            // 冷盘上读两份配置再原子写 .bak 的代价不再计入托盘出现时间。
             // 若 OneDrive 冲突副本比主文件新，采用较新版本，避免设置回退
-            adoptNewerConflictCopy();
+            if (!headlessInit_) adoptNewerConflictCopy();
             return;
         }
         // 解析失败：先留存现场，再尝试上一份可用配置，都没有才回落默认值。
         // 旧实现只把内存换成默认值、坏文件原地不动：用户每启动一次丢一次设置。
+        if (headlessInit_) {
+            configReadOnly = true;
+            configObj = JsonObject::Parse(defaultConfig);
+            return;
+        }
         preserveBrokenConfig();
         if (restoreFromBackup()) return;
         configObj = JsonObject::Parse(defaultConfig);
@@ -462,7 +469,7 @@ void Setting::adoptNewerConflictCopy()
         if (!entry.is_regular_file(fec)) continue;
         const auto path = entry.path();
         if (_wcsicmp(path.extension().c_str(), L".json") != 0) continue;
-        const std::wstring name = path.filename().wstring();
+    const std::wstring name = path.filename().wstring();
         // 仅匹配同步盘或资源管理器生成的冲突副本命名，避免误用用户自建的 config-xxx.json
         const bool conflictName = name.rfind(L"config-", 0) == 0
             || name.rfind(L"config (", 0) == 0
@@ -482,6 +489,8 @@ void Setting::adoptNewerConflictCopy()
     if (!obj.HasKey(L"common")) return;
 
     OutputDebugStringW((L"[SnowAir] adopted newer config conflict copy: " + best.wstring() + L"\n").c_str());
+    // 采用冲突副本前先把当前配置留到 .bak（原构造函数里的备份已延后，这条路径按需补上）。
+    backupConfigFile();
     configObj = obj;
     lastSavedConfig.clear();   // 清除已保存记录，确保采用的配置写回 config.json
     save();
@@ -1920,11 +1929,32 @@ namespace {
     }
 }
 
+namespace {
+    struct DeferredMaintenanceState
+    {
+        std::atomic<bool> active{ false };
+        bool timerPending{ false };
+        size_t index{ 0 };
+        ULONGLONG startedTick{ 0 };
+    };
+    DeferredMaintenanceState g_deferredMaint;
+}
+
 void Setting::init()
 {
     RunLog::info(L"settings: init begin");
+    const ULONGLONG initTick = GetTickCount64();
+    ULONGLONG lastTick = initTick;
+    auto step = [&lastTick](const wchar_t* name) {
+        const ULONGLONG now = GetTickCount64();
+        RunLog::info(wfmt(L"settings: %s (+%llu ms)", name,
+            (unsigned long long)(now - lastTick)));
+        lastTick = now;
+    };
+
     auto ptr = new Setting();
     setting.reset(ptr);
+    step(L"construct");
     {
         std::error_code ec;
         const auto cfgSize = std::filesystem::file_size(ptr->configPath, ec);
@@ -1936,16 +1966,22 @@ void Setting::init()
             ptr->getClipboardEncrypt() ? 1 : 0,
             ptr->getHistoryRetentionDays(), ptr->getClipboardRetentionDays()));
     }
+    step(L"header");
     // 旧配置的顶层节可能不是对象；进入业务代码前统一归一化。
     setting->normalizeConfigSections();
+    step(L"normalize");
     // 「记住浮窗尺寸」关闭时不该留下尺寸记录：清掉旧版关闭开关时没清理的残留。
     if (!setting->getRememberFloatSize() && setting->forgetFloatSizeKeys())
         setting->save();
+    step(L"float-size");
     // 缓存目录允许用户自定义（文件输出 → 保存路径 → 缓存文件路径），没设置就用默认。
     setting->cachePath = setting->resolveCachePath();
+    step(L"cache-path");
     // 将旧版本分散在 config.json、clipboard.json、history.json、state.json 中的本机数据
     // 迁移到 local.json。此后本机数据只写入 local.json，用户设置只写入 config.json。
+    // 托盘的自启接管/热键读取都依赖 local.json 状态，这一步保留在核心初始化里。
     setting->migrateLocalDataToFile();
+    step(L"migrate-local");
     // 独立存储开关开着、但 local.fow 还不存在（刚打开 / 上次迁移失败 / 换机后拿回配置）：
     // 启动时补一次迁移。放在缓存目录迁移之前，后面读剪切板就直接走 .fow。
     {
@@ -1958,25 +1994,92 @@ void Setting::init()
                 OutputDebugStringW((L"[SnowAir] clipboard encrypt migration failed: " + error + L"\n").c_str());
         }
     }
-    // 缩略图/封面与剪贴板图片集中到 %LocalAppData%\SnowAir\Cache；旧目录搬走并改写索引里的路径。
-    // 必须在 pruneOrphanThumbCache 之前做，否则旧目录还按旧路径找不到文件会被当孤儿清掉。
-    setting->migrateCacheDirs();
-    // 启动时清理旧版本遗留的 AI 配置（AI 对话 / AI 视觉 OCR / AI 翻译）
-    setting->purgeRemovedAiSettings();
-    // 启动时清理旧版本留下的历史键位
-    setting->purgeLegacyShortcutKeys();
-    // 视频/录屏文件已经不在了：对应的封面缓存也不再保留
-    setting->pruneOrphanThumbCache();
-    // 按「文件保留天数」清理过期历史：之前只在改设置或打开历史页时才跑，
-    // 用户设成 1 天后隔天启动程序，旧文件还留在盘里（本次修复）。
-    setting->pruneExpiredHistory();
-    // 加密模式（local.fow）下把旧数据里同内容的剪贴板条目收敛成一条；
-    // 默认 SQLite 路径在写入时已按内容指纹去重，函数内会直接返回。
-    setting->dedupeClipboardItems();
-    // 按「剪切板记录保留天数」清理过期条目（默认永久）
-    setting->pruneExpiredClipboard();
+    step(L"encrypt-migrate");
+    // 旧缓存目录搬迁、孤儿缩略图清理、过期历史/剪贴板清理、去重、旧配置键清理、配置备份
+    // 都不影响托盘/热键/剪贴板监听就绪，移到 App 就绪后的事件循环分步执行
+    // （见 startDeferredMaintenance）——冷盘上它们往往占掉启动耗时的大头。
     installClipboardWatch();
-    RunLog::info(L"settings: init done");
+    step(L"clipboard-watch");
+    RunLog::info(wfmt(L"settings: init done (+%llu ms)",
+        (unsigned long long)(GetTickCount64() - initTick)));
+}
+
+void Setting::scheduleDeferredMaintenance(DWORD delayMs)
+{
+    if (!g_deferredMaint.active.load(std::memory_order_acquire)) return;
+    if (g_deferredMaint.timerPending) return;
+    g_deferredMaint.timerPending = true;
+    SetTimer(nullptr, 0, delayMs, +[](HWND, UINT, UINT_PTR id, DWORD) {
+        KillTimer(nullptr, id);
+        g_deferredMaint.timerPending = false;
+        Setting::runDeferredMaintenanceStep();
+    });
+}
+
+void Setting::startDeferredMaintenance()
+{
+    if (!setting) return;
+    if (g_deferredMaint.active.exchange(true, std::memory_order_acq_rel)) return;
+    g_deferredMaint.index = 0;
+    g_deferredMaint.startedTick = GetTickCount64();
+    RunLog::info(L"settings: deferred maintenance scheduled");
+    scheduleDeferredMaintenance(1500);
+}
+
+void Setting::stopDeferredMaintenance()
+{
+    g_deferredMaint.active.store(false, std::memory_order_release);
+}
+
+void Setting::runDeferredMaintenanceStep()
+{
+    if (!g_deferredMaint.active.load(std::memory_order_acquire)) return;
+    auto* st = Setting::get();
+    if (!st) {
+        g_deferredMaint.active.store(false, std::memory_order_release);
+        return;
+    }
+    // 用户已经在截图/录屏/长截图/演示会话里时先让路：维护任务不抢首次操作的 UI 线程。
+    if (WinCap::get()) {
+        scheduleDeferredMaintenance(800);
+        return;
+    }
+    struct Step { const wchar_t* name; void (Setting::*fn)(); };
+    static const Step steps[]{
+        { L"config-backup", &Setting::backupConfigFile },
+        { L"cache-dirs", &Setting::migrateCacheDirs },
+        { L"orphan-thumbs", &Setting::pruneOrphanThumbCache },
+        { L"expired-history", &Setting::pruneExpiredHistory },
+        { L"purge-ai-settings", &Setting::purgeRemovedAiSettings },
+        { L"purge-legacy-keys", &Setting::purgeLegacyShortcutKeys },
+        { L"dedupe-clipboard", &Setting::dedupeClipboardItems },
+        { L"expired-clipboard", &Setting::pruneExpiredClipboard },
+    };
+    constexpr size_t kStepCount = sizeof(steps) / sizeof(steps[0]);
+    const Step& step = steps[g_deferredMaint.index++];
+    const ULONGLONG stepTick = GetTickCount64();
+    try {
+        (st->*(step.fn))();
+        RunLog::info(wfmt(L"settings: deferred %s (+%llu ms)", step.name,
+            (unsigned long long)(GetTickCount64() - stepTick)));
+    }
+    catch (const winrt::hresult_error& e) {
+        RunLog::warn(wfmt(L"settings: deferred %s failed hr=0x%08X", step.name,
+            (unsigned)e.code()));
+    }
+    catch (const std::exception&) {
+        RunLog::warn(std::wstring(L"settings: deferred ") + step.name + L" failed");
+    }
+    catch (...) {
+        RunLog::warn(std::wstring(L"settings: deferred ") + step.name + L" failed");
+    }
+    if (g_deferredMaint.index >= kStepCount) {
+        g_deferredMaint.active.store(false, std::memory_order_release);
+        RunLog::info(wfmt(L"settings: deferred maintenance done (+%llu ms)",
+            (unsigned long long)(GetTickCount64() - g_deferredMaint.startedTick)));
+    } else {
+        scheduleDeferredMaintenance(40);
+    }
 }
 
 void Setting::dispose()
@@ -1986,6 +2089,17 @@ void Setting::dispose()
     uninstallClipboardWatch();
     if (setting) setting->cancelCaptureDelay();   // 退出后不再迟弹区域截图
     if (setting) setting->closeClipboardDb();   // checkout WAL，退出后只剩单个 clipboard.db
+    setting.reset();
+}
+
+void Setting::initMinimal()
+{
+    if (setting) return;
+    setting.reset(new Setting(true));
+}
+
+void Setting::disposeMinimal()
+{
     setting.reset();
 }
 
@@ -2078,6 +2192,16 @@ std::wstring Setting::getShortcutKey(const std::wstring& type)
         return std::wstring{ obj.GetNamedString(type, L"") };
     }
     return defaultShortcutOf(type);
+}
+
+std::vector<std::wstring> Setting::getGlobalShortcutKeys()
+{
+    std::vector<std::wstring> out;
+    for (const auto& hk : kHotkeys) {
+        auto chord = getShortcutKey(hk.id);
+        if (!chord.empty()) out.push_back(std::move(chord));
+    }
+    return out;
 }
 
 // 「全局热键」页的恢复默认：清空整个 shortcutKey 对象。
@@ -2334,8 +2458,7 @@ std::filesystem::path Setting::initDataPath()
 
 std::filesystem::path Setting::initConfigPath()
 {
-    // 与插件的查找顺序一致（见 Util.cpp 里的 findImageReader）：先看 exe 同目录。
-    // 只有那份文件本来就存在时才认它 —— 不存在就不要在程序目录里新建，
+    // 先看 exe 同目录；只有那份文件本来就存在时才认它 —— 不存在就不要在程序目录里新建，
     // 装在 Program Files 下时那儿通常没有写权限，况且默认位置该是 appdata
     return configPathForData(dataPath);
 }
@@ -2583,6 +2706,20 @@ void rewriteJsonPaths(const std::filesystem::path& file,
 
 void Setting::migrateCacheDirs()
 {
+    // 一次性的旧缓存目录搬迁：完成过一次就不再每次启动都 stat 十个旧目录、读整份 local.json。
+    // 标记只表示“旧目录已清理/已搬迁”；若用户回退旧版又生成了旧目录，标记失效问题留待
+    // 升级路径处理（当前版本不会创建这些旧目录）。
+    const auto migratedMarker = dataPath / L"cache-layout.v3";
+    {
+        std::error_code markerEc;
+        if (std::filesystem::is_regular_file(migratedMarker, markerEc)) return;
+    }
+    auto writeMigratedMarker = [&]() {
+        std::error_code markerEc;
+        std::ofstream marker(migratedMarker, std::ios::binary | std::ios::trunc);
+        if (marker) marker << "v3\n";
+    };
+
     const auto newThumb = getHistoryThumbDir();
     const auto newClip = getClipboardDir();
     const auto newPin = getPinHistoryDir();
@@ -2610,7 +2747,10 @@ void Setting::migrateCacheDirs()
     const bool hasOldPin = isDir(oldPin) || isDir(flatPin);
     const bool hasOldRackQuick = isDir(oldRackQuick) || isDir(flatRackQuick);
     const bool hasOldIcon = isDir(oldIcon) || isDir(flatIcon);
-    if (!hasOldThumb && !hasOldClip && !hasOldPin && !hasOldRackQuick && !hasOldIcon) return;
+    if (!hasOldThumb && !hasOldClip && !hasOldPin && !hasOldRackQuick && !hasOldIcon) {
+        writeMigratedMarker();
+        return;
+    }
 
     // 先确认 local.json 能读：损坏/被占用时暂不搬，否则文件搬走了、索引里的旧路径还在，
     // 反而全变失效。读不出来就保持原样，下次启动再试。
@@ -2659,7 +2799,10 @@ void Setting::migrateCacheDirs()
     moveDir(flatPin, newPin);
     moveDir(flatRackQuick, newRackQuick);
     moveDir(flatIcon, newIcon);
-    if (moved.empty()) return;
+    if (moved.empty()) {
+        writeMigratedMarker();
+        return;
+    }
 
     // 路径要改写，先留一份 local.json 备份
     if (localHasContent) {
@@ -2791,6 +2934,7 @@ void Setting::migrateCacheDirs()
     const auto rackData = PluginPaths::root() / L"rack" / L"data";
     rewriteJsonPaths(rackData / L"rack.json", pairs);
     rewriteJsonPaths(rackData / L"rack_items.json", pairs);
+    writeMigratedMarker();
 }
 
 void Setting::save()
@@ -3113,6 +3257,8 @@ int Setting::getOcrResultMode() { return featInt(L"ocrResultMode", 0); }
 void Setting::setOcrResultMode(int v) { setFeatInt(L"ocrResultMode", std::clamp(v, 0, 1)); }
 bool Setting::getOcrAutoCopyResult() { return featBool(L"ocrAutoCopyResult", true); }
 void Setting::setOcrAutoCopyResult(bool on) { setFeatBool(L"ocrAutoCopyResult", on); }
+bool Setting::getMcpEnabled() { return featBool(L"mcpEnabled", true); }
+void Setting::setMcpEnabled(bool on) { setFeatBool(L"mcpEnabled", on); }
 bool Setting::getPinCopyOcrText() { return featBool(L"pinCopyOcrText", false); }
 void Setting::setPinCopyOcrText(bool on) { setFeatBool(L"pinCopyOcrText", on); }
 std::wstring Setting::getTranslateProvider() { return featStr(L"translateProvider", L"youdao"); }
@@ -3204,6 +3350,12 @@ void Setting::addToolbarSizeListener(std::function<void()> listener)
 }
 bool Setting::getSilentCapture() { return featBool(L"silentCapture", true); }
 void Setting::setSilentCapture(bool on) { setFeatBool(L"silentCapture", on); }
+bool Setting::getFeatureDemoEnabled() { return featBool(L"featureDemoEnabled", false); }
+void Setting::setFeatureDemoEnabled(bool on)
+{
+	setFeatBool(L"featureDemoEnabled", on);
+	applyHotkeys();
+}
 int Setting::getCaptureDelaySeconds()
 {
 	return std::clamp(featInt(L"captureDelaySeconds", kCaptureDelayDefaultSeconds),
@@ -3560,6 +3712,7 @@ void Setting::restoreFunctionTranslateDefaults()
 	setTranslateDictMode(false);
 	setTranslateMsTone(L"standard");
 	setQuickTranslateNewSession(false);
+	setMcpEnabled(true);
 }
 
 // 其他功能：功能提示开、快捷键提示关、记忆工具样式关、静默截图开、
@@ -3577,6 +3730,7 @@ void Setting::restoreFunctionOtherDefaults()
 	setTranslateCopyImage(false);
 	setSaveWindowName(false);
 	setKeySimulationMode(kKeySimOff);
+	setFeatureDemoEnabled(false);
 }
 
 // —— 与上面的 restore* 成对：判断该子页是否**仍是出厂值**（供「恢复默认」按钮置灰）——
@@ -3634,7 +3788,8 @@ bool Setting::functionOcrAtDefaults()
 bool Setting::functionTranslateAtDefaults()
 {
 	return getTranslateProvider() == L"youdao" && !getTranslateDictMode()
-		&& getTranslateMsTone() == L"standard" && !getQuickTranslateNewSession();
+		&& getTranslateMsTone() == L"standard" && !getQuickTranslateNewSession()
+		&& getMcpEnabled();
 }
 
 bool Setting::functionOtherAtDefaults()
@@ -3644,7 +3799,8 @@ bool Setting::functionOtherAtDefaults()
 		&& getSilentCapture() && getCaptureToolbarAlign() == 0
 		&& !getPauseHotkeysFullscreen() && getClipboardAutoOcr()
 		&& !getTranslateCopyImage() && !getSaveWindowName()
-		&& getKeySimulationMode() == kKeySimOff;
+		&& getKeySimulationMode() == kKeySimOff
+		&& !getFeatureDemoEnabled();
 }
 
 int Setting::getVideoQuality() { return featInt(L"videoQuality", 4); }
@@ -3692,13 +3848,14 @@ void Setting::setHideToolbarInRecord(bool on) { setFeatBool(L"hideToolbarInRecor
 int Setting::getKeyOverlayPos()
 {
 	const int v = featInt(L"keyOverlayPos", -1);
-	if (v >= kKeyOverlayLeft && v <= kKeyOverlayNone) return v;
+	if (v == kKeyOverlayLeft || v == kKeyOverlayRight
+		|| v == kKeyOverlayNone || v == kKeyOverlayCenter) return v;
 	// 老配置只有布尔 showKeystrokes（开/关）：开过就按「视窗左侧」显示，没开过就是关闭
 	return featBool(L"showKeystrokes", false) ? kKeyOverlayLeft : kKeyOverlayNone;
 }
 void Setting::setKeyOverlayPos(int pos)
 {
-	setFeatInt(L"keyOverlayPos", std::clamp(pos, kKeyOverlayLeft, kKeyOverlayNone));
+	setFeatInt(L"keyOverlayPos", std::clamp(pos, kKeyOverlayLeft, kKeyOverlayCenter));
 }
 bool Setting::getSelFollowMouse() { return featBool(L"selFollowMouse", false); }
 void Setting::setSelFollowMouse(bool on) { setFeatBool(L"selFollowMouse", on); }
@@ -3814,12 +3971,12 @@ void Setting::setDisableCaptureHistory(bool on) { setFeatBool(L"disableCaptureHi
 int Setting::getAppTheme() { return featInt(L"appTheme", 0); }
 void Setting::setAppTheme(int v) { setFeatInt(L"appTheme", v); }
 
-// 全局热键。RegisterHotKey 是"先注册先独占"的语义，没有可调优先级：组合键已被其他进程注册
-// 时，本次注册会直接失败。所以这里的策略是：
-//   1) 每条都先正常 RegisterHotKey；
-//   2) 失败的那些攒起来，整体装一个低级键盘钩子兜底 —— 钩子先于常规热键与加速键取得按键，
-//      命中后消费该事件，效果上等同于该组合由本进程持有；
-//   3) 同时起一个低频重试，等其他进程释放该组合后再切回 RegisterHotKey（并摘掉钩子）。
+// 全局热键。RegisterHotKey 是"先注册先独占"的语义，挡不住别的程序用低级键盘钩子抢键，
+// 所以这里的策略是：
+//   1) 每条仍先正常 RegisterHotKey，无论成功与否都保留它作为钩子不可用时的备用通道；
+//   2) 所有生效的全局热键一律交给低级键盘钩子接管 —— 钩子先于系统热键分发拿到按键，
+//      并且会定期、以及前台切换后重装自己，把本钩子排回链头，抢在别的程序之前；
+//   3) 没被 RegisterHotKey 接管的项再起一个低频重试，等对方释放组合后补上系统注册。
 namespace {
     // 组合键里是否带 Win；带 Win 的返回它的主键 vk（没有主键时返回 0）
     UINT chordWinMainKey(const std::wstring& chord)
@@ -3846,6 +4003,7 @@ namespace {
             if (!part.empty() && Ling::Util::strToKey(part) == VK_SNAPSHOT) return true;
         return false;
     }
+
 }
 
 void Setting::applyHotkeys()
@@ -3854,36 +4012,66 @@ void Setting::applyHotkeys()
     if (!lingApp) return;
     // 已让给同机的完整版：一个全局热键都不注册（否则同一按键会触发两遍动作）
     if (hotkeysYielded_) return;
-    // 先全部注销，再按当前配置重注册（配置改过、或从钩子兜底切回都要走这一遍）
+    // 先全部注销，再按当前配置重注册（配置改过、或让位后恢复都要走这一遍）
     for (const auto& hk : kHotkeys) lingApp->unRegHotKey(hk.msgId);
+    hotkeyFallbackIds_.clear();
+    reinstallHotkeys(false);
+}
 
-    std::vector<HotkeyHook::Binding> fallback;
+void Setting::retryFailedHotkeys()
+{
+    if (hotkeysYielded_) {
+        stopHotkeyRetry();
+        return;
+    }
+    reinstallHotkeys(true);
+}
+
+// 构建并安装当前生效的全部全局热键。retryOnly=false 总是重建；true 只对上次注册失败的项
+// 补一次 RegisterHotKey（已成功注册的保持不动），钩子绑定始终整体重建。
+void Setting::reinstallHotkeys(bool retryOnly)
+{
+    auto* lingApp = Ling::App::get();
+    if (!lingApp) return;
+
+    std::vector<HotkeyHook::Binding> hookBindings;
     std::vector<UINT> winHotkeyKeys;
-    std::vector<std::wstring> maskChords;
+    const bool featureDemoOn = FeatureDemo::isEnabled();
     for (const auto& hk : kHotkeys) {
+        if (wcscmp(hk.id, L"feature_demo") == 0 && !featureDemoOn) continue;
         const std::wstring chord = getShortcutKey(hk.id);
-        if (chord.empty()) continue;   // 用户清空过这一行 = 不绑
-        // 已被开关停用，或全屏停用热键生效且没有被开关临时打开：只保留「开关热键」这一条。
+        if (chord.empty()) continue;
         const bool othersOff = hotkeysMuted_ || (hotkeysSuppressed_ && !hotkeysFullscreenOverride_);
         if (othersOff && wcscmp(hk.id, L"toggle_hotkeys") != 0) continue;
+
         // 带 Win 的组合整条交给钩子：RegisterHotKey 吞不掉 Win 键本身（松手会弹开始菜单），
         // 只吞抬起又会留下"Win 一直按着"的残留状态。钩子里按延迟 Win 的方式处理（见 HotkeyHook）。
-        if (const UINT wk = chordWinMainKey(chord)) winHotkeyKeys.push_back(wk);
-        // PrintScreen 在 Win11 上 RegisterHotKey 会“成功但不触发”，也必须走键盘钩子。
-        else if (!chordUsesPrintScreen(chord) && lingApp->regHotKey(chord, hk.msgId)) {
-            maskChords.push_back(chord);
-            continue;
+        // PrintScreen 在 Win11 上 RegisterHotKey 会“成功但不触发”，同样只走钩子。
+        const UINT winKey = chordWinMainKey(chord);
+        if (winKey) winHotkeyKeys.push_back(winKey);
+        if (retryOnly) {
+            // 重试只补上次没抢到的组合；已成功注册的保持不动（钩子绑定照旧整体重建）。
+            if (!winKey && !chordUsesPrintScreen(chord) && hotkeyFallbackIds_.count(hk.msgId)
+                && lingApp->regHotKey(chord, hk.msgId))
+                hotkeyFallbackIds_.erase(hk.msgId);
         }
+        else {
+            bool registered = false;
+            if (!winKey && !chordUsesPrintScreen(chord)) registered = lingApp->regHotKey(chord, hk.msgId);
+            if (!registered) hotkeyFallbackIds_.insert(hk.msgId);
+        }
+        // 注册成功的也要挂到钩子上：别的程序后装的低级钩子会把按键先吞掉，系统根本收不到
+        // WM_HOTKEY；只有我们的钩子也在链头时才能把这一枪抢回来。
         const std::wstring id{ hk.id };
-        fallback.push_back({ chord, [id]() {
+        hookBindings.push_back({ chord, [id]() {
             if (auto* self = get()) self->runHotkeyAction(id);
         } });
     }
-    // 注册成功的组合也交给钩子：钩子只补掩码不吞键，Ctrl/Alt+Shift 松手不会切输入法。
-    HotkeyHook::setMaskBindings(std::move(maskChords));
-    HotkeyHook::setBindings(std::move(fallback));
+
     HotkeyHook::setWinDeferred(!winHotkeyKeys.empty());
-    if (HotkeyHook::installed()) startHotkeyRetry();
+    HotkeyHook::setBindings(std::move(hookBindings));
+    // 只有没被 RegisterHotKey 接管的项才需要定时重试注册。
+    if (!hotkeyFallbackIds_.empty()) startHotkeyRetry();
     else stopHotkeyRetry();
 }
 
@@ -4308,8 +4496,14 @@ std::wstring Setting::getForegroundSelectedText(bool* hasTextPattern)
 void Setting::runHotkeyAction(const std::wstring& id)
 {
     RunLog::info(L"hotkey: " + id);
+    // 功能演示热键是主录制自己的控制键，不能交给当前截图/录屏会话的系统按键。
+    if (id == L"feature_demo") { FeatureDemo::onDemoHotkey(); return; }
     // 热键开关：不关浮层、不交给会话系统按键，永远只管切换其他全局热键的启停。
-    if (id == L"toggle_hotkeys") { toggleHotkeysMuted(); return; }
+    if (id == L"toggle_hotkeys") {
+        if (FeatureDemo::isBusy()) FeatureDemo::onToggleHotkeysBlocked();
+        else toggleHotkeysMuted();
+        return;
+    }
     // 除「打开剪切板」本身外，任何动作都先收起剪切板浮层：
     // 否则截图 / 录屏会把浮层一起拍进去，设置窗也会被浮层压住。
     // 但用户点了「窗口固定」时，剪切板是独立面板：其它热键照常执行，不关它。
@@ -4326,13 +4520,16 @@ void Setting::runHotkeyAction(const std::wstring& id)
         // 「开始/暂停录制」。后者是「系统按键」里的 cmd_record_toggle，默认也是 F2，
         // 但用户改过键位后必须按新的生效 —— 两者语义不同，不能在这里按 id 兜底转派。
     }
-    if (id == L"capture") { WinCap::init(); return; }
-    if (id == L"capture_repeat") { if (auto* app = App::get()) app->captureLastRegionSilent(); return; }
-    if (id == L"capture_delay") { startCaptureDelay(); return; }
-    if (id == L"capture_fullscreen") { if (auto* app = App::get()) app->captureFullScreenSilent(); return; }
-    if (id == L"capture_focused_window") { if (auto* app = App::get()) app->captureFocusedWindowSilent(); return; }
-    if (id == L"fullscreen_canvas") { WinCap::beginDemoCanvas(); return; }
-    if (id == L"record") { WinCap::beginRecordPick(); return; }
+    // 功能演示模式由热键启动的截图（含长截图）/录屏/演示画布只算“模拟会话”：
+    // 标记随会话对象走，贴图、快捷浮窗、图片编辑器等独立功能始终真实执行。
+    const bool simSession = FeatureDemo::isSimulating();
+    if (id == L"capture") { WinCap::init(WinCap::StartMode::Normal, simSession); return; }
+    if (id == L"capture_repeat") { if (auto* app = App::get()) app->captureLastRegionSilent(simSession); return; }
+    if (id == L"capture_delay") { startCaptureDelay(simSession); return; }
+    if (id == L"capture_fullscreen") { if (auto* app = App::get()) app->captureFullScreenSilent(simSession); return; }
+    if (id == L"capture_focused_window") { if (auto* app = App::get()) app->captureFocusedWindowSilent(simSession); return; }
+    if (id == L"fullscreen_canvas") { WinCap::beginDemoCanvas(simSession); return; }
+    if (id == L"record") { WinCap::beginRecordPick(simSession); return; }
     if (id == L"show_main") { WinSetting::toggle(); return; }
     if (id == L"open_clipboard") { WinClipboard::toggle(); return; }
     if (id == L"quick_translate") { WinQuickTranslate::toggle(); return; }
@@ -4401,7 +4598,6 @@ void Setting::setHotkeysYielded(bool yielded)
 void Setting::startHotkeyRetry()
 {
     if (hotkeyRetryTimer) return;
-    hotkeyRetryTick = 0;
     // hwnd 传 NULL 的定时器：回调在装它的线程（UI 线程）的消息泵里跑，不需要窗口
     hotkeyRetryTimer = SetTimer(nullptr, kHotkeyRetryTimerId, kHotkeyRetryMs, &Setting::onHotkeyRetry);
 }
@@ -4411,13 +4607,13 @@ void Setting::stopHotkeyRetry()
     if (!hotkeyRetryTimer) return;
     KillTimer(nullptr, hotkeyRetryTimer);
     hotkeyRetryTimer = 0;
-    hotkeyRetryTick = 0;
 }
 
-void Setting::startCaptureDelay()
+void Setting::startCaptureDelay(bool simulated)
 {
     // 已有一次等待时忽略重复触发，避免连按/长按排队多个截图或不断重置倒计时
     if (captureDelayTimer) return;
+    captureDelaySimulated_ = simulated;
     const UINT delayMs = static_cast<UINT>(getCaptureDelaySeconds()) * 1000u;
     // 无窗口定时器由系统分配实际 ID，回调按 SetTimer 的返回值识别；失败时保持不等待
     captureDelayTimer = SetTimer(nullptr, 0, delayMs, &Setting::onCaptureDelay);
@@ -4428,6 +4624,7 @@ void Setting::cancelCaptureDelay()
     if (!captureDelayTimer) return;
     KillTimer(nullptr, captureDelayTimer);
     captureDelayTimer = 0;
+    captureDelaySimulated_ = false;
 }
 
 void CALLBACK Setting::onCaptureDelay(HWND, UINT, UINT_PTR id, DWORD)
@@ -4444,7 +4641,10 @@ void CALLBACK Setting::onCaptureDelay(HWND, UINT, UINT_PTR id, DWORD)
     KillTimer(nullptr, id);
     // 先清等待状态再进截图，避免 WinCap::init() 期间的重入仍被当成等待中
     self->captureDelayTimer = 0;
-    WinCap::init();
+    // 功能演示可能在倒计时期间结束或取消：到期时按当前状态重新确认，避免演示结束后仍按模拟会话出图
+    const bool simSession = self->captureDelaySimulated_ && FeatureDemo::isBusy();
+    self->captureDelaySimulated_ = false;
+    WinCap::init(WinCap::StartMode::Normal, simSession);
 }
 
 void CALLBACK Setting::onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD)
@@ -4454,16 +4654,11 @@ void CALLBACK Setting::onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD)
     // hWnd 传 NULL 的线程定时器会**忽略 nIDEvent 并另发一个 id**（见 startHotkeyRetry），
     // 所以这里只能和 SetTimer 的返回值比；拿 kHotkeyRetryTimerId 比永远不相等 → 重试从不执行。
     if (id != self->hotkeyRetryTimer) return;
-    ++self->hotkeyRetryTick;
-    // **不设重试次数上限**。此前重试满 1 分钟即停止，导致：开机时某条键被其他程序短暂占用 →
-    // 落到钩子上 → 对方释放后无线程重新抢占 → 钩子再被系统摘除或被其他程序抢占 →
-    // 该热键即永久失效（实测表现为"按下数次无响应，托盘点击一次截图后恢复"）。
-    // 现在只要仍有键落在钩子上，就每 30 秒重试一次，每次同时完成三件事：
-    //   ① 再抢一次 RegisterHotKey —— 对方放开了就立刻回到干净路径，并把钩子摘掉；
-    //   ② 重建钩子 —— 被系统摘除或上次安装失败的钩子在此重新安装（自动恢复）；
-    //   ③ 清掉过期钩子线程 —— 换代后没退干净的旧线程会自己卸钩退出（见 HotkeyHook）。
-    // 全都回到 RegisterHotKey 时，applyHotkeys 中会同时调用 stopHotkeyRetry()，定时器随之停止。
-    self->applyHotkeys();
+    // 不设重试次数上限：短时被其他程序占用、随后又释放的组合，要能自动补上系统注册。
+    // 只要还有没被 RegisterHotKey 接管的项，就每 30 秒重试一次，每次同时：
+    //   ① 再抢一次 RegisterHotKey —— 对方放开了就补上系统注册（钩子绑定仍保留，钩子才是主力路径）；
+    //   ② 重建钩子绑定 —— 顺带恢复被系统摘除或重建失败的钩子（钩子线程本身也会定时重装）。
+    self->retryFailedHotkeys();
 }
 
 void Setting::initShortcutKeys()
@@ -4473,7 +4668,8 @@ void Setting::initShortcutKeys()
     lingApp->onHotKey.add([this](UINT msg) {
         for (const auto& hk : kHotkeys) {
             if (msg == hk.msgId) {
-                // RegisterHotKey 同样吞掉主键：Ctrl+Shift+X / Alt+Shift+X 松手时系统会误切输入法。
+                // 备用路径（钩子不可用、由 RegisterHotKey 分发）同样吞掉主键：
+                // Ctrl+Shift+X / Alt+Shift+X 松手时系统会误切输入法。
                 // 趁修饰键还按着补一个掩码键（必须在动作之前，截图窗口创建较耗时）。
                 HotkeyHook::maskLangToggle();
                 runHotkeyAction(hk.id);
@@ -4597,9 +4793,10 @@ bool Setting::isWindowBlacklisted(const std::wstring& windowTitle, const std::ws
 }
 
 // ================ 本机数据：local.json ================
-// 程序使用两个数据文件：
-//   config.json = 用户设置（可能位于 OneDrive 或便携目录）
-//   local.json  = 本机数据（剪贴板历史、截图/录屏历史、上次选区）
+// 程序的数据文件：
+//   config.json  = 用户设置（可能位于 OneDrive 或便携目录）
+//   local.json   = 本机状态（截图/录屏历史、上次选区等）
+//   clipboard.db = 剪贴板历史（明文，SQLite）；开启加密时改存 local.fow
 // 本机数据包含仅对本机有效的绝对路径和剪贴板内容，不随设置同步；
 // 写入仅发生在本地磁盘，不会在 OneDrive 上产生同步冲突。
 namespace {
@@ -4801,26 +4998,13 @@ bool Setting::setLocalDataText(const std::wstring& key, const std::wstring& json
 void Setting::migrateLocalDataToFile()
 {
     std::lock_guard<std::recursive_mutex> lock(localDataMutex());
-    const auto path = getLocalDataPath();
 
     // 读现有 local.json（可能还没有）。已经写进去的节就是本机权威数据，之后只补缺的节：
     // 不能因为 local.json 里已经有 state（新版本先跑过一次就会写 state）就整个跳过，
     // 否则用户随后放进来的旧配置里的剪贴板/历史永远不会被导入。
-    JsonObject data{ nullptr };
-    std::wstring existing;
-    if (readConfigContent(path, existing) && !isBlankConfig(existing)) {
-        JsonObject parsed{ nullptr };
-        if (JsonObject::TryParse(existing, parsed)) {
-            data = parsed;
-        }
-        else {
-            // 文件损坏：备份为 .bad，避免迁移直接覆盖
-            std::error_code ec;
-            std::filesystem::copy_file(path, siblingOf(path, L".bad"),
-                std::filesystem::copy_options::overwrite_existing, ec);
-        }
-    }
-    if (!data) data = JsonObject{};
+    // 复用 loadLocalData() 的「mtime + 大小」缓存：后面的 migrateCacheDirs / takeOverAutoStart
+    // 还会读同一份文件，避免每次启动把几百 KB 的 local.json 重复解析多遍。
+    auto data = loadLocalData();
 
     bool changed = false;
     auto takeLegacyFile = [&](const wchar_t* name, const wchar_t* section) {
@@ -5097,8 +5281,11 @@ bool favoriteKeysContain(const std::vector<std::wstring>& keys, const std::wstri
 
 void Setting::ensureFavoriteCache()
 {
-    if (favoriteCacheLoaded_) return;
+    // 以 local.json 的「修改时间 + 大小」为戳：MCP 子进程等跨进程写入后才能及时看到变化
+    const unsigned long long stamp = fileStamp(getLocalDataPath());
+    if (favoriteCacheLoaded_ && stamp != 0 && stamp == favoriteCacheStamp_) return;
     favoriteCache_ = favoriteKeysFromStore(loadHistoryStore());
+    favoriteCacheStamp_ = stamp;
     favoriteCacheLoaded_ = true;
 }
 
@@ -5119,6 +5306,7 @@ void Setting::setItemFavorite(const HistoryItem& item, bool on)
     for (const auto& k : favoriteCache_) arr.Append(JsonValue::CreateStringValue(k.c_str()));
     store.SetNamedValue(L"favorites", arr);
     saveHistoryStore(store);
+    favoriteCacheStamp_ = fileStamp(getLocalDataPath());
 }
 
 // ================ 历史置顶（剪切板面板把任意卡片固定到顶部） ================
@@ -5139,8 +5327,10 @@ std::vector<std::wstring> pinnedKeysFromStore(const JsonObject& store)
 
 void Setting::ensurePinnedCache()
 {
-    if (pinnedCacheLoaded_) return;
+    const unsigned long long stamp = fileStamp(getLocalDataPath());
+    if (pinnedCacheLoaded_ && stamp != 0 && stamp == pinnedCacheStamp_) return;
     pinnedCache_ = pinnedKeysFromStore(loadHistoryStore());
+    pinnedCacheStamp_ = stamp;
     pinnedCacheLoaded_ = true;
 }
 
@@ -5161,6 +5351,7 @@ void Setting::setHistoryItemPinned(const HistoryItem& item, bool on)
     for (const auto& k : pinnedCache_) arr.Append(JsonValue::CreateStringValue(k.c_str()));
     store.SetNamedValue(L"pinned", arr);
     saveHistoryStore(store);
+    pinnedCacheStamp_ = fileStamp(getLocalDataPath());
 }
 
 bool Setting::isOwnHistoryFile(const std::wstring& filePath)
@@ -6050,11 +6241,11 @@ void Setting::clearOtherFiles()
 }
 
 // ================= 剪切板历史 =================
-// 剪贴板历史保存在 local.json 的 clipboard 节，不写入 config.json：
+// 剪贴板历史独立存放（明文 clipboard.db / 加密 local.fow），不写入 config.json：
 //  - 每次复制都会重写配置，在同步盘上会持续产生冲突；
 //  - 剪贴板内容属敏感数据，不应随配置同步至云端；
 //  - 本机剪贴板历史对其他电脑没有意义。
-// 不限条数：文本直接进索引，图片落盘到 dataPath\Clipboard（历史页用缩略图展示）。
+// 不限条数：文本直接进索引，图片与缩略图落盘到缓存目录的 Clipboard / Images（默认 %LocalAppData%\SnowAir\Cache）。
 namespace {
     unsigned clipboardHash(const std::vector<BYTE>& data)
     {

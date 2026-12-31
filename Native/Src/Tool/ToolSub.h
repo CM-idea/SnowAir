@@ -16,7 +16,7 @@ namespace SettingUi { class HoverTip; class InlinePopup; }
 class ToolSub : public ToolbarWindow
 {
 public:
-	ToolSub(AnnotHost* win);
+	ToolSub(AnnotHost* win, bool headless = false);
 	~ToolSub();
 	void showRectTools();
 	void showArrowTools();
@@ -79,6 +79,8 @@ public:
 	// 是否有属性栏文字输入框正在编辑。WinCap 的窗口内快捷键钩子据此让路，
 	// 避免退格 / 空格 / 数字被快捷键吞掉。
 	static bool textInputActive();
+	// 字体/语言下拉的搜索框等独立浮层文字输入也算文本编辑态；进入/退出成对调用。
+	static void setAuxTextInputActive(bool active);
 	// 显示属性栏但不抢激活（宿主是普通窗口时保持宿主标题栏/焦点不变灰）
 	void showNoActivate();
 	// 图片编辑器等嵌入场景：固定位置的无箭头平底板属性栏（不画气泡尖角/描边）
@@ -219,6 +221,9 @@ public:
 	float getSliderLogicalVal() const;
 	float getSliderVal() const;
 	float setShapeSliderVal(const std::wstring& tool, float px);
+	// MCP / 无界面渲染：直接设置当前样式滑条的物理像素值（不依赖属性栏 UI）。
+	void setHeadlessSliderPx(float px) { sliderVal = px; }
+	bool isHeadless() const { return headless_; }
 	static constexpr float mainGap{ 2.f };
 	void bindOwner(HWND ownerHwnd);
 	// 是否置顶：截图/钉图里属性栏要压在遮罩之上；图片编辑器里它属于普通窗口，
@@ -753,6 +758,7 @@ private:
 	float arrowX{0.f};
 	bool tipDown_{ false }; // false=在主栏下方（尖朝上）；true=上方（尖朝下）
 	AnnotHost* win;
+	bool headless_{ false };
 	bool isVisible{ false };
 	// 切工具重建内容时窗口先 hide 起来，等新箭头/尺寸算好再 show；
 	// isVisible 仍保持 true，避免宿主在 layout 前把「属性栏已显示」判成 false。

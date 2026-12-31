@@ -1,7 +1,6 @@
 #include "pch.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -22,25 +21,6 @@
 using namespace Microsoft::WRL;
 
 namespace {
-    // 临时诊断日志（定位吸管问题用）：%TEMP%\snowair_colorpick.log
-    void pickLog(const wchar_t* fmt, ...)
-    {
-        wchar_t path[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, path);
-        wcscat_s(path, L"snowair_colorpick.log");
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, path, L"a, ccs=UTF-8") != 0 || !f) return;
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        fwprintf(f, L"[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        va_list ap;
-        va_start(ap, fmt);
-        vfwprintf(f, fmt, ap);
-        va_end(ap);
-        fwprintf(f, L"\n");
-        fclose(f);
-    }
-
     // 色板/滑条的内容都先在 2× 位图上画，再高质量缩小贴回（与工具栏气泡同一套逻辑）：
     // 圆角/端点的 AA 和渐变的轻微色阶都被平均掉，看起来更干净。
     constexpr float kSuperSample{ 2.f };
@@ -957,8 +937,6 @@ struct ImageEditColorPicker::Impl
     HHOOK pickMouseHook_{ nullptr };
     inline static Impl* hookOwner_{ nullptr };
     bool syncing{ false };
-    int sampleLogCount{ 0 };  // 诊断日志节流（吸色流程确认可用后连同 pickLog 一起删）
-    bool loggedPlace{ false };
     std::unique_ptr<PickLoupe> loupe;   // 吸色放大镜浮窗（吸色期间存在）
     bool attached{ false };
     float lastLeft{ 1e9f }, lastTop{ 1e9f };
@@ -983,8 +961,6 @@ struct ImageEditColorPicker::Impl
                 POINT cp = sp;
                 if (self->win && self->win->hwnd) ScreenToClient(self->win->hwnd, &cp);
                 const bool onEyedropper = self->inRect(cp, kPadL, kPadT + kPickY, kPickSize, kPickSize);
-                pickLog(L"down pos=(%d,%d) right=0 picking=1 hit=%d inPick=%d hook=1",
-                    (int)cp.x, (int)cp.y, (int)self->hitTest(cp), (int)onEyedropper);
                 if (onEyedropper) {
                     // 再点吸管 = 取消吸色（和原按下路径一致，不触发下面的按钮/其它窗口）
                     self->stopPicking();
@@ -1020,7 +996,6 @@ struct ImageEditColorPicker::Impl
         pickMouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, pickMouseProc, GetModuleHandleW(nullptr), 0);
         if (!pickMouseHook_) {
             if (hookOwner_ == this) hookOwner_ = nullptr;
-            pickLog(L"pick hook install failed err=%lu", GetLastError());
         }
     }
 
@@ -1111,9 +1086,6 @@ struct ImageEditColorPicker::Impl
         if (attached || !win) return;
         attached = true;
         downTok = win->onMouseDown.add([this](POINT pos, bool right) {
-            pickLog(L"down pos=(%d,%d) right=%d picking=%d hit=%d inPick=%d",
-                (int)pos.x, (int)pos.y, (int)right, (int)picking, (int)hitTest(pos),
-                (int)inRect(pos, kPadL, kPadT + kPickY, kPickSize, kPickSize));
             if (right) {
                 if (picking) stopPicking();
                 return;
@@ -1395,11 +1367,6 @@ struct ImageEditColorPicker::Impl
         // 命中测试用的绝对原点：定位是否变化都要跟着更新
         baseX = left;
         baseY = top;
-        if (!loggedPlace) {
-            loggedPlace = true;
-            pickLog(L"place base=(%.0f,%.0f) panel=(%.0fx%.0f) dpi=%.2f anchorY=%.0f contentRight=%.0f",
-                baseX, baseY, panelW, panelH, d, anchorCenterY, contentRight);
-        }
         if (std::fabs(leftLocal - lastLeft) < 0.01f && std::fabs(topLocal - lastTop) < 0.01f)
             return;
         lastLeft = leftLocal;
@@ -1598,8 +1565,6 @@ struct ImageEditColorPicker::Impl
         if (win->hwnd) ClientToScreen(win->hwnd, &sp);
         bool blt = false, pix = false;
         const uint32_t c = sampleScreen(sp, &blt, &pix);
-        pickLog(L"commit: client=(%d,%d) screen=(%d,%d) blt=%d pixel=%d out=%06X",
-            (int)clientPos.x, (int)clientPos.y, (int)sp.x, (int)sp.y, (int)blt, (int)pix, (unsigned)c);
         if (c == rgb) return;
         rgb = c;
         rgbToHsv(rgb, hue, sat, val);
@@ -1668,7 +1633,6 @@ struct ImageEditColorPicker::Impl
         installPickMouseHook();
         win->setTimer(16, kPickTimer);
         SetCursor(LoadCursor(nullptr, IDC_CROSS));
-        pickLog(L"startPicking capture=%d", (int)(GetCapture() == win->hwnd));
         pickAtCursor();   // 立刻把放大镜摆到光标旁
     }
 
@@ -1685,7 +1649,6 @@ struct ImageEditColorPicker::Impl
         hasFrozenSnapshot = false;
         loupe.reset();
         if (pickingChanged) pickingChanged(false);
-        pickLog(L"stopPicking");
     }
 
     void onDown(POINT pos)

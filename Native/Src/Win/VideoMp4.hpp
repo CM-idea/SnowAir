@@ -1626,10 +1626,13 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         if (encW > wi) encW = wi;
         if (encH > he) encH = he;
     }
-
     CComPtr<IMFAttributes> attrs;
     MFCreateAttributes(&attrs, 0);
     attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, dp.HwTransforms ? 1u : 0u);
+    // SinkWriter 默认会按「实时速率」节流 WriteSample，音频/视频时间轴一旦有偏差，
+    // 写线程就会被它阻塞。我们已经有 64 包有界队列做背压，不需要它再节流一次；
+    // 关掉后 WriteSample 只受编码器本身速度约束，队列容量由上面的有界队列控制。
+    attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, 1u);
 
     VectorStreamX2 bs;
     bs.func = dp.Streamer;
@@ -1720,9 +1723,12 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             if (!d)
                 continue;
 
-            // 麦克风走事件回调，系统声音走 loopback
-            DWORD flg = AUDCLNT_STREAMFLAGS_NOPERSIST | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-            flg |= src.loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            // 麦克风和 loopback 都走事件回调，采集线程阻塞等事件，不空转占满一核。
+            // （loopback 同样支持 AUDCLNT_STREAMFLAGS_EVENTCALLBACK + SetEventHandle。）
+            DWORD flg = AUDCLNT_STREAMFLAGS_NOPERSIST | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            if (src.loopback)
+                flg |= AUDCLNT_STREAMFLAGS_LOOPBACK;
 
             hr = d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (LPVOID*)&ain->ac);
             if (!ain->ac)
@@ -1736,12 +1742,14 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             if (!ain->cap)
                 continue;
 
-            if (!src.loopback)
-            {
-                ain->hEv = CreateEvent(0, 0, 0, 0);
-                ain->ac->SetEventHandle(ain->hEv);
-            }
-            else
+            ain->hEv = CreateEvent(0, 0, 0, 0);
+            if (!ain->hEv)
+                continue;
+            hr = ain->ac->SetEventHandle(ain->hEv);
+            if (FAILED(hr))
+                continue;
+
+            if (src.loopback)
             {
                 // 播放端点：另开一路持续写静音，系统没在放声音时 loopback 也照样有数据可抓
                 hr = d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (LPVOID*)&ain->ac2);
@@ -1880,8 +1888,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
             }
             RunLog::info(wfmt(L"record: encoder hwReq=%d hw=%d qu=%d threads=%d qp=%d fps=%d w=%d h=%d",
                 dp.HwTransforms ? 1 : 0, dp.UsingHwEncoder ? 1 : 0,
-                qu, thr2, dp.QP, dp.fps, (int)dp.rx.right - (int)dp.rx.left,
-                (int)dp.rx.bottom - (int)dp.rx.top));
+                qu, thr2, dp.QP, dp.fps, encW, encH));
 
             if (dp.vbrm > 0)
             {
@@ -2010,7 +2017,11 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     MediaWriter mediaWriter;
     if (!dp.Framer && pSinkWriter)
     {
-        if (!mediaWriter.Start(pSinkWriter, OutVideoStreamIndex, OutAudioStreamIndex, &videoPool))
+        // 传「录制已停止」而不是「用户放弃」：点完成/保存也要立刻打断写队列等待。
+        // 只认 UserAbort 时，正常保存会永远等在满队列上，收尾线程再 join 采集线程，
+        // 保存回调就永远回不到 UI（issue #314）。
+        if (!mediaWriter.Start(pSinkWriter, OutVideoStreamIndex, OutAudioStreamIndex, &videoPool,
+                &dp.MustEnd))
             return -17;
     }
     // Framer 路径不走 SinkWriter，仍需要一个临时 BGRA 缓冲。
@@ -2019,10 +2030,6 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     // 会话时间轴：视频采集、音频包、暂停恢复都走同一个 QPC 时钟。
     RecorderClock clock;
     clock.Start();
-    // 音频最小时间单位：10ms 一块。不足一块补静音；多块在同一轮全部消费。
-    const size_t audioBlockFrames = (dp.SR > 0)
-        ? (std::max)(size_t{ 1 }, (size_t)dp.SR / 100)
-        : size_t{ 1 };
     struct AudioBlock
     {
         std::vector<char> data;
@@ -2060,6 +2067,9 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     ULONGLONG captureStartMs = GetTickCount64();
     ULONGLONG lastCaptureStatsMs = captureStartMs;
     unsigned long long captureLoops = 0;
+    // 补静音时按累计时长换算采样数的余数（单位：1e-7 个采样），
+    // 避免每帧取整让音频时间轴慢慢跑偏。
+    unsigned long long silenceAccum = 0;
     for (;;)
     {
         if (dp.MustEnd)
@@ -2120,24 +2130,27 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
         UINT64 audioEndQpc = 0;
         audioBlocks.clear();
 
-        // 先等音频事件（或等到视频槽位），但这一步只等不排空：
-        // 排空/落盘要等确定这一拍要写视频之后再做，保证写盘顺序是「先视频、后音频」。
-        // MF 的 MP4 sink 在缺视频样本时会把 WriteSample 堵住；音频独走会把队列填满，
-        // 停止录制时采集线程就卡在 Enqueue/join 上（表现为整个软件卡死、托盘无响应）。
-        if (dp.HasAudio && !AudioEvents.empty())
+        // 没到视频槽位时只按剩余时间睡到下一拍，不再等音频数据事件。
+        // 音频事件是「缓冲区非空」的保持型事件，而排空要等这一拍真正写视频时
+        // 才做；在两者之间等它只会发现它一直置位并立刻返回，把主循环变成每帧
+        // 几百万次的空转（issue #314 的单核 100%）。音频线程仍独立收集数据，
+        // 到拍后一次性排空即可，排队时长不超过一帧。
+        if (tickWaitMs > 0)
         {
+            Sleep(tickWaitMs);
+        }
+        else if (!dp.HasVideo && dp.HasAudio && !AudioEvents.empty())
+        {
+            // 没有视频节拍可等时（纯音频路径）用音频事件控制节奏，带 5ms 超时
+            // 保证停止信号仍能及时检查；数据统一在 drainAudio 中排空。
             const DWORD wr = WaitForMultipleObjects((DWORD)AudioEvents.size(),
-                AudioEvents.data(), FALSE, tickWaitMs);
+                AudioEvents.data(), FALSE, 5);
             if (wr == WAIT_FAILED)
             {
                 // 事件句柄失效才是真的没救，停掉音频端点，视频继续。
                 stopAudio();
                 dp.HasAudio = 0;
             }
-        }
-        else if (tickWaitMs > 0)
-        {
-            Sleep(tickWaitMs);
         }
 
         // 把音频队列排空到 audioBlocks（只混音，不写盘）。
@@ -2166,12 +2179,14 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 }
             }
 
-            size_t remaining = totalAvailable;
-            while (remaining > 0)
+            // 按真实采样数写一个音频包：有多少写多少，不补零、不按固定块取整。
+            // 包时长就是 take / 采样率，音频时间轴与采集到的样本严格一致。
+            // （过去把每轮零头补满 10ms 块，24fps 下一帧 41.7ms 会被写成 50ms，
+            // 音频每帧多跑 8.3ms，越录越超前。）
+            const size_t take = totalAvailable;
+            if (take > 0)
             {
-                const size_t take = (std::min)(remaining, audioBlockFrames);
-                const size_t pad = audioBlockFrames - take;
-                std::vector<char> blockData(audioBlockFrames * (size_t)dp.NCH * 2, 0);
+                std::vector<char> blockData(take * (size_t)dp.NCH * 2, 0);
 
                 // Pop 出来按声道拆成 float；样本统一是 16bit，混音端不再分位深
                 int TotalBuffers = 0;
@@ -2242,7 +2257,7 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                         mixv[ich].Fin(take);
                 }
 
-                // 混音结果是 ±1 的 float，这里转回 16bit 样本；pad 部分保持 0。
+                // 混音结果是 ±1 的 float，这里转回 16bit 样本。
                 short* ad = (short*)blockData.data();
                 for (size_t i = 0; i < take; i++)
                 {
@@ -2256,19 +2271,10 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
 
                 AudioBlock block;
                 block.data = std::move(blockData);
-                block.dur = (unsigned long long)audioBlockFrames * 10000000ull
+                block.dur = (unsigned long long)take * 10000000ull
                     / (unsigned long long)dp.SR;
                 block.endQpc = audioEndQpc;
-                if (block.endQpc != 0 && dp.SR > 0)
-                {
-                    const size_t after = remaining - take;
-                    if (after > 0)
-                        block.endQpc -= (UINT64)after * 10000000ull / (UINT64)dp.SR;
-                    if (pad > 0)
-                        block.endQpc += (UINT64)pad * 10000000ull / (UINT64)dp.SR;
-                }
                 audioBlocks.push_back(std::move(block));
-                remaining -= take;
             }
         };
 
@@ -2316,25 +2322,30 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
                 audioBlocks.clear();
                 return true;
             }
-            // 整轮都没有音频样本时，按这一轮的视频时长补静音块（仍然是 10ms 一块）。
-            if (dp.HasAudio && audioBlocks.empty() && ThisDurV > 0
-                && dp.SR > 0 && dp.NCH > 0)
+            // 这一拍完全没有音频样本时，只补和这拍视频时长等长的静音。
+            // 按「时长 × 采样率」直接得到采样数，不再先算 10ms 块数：
+            // 旧公式少除了每块帧数，一帧会补出约 18 秒静音（issue #314）。
+            if (dp.HasAudio && ThisDurV > 0 && dp.SR > 0 && dp.NCH > 0)
             {
-                size_t needBlocks = (size_t)((ThisDurV * (unsigned long long)dp.SR
-                    + 10000000ull - 1) / 10000000ull);
-                if (needBlocks == 0)
-                    needBlocks = 1;
-                const unsigned long long blockDur =
-                    (unsigned long long)audioBlockFrames * 10000000ull
-                    / (unsigned long long)dp.SR;
-                while (needBlocks-- > 0)
+                if (audioBlocks.empty())
                 {
-                    AudioBlock silence;
-                    silence.data.assign(audioBlockFrames * (size_t)dp.NCH * 2, 0);
-                    silence.endQpc = 0;
-                    silence.dur = blockDur;
-                    audioBlocks.push_back(std::move(silence));
+                    // 一帧 41.67ms 对应的小数采样先累计，攒满一个采样再写，
+                    // 长时间静音也不会因为每帧四舍五入而偏快/偏慢。
+                    silenceAccum += ThisDurV * (unsigned long long)dp.SR;
+                    const size_t samples = (size_t)(silenceAccum / 10000000ull);
+                    silenceAccum %= 10000000ull;
+                    if (samples > 0)
+                    {
+                        AudioBlock silence;
+                        silence.data.assign(samples * (size_t)dp.NCH * 2, 0);
+                        silence.endQpc = 0;
+                        silence.dur = (unsigned long long)samples * 10000000ull
+                            / (unsigned long long)dp.SR;
+                        audioBlocks.push_back(std::move(silence));
+                    }
                 }
+                else
+                    silenceAccum = 0;
             }
 
             for (auto& block : audioBlocks)
@@ -2830,7 +2841,9 @@ inline int DesktopCapture(DESKTOPCAPTUREPARAMS& dp)
     {
         // 一帧视频都没有时不要走 Finalize：MP4 sink 会等视频流的第一帧来交错音频，
         // 一直等不到就卡住，stop() 里的 join 会把整个界面拖死。
-        if (dp.HasVideo && !dp.Framer && dp.framesWritten == 0)
+        // 用户主动放弃（关闭窗口/ESC）时直接作废这条流，不排空积压、不等待 Finalize；
+        // 收尾回调本来就会删除临时文件，继续等只会让采集线程长时间占着资源。
+        if (dp.HasVideo && !dp.Framer && (dp.framesWritten == 0 || dp.UserAbort))
             mediaWriter.Abort();
         else if (!mediaWriter.Finish())
             return -14;

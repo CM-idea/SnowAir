@@ -27,6 +27,7 @@ public:
 	static bool hasAny();
 	static void hideAll();
 	static void showAll();
+	static void closeAll();
 	// 「软件外观 > 贴图边框」改了颜色 / 粗细 / 圆角：已经贴着的卡片立即跟着重画
 	static void refreshBorderAppearance();
 	// 同一份内容（文字 / 文件列表）已经贴在屏幕上：不新建，抬到最前并抖动提示

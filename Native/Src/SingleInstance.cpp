@@ -8,6 +8,10 @@
 #include "Setting.h"
 #include "Util.h"
 #include "Win/WinSetting.h"
+#include "Win/WinClipboard.h"
+#include "Win/WinQuickTranslate.h"
+#include "Win/WinImageEdit.h"
+#include "Win/WinCap.h"
 #pragma comment(lib, "version.lib")
 
 namespace {
@@ -48,6 +52,36 @@ namespace {
 			}
 			catch (...) {
 				Ling::WinBase::reportMessageException(E_FAIL, msg);
+			}
+			return 0;
+		case kRunUiCommandMsg:
+			// MCP 子进程等外部调用方：在托盘 UI 线程上打开对应交互界面
+			try {
+				switch ((UiCommand)wParam) {
+				case UiCommand::History:
+					WinSetting::init(5);
+					break;
+				case UiCommand::ClipboardPanel:
+					WinClipboard::toggle();
+					break;
+				case UiCommand::QuickTranslate:
+					WinQuickTranslate::toggle();
+					break;
+				case UiCommand::ImageEditor:
+					WinImageEdit::init();
+					break;
+				case UiCommand::DemoCanvas:
+					WinCap::beginDemoCanvas(false);
+					break;
+				default:
+					break;
+				}
+			}
+			catch (winrt::hresult_error const& e) {
+				Ling::WinBase::reportMessageException(e.code(), kRunUiCommandMsg);
+			}
+			catch (...) {
+				Ling::WinBase::reportMessageException(E_FAIL, kRunUiCommandMsg);
 			}
 			return 0;
 		case kQuitMsg:
@@ -198,6 +232,11 @@ namespace {
 		bool titled = false;
 		bool titleLite = false;
 		for (HWND w : topLevelWindows(pid)) {
+			// MCP stdio 子进程也是 SnowAir.exe：它带着标记窗口，不是常驻实例，
+			// 不能当成「同代兄弟」参与单实例判定（否则先起 MCP 再开主程序会被直接挡掉）。
+			wchar_t markerCls[64]{};
+			if (GetClassNameW(w, markerCls, 64) > 0 && _wcsicmp(markerCls, L"SnowAirMcpServer") == 0)
+				return false;
 			if (!out.msgWnd) {
 				wchar_t cls[64]{};
 				if (GetClassNameW(w, cls, 64) > 0 && _wcsicmp(cls, kInstanceClass) == 0) {

@@ -12,6 +12,7 @@
 #include "Shape/LinkGeom.h"
 #include "Shape/ShapeBase.h"
 #include "Shape/ArrowPoly.h"
+#include "Shape/FreehandStroke.h"
 #include "Win/PixLens.h"
 #include "Win/CursorImage.h"
 #include "Win/MagnifierDraw.h"
@@ -24,6 +25,7 @@
 #include "Win/InfoBarPlacement.h"
 #include "Win/KeyCapture.h"
 #include "Win/ImageTransform.h"
+#include "Win/VideoGif.hpp"
 #include "Tool/DpiUtil.h"
 #include "Win/ShadowBlur.h"
 #include "Win/PinShadow.h"
@@ -1409,6 +1411,81 @@ int RunSelfTest()
 		countDominant(0, 0x0FDC78FFu, red, green);
 		check(green > 0 && red == 0, L"鼠标模拟：没有独立色号的点击仍沿用整层单色");
 	}
+
+	// —— 手写笔压感 / 倾斜 / 旋转：真实笔尖参数参与笔迹轮廓宽度；鼠标路径保持原样 ——
+	{
+		Microsoft::WRL::ComPtr<ID2D1Factory> d2d;
+		const HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf());
+		check(SUCCEEDED(hr) && d2d, L"手写笔压感：D2D 工厂可创建");
+		if (d2d) {
+			std::vector<D2D1_POINT_2F> pts;
+			std::vector<int64_t> times;
+			std::vector<FreehandStroke::InkSample> low, high;
+			for (int i = 0; i < 48; ++i) {
+				pts.push_back(D2D1::Point2F(10.f + (float)i * 6.f, 80.f));
+				times.push_back((int64_t)i * 8);
+				low.push_back({ 0.05f, 0.f, 0.f, 0.f });
+				high.push_back({ 1.f, 0.f, 0.f, 0.f });
+			}
+			auto bounds = [](ID2D1Geometry* g) {
+				D2D1_RECT_F r{};
+				if (g) g->GetBounds(nullptr, &r);
+				return r;
+			};
+			const auto gLow = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true, &low);
+			const auto gHigh = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true, &high);
+			const auto gMouse = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true);
+			const auto rLow = bounds(gLow.Get());
+			const auto rHigh = bounds(gHigh.Get());
+			const auto rMouse = bounds(gMouse.Get());
+			const float hLow = rLow.bottom - rLow.top;
+			const float hHigh = rHigh.bottom - rHigh.top;
+			const float hMouse = rMouse.bottom - rMouse.top;
+			check(gLow && gHigh && gMouse && hHigh > hLow * 1.7f,
+				L"手写笔压感：高压力笔迹明显粗于低压力笔迹");
+			check(gMouse && approx(hMouse, 24.f, 0.6f),
+				L"手写笔压感：鼠标硬笔仍为等宽");
+			// 手写笔数据长度不匹配时退回鼠标路径，不崩、不误用
+			std::vector<FreehandStroke::InkSample> shortPressure(2, { 0.1f, 0.f, 0.f, 0.f });
+			const auto gFallback = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true, &shortPressure);
+			const auto rFallback = bounds(gFallback.Get());
+			check(gFallback && approx(rFallback.bottom - rFallback.top, 24.f, 0.6f),
+				L"手写笔压感：压力数组不完整时退回等宽路径");
+
+			// 旋转：有旋转传感器时笔尖是扁椭圆，水平笔画在 0° 与 90° 下宽度不同
+			std::vector<FreehandStroke::InkSample> rot0(pts.size(), { 1.f, 0.f, 0.f, 0.f });
+			std::vector<FreehandStroke::InkSample> rot90(pts.size(), { 1.f, 0.f, 0.f, 90.f });
+			const auto gRot0 = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true, &rot0, false, true);
+			const auto gRot90 = FreehandStroke::outline(d2d.Get(), pts, 24.f, false, times, true, &rot90, false, true);
+			const auto rRot0 = bounds(gRot0.Get());
+			const auto rRot90 = bounds(gRot90.Get());
+			check(gRot0 && gRot90 && (rRot90.bottom - rRot90.top) > (rRot0.bottom - rRot0.top) * 1.5f,
+				L"手写笔旋转：扁笔尖旋转 90° 后笔迹宽度变大");
+
+			// 倾斜：没有旋转传感器时，倾斜方向决定扁笔尖方向
+			std::vector<D2D1_POINT_2F> vpts;
+			std::vector<int64_t> vtimes;
+			for (int i = 0; i < 48; ++i) {
+				vpts.push_back(D2D1::Point2F(80.f, 10.f + (float)i * 6.f));
+				vtimes.push_back((int64_t)i * 8);
+			}
+			std::vector<FreehandStroke::InkSample> flat(vpts.size(), { 1.f, 0.f, 0.f, 0.f });
+			std::vector<FreehandStroke::InkSample> tilted(vpts.size(), { 1.f, 60.f, 0.f, 0.f });
+			const auto gFlat = FreehandStroke::outline(d2d.Get(), vpts, 24.f, false, vtimes, true, &flat, true, false);
+			const auto gTilt = FreehandStroke::outline(d2d.Get(), vpts, 24.f, false, vtimes, true, &tilted, true, false);
+			const auto rFlat = bounds(gFlat.Get());
+			const auto rTilt = bounds(gTilt.Get());
+			check(gFlat && gTilt && (rTilt.right - rTilt.left) > (rFlat.right - rFlat.left) * 1.1f,
+				L"手写笔倾斜：倾斜后扁笔尖在横向变宽");
+		}
+	}
+
+	// —— 动图录制：GIF/WebP/APNG 同帧源，边编边写，再实际解码校验 ——
+	g_fail += RunVideoGifSelfTest(g_log);
+#if defined(SNOWAIR_SELFTEST)
+	VideoGif::RunVideoGifBenchmark(g_log);
+	VideoGif::RunVideoGifPipelineBenchmark(g_log);
+#endif
 
 	if (g_log)
 	{

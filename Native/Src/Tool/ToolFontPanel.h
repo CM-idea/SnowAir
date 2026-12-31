@@ -58,6 +58,7 @@ private:
 	void updateHover(POINT pos);
 	// 「搜索字体」提示：没输入且没聚焦时才显示；一拿到光标就收掉，露出空框与插入符
 	void updateSearchHint();
+	void noteSearchFocus(bool focused);
 
 private:
 	ToolSub* owner{ nullptr };
@@ -89,6 +90,7 @@ private:
 	ULONGLONG openedAt_{ 0 };
 	bool borderless_{ false };
 	bool languageMode_{ false };
+	bool searchFocusHeld_{ false };
 	std::vector<LanguageOption> languageOptions_;
 	std::wstring currentLanguage_;
 	std::function<void(const std::wstring&)> languagePicked_;

@@ -8,7 +8,7 @@ namespace PluginPaths {
 	//   1) config.json 的 common.pluginDir 显式指定（想放哪就放哪）
 	//   2) exe 同目录下已有 plugin 文件夹 → 用它（绿色包 / 不希望占用 C 盘）
 	//   3) 退回 %AppData%\SnowAir\plugin（旧行为，兼容已在此下载过插件的用户）
-	// 第 2 条与 config.json / ImageReader 的定位口径一致（见 Setting::initConfigPath）。
+	// 第 2 条与 config.json 的定位口径一致（见 Setting::initConfigPath）：先看 exe 同目录。
 	inline std::filesystem::path root()
 	{
 		auto* s = Setting::get();

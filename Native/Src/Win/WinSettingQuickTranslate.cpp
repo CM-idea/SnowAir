@@ -140,22 +140,10 @@ namespace {
 		return { btn, value };
 	}
 
-	// 翻译服务清单：与「功能设置 → 翻译」共用同一份（只含非 AI 引擎）
-	struct ProviderItem { const wchar_t* id; const wchar_t* labKey; };
-	const ProviderItem kProviders[] = {
-		{ L"youdao",    L"setting.fnTransYoudao" },
-		{ L"baidu",     L"setting.fnTransBaidu" },
-		{ L"index",     L"setting.fnTransIndex" },
-		{ L"microsoft", L"setting.fnTransMs" },
-		{ L"google",    L"setting.fnTransGoogle" },
-		{ L"offline",   L"setting.fnTransOffline" },
-	};
-	constexpr int kProviderCount = (int)(sizeof(kProviders) / sizeof(kProviders[0]));
-
 	int providerIndex(const std::wstring& id)
 	{
-		for (int i = 0; i < kProviderCount; i++)
-			if (_wcsicmp(kProviders[i].id, id.c_str()) == 0) return i;
+		for (int i = 0; i < kTranslateProviderCount; i++)
+			if (_wcsicmp(kTranslateProviders[i].id, id.c_str()) == 0) return i;
 		return 0;
 	}
 
@@ -293,6 +281,7 @@ WinSettingQuickTranslate::WinSettingQuickTranslate(Ling::WinBase* parent, bool c
 WinSettingQuickTranslate::~WinSettingQuickTranslate()
 {
 	hideOptionsBox();
+	if (msgScroll) msgScroll->onScrollChanged = nullptr;
 	if (histAnimRunning) win->killTimer(kAnimTimerId);
 	win->killTimer(kLoadingTimerId);
 	win->killTimer(kReflowTimerId);
@@ -708,6 +697,8 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	// 高度 36：与发送按钮(36×36)拉齐，整排按钮/下拉一致高
 	topBar->setHeight(36.f);
 	topBar->setAlignItems(Ling::Align::Center);
+	// 语言切换栏与消息区之间留出呼吸空间；长译文从顶部开始时不会贴住栏底。
+	topBar->setMarginBottom(compact_ ? 8.f : 12.f);
 
 	// 展开/折叠按钮：设置页放在语言下拉左边；浮层把它挪到标题栏「窗口固定」左边，
 	// 这里就不再创建（宿主自己在标题栏建一个，调 toggleHistoryFromHost()）。
@@ -807,6 +798,7 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 	// 底部输入区会被挤出 panel 可视区域。
 	msgWrap->setFlexShrink(1.f);
 	msgWrap->setWidthPercent(100.f);
+	msgWrap->setFlexDirection(Ling::FlexDirection::Column);
 	msgWrap->setPositionType(Ling::Position::Relative);
 	// 解除 msgWrap 的 auto-min（min-height:auto）下限：否则内容高度会锁定其最小高度。
 	YGNodeStyleSetMinHeight(msgWrap->node, 0.f);
@@ -815,14 +807,26 @@ void WinSettingQuickTranslate::buildTranslateTab(Ling::Node* p)
 
 	msgScroll = msgWrap->makeChild<Ling::ScrollerBox>();
 	msgScroll->setFlexGrow(1.f);
-	msgScroll->setWidthPercent(100.f);
-	// 浮层：译文长的时候显示细滚动条；设置页保持无条（滚轮仍可滚）
-	msgScroll->setScrollBarVisible(compact_);
+	// 设置页：滚动区向右探进面板内边距，滑块才能贴到内容卡右缘，与全局热键的滚动条同线
+	// （与截图历史页 gridScroll 同一做法）。宽度保持 auto，由 Column 拉伸 + 负 margin 得出。
+	if (!compact_) msgScroll->setMarginRight(-20.f);
+	// 与全局热键页一致的滚动条：译文超出可视区时显示，宽度 / 轨道缩进 / 配色沿用设置页统一规格。
+	msgScroll->setScrollBarVisible(true);
+	msgScroll->setScrollBarWidth(4.f);
+	msgScroll->setScrollBarInset(10.f, 10.f);
+	msgScroll->setScrollBarColors(Ling::Color(SettingTheme::contentBorder),
+		Ling::Color(SettingTheme::contentBorderHover));
+	// 设置页：消息滚动条与全局热键的整页滚动条同一位置 —— 贴内容卡右缘、轨道覆盖整卡高度。
+	// 浮层没有整页卡片，保持贴在消息区右缘。
+	if (!compact_) msgScroll->setScrollBarHost(panel);
+	// 只有用户实际滚动才更新阅读意图；布局/程序性滚动由 syncingScroll_ 挡掉。
+	msgScroll->onScrollChanged = [this]() { syncFollowFromScroll(); };
 	msgList = msgScroll->makeChild<Ling::Node>();
 	msgList->setFlexDirection(Ling::FlexDirection::Column);
 	msgList->setWidthPercent(100.f);
-	// 浮层给右侧滚动条让出 6px
-	msgList->setPadding(0.f, 12.f, compact_ ? 6.f : 0.f, 12.f);
+	// 右侧内边距把滚动区多占的宽度让回来：浮层 6px，设置页 20px，
+	// 消息文字与复制按钮仍保持原来的右对齐位置，滑块在卡片最右缘不压内容。
+	msgList->setPadding(0.f, 12.f, compact_ ? 6.f : 20.f, 12.f);
 
 	// 空态居中提示语
 	welcomeWrap = msgWrap->makeChild<Ling::Node>();
@@ -1130,7 +1134,7 @@ void WinSettingQuickTranslate::refreshProviderBtn()
 {
 	if (!providerBtn) return;
 	int idx = providerIndex(Setting::get()->getTranslateProvider());
-	providerVal->setText(Lang::get(kProviders[idx].labKey));
+	providerVal->setText(Lang::get(kTranslateProviders[idx].labKey));
 	// 语气只有微软支持：换服务后同步显示/隐藏
 	updateToneDdl();
 	// 换服务后"当前服务是否在翻"可能就变了 → 发送按钮立刻重算可用态
@@ -1170,10 +1174,10 @@ void WinSettingQuickTranslate::showToneBox(Ling::Button* btn)
 void WinSettingQuickTranslate::showProviderBox(Ling::Button* btn)
 {
 	std::vector<std::wstring> ids, labs;
-	for (int i = 0; i < kProviderCount; i++) {
-		ids.push_back(kProviders[i].id);
-		labs.push_back(Lang::get(kProviders[i].labKey));
-	}
+		for (int i = 0; i < kTranslateProviderCount; i++) {
+			ids.push_back(kTranslateProviders[i].id);
+			labs.push_back(Lang::get(kTranslateProviders[i].labKey));
+		}
 	int curIdx = providerIndex(Setting::get()->getTranslateProvider());
 	showOptionsBox(btn, labs, curIdx, kProviderDdlW, [this, ids](int i) {
 		if (i < 0 || i >= (int)ids.size()) return;
@@ -1591,11 +1595,45 @@ void WinSettingQuickTranslate::resetDictState()
 
 void WinSettingQuickTranslate::scrollToBottom()
 {
-	// 新气泡刚插入时 Yoga 还没重算 content 高度；先同步布局，否则 getMaxScrollY()
-	// 仍是旧内容的底部，长消息就会停在顶部（只滚到了上一条的末尾）。
+	// 显式要求回到最新：更新阅读意图，再让布局按最新几何结算。页面此刻若还没挂进窗口，
+	// 这里不会对空几何滚动，首次真正布局时 layout() 会补上。
+	followBottom_ = true;
+	if (!win) return;
 	win->layout();
-	if (msgScroll) msgScroll->scrollTo(msgScroll->getMaxScrollY());
 	win->refresh();
+}
+
+void WinSettingQuickTranslate::syncFollowFromScroll()
+{
+	if (syncingScroll_ || !msgScroll || !win) return;
+	const float maxY = msgScroll->getMaxScrollY();
+	followBottom_ = maxY <= 1.f || maxY - msgScroll->getScrollY() <= 4.f * win->dpi;
+}
+
+void WinSettingQuickTranslate::layout()
+{
+	// 消息区的位置只在布局完成后结算：页面刚创建（尚未挂进窗口）、内容重建、换行宽度变化、
+	// 窗口尺寸变化都会走到这里。此时 Yoga 已算出最新内容高度与视口高度，贴底才可靠。
+	// 之前在各调用点提前算 getMaxScrollY()，页面还没挂进窗口时几何为空，滚动等于白做。
+	syncingScroll_ = true;
+	Ling::Node::layout();
+	if (msgScroll && msgScroll->h > 0.f && followBottom_)
+		msgScroll->scrollTo(msgScroll->getMaxScrollY());
+	syncingScroll_ = false;
+	if (!msgScroll || !win || win->dpi <= 0.f) return;
+	const float viewW = msgScroll->w / win->dpi;
+	if (viewW < 80.f) return;
+	// 消息行里除了正文外，还固定有：滚动条让位、气泡左右内边距、复制按钮和间距。
+	// 设置页滚动区向右多占了 20px（探进面板 padding），这里扣回来，气泡宽度保持原样。
+	const float avail = (std::max)(120.f, viewW - (compact_ ? 6.f : 20.f) - 16.f - 36.f);
+	if (std::abs(avail - bubbleMaxW_) < 0.5f) return;
+	bubbleMaxW_ = avail;
+	// 拖动窗口时 WM_SIZE 连续触发。只保留一个下一帧的重排任务，不再每次重置防抖；
+	// 否则持续拖动期间定时器永远被推后，正文只在松手后跳一次。
+	if (win->hwnd && !reflowScheduled_) {
+		reflowScheduled_ = true;
+		win->setTimer(16, kReflowTimerId);
+	}
 }
 
 void WinSettingQuickTranslate::installCursorHandler()
@@ -1630,24 +1668,6 @@ void WinSettingQuickTranslate::updateCursor(bool* handled)
 	}
 }
 
-void WinSettingQuickTranslate::layout()
-{
-	Ling::Node::layout();
-	if (!msgScroll || !win || win->dpi <= 0.f) return;
-	const float viewW = msgScroll->w / win->dpi;
-	if (viewW < 80.f) return;
-	// 消息行里除了正文外，还固定有：滚动条让位、气泡左右内边距、复制按钮和间距。
-	const float avail = (std::max)(120.f, viewW - (compact_ ? 6.f : 0.f) - 16.f - 36.f);
-	if (std::abs(avail - bubbleMaxW_) < 0.5f) return;
-	bubbleMaxW_ = avail;
-	// 拖动窗口时 WM_SIZE 连续触发。只保留一个下一帧的重排任务，不再每次重置防抖；
-	// 否则持续拖动期间定时器永远被推后，正文只在松手后跳一次。
-	if (win->hwnd && !reflowScheduled_) {
-		reflowScheduled_ = true;
-		win->setTimer(16, kReflowTimerId);
-	}
-}
-
 void WinSettingQuickTranslate::clearMessageView()
 {
 	if (!msgList) return;
@@ -1670,9 +1690,7 @@ bool WinSettingQuickTranslate::isRequestPending(int reqId) const
 void WinSettingQuickTranslate::renderCurrentSession(bool scrollBottom)
 {
 	if (!msgList || !msgScroll || !win) return;
-	const float prevY = msgScroll->getScrollY();
-	const float prevMax = msgScroll->getMaxScrollY();
-	const bool wasAtBottom = prevMax <= 1.f || prevMax - prevY <= 4.f * win->dpi;
+	if (scrollBottom) followBottom_ = true;
 	clearMessageView();
 	if (Session* s = currentSession()) {
 		for (auto& m : s->msgs) {
@@ -1689,14 +1707,10 @@ void WinSettingQuickTranslate::renderCurrentSession(bool scrollBottom)
 		}
 	}
 	updateWelcome();
-	if (scrollBottom || wasAtBottom) {
-		scrollToBottom();
-	}
-	else {
-		win->layout();
-		msgScroll->scrollTo((std::min)(prevY, msgScroll->getMaxScrollY()));
-		win->refresh();
-	}
+	// 内容重建后统一重排；滚动位置由 layout() 按 followBottom_ 结算：跟随态贴底，
+	// 翻看态保持原偏移（超出新内容高度时由 ScrollerBox 自己裁剪）。
+	win->layout();
+	win->refresh();
 	// 新建的消息文本会注册自己的 I 型光标处理；把页面这层排到它们之后，
 	// 这样指针在按钮上时，始终以当前位置真正命中的按钮为准。
 	installCursorHandler();
@@ -1753,9 +1767,6 @@ void WinSettingQuickTranslate::reflowMessages()
 		renderCurrentSession(false);
 		return;
 	}
-	const float prevY = msgScroll->getScrollY();
-	const float prevMax = msgScroll->getMaxScrollY();
-	const bool wasAtBottom = prevMax <= 1.f || prevMax - prevY <= 4.f * win->dpi;
 	std::erase_if(reflowTexts, [](const ReflowText& r) { return r.alive.expired(); });
 	for (auto& r : reflowTexts) {
 		if (!r.label) continue;
@@ -1763,8 +1774,6 @@ void WinSettingQuickTranslate::reflowMessages()
 		if (std::abs(r.label->w / win->dpi - target) > 0.1f) r.label->setWidth(target);
 	}
 	win->layout();
-	if (wasAtBottom) msgScroll->scrollTo(msgScroll->getMaxScrollY());
-	else msgScroll->scrollTo((std::min)(prevY, msgScroll->getMaxScrollY()));
 	win->refresh();
 }
 

@@ -770,7 +770,7 @@ std::atomic<ULONGLONG> g_lastFallbackLog{ 0 };
 
 } // namespace
 
-std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
+std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h, bool forceDxgi)
 {
 	if (w <= 0 || h <= 0) return {};
 
@@ -790,7 +790,7 @@ std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
 
 	const auto displays = queryDisplays();
 
-	bool anyAdvanced = false;
+	bool anyAdvanced = forceDxgi;
 	for (const auto& mon : mons) {
 		if (findDisplay(displays, mon.device).advanced) {
 			anyAdvanced = true;

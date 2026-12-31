@@ -4,11 +4,11 @@
 #include <string>
 #include <vector>
 
-// 全局热键兜底：RegisterHotKey 是"先注册先独占"的语义，没有可调优先级 —— 启动时若目标
-// 组合已被其他进程注册，本次注册会直接失败且不产生任何提示，表现为该热键暂不生效。
-// 这里提供兜底：注册失败时改用低级键盘钩子。钩子先于常规热键与加速键取得按键事件，
-// 命中后即消费该事件，效果等同于该组合由本进程持有。
-// 一个钩子线程同时承载多条组合键：命中哪条就回调哪条。
+// 全局热键的按键接管：RegisterHotKey 只是「先注册先独占」的系统登记，挡不住别的程序用
+// 低级键盘钩子抢键，注册成功也可能收不到按键。所以全局热键统一走这里的低级键盘钩子：
+// 钩子先于常规热键与加速键取得按键事件，命中后即消费该事件，并回调对应动作。
+// 钩子线程会按节奏重装钩子（前台切换后高频、其余时间低频），让本钩子尽量排在链头；
+// 同一线程同时承载全局热键、会话临时键和窗口内按键：命中哪条就回调哪条。
 namespace HotkeyHook
 {
 	// 一条绑定。chord 形如 "Ctrl+Shift+A"，键名口径与 Ling::App::regHotKey 一致。
@@ -19,6 +19,7 @@ namespace HotkeyHook
 	};
 
 	// 用一组绑定整体替换当前钩子；列表为空（或键名全部解析失败）= 等价于 uninstall。
+	// 全局热键全部经此接管（注册成功的也传进来），RegisterHotKey 只作钩子缺失时的备用通道。
 	// 回调都在 UI 线程上跑（内部收在钩子线程的按键，PostMessage 回 UI 线程再调）。
 	void setBindings(std::vector<Binding> bindings);
 	// 会话期间**临时追加**的绑定（「系统按键」里 Scope::Global 的那三条：开始/暂停录制、
@@ -34,7 +35,6 @@ namespace HotkeyHook
 	// 返回 false 时当作没绑定（不吞键，按键照常交给前台程序）。
 	void setWindowKeyBindings(std::vector<Binding> bindings, std::function<bool()> allow);
 	void uninstall();
-	bool installed();
 	// 划词翻译/自动化工具用 SendInput/keybd_event 注入的 Ctrl+C 等按键也会进入前台窗口的
 	// 普通 WM_KEYDOWN；SnowAir 自己的命令表只应响应物理按键。低级钩子看到注入按键时记下时间，
 	// UI 线程按 vk 消费一次（250ms 内有效），避免外部工具把截图直接“完成”。
@@ -50,12 +50,8 @@ namespace HotkeyHook
 	//   · 只按 Win 就松手：补发一个 Win 按下+抬起，开始菜单照常弹出
 	void setWinDeferred(bool on);
 
-	// 注册型热键（RegisterHotKey）的输入法切换防护：这些组合的主键在系统热键分发阶段
-	// 就被消费，低级钩子的「吞键」分支走不到；这里把它们交给钩子，在物理按下时补一个
-	// 掩码键（不吞键、不派发），和兜底型热键、系统按键共用同一套逻辑。
-	void setMaskBindings(std::vector<std::wstring> chords);
-
-	// 防止 Ctrl+Shift / Alt+Shift 类热键误触发系统「切换输入法/键盘布局」。
+	// 备用路径（钩子不可用、走 RegisterHotKey 时）防止 Ctrl+Shift / Alt+Shift 类热键
+	// 误触发系统「切换输入法/键盘布局」。
 	// 系统在修饰键松开时，若期间没有看到任何其它键，就会切换输入语言；而热键的主键被
 	// 消费掉后系统恰好看不到它。这里补发一个无含义的掩码键（vkE8 按下+抬起）打断判断。
 	// 只有当前确实按着 Shift 且按着 Ctrl 或 Alt 时才发；可在任意线程调用。
@@ -66,7 +62,7 @@ namespace HotkeyHook
 	bool winHeld();
 
 	// —— 按键录制模式（设置页等待用户按键时）——
-	// 录制期间使用一个临时低级键盘钩子接管键盘输入：按键在进入系统热键分发之前即被消费，
+	// 录制期间由低级键盘钩子接管键盘输入：按键在进入系统热键分发之前即被消费，
 	// 再异步转交给 UI 线程。这样即使目标组合已被其他进程注册，也能被正常录制。
 	// 回调在 UI 线程执行；vk 已把左右修饰键归一成 VK_CONTROL / VK_SHIFT / VK_MENU。
 	// mods 是**钩子线程在按键发生那一刻**记下的修饰键状态（MOD_CONTROL/MOD_ALT/MOD_SHIFT/MOD_WIN）：
@@ -74,5 +70,4 @@ namespace HotkeyHook
 	using CaptureCallback = std::function<void(UINT vk, bool up, UINT mods)>;
 	void beginCapture(CaptureCallback cb);
 	void endCapture();
-	bool capturing();
 }

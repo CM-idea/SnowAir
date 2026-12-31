@@ -2,6 +2,7 @@
 #include "KeySimManager.h"
 #include "KeySimBadge.h"
 #include "WinCap.h"
+#include "../App.h"
 #include "../Setting.h"
 #include "../Tool/DpiUtil.h"
 #include "../RunLog.h"
@@ -24,7 +25,9 @@ bool KeySimManager::wantActive() const
 	auto* s = Setting::get();
 	if (!s) return false;
 	if (s->getKeySimulationMode() == Setting::kKeySimGlobal) return true;
-	return s->getKeySimulationMode() == Setting::kKeySimScene && sceneActive_;
+	// 功能演示从绿框准备态起就把「场景」模式视为常开，覆盖整屏而不是仅录屏窗口。
+	return s->getKeySimulationMode() == Setting::kKeySimScene
+		&& (sceneActive_ || FeatureDemo::isBusy());
 }
 
 bool KeySimManager::ensureHost()
@@ -77,8 +80,6 @@ void KeySimManager::shutdown()
 	}
 	resetState();
 	sceneActive_ = false;
-	recordingCapture_ = false;
-	captureRefs_ = 0;
 	badge_.reset();
 	if (host_) {
 		DestroyWindow(host_);
@@ -108,33 +109,6 @@ bool KeySimManager::isOnlyBadgeWindow() const
 	auto* app = Ling::App::get();
 	if (!app || !badge_ || !badge_->hwnd || app->windows.size() != 1) return false;
 	return app->windows.front() == static_cast<Ling::WinBase*>(badge_.get());
-}
-
-void KeySimManager::setRecordingCapture(bool active)
-{
-	recordingCapture_ = active;
-	applyCaptureAffinity();
-}
-
-void KeySimManager::applyCaptureAffinity()
-{
-	if (!badge_) return;
-	// 录屏采集进行中允许正常合成进镜头；其它任何时刻（桌面常驻、场景演示、截图）
-	// 都排除在抓屏之外。截图守卫优先于录屏状态，用于录制中又点了截图的情况。
-	badge_->setCaptureExcluded(!recordingCapture_ || captureRefs_ > 0);
-}
-
-void KeySimManager::beginCaptureExclusion()
-{
-	++captureRefs_;
-	applyCaptureAffinity();
-}
-
-void KeySimManager::endCaptureExclusion()
-{
-	if (captureRefs_ <= 0) return;
-	--captureRefs_;
-	applyCaptureAffinity();
 }
 
 void KeySimManager::refreshRunning()
@@ -224,6 +198,23 @@ void KeySimManager::refreshAvoidRect()
 	if (hasAvoid_) avoidRect_ = lens;
 }
 
+bool KeySimManager::currentBadgeOverlay(POINT& pos, int& w, int& h, std::vector<BYTE>& pixels)
+{
+	if (!badge_ || !badge_->hwnd || !badge_->isShown()) return false;
+	// 老系统排除不掉图标窗口：桌面帧里本来就带着它，不能再补画第二份。
+	if (!App::supportsCaptureExclusion()) return false;
+	RECT wr{};
+	if (!GetWindowRect(badge_->hwnd, &wr)) return false;
+	int pw = 0, ph = 0;
+	std::vector<BYTE> pix;
+	if (!badge_->renderSnapshot(pix, pw, ph)) return false;
+	pos = POINT{ wr.left, wr.top };
+	w = pw;
+	h = ph;
+	pixels = std::move(pix);
+	return true;
+}
+
 void KeySimManager::tick(const POINT* hookCursor)
 {
 	if (!wantActive()) {
@@ -272,8 +263,9 @@ void KeySimManager::tick(const POINT* hookCursor)
 
 	if (!badge_) badge_ = std::make_unique<KeySimBadge>();
 	if (!badge_) return;
-	applyCaptureAffinity();
-	if (badge_->update(cur, DpiUtil::dpiForPoint(cur), state, hasAvoid_ ? &avoidRect_ : nullptr)) {
+	const bool repaint = badge_->update(cur, DpiUtil::dpiForPoint(cur), state,
+		hasAvoid_ ? &avoidRect_ : nullptr);
+	if (repaint) {
 		lastBadgePaintMs_ = now;
 		idleTrimDone_ = false;
 	}

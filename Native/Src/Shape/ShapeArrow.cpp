@@ -201,6 +201,7 @@ bool ShapeArrow::linkStartPoint(D2D1_POINT_2F& out) const
 	out = poly.pts.front();
 	return true;
 }
+ShapeBase* ShapeArrow::linkStartShape() const { return poly.linkStart.shape; }
 bool ShapeArrow::linkButtonPos(D2D1_POINT_2F& out) const { return ShapeLink::linkButtonPos(poly, out); }
 bool ShapeArrow::hitLinkButton(const float x, const float y, const float dpi) const
 {

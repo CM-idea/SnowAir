@@ -21,7 +21,8 @@ public:
 	static void dispose();
 	// 全局热键「恢复历史贴图」：按「历史记录 > 贴图」顺序，每次恢复下一条（新的在前），
 	// 只读历史文件重新贴出，删记录 / 文件丢失 / 已在桌面上的跳过
-	static void restoreLastClosed();
+	// 返回本次是否真的从历史恢复出一张贴图
+	static bool restoreLastClosed();
 	// 全局热键「隐藏/显示贴图」：临时隐藏 / 放回全部贴图（不落盘，重启照常显示）
 	static void toggleAllHidden();
 	// 外观页改了贴图边框颜色 / 粗细 / 圆角后，让已经开着的贴图立即重绘
@@ -205,6 +206,8 @@ private:
 	bool dpiChanged{ false };
 	float appliedDpi_{ 0.f };
 	bool editing{ false };
+	// MCP 贴图：使用无界面 ToolSub，不提供交互式编辑入口
+	bool headless_{ false };
 	std::unique_ptr<AnimatedImage::Animation> pinAnimation;
 	size_t pinAnimFrame{ 0 };
 	bool pinAnimPaused{ false };
@@ -223,6 +226,10 @@ private:
 	void pollLockHold();
 	// 鼠标是否正停在这张贴图上（且没被别的窗口盖住）。
 	bool cursorOverPin() const;
+	// 候选窗口是否属于本贴图（贴图本体或盖在其上的 OCR 文字层）。
+	bool isPinWindow(HWND window) const;
+	// 本贴图（含盖在其上的 OCR 文字层）是否为前台窗口。
+	bool isPinForeground() const;
 	// 鼠标悬停在贴图上时临时持有全局 Esc（移开/被遮挡/会话占用时释放）。
 	void updateHoverEsc();
 	// 按 pinClickThrough() 统一切换"整窗鼠标穿透"：WS_EX_TRANSPARENT + 长按检测定时器

@@ -3,22 +3,37 @@
 #include <vector>
 #include <functional>
 
-// 在线翻译引擎（微软 / 谷歌 / 有道 / 百度 / B站 Index-Translate 的 LLM 接口）
+// 在线翻译引擎（微软 / 谷歌 / Yandex / 有道 / B站 Index-Translate 的 LLM 接口）
 // + 离线 Bergamot。
 namespace TranslateProvider {
 	inline constexpr const wchar_t* Offline = L"offline";
 	inline constexpr const wchar_t* Microsoft = L"microsoft";
 	inline constexpr const wchar_t* Google = L"google";
+	inline constexpr const wchar_t* Yandex = L"yandex";
 	inline constexpr const wchar_t* Youdao = L"youdao";
-	inline constexpr const wchar_t* Baidu = L"baidu";
 	// Index-Translate（B站官方）免费公网 API（OpenAI 兼容、匿名可用）
 	inline constexpr const wchar_t* Index = L"index";
 }
 
+// 翻译设置页 / 快捷翻译共用的服务显示顺序，避免两处各维护一份（新增或移除引擎时只改这里）
+struct TranslateProviderItem {
+	const wchar_t* id;
+	const wchar_t* labKey;
+};
+inline constexpr TranslateProviderItem kTranslateProviders[] = {
+	{ TranslateProvider::Youdao,    L"setting.fnTransYoudao"  },
+	{ TranslateProvider::Index,     L"setting.fnTransIndex"   },
+	{ TranslateProvider::Microsoft, L"setting.fnTransMs"      },
+	{ TranslateProvider::Yandex,    L"setting.fnTransYandex"  },
+	{ TranslateProvider::Google,    L"setting.fnTransGoogle"  },
+	{ TranslateProvider::Offline,   L"setting.fnTransOffline" },
+};
+inline constexpr int kTranslateProviderCount = (int)(sizeof(kTranslateProviders) / sizeof(kTranslateProviders[0]));
+
 // 快捷翻译 / 功能设置共用的一组主流语种（按默认展示顺序排列）。
-// 代码沿用 Google/Bing 通用码：zh-CN / zh-TW 与既有设置值兼容。
-// ★ 这里列的是「在线服务普遍支持」的全量主流语种：在线服务链（有道 > 百度 > Index >
-//   微软 > 谷歌）里只要有一家认这个码就能翻；离线 Bergamot 只覆盖其中一部分
+// 代码沿用通用语种码：zh-CN / zh-TW 与既有设置值兼容。
+// ★ 这里列的是「在线服务普遍支持」的全量主流语种：在线服务链（有道 > Index > 微软 >
+//   Yandex > 谷歌）里只要有一家认这个码就能翻；离线 Bergamot 只覆盖其中一部分
 //   （见 TranslateModelManager::allPacks），选到没装语言包的方向会自动回退到在线。
 struct TranslateLangItem {
 	const wchar_t* code;

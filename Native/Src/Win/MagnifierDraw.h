@@ -204,14 +204,20 @@ namespace MagnifierDraw
 		POINT cursorHotspot{};
 		int cursorW{ 0 }, cursorH{ 0 };
 		std::vector<BYTE> cursorPix;   // top-down BGRA，straight alpha
+		// 鼠标状态模拟图标：和单击波纹走同一份 overlay 帧。图标窗口被排除在桌面抓屏外，
+		// 采集侧在镜头、光标和单击特效之后按 1:1 补画；像素由 KeySimBadge 在 UI 侧预渲染。
+		bool badgeValid{ false };
+		POINT badgePos{};        // 图标屏幕左上角
+		int badgeW{ 0 }, badgeH{ 0 };
+		std::vector<BYTE> badgePix;   // top-down BGRA，straight alpha
 	};
 
 	inline void drawClickOverlay(std::vector<BYTE>& dst, int w, int h,
 		int originX, int originY, const ClickOverlayFrame& state, bool bottomUp = true)
 	{
-		if (!state.enabled || w <= 0 || h <= 0 || dst.size() < (size_t)w * h * 4) return;
+		if (w <= 0 || h <= 0 || dst.size() < (size_t)w * h * 4) return;
 		const ULONGLONG now = GetTickCount64();
-		if (state.ripple) {
+		if (state.enabled && state.ripple) {
 			for (const auto& fx : state.clicks) {
 				if (now < fx.t) continue;
 				const ULONGLONG age = now - fx.t;
@@ -243,25 +249,44 @@ namespace MagnifierDraw
 			}
 		}
 
-		if (!state.zoom || !state.cursorValid || state.clicks.empty()
-			|| state.cursorW <= 0 || state.cursorH <= 0
-			|| state.cursorPix.size() < (size_t)state.cursorW * state.cursorH * 4) return;
-		if (now < state.clicks.back().t) return;
-		const ULONGLONG age = now - state.clicks.back().t;
-		if (age >= 320) return;
-		const float scale = 1.f + 0.8f * std::sin((float)age / 320.f * 3.14159265f);
-		const float left = state.cursorPos.x - originX - state.cursorHotspot.x * scale;
-		const float top = state.cursorPos.y - originY - state.cursorHotspot.y * scale;
-		const int right = (int)std::ceil(left + state.cursorW * scale);
-		const int bottom = (int)std::ceil(top + state.cursorH * scale);
-		for (int y = (std::max)(0, (int)std::floor(top)); y < (std::min)(h, bottom); ++y) {
-			for (int x = (std::max)(0, (int)std::floor(left)); x < (std::min)(w, right); ++x) {
-				const float sx = (x + 0.5f - left) / scale - 0.5f;
-				const float sy = (y + 0.5f - top) / scale - 0.5f;
-				if (sx < 0.f || sy < 0.f || sx > state.cursorW - 1.f || sy > state.cursorH - 1.f) continue;
-				BYTE s[4]{};
-				sampleBgra(state.cursorPix.data(), state.cursorW, state.cursorH, sx, sy, s);
-				blendPixel(pixelAt(dst, w, h, x, y, bottomUp), s);
+		const bool zoomActive = state.enabled && state.zoom && state.cursorValid
+			&& !state.clicks.empty() && state.cursorW > 0 && state.cursorH > 0
+			&& state.cursorPix.size() >= (size_t)state.cursorW * state.cursorH * 4
+			&& now >= state.clicks.back().t && now - state.clicks.back().t < 320;
+		if (zoomActive) {
+			const ULONGLONG age = now - state.clicks.back().t;
+			const float scale = 1.f + 0.8f * std::sin((float)age / 320.f * 3.14159265f);
+			const float left = state.cursorPos.x - originX - state.cursorHotspot.x * scale;
+			const float top = state.cursorPos.y - originY - state.cursorHotspot.y * scale;
+			const int right = (int)std::ceil(left + state.cursorW * scale);
+			const int bottom = (int)std::ceil(top + state.cursorH * scale);
+			for (int y = (std::max)(0, (int)std::floor(top)); y < (std::min)(h, bottom); ++y) {
+				for (int x = (std::max)(0, (int)std::floor(left)); x < (std::min)(w, right); ++x) {
+					const float sx = (x + 0.5f - left) / scale - 0.5f;
+					const float sy = (y + 0.5f - top) / scale - 0.5f;
+					if (sx < 0.f || sy < 0.f || sx > state.cursorW - 1.f || sy > state.cursorH - 1.f) continue;
+					BYTE s[4]{};
+					sampleBgra(state.cursorPix.data(), state.cursorW, state.cursorH, sx, sy, s);
+					blendPixel(pixelAt(dst, w, h, x, y, bottomUp), s);
+				}
+			}
+		}
+
+		// 鼠标状态模拟图标：与屏幕层级一致，压在镜头、光标和单击特效之上，按 1:1 补画。
+		if (!state.badgeValid || state.badgeW <= 0 || state.badgeH <= 0
+			|| state.badgePix.size() < (size_t)state.badgeW * state.badgeH * 4) return;
+		const int bx = state.badgePos.x - originX;
+		const int by = state.badgePos.y - originY;
+		for (int y = 0; y < state.badgeH; ++y) {
+			const int fy = by + y;
+			if (fy < 0 || fy >= h) continue;
+			const BYTE* srow = state.badgePix.data() + (size_t)y * state.badgeW * 4;
+			for (int x = 0; x < state.badgeW; ++x) {
+				const int fx = bx + x;
+				if (fx < 0 || fx >= w) continue;
+				const BYTE* s = srow + (size_t)x * 4;
+				if (!s[3]) continue;
+				blendPixel(pixelAt(dst, w, h, fx, fy, bottomUp), s);
 			}
 		}
 	}

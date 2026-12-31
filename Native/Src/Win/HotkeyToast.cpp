@@ -85,7 +85,7 @@ void HotkeyToast::layout()
 	if (showing_) paintToast();
 }
 
-void HotkeyToast::showState(bool off)
+void HotkeyToast::showMessage(const std::wstring& text, bool success)
 {
 	if (!hwnd) return;
 	const RECT work = primaryWorkArea();
@@ -93,9 +93,8 @@ void HotkeyToast::showState(bool off)
 	auto* d2d = Ling::D2D::get();
 	if (!d2d || !d2d->dwriteFactory) return;
 	const float s = dpi > 0.05f ? dpi : 1.f;
-	muted_ = off;
-	const std::wstring text = Lang::get(off ? L"shortcut.hotkeysOffToast" : L"shortcut.hotkeysOnToast");
-	const wchar_t* icon = off ? Icon::Cancel : Icon::Done;
+	muted_ = !success;
+	const wchar_t* icon = success ? Icon::Done : Icon::Cancel;
 
 	textLayout_ = Ling::D2D::makeTextLayout(text, 17.f * s);
 	iconLayout_.Reset();
@@ -128,6 +127,11 @@ void HotkeyToast::showState(bool off)
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 	refresh();
 	setTimer(kShowMs, kHideTimerId);
+}
+
+void HotkeyToast::showState(bool off)
+{
+	showMessage(Lang::get(off ? L"shortcut.hotkeysOffToast" : L"shortcut.hotkeysOnToast"), !off);
 }
 
 void HotkeyToast::hideNow()
@@ -171,6 +175,14 @@ void HotkeyToast::notify(bool off)
 	if (foregroundFullscreen()) { MessageBeep(MB_OK); return; }
 	if (!g_toast) g_toast = std::make_unique<HotkeyToast>();
 	g_toast->showState(off);
+}
+
+void HotkeyToast::notifyText(const std::wstring& text, bool success)
+{
+	if (text.empty()) return;
+	if (foregroundFullscreen()) { MessageBeep(MB_OK); return; }
+	if (!g_toast) g_toast = std::make_unique<HotkeyToast>();
+	g_toast->showMessage(text, success);
 }
 
 void HotkeyToast::dispose()

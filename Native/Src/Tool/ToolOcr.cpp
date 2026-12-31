@@ -1374,8 +1374,16 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 	// 自身的鼠标选区，避免"点到的位置"和"眼睛看到的文字"各算各的。
 	onMouseDown.add([this](POINT pos, bool isRight) {
 		if (isRight) {
-			// 右键先收起结果面板（贴图宿主保留自己的右键菜单）
-			if (!pinOverlay_ && onDismiss_) onDismiss_();
+			// 贴图上的文字层只负责拖选/复制，不能吞掉贴图自己的右键菜单（#309：
+			// 小贴图被识别文本铺满后，整张图都弹不出菜单）。识别层的窗口与贴图同位置、
+			// 同尺寸，直接把客户区坐标交还给宿主即可复用原有菜单的定位与行为。
+			// 截图宿主维持原逻辑：右键先收起结果面板，选区保留。
+			if (pinOverlay_) {
+				if (this->host) this->host->onMouseDown(pos, true);
+			}
+			else if (onDismiss_) {
+				onDismiss_();
+			}
 			return;
 		}
 		// 贴图上方的宿主控件（锁定/编辑/关闭）：压在浮层最上面，点击要先交给它
@@ -1716,8 +1724,7 @@ void ToolOcr::onCreated()
 	// 贴图的识别结果是一层看不见的文本（见 rebuildEditors）：不给提示的话，用户会以为
 	// "识别完了却什么都没发生"。提示几秒后自动收起，不长期挡图。
 	if (pinOverlay_ && !translateMode_) {
-		showBanner(Lang::get(L"ocr.pinTextLayer"), false);
-		setTimer(kHintMs, kHintTimerId);
+		showBanner(Lang::get(L"ocr.pinTextLayer"), false, kBannerHintMs);
 	}
 }
 
@@ -3848,21 +3855,25 @@ void ToolOcr::setResult(OcrResult result)
 	rebuildEditors();
 }
 
-void ToolOcr::showBanner(const std::wstring& msg, bool error)
+void ToolOcr::showBanner(const std::wstring& msg, bool error, UINT autoHideMs)
 {
 	banner_ = msg;
 	bannerError_ = error;
+	// 新提示顶掉旧提示时，旧提示的自动收起定时器也必须取消，否则会提前收掉新提示。
+	if (hwnd) killTimer(kHintTimerId);
 	if (!bannerNode || !bannerLabel) return;
 	bannerNode->setBg(error ? 0xE81123CC : 0x333333CC);
 	bannerLabel->setColor(0xFFFFFFFF);
 	bannerLabel->setText(msg);
 	bannerNode->show();
 	if (body) body->bringToFront(bannerNode);   // 提示条永远压在最上面
+	if (autoHideMs > 0 && hwnd) setTimer(autoHideMs, kHintTimerId);
 }
 
 void ToolOcr::clearBanner()
 {
 	banner_.clear();
+	if (hwnd) killTimer(kHintTimerId);
 	if (bannerNode) bannerNode->hide();
 }
 
@@ -3901,8 +3912,7 @@ void ToolOcr::copyAll()
 	}
 	// 复制没有系统提示：在面板里给一条短提示，用户才知道 Ctrl+C / 复制按钮生效了。
 	if (copied && hwnd) {
-		showBanner(Lang::get(L"ocr.copied"), false);
-		setTimer(1500, kHintTimerId);
+		showBanner(Lang::get(L"ocr.copied"), false, 1500);
 	}
 }
 

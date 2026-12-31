@@ -2,14 +2,23 @@
 
 #include <cstdio>
 #include <cstring>
+#include <array>
+#include <unordered_map>
+#include <deque>
+#include <condition_variable>
+#include <functional>
 #include <atomic>
 #include <mutex>
 #include <chrono>
 #include <thread>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "pch.h"
 #include "Util.h"
+#if defined(SNOWAIR_SELFTEST)
+#include "Image/AnimatedImage.h"
+#endif
 #include "Image/WebpCodec.h"
 #include <wincodec.h>
 #include "cgif/cgif.h"
@@ -291,20 +300,24 @@ namespace VideoGif {
         return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | (unsigned int)p[3];
     }
 
-    inline void writePngChunk(FILE* f, const char type[4], const unsigned char* data, unsigned int len)
+    inline bool writeAll(FILE* f, const void* data, size_t size)
+    {
+        return f && (size == 0 || fwrite(data, 1, size, f) == size);
+    }
+
+    inline bool writePngChunk(FILE* f, const char type[4], const unsigned char* data, unsigned int len)
     {
         unsigned char lb[4];
         putBe32(lb, len);
-        fwrite(lb, 1, 4, f);
-        fwrite(type, 1, 4, f);
-        if (len && data) fwrite(data, 1, len, f);
+        bool ok = writeAll(f, lb, 4) && writeAll(f, type, 4)
+            && (!len || !data || writeAll(f, data, len));
         std::vector<unsigned char> tb;
         tb.reserve(4 + len);
         tb.insert(tb.end(), type, type + 4);
         if (len && data) tb.insert(tb.end(), data, data + len);
         unsigned char cb[4];
         putBe32(cb, apngCrc32(tb.data(), tb.size()));
-        fwrite(cb, 1, 4, f);
+        return ok && writeAll(f, cb, 4);
     }
 
     // 用 WIC 把一帧 RGB(top-down) 编成 PNG，取出 IHDR（仅首帧需要）与拼接后的 IDAT 负载
@@ -374,49 +387,6 @@ namespace VideoGif {
         return ok && !idatOut.empty() && !ihdrOut.empty();
     }
 
-    inline bool assembleApng(const std::wstring& path, int w, int h, int fps,
-        const std::vector<unsigned char>& ihdr, const std::vector<std::vector<unsigned char>>& frames)
-    {
-        if (ihdr.empty() || frames.empty()) return false;
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, path.data(), L"wb") != 0 || !f) return false;
-        const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
-        fwrite(sig, 1, 8, f);
-        writePngChunk(f, "IHDR", ihdr.data(), (unsigned int)ihdr.size());
-        unsigned char actl[8];
-        putBe32(actl, (unsigned int)frames.size());
-        putBe32(actl + 4, 0); // num_plays = 0：无限循环
-        writePngChunk(f, "acTL", actl, 8);
-
-        const unsigned int den = (fps > 0 ? (unsigned int)fps : 10u);
-        unsigned int seq = 0;
-        for (size_t i = 0; i < frames.size(); ++i) {
-            unsigned char fctl[26];
-            putBe32(fctl, seq++);
-            putBe32(fctl + 4, (unsigned int)w);
-            putBe32(fctl + 8, (unsigned int)h);
-            putBe32(fctl + 12, 0);
-            putBe32(fctl + 16, 0);
-            fctl[20] = 0; fctl[21] = 1;                                              // delay_num = 1
-            fctl[22] = (unsigned char)((den >> 8) & 0xFF); fctl[23] = (unsigned char)(den & 0xFF); // delay_den = fps
-            fctl[24] = 0;                                                            // dispose_op = NONE
-            fctl[25] = 0;                                                            // blend_op = SOURCE
-            writePngChunk(f, "fcTL", fctl, 26);
-            if (i == 0) {
-                writePngChunk(f, "IDAT", frames[0].data(), (unsigned int)frames[0].size());
-            }
-            else {
-                std::vector<unsigned char> fdat(4 + frames[i].size());
-                putBe32(fdat.data(), seq++);
-                memcpy(fdat.data() + 4, frames[i].data(), frames[i].size());
-                writePngChunk(f, "fdAT", fdat.data(), (unsigned int)fdat.size());
-            }
-        }
-        writePngChunk(f, "IEND", nullptr, 0);
-        fclose(f);
-        return true;
-    }
-
     // 32 位 top-down DIB 区段 + 内存 DC：BitBlt 直接写像素，抓帧侧只做一次整块拷贝。
     struct GdiFrameTarget
     {
@@ -454,52 +424,6 @@ namespace VideoGif {
         }
     };
 
-    inline void createApng(GifParam* param)
-    {
-        const int ow = param->outW > 0 ? param->outW : param->w;
-        const int oh = param->outH > 0 ? param->outH : param->h;
-        // WIC / 流对象要求本线程已初始化 COM
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        IWICImagingFactory* factory = nullptr;
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-            __uuidof(IWICImagingFactory), (void**)&factory);
-        if (!factory) { CoUninitialize(); param->failed = true; return; }
-
-        std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
-        std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
-        std::vector<unsigned char> ihdr;
-        std::vector<std::vector<unsigned char>> frames;
-
-        GdiFrameTarget frame;
-        if (!frame.create(param->w, param->h)) {
-            factory->Release();
-            MouseFxDraw::dispose();
-            CoUninitialize();
-            param->failed = true;
-            return;
-        }
-        // APNG 的帧时长按 1/fps 精确记录，采集节拍也用同一间隔。
-        const double frameMs = 1000.0 / (param->fps > 0 ? param->fps : 16u);
-        CaptureTick tick;
-        while (!param->isFinish) {
-            if (param->isPaused) { Sleep(50); tick.reset(); continue; }
-            if (!tick.waitNext(std::chrono::duration<double, std::milli>(frameMs), &param->isFinish))
-                break;
-            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
-            std::vector<unsigned char> idat;
-            if (!encodePngFrame(rgb_buffer.data(), ow, oh, ihdr, idat, factory)) break;
-            frames.push_back(std::move(idat));
-        }
-        // 抓完再统一封装：只有全部帧都拿到才写文件
-        if (frames.empty() || !assembleApng(param->path, ow, oh, (int)param->fps, ihdr, frames))
-            param->failed = true;
-
-        frame.release();
-        factory->Release();
-        // 轨迹效果层的 WIC / D2D 工厂要在 CoUninitialize 之前放开（见 MouseFxDraw::dispose）
-        MouseFxDraw::dispose();
-        CoUninitialize();
-    }
     // =============================================================
 
     // ============================ WebP（动画） ============================
@@ -566,75 +490,1006 @@ namespace VideoGif {
         return !imgChunksOut.empty();
     }
 
-    inline bool assembleWebpAnim(const std::wstring& path, int w, int h, int fps,
-        const std::vector<std::vector<unsigned char>>& frames)
+    // 三种动图共用同一套时序：重复画面只延长上一帧，不再每个采样点都写一帧；
+    // 帧延时取真实采集间隔，因此即使某一帧编码变慢，成片也不会被快放。
+    struct AnimationTiming
     {
-        if (frames.empty()) return false;
-        std::vector<unsigned char> body;
+        double intervalMs{ 100.0 };
+        int stepMs{ 10 };
+        int minMs{ 20 };
+        int maxMs{ 655350 };
+
+        // 累计时间轴取整：先按绝对时间算“应写到哪一毫秒”，再由写出器减去已写出的时间。
+        // 每帧单独四舍五入会把 ±半个刻度的误差一代代累加，长录屏最终会快放或慢放。
+        long long deadlineMs(double elapsedMs) const
         {
-            unsigned char d[10]{};
-            d[0] = 0x02;                 // 特性位：动画
-            putLe24(d + 4, (unsigned int)(w - 1));
-            putLe24(d + 7, (unsigned int)(h - 1));
-            appendRiffChunk(body, "VP8X", d, 10);
+            const double step = stepMs > 0 ? (double)stepMs : 1.0;
+            return (long long)std::llround(std::max(0.0, elapsedMs) / step) * stepMs;
         }
-        {
-            unsigned char d[6]{};
-            putLe32(d, 0);               // 背景色 BGRA
-            d[4] = 0; d[5] = 0;          // 循环次数 0 = 无限
-            appendRiffChunk(body, "ANIM", d, 6);
+    };
+
+    inline AnimationTiming animationTiming(const GifParam* param)
+    {
+        const double fps = param->fps > 0 ? (double)param->fps : 10.0;
+        AnimationTiming t;
+        if (param->format == 1) {
+            // WebP：毫秒级延时，帧间隔按所选 FPS 四舍五入。
+            t.stepMs = 1;
+            t.minMs = 20;
+            t.maxMs = 0xFFFFFF;
+            t.intervalMs = std::max(2.0, std::round(1000.0 / fps));
         }
-        const unsigned int durMs = (fps > 0) ? (unsigned int)(1000.0 / fps + 0.5) : 100u;
-        for (size_t i = 0; i < frames.size(); ++i) {
-            std::vector<unsigned char> anmf;
-            unsigned char hdr[16]{};
-            putLe24(hdr + 0, 0);                     // 帧左上角 x / 2
-            putLe24(hdr + 3, 0);                     // 帧左上角 y / 2
-            putLe24(hdr + 6, (unsigned int)(w - 1)); // 帧宽 - 1
-            putLe24(hdr + 9, (unsigned int)(h - 1)); // 帧高 - 1
-            putLe24(hdr + 12, durMs);                // 时长（毫秒）
-            hdr[15] = 0x01;                          // 位0=不混合（整帧覆盖），位1=dispose none
-            anmf.insert(anmf.end(), hdr, hdr + 16);
-            anmf.insert(anmf.end(), frames[i].begin(), frames[i].end());
-            appendRiffChunk(body, "ANMF", anmf.data(), (unsigned int)anmf.size());
+        else if (param->format == 2) {
+            // APNG 用毫秒/1000 记录延时。
+            t.stepMs = 1;
+            t.minMs = 20;
+            t.maxMs = 65535;
+            t.intervalMs = std::max(2.0, 1000.0 / fps);
+        }
+        else {
+            // GIF 延时只能按 10ms 量化，采集节拍也跟最终写入值一致。
+            const int cs = std::clamp(2, (int)std::max(2.0, std::round(100.0 / fps)), 65535);
+            t.stepMs = 10;
+            t.minMs = 20;
+            t.maxMs = 655350;
+            t.intervalMs = cs * 10.0;
+        }
+        return t;
+    }
+
+    // 抓帧、合并完全相同的帧，再把「上一帧实际显示了多久」交给格式写出器。
+    // 暂停开始时先把待写帧按已显示时间结算，暂停时间不会混进动图时长。
+    template <class Emit>
+    inline bool captureAnimationFrames(GifParam* param, int ow, int oh,
+        const AnimationTiming& timing, Emit&& emit)
+    {
+        if (ow <= 0 || oh <= 0 || param->w <= 0 || param->h <= 0) return false;
+        GdiFrameTarget frame;
+        if (!frame.create(param->w, param->h)) return false;
+
+        const size_t rgbBytes = (size_t)ow * (size_t)oh * 3;
+        std::vector<unsigned char> bgra_buffer((size_t)param->w * 4u * (size_t)param->h);
+        std::vector<unsigned char> rgb_buffer(rgbBytes);
+        std::vector<unsigned char> pending;
+        bool hasPending = false;
+        bool paused = false;
+        double timelineMs = 0.0;
+        std::chrono::steady_clock::time_point pendingAt{};
+        CaptureTick tick;
+
+        auto elapsedMs = [](std::chrono::steady_clock::time_point from,
+            std::chrono::steady_clock::time_point to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+
+        while (!param->isFinish) {
+            if (param->isPaused) {
+                if (!paused) {
+                    const auto pauseAt = std::chrono::steady_clock::now();
+                    if (hasPending) {
+                        timelineMs += elapsedMs(pendingAt, pauseAt);
+                        if (!emit(pending.data(), timelineMs, true))
+                            return false;
+                        hasPending = false;
+                    }
+                    paused = true;
+                }
+                Sleep(50);
+                tick.reset();
+                continue;
+            }
+            if (paused) {
+                paused = false;
+                tick.reset();
+            }
+            if (!tick.waitNext(std::chrono::duration<double, std::milli>(timing.intervalMs),
+                &param->isFinish))
+                break;
+
+            const auto capturedAt = std::chrono::steady_clock::now();
+            if (rgb_buffer.size() != rgbBytes) rgb_buffer.resize(rgbBytes);
+            grabFrame(frame.screen, frame.mem, frame.bits, param,
+                bgra_buffer, rgb_buffer, ow, oh);
+
+            if (!hasPending) {
+                pending.swap(rgb_buffer);
+                pendingAt = capturedAt;
+                hasPending = true;
+                continue;
+            }
+            // 整帧一致：不压缩、不增加输出帧，继续延长当前待写帧的停留时间。
+            if (std::memcmp(pending.data(), rgb_buffer.data(), rgbBytes) == 0)
+                continue;
+
+            timelineMs += elapsedMs(pendingAt, capturedAt);
+            if (!emit(pending.data(), timelineMs, false)) return false;
+            pending.swap(rgb_buffer);
+            pendingAt = capturedAt;
         }
 
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, path.data(), L"wb") != 0 || !f) return false;
-        fwrite("RIFF", 1, 4, f);
-        unsigned char sz[4];
-        putLe32(sz, (unsigned int)(4 + body.size()));
-        fwrite(sz, 1, 4, f);
-        fwrite("WEBP", 1, 4, f);
-        if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
-        fclose(f);
+        if (hasPending) {
+            const auto stopAt = std::chrono::steady_clock::now();
+            timelineMs += elapsedMs(pendingAt, stopAt);
+            if (!emit(pending.data(), timelineMs, true))
+                return false;
+        }
         return true;
+    }
+
+    // RGB 差分量化和调色板复用。只处理变化像素，颜色变化不大时沿用上一帧的调色板；
+    // 未变化像素在写出时使用透明索引，由 cgif 的差分窗口只压缩真正的变化区域。
+    class GifDeltaPalette
+    {
+        struct FlatColor
+        {
+            uint32_t color{};
+            uint64_t count{};
+        };
+
+    public:
+        static constexpr size_t kBins = 32 * 32 * 32;
+        static constexpr size_t kMaxColors = 255;
+        static constexpr unsigned char kTransparent = 255;
+
+        void beginFrame()
+        {
+            for (uint16_t key : touched_) {
+                counts_[key] = 0;
+                sumR_[key] = sumG_[key] = sumB_[key] = 0;
+            }
+            touched_.clear();
+            changedPixels_ = 0;
+            exact_.clear();
+            exactValid_ = true;
+            flats_.clear();
+            runLength_ = 0;
+            lastColor_ = 0;
+        }
+
+        void addColor(unsigned char r, unsigned char g, unsigned char b)
+        {
+            ++changedPixels_;
+            const uint32_t packed = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+            if (exactValid_) {
+                const auto inserted = exact_.emplace(packed, 0);
+                ++inserted.first->second;
+                if (exact_.size() > kMaxColors) {
+                    exact_.clear();
+                    exactValid_ = false;
+                }
+            }
+            if (runLength_ != 0 && packed == lastColor_) {
+                ++runLength_;
+            }
+            else {
+                if (runLength_ != 0) addFlatRun(lastColor_, runLength_);
+                lastColor_ = packed;
+                runLength_ = 1;
+            }
+
+            const uint16_t key = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+            if (counts_[key] == 0) touched_.push_back(key);
+            ++counts_[key];
+            sumR_[key] += r;
+            sumG_[key] += g;
+            sumB_[key] += b;
+        }
+
+        // 返回 true 表示这帧重建了调色板，false 表示沿用了上一套。
+        bool ensurePalette()
+        {
+            finishFrame();
+            if (!hasPalette_) return rebuild();
+            uint64_t total = 0;
+            uint64_t error = 0;
+            for (uint16_t key : touched_) {
+                const uint32_t count = counts_[key];
+                const auto color = meanColor(key);
+                const auto found = nearest(color[0], color[1], color[2]);
+                if (!ambiguous_[key]) cache_[key] = found.first;
+                total += count;
+                error += (uint64_t)found.second * count;
+                // 单个色箱或整帧误差过大才重建，避免新出现的纯色被旧调色板明显带偏。
+                if (found.second > 3u * 30u * 30u
+                    || error > total * 3ull * 8ull * 8ull)
+                    return rebuild();
+            }
+            return false;
+        }
+
+        unsigned char indexFor(unsigned char r, unsigned char g, unsigned char b)
+        {
+            const uint32_t packed = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+            const auto exact = paletteExact_.find(packed);
+            if (exact != paletteExact_.end()) return exact->second;
+            const uint16_t key = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+            if (ambiguous_[key]) return nearest(r, g, b).first;
+            if (cache_[key] == 0xFFFFu)
+                cache_[key] = nearest(r, g, b).first;
+            return (unsigned char)cache_[key];
+        }
+
+        const std::array<unsigned char, 256 * 3>& table() const { return table_; }
+        bool buildInitial() { finishFrame(); return rebuild(); }
+
+    private:
+        struct QBin
+        {
+            uint32_t count{};
+            unsigned char r{}, g{}, b{};
+        };
+        struct Box
+        {
+            std::vector<QBin> bins;
+            uint64_t count{};
+            uint32_t extent{};
+            uint64_t score{};
+        };
+
+        std::array<unsigned char, 3> meanColor(uint16_t key) const
+        {
+            const uint64_t count = counts_[key];
+            return {
+                (unsigned char)((sumR_[key] + count / 2) / count),
+                (unsigned char)((sumG_[key] + count / 2) / count),
+                (unsigned char)((sumB_[key] + count / 2) / count)
+            };
+        }
+
+        static Box makeBox(std::vector<QBin>&& bins)
+        {
+            Box box;
+            box.bins = std::move(bins);
+            unsigned char lo[3] = { 255, 255, 255 };
+            unsigned char hi[3] = { 0, 0, 0 };
+            for (const auto& bin : box.bins) {
+                box.count += bin.count;
+                lo[0] = (std::min)(lo[0], bin.r); hi[0] = (std::max)(hi[0], bin.r);
+                lo[1] = (std::min)(lo[1], bin.g); hi[1] = (std::max)(hi[1], bin.g);
+                lo[2] = (std::min)(lo[2], bin.b); hi[2] = (std::max)(hi[2], bin.b);
+            }
+            box.extent = (std::max)({ (unsigned)(hi[0] - lo[0]), (unsigned)(hi[1] - lo[1]),
+                (unsigned)(hi[2] - lo[2]) });
+            box.score = box.count * (uint64_t)box.extent * box.extent;
+            return box;
+        }
+
+        std::pair<unsigned char, uint32_t> nearest(unsigned char r,
+            unsigned char g, unsigned char b) const
+        {
+            uint32_t best = (std::numeric_limits<uint32_t>::max)();
+            unsigned char index = 0;
+            for (size_t i = 0; i < colors_.size(); ++i) {
+                const int dr = (int)r - colors_[i][0];
+                const int dg = (int)g - colors_[i][1];
+                const int db = (int)b - colors_[i][2];
+                const uint32_t distance = (uint32_t)(dr * dr + dg * dg + db * db);
+                if (distance < best) {
+                    best = distance;
+                    index = (unsigned char)i;
+                }
+            }
+            return { index, best };
+        }
+
+        void finishFrame()
+        {
+            if (runLength_ != 0) {
+                addFlatRun(lastColor_, runLength_);
+                runLength_ = 0;
+            }
+        }
+
+        void addFlatRun(uint32_t color, uint32_t length)
+        {
+            if (length < 8) return;
+            for (auto& flat : flats_) {
+                if (flat.color == color) {
+                    flat.count += length;
+                    return;
+                }
+            }
+            if (flats_.size() < 64) {
+                flats_.push_back(FlatColor{ color, length });
+                return;
+            }
+            auto smallest = std::min_element(flats_.begin(), flats_.end(),
+                [](const FlatColor& a, const FlatColor& b) { return a.count < b.count; });
+            if (smallest != flats_.end() && smallest->count < length)
+                *smallest = FlatColor{ color, length };
+        }
+
+        bool rebuild()
+        {
+            colors_.clear();
+            table_.fill(0);
+            auto appendColor = [this](const std::array<unsigned char, 3>& color) {
+                if (colors_.size() >= kMaxColors) return;
+                const size_t index = colors_.size();
+                colors_.push_back(color);
+                table_[index * 3 + 0] = color[0];
+                table_[index * 3 + 1] = color[1];
+                table_[index * 3 + 2] = color[2];
+            };
+
+            // 变化像素本来就装得下调色板时，直接使用原始 RGB，禁止颜色桶把相邻颜色平均掉。
+            if (exactValid_ && !exact_.empty() && exact_.size() <= kMaxColors) {
+                std::vector<std::pair<uint32_t, uint32_t>> ordered(exact_.begin(), exact_.end());
+                std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+                    return a.second != b.second ? a.second > b.second : a.first < b.first;
+                });
+                for (const auto& entry : ordered) {
+                    appendColor({
+                        (unsigned char)(entry.first >> 16),
+                        (unsigned char)(entry.first >> 8),
+                        (unsigned char)entry.first
+                    });
+                }
+                finalizePalette();
+                return true;
+            }
+
+            // 颜色较多时，先保住大面积纯色（窗口底色、标题栏、光标等），剩余颜色再做中位切分。
+            // 否则这些高频主色会被周围渐变平均，文字和界面边缘容易出现偏色和抖动。
+            std::vector<std::array<unsigned char, 3>> reserved;
+            std::vector<FlatColor> flats = flats_;
+            std::sort(flats.begin(), flats.end(), [](const FlatColor& a, const FlatColor& b) {
+                return a.count != b.count ? a.count > b.count : a.color < b.color;
+            });
+            const uint64_t minFlatCount = (std::max)(uint64_t(8), changedPixels_ / 256);
+            for (const auto& flat : flats) {
+                if (reserved.size() >= 32 || flat.count < minFlatCount) break;
+                const unsigned char r = (unsigned char)(flat.color >> 16);
+                const unsigned char g = (unsigned char)(flat.color >> 8);
+                const unsigned char b = (unsigned char)flat.color;
+                const uint16_t key = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+                if (counts_[key] == 0) continue;
+                const uint32_t take = (uint32_t)(std::min<uint64_t>(flat.count, counts_[key]));
+                if (take == 0) continue;
+                counts_[key] -= take;
+                sumR_[key] -= (uint64_t)r * take;
+                sumG_[key] -= (uint64_t)g * take;
+                sumB_[key] -= (uint64_t)b * take;
+                reserved.push_back({ r, g, b });
+            }
+            for (const auto& color : reserved) appendColor(color);
+
+            std::vector<QBin> bins;
+            bins.reserve(touched_.size());
+            for (uint16_t key : touched_) {
+                if (counts_[key] == 0) continue;
+                const auto color = meanColor(key);
+                bins.push_back(QBin{ counts_[key], color[0], color[1], color[2] });
+            }
+            if (!bins.empty()) {
+                const size_t targetColors = kMaxColors - reserved.size();
+                std::vector<Box> boxes;
+                boxes.push_back(makeBox(std::move(bins)));
+                while (boxes.size() < targetColors) {
+                    int best = -1;
+                    for (int i = 0; i < (int)boxes.size(); ++i) {
+                        if (boxes[i].bins.size() <= 1 || boxes[i].score == 0) continue;
+                        if (best < 0 || boxes[i].score > boxes[best].score) best = i;
+                    }
+                    if (best < 0) break;
+                    std::vector<QBin> items = std::move(boxes[best].bins);
+                    unsigned char lo[3] = { 255, 255, 255 };
+                    unsigned char hi[3] = { 0, 0, 0 };
+                    for (const auto& bin : items) {
+                        lo[0] = (std::min)(lo[0], bin.r); hi[0] = (std::max)(hi[0], bin.r);
+                        lo[1] = (std::min)(lo[1], bin.g); hi[1] = (std::max)(hi[1], bin.g);
+                        lo[2] = (std::min)(lo[2], bin.b); hi[2] = (std::max)(hi[2], bin.b);
+                    }
+                    int axis = 0;
+                    if ((hi[1] - lo[1]) > (hi[axis] - lo[axis])) axis = 1;
+                    if ((hi[2] - lo[2]) > (hi[axis] - lo[axis])) axis = 2;
+                    std::sort(items.begin(), items.end(), [axis](const QBin& a, const QBin& b) {
+                        return axis == 0 ? a.r < b.r : (axis == 1 ? a.g < b.g : a.b < b.b);
+                    });
+                    uint64_t total = 0;
+                    for (const auto& bin : items) total += bin.count;
+                    const uint64_t half = (total + 1) / 2;
+                    uint64_t prefix = 0;
+                    size_t split = 1;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        prefix += items[i].count;
+                        if (prefix >= half) {
+                            split = std::clamp<size_t>(i + 1, 1, items.size() - 1);
+                            break;
+                        }
+                    }
+                    std::vector<QBin> left(items.begin(), items.begin() + split);
+                    std::vector<QBin> right(items.begin() + split, items.end());
+                    boxes[best] = makeBox(std::move(left));
+                    boxes.push_back(makeBox(std::move(right)));
+                }
+                for (const auto& box : boxes) {
+                    uint64_t r = 0, g = 0, b = 0;
+                    for (const auto& bin : box.bins) {
+                        r += (uint64_t)bin.r * bin.count;
+                        g += (uint64_t)bin.g * bin.count;
+                        b += (uint64_t)bin.b * bin.count;
+                    }
+                    if (box.count == 0) continue;
+                    appendColor({
+                        (unsigned char)((r + box.count / 2) / box.count),
+                        (unsigned char)((g + box.count / 2) / box.count),
+                        (unsigned char)((b + box.count / 2) / box.count)
+                    });
+                }
+            }
+            if (colors_.empty()) appendColor({ 0, 0, 0 });
+            finalizePalette();
+            return true;
+        }
+
+        void finalizePalette()
+        {
+            cache_.fill(0xFFFFu);
+            ambiguous_.fill(0);
+            paletteExact_.clear();
+            std::vector<unsigned char> seen(kBins, 0);
+            for (size_t i = 0; i < colors_.size(); ++i) {
+                const auto& color = colors_[i];
+                paletteExact_[((uint32_t)color[0] << 16) | ((uint32_t)color[1] << 8) | color[2]]
+                    = (unsigned char)i;
+                const uint16_t key = (uint16_t)(((color[0] >> 3) << 10)
+                    | ((color[1] >> 3) << 5) | (color[2] >> 3));
+                if (seen[key]) ambiguous_[key] = 1;
+                else seen[key] = 1;
+            }
+            hasPalette_ = true;
+        }
+
+        std::array<uint32_t, kBins> counts_{};
+        std::array<uint64_t, kBins> sumR_{}, sumG_{}, sumB_{};
+        std::array<uint16_t, kBins> cache_{};
+        std::vector<uint16_t> touched_;
+        std::vector<std::array<unsigned char, 3>> colors_;
+        std::unordered_map<uint32_t, uint32_t> exact_;
+        std::unordered_map<uint32_t, unsigned char> paletteExact_;
+        std::vector<FlatColor> flats_;
+        uint64_t changedPixels_{};
+        uint32_t lastColor_{};
+        uint32_t runLength_{};
+        bool exactValid_{ true };
+        std::array<unsigned char, kBins> ambiguous_{};
+        std::array<unsigned char, 256 * 3> table_{};
+        bool hasPalette_{ false };
+    };
+
+    class GifAnimationWriter
+    {
+    public:
+        GifAnimationWriter(const std::wstring& path, int w, int h, const AnimationTiming& timing)
+            : path_(path), w_(w), h_(h), timing_(timing),
+              palette_(std::make_unique<GifDeltaPalette>()) {}
+        ~GifAnimationWriter() { finish(); }
+
+        bool addFrame(const unsigned char* rgb, double timestampMs)
+        {
+            if (!ok_ || !rgb) return false;
+            const size_t pixels = (size_t)w_ * (size_t)h_;
+            palette_->beginFrame();
+
+            if (first_) {
+                for (size_t i = 0; i < pixels; ++i)
+                    palette_->addColor(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+                if (!palette_->buildInitial()) return fail();
+                ++paletteRebuilds_;
+                globalPalette_ = palette_->table();
+                if (!openGif()) return false;
+                indexed_.resize(pixels);
+                for (size_t i = 0; i < pixels; ++i)
+                    indexed_[i] = palette_->indexFor(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+                activeIsGlobal_ = true;
+            }
+            else {
+                size_t changed = 0;
+                for (size_t y = 0; y < (size_t)h_; ++y) {
+                    const unsigned char* row = rgb + y * (size_t)w_ * 3;
+                    const unsigned char* old = previousRgb_.data() + y * (size_t)w_ * 3;
+                    if (std::memcmp(row, old, (size_t)w_ * 3) == 0) continue;
+                    for (size_t x = 0; x < (size_t)w_; ++x) {
+                        const size_t at = x * 3;
+                        if (std::memcmp(row + at, old + at, 3) == 0) continue;
+                        ++changed;
+                        palette_->addColor(row[at], row[at + 1], row[at + 2]);
+                    }
+                }
+                // 共用采集循环已经合并完全相同的帧；这里只处理异常的单帧调用。
+                if (changed == 0) return true;
+                if (palette_->ensurePalette()) {
+                    activeIsGlobal_ = false;
+                    ++paletteRebuilds_;
+                }
+                localPalette_ = palette_->table();
+                indexed_.assign(pixels, GifDeltaPalette::kTransparent);
+                for (size_t y = 0; y < (size_t)h_; ++y) {
+                    const unsigned char* row = rgb + y * (size_t)w_ * 3;
+                    const unsigned char* old = previousRgb_.data() + y * (size_t)w_ * 3;
+                    if (std::memcmp(row, old, (size_t)w_ * 3) == 0) continue;
+                    for (size_t x = 0; x < (size_t)w_; ++x) {
+                        const size_t at = x * 3;
+                        if (std::memcmp(row + at, old + at, 3) == 0) continue;
+                        indexed_[y * (size_t)w_ + x] =
+                            palette_->indexFor(row[at], row[at + 1], row[at + 2]);
+                    }
+                }
+            }
+
+            CGIF_FrameConfig frame{};
+            frame.pImageData = indexed_.data();
+            if (!first_) {
+                frame.attrFlags = CGIF_FRAME_ATTR_HAS_SET_TRANS;
+                frame.transIndex = GifDeltaPalette::kTransparent;
+                frame.genFlags = CGIF_FRAME_GEN_USE_DIFF_WINDOW;
+                if (!activeIsGlobal_) {
+                    frame.attrFlags |= CGIF_FRAME_ATTR_USE_LOCAL_TABLE;
+                    frame.pLocalPalette = localPalette_.data();
+                    frame.numLocalPaletteEntries = 256;
+                }
+            }
+            const long long target = timing_.deadlineMs(timestampMs);
+            long long end = (std::max)(target, writtenMs_ + (long long)timing_.minMs);
+            while (writtenMs_ < end) {
+                const long long remaining = end - writtenMs_;
+                const long long chunkMs = (std::min)(remaining, (long long)timing_.maxMs);
+                const long long delayCs = std::clamp<long long>(chunkMs / 10, 2, 65535);
+                frame.delay = (uint16_t)delayCs;
+                if (cgif_addframe(gif_, &frame) != 0) return fail();
+                writtenMs_ += delayCs * 10;
+            }
+            previousRgb_.assign(rgb, rgb + pixels * 3);
+            first_ = false;
+            ++frames_;
+            return true;
+        }
+
+#if defined(SNOWAIR_SELFTEST)
+        int paletteRebuildCount() const { return paletteRebuilds_; }
+#endif
+
+        bool finish()
+        {
+            bool good = ok_ && frames_ > 0 && gif_ != nullptr;
+            if (gif_) {
+                const int r = cgif_close(gif_);
+                gif_ = nullptr;
+                if (r != 0) good = false;
+            }
+            if (file_) {
+                if (fflush(file_) != 0) good = false;
+                if (fclose(file_) != 0) good = false;
+                file_ = nullptr;
+            }
+            ok_ = false;
+            return good;
+        }
+
+    private:
+        bool fail() { ok_ = false; return false; }
+
+        bool openGif()
+        {
+            if (_wfopen_s(&file_, path_.c_str(), L"wb") != 0 || !file_) return fail();
+            CGIF_Config config{};
+            config.pWriteFn = [](void* ctx, const uint8_t* data, const size_t size) -> int {
+                return fwrite(data, 1, size, static_cast<FILE*>(ctx)) == size ? 0 : -1;
+            };
+            config.pContext = file_;
+            config.pGlobalPalette = globalPalette_.data();
+            config.numGlobalPaletteEntries = 256;
+            config.width = (uint16_t)w_;
+            config.height = (uint16_t)h_;
+            config.attrFlags = CGIF_ATTR_IS_ANIMATED;
+            config.genFlags = CGIF_GEN_KEEP_IDENT_FRAMES;
+            gif_ = cgif_newgif(&config);
+            if (!gif_) {
+                fclose(file_);
+                file_ = nullptr;
+                return fail();
+            }
+            return true;
+        }
+
+        std::wstring path_;
+        int w_{}, h_{};
+        AnimationTiming timing_;
+        FILE* file_{};
+        CGIF* gif_{};
+        std::unique_ptr<GifDeltaPalette> palette_;
+        std::array<unsigned char, 256 * 3> globalPalette_{};
+        std::array<unsigned char, 256 * 3> localPalette_{};
+        std::vector<unsigned char> indexed_;
+        std::vector<unsigned char> previousRgb_;
+        bool first_{ true };
+        bool ok_{ true };
+        bool activeIsGlobal_{ true };
+        int frames_{};
+        int paletteRebuilds_{};
+        long long writtenMs_{};
+    };
+
+    // WebP 边编边写 ANMF，不再把所有压缩帧留在内存里等最后统一封装。
+    class WebpAnimationWriter
+    {
+    public:
+        WebpAnimationWriter(const std::wstring& path, int w, int h, const AnimationTiming& timing)
+            : w_(w), h_(h), timing_(timing)
+        {
+            std::vector<unsigned char> body;
+            unsigned char vp8x[10]{};
+            vp8x[0] = 0x02;
+            putLe24(vp8x + 4, (unsigned int)(w - 1));
+            putLe24(vp8x + 7, (unsigned int)(h - 1));
+            appendRiffChunk(body, "VP8X", vp8x, 10);
+            unsigned char anim[6]{};
+            anim[4] = 0; anim[5] = 0;
+            appendRiffChunk(body, "ANIM", anim, 6);
+            if (_wfopen_s(&file_, path.c_str(), L"wb") != 0 || !file_) {
+                ok_ = false;
+                return;
+            }
+            const unsigned char size[4]{ 0, 0, 0, 0 };
+            ok_ = writeAll(file_, "RIFF", 4) && writeAll(file_, size, 4)
+                && writeAll(file_, "WEBP", 4)
+                && (body.empty() || writeAll(file_, body.data(), body.size()));
+        }
+        ~WebpAnimationWriter() { finish(); }
+
+        bool addFrame(const unsigned char* rgb, double timestampMs)
+        {
+            if (!ok_ || !rgb) return false;
+            std::vector<unsigned char> chunks;
+            if (!encodeWebpFrame(rgb, w_, h_, chunks)) { ok_ = false; return false; }
+            const long long target = timing_.deadlineMs(timestampMs);
+            const long long end = (std::max)(target, writtenMs_ + (long long)timing_.minMs);
+            while (writtenMs_ < end) {
+                const long long remaining = end - writtenMs_;
+                const long long duration = (std::min)(remaining, (long long)timing_.maxMs);
+                std::vector<unsigned char> anmf;
+                unsigned char hdr[16]{};
+                putLe24(hdr + 0, 0);
+                putLe24(hdr + 3, 0);
+                putLe24(hdr + 6, (unsigned int)(w_ - 1));
+                putLe24(hdr + 9, (unsigned int)(h_ - 1));
+                putLe24(hdr + 12, (unsigned int)std::clamp<long long>(duration, 2, 0xFFFFFF));
+                hdr[15] = 0x01;
+                anmf.insert(anmf.end(), hdr, hdr + 16);
+                anmf.insert(anmf.end(), chunks.begin(), chunks.end());
+                std::vector<unsigned char> body;
+                appendRiffChunk(body, "ANMF", anmf.data(), (unsigned int)anmf.size());
+                if (!writeAll(file_, body.data(), body.size())) { ok_ = false; return false; }
+                writtenMs_ += duration;
+                ++frames_;
+            }
+            return true;
+        }
+
+        bool finish()
+        {
+            bool good = ok_ && frames_ > 0 && file_ != nullptr;
+            if (file_) {
+                if (good) {
+                    const long long end = _ftelli64(file_);
+                    const long long size = end - 8;
+                    if (end < 8 || _fseeki64(file_, 4, SEEK_SET) != 0) good = false;
+                    else {
+                        unsigned char sz[4];
+                        putLe32(sz, (unsigned int)size);
+                        if (!writeAll(file_, sz, 4)) good = false;
+                    }
+                    if (_fseeki64(file_, end, SEEK_SET) != 0) good = false;
+                }
+                if (fflush(file_) != 0) good = false;
+                if (fclose(file_) != 0) good = false;
+                file_ = nullptr;
+            }
+            ok_ = false;
+            return good;
+        }
+
+    private:
+        int w_{}, h_{};
+        AnimationTiming timing_;
+        FILE* file_{};
+        bool ok_{ true };
+        int frames_{};
+        long long writtenMs_{};
+    };
+
+    // APNG 也流式写：acTL 的帧数先占位，收尾时回填，再补 IEND。
+    class ApngAnimationWriter
+    {
+    public:
+        ApngAnimationWriter(const std::wstring& path, int w, int h, const AnimationTiming& timing)
+            : path_(path), w_(w), h_(h), timing_(timing) {}
+        ~ApngAnimationWriter() { finish(); }
+        void setFactory(IWICImagingFactory* factory) { factory_ = factory; }
+
+        bool addFrame(const unsigned char* rgb, double timestampMs)
+        {
+            if (!ok_ || !factory_ || !rgb) return false;
+            std::vector<unsigned char> idat;
+            if (!encodePngFrame(rgb, w_, h_, ihdr_, idat, factory_)) {
+                ok_ = false;
+                return false;
+            }
+            if (!header_ && !open()) return false;
+
+            const long long target = timing_.deadlineMs(timestampMs);
+            const long long end = (std::max)(target, writtenMs_ + (long long)timing_.minMs);
+            while (writtenMs_ < end) {
+                const long long remaining = end - writtenMs_;
+                const long long delayMs = (std::min)(remaining, (long long)timing_.maxMs);
+                unsigned char fctl[26]{};
+                putBe32(fctl, seq_++);
+                putBe32(fctl + 4, (unsigned int)w_);
+                putBe32(fctl + 8, (unsigned int)h_);
+                putBe32(fctl + 12, 0);
+                putBe32(fctl + 16, 0);
+                const unsigned int delay = (unsigned int)std::clamp<long long>(delayMs, 1, 65535);
+                fctl[20] = (unsigned char)(delay >> 8);
+                fctl[21] = (unsigned char)(delay & 0xFF);
+                fctl[22] = 0x03;
+                fctl[23] = (unsigned char)0xE8; // delay_den = 1000
+                fctl[24] = 0;
+                fctl[25] = 0;
+                if (!writePngChunk(file_, "fcTL", fctl, 26)) { ok_ = false; return false; }
+                if (frames_ == 0) {
+                    if (!writePngChunk(file_, "IDAT", idat.data(), (unsigned int)idat.size())) {
+                        ok_ = false;
+                        return false;
+                    }
+                }
+                else {
+                    std::vector<unsigned char> fdat(4 + idat.size());
+                    putBe32(fdat.data(), seq_++);
+                    if (!idat.empty()) memcpy(fdat.data() + 4, idat.data(), idat.size());
+                    if (!writePngChunk(file_, "fdAT", fdat.data(), (unsigned int)fdat.size())) {
+                        ok_ = false;
+                        return false;
+                    }
+                }
+                writtenMs_ += delayMs;
+                ++frames_;
+            }
+            return true;
+        }
+
+        bool finish()
+        {
+            bool good = ok_ && header_ && frames_ > 0 && file_ != nullptr;
+            if (file_) {
+                if (good) {
+                    unsigned char count[4];
+                    putBe32(count, (unsigned int)frames_);
+                    if (_fseeki64(file_, actlCountPos_, SEEK_SET) != 0) good = false;
+                    else if (!writeAll(file_, count, 4)) good = false;
+                    if (_fseeki64(file_, 0, SEEK_END) != 0) good = false;
+                    else if (!writePngChunk(file_, "IEND", nullptr, 0)) good = false;
+                }
+                if (fflush(file_) != 0) good = false;
+                if (fclose(file_) != 0) good = false;
+                file_ = nullptr;
+            }
+            ok_ = false;
+            return good;
+        }
+
+    private:
+        bool open()
+        {
+            if (_wfopen_s(&file_, path_.c_str(), L"wb") != 0 || !file_) {
+                ok_ = false;
+                return false;
+            }
+            static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+            if (!writeAll(file_, sig, 8)
+                || !writePngChunk(file_, "IHDR", ihdr_.data(), (unsigned int)ihdr_.size())) {
+                ok_ = false;
+                return false;
+            }
+            actlCountPos_ = _ftelli64(file_) + 8;
+            unsigned char actl[8]{};
+            putBe32(actl + 4, 0); // num_plays = 0：无限循环
+            if (!writePngChunk(file_, "acTL", actl, 8)) {
+                ok_ = false;
+                return false;
+            }
+            header_ = true;
+            return true;
+        }
+
+        IWICImagingFactory* factory_{};
+        std::wstring path_;
+        int w_{}, h_{};
+        AnimationTiming timing_;
+        FILE* file_{};
+        bool ok_{ true };
+        bool header_{ false };
+        unsigned int frames_{};
+        unsigned int seq_{};
+        long long actlCountPos_{};
+        std::vector<unsigned char> ihdr_;
+        long long writtenMs_{};
+    };
+
+    // 采集与编码之间的有界内存流水线。队列按 64MB 预算限制 2~8 帧；
+    // 编码不会占住采集线程，队列满时用背压而不是无限攒内存。
+    class AsyncFrameEncoder
+    {
+    public:
+        using EncodeFn = std::function<bool(const unsigned char*, double)>;
+        using InitFn = std::function<bool()>;
+        using StopFn = std::function<void()>;
+
+        AsyncFrameEncoder(EncodeFn encode, size_t frameBytes,
+            InitFn init = {}, StopFn stop = {}, size_t memoryBudget = 64ull * 1024ull * 1024ull)
+            : encode_(std::move(encode)), init_(std::move(init)), stop_(std::move(stop)),
+              frameBytes_(frameBytes)
+        {
+            const size_t byBudget = frameBytes_ ? memoryBudget / frameBytes_ : 0;
+            maxFrames_ = std::clamp<size_t>(byBudget, 2, 8);
+            worker_ = std::thread([this]() { run(); });
+        }
+        ~AsyncFrameEncoder() { finish(); }
+
+        // important=false：编码队列满时丢这一帧，但采集时间轴照常前进，
+        // 后一帧的绝对时间戳会把这段停留补回来。important=true（暂停/停止边界）
+        // 则等待队列腾出位置，保证首尾和暂停点不会丢。
+        bool push(const unsigned char* rgb, double timestampMs, bool important = false)
+        {
+            if (!rgb || frameBytes_ == 0) return false;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (important) {
+                cv_.wait(lock, [this]() {
+                    return !ok_.load(std::memory_order_relaxed) || closed_
+                        || queue_.size() < maxFrames_;
+                });
+            }
+            if (!ok_.load(std::memory_order_relaxed) || closed_) return false;
+            if (queue_.size() >= maxFrames_) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            FrameJob job;
+            job.pixels.assign(rgb, rgb + frameBytes_);
+            job.timestampMs = timestampMs;
+            queue_.push_back(std::move(job));
+            cv_.notify_one();
+            return true;
+        }
+
+        bool finish()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (finished_) return ok_.load(std::memory_order_relaxed);
+                closed_ = true;
+                finished_ = true;
+                cv_.notify_all();
+            }
+            if (worker_.joinable()) worker_.join();
+            return ok_.load(std::memory_order_relaxed);
+        }
+
+        size_t droppedFrames() const { return dropped_.load(std::memory_order_relaxed); }
+
+    private:
+        struct FrameJob
+        {
+            std::vector<unsigned char> pixels;
+            double timestampMs{};
+        };
+
+        void run()
+        {
+            bool started = true;
+            if (init_) {
+                try { started = init_(); }
+                catch (...) { started = false; }
+            }
+            if (!started) ok_.store(false, std::memory_order_relaxed);
+
+            for (;;) {
+                FrameJob job;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    cv_.wait(lock, [this]() { return !queue_.empty() || closed_; });
+                    if (queue_.empty() && closed_) break;
+                    job = std::move(queue_.front());
+                    queue_.pop_front();
+                    cv_.notify_all();
+                }
+                if (!ok_.load(std::memory_order_relaxed) || !started) continue;
+                bool encoded = false;
+                try { encoded = encode_(job.pixels.data(), job.timestampMs); }
+                catch (...) { encoded = false; }
+                if (!encoded) {
+                    ok_.store(false, std::memory_order_relaxed);
+                    cv_.notify_all();
+                }
+            }
+
+            if (stop_) {
+                try { stop_(); }
+                catch (...) {}
+            }
+        }
+
+        EncodeFn encode_;
+        InitFn init_;
+        StopFn stop_;
+        size_t frameBytes_{};
+        size_t maxFrames_{ 2 };
+        std::thread worker_;
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::deque<FrameJob> queue_;
+        bool closed_{ false };
+        bool finished_{ false };
+        std::atomic<bool> ok_{ true };
+        std::atomic<size_t> dropped_{ 0 };
+    };
+
+    inline void createApng(GifParam* param)
+    {
+        const int ow = param->outW > 0 ? param->outW : param->w;
+        const int oh = param->outH > 0 ? param->outH : param->h;
+        const auto timing = animationTiming(param);
+        ApngAnimationWriter writer(param->path, ow, oh, timing);
+        IWICImagingFactory* factory = nullptr;
+        bool comInitialized = false;
+        AsyncFrameEncoder pipeline(
+            [&](const unsigned char* rgb, double timestampMs) {
+                return writer.addFrame(rgb, timestampMs);
+            },
+            (size_t)ow * (size_t)oh * 3,
+            [&]() -> bool {
+                const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                if (FAILED(hr)) return false;
+                comInitialized = true;
+                if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                    __uuidof(IWICImagingFactory), (void**)&factory)) || !factory)
+                    return false;
+                writer.setFactory(factory);
+                return true;
+            },
+            [&]() {
+                if (factory) { factory->Release(); factory = nullptr; }
+                if (comInitialized) { CoUninitialize(); comInitialized = false; }
+            });
+        const bool captured = captureAnimationFrames(param, ow, oh, timing,
+            [&](const unsigned char* rgb, double timestampMs, bool important) {
+                return pipeline.push(rgb, timestampMs, important);
+            });
+        const bool drained = pipeline.finish();
+        if (!writer.finish() || !captured || !drained) param->failed = true;
+
+        // 轨迹效果层的 WIC / D2D 工厂由采集线程创建，仍由采集线程释放。
+        MouseFxDraw::dispose();
     }
 
     inline void createWebp(GifParam* param)
     {
         const int ow = param->outW > 0 ? param->outW : param->w;
         const int oh = param->outH > 0 ? param->outH : param->h;
-
-        GdiFrameTarget frame;
-        if (!frame.create(param->w, param->h)) { param->failed = true; return; }
-        std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
-        std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
-        std::vector<std::vector<unsigned char>> frames;
-        const int delayMs = std::max(2, (int)(1000.0 / param->fps + 0.5));
-        CaptureTick tick;
-        while (!param->isFinish) {
-            if (param->isPaused) { Sleep(50); tick.reset(); continue; }
-            if (!tick.waitNext(std::chrono::milliseconds(delayMs), &param->isFinish)) break;
-            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
-            std::vector<unsigned char> chunks;
-            if (!encodeWebpFrame(rgb_buffer.data(), ow, oh, chunks)) break;
-            frames.push_back(std::move(chunks));
-        }
-        if (frames.empty() || !assembleWebpAnim(param->path, ow, oh, (int)param->fps, frames))
-            param->failed = true;
+        const auto timing = animationTiming(param);
+        WebpAnimationWriter writer(param->path, ow, oh, timing);
+        AsyncFrameEncoder pipeline(
+            [&](const unsigned char* rgb, double timestampMs) {
+                return writer.addFrame(rgb, timestampMs);
+            },
+            (size_t)ow * (size_t)oh * 3);
+        const bool captured = captureAnimationFrames(param, ow, oh, timing,
+            [&](const unsigned char* rgb, double timestampMs, bool important) {
+                return pipeline.push(rgb, timestampMs, important);
+            });
+        const bool drained = pipeline.finish();
+        if (!writer.finish() || !captured || !drained) param->failed = true;
     }
-    // =====================================================================
 
     inline void createGifInternal(GifParam* param)
     {
@@ -642,60 +1497,19 @@ namespace VideoGif {
         const int oh = param->outH > 0 ? param->outH : param->h;
         // GIF 的宽高字段是 16 位；超出直接判失败，免得写进错乱的尺寸。
         if (ow < 2 || oh < 2 || ow > 65535 || oh > 65535) { param->failed = true; return; }
-        FILE* file{ nullptr };
-        if (_wfopen_s(&file, param->path.data(), L"wb") != 0 || !file) { param->failed = true; return; }
-        CGIFrgb_Config config = { 0 };
-        config.pWriteFn = [](void* ctx, const uint8_t* data, const size_t size) -> int {
-            return fwrite(data, 1, size, static_cast<FILE*>(ctx)) == size ? 0 : -1;
-        };
-        config.pContext = file;
-        config.width = ow;
-        config.height = oh;
-        config.attrFlags = 0;
-        config.genFlags = CGIF_FRAME_GEN_USE_DIFF_WINDOW | CGIF_FRAME_GEN_USE_TRANSPARENCY;
-        CGIFrgb* pGIF = cgif_rgb_newgif(&config);
-        if (!pGIF) {
-            fclose(file);
-            param->failed = true;
-            return;
-        }
-        CGIFrgb_FrameConfig fconfig = { 0 };
-        fconfig.fmtChan = CGIF_CHAN_FMT_RGB;
-        fconfig.delay = static_cast<uint16_t>(std::max(2, static_cast<int>(100.0 / param->fps + 0.5)));
-        fconfig.attrFlags = CGIF_RGB_FRAME_ATTR_NO_DITHERING;
-        const int actualDelayMs = fconfig.delay * 10;
-        GdiFrameTarget frame;
-        if (!frame.create(param->w, param->h)) {
-            cgif_rgb_close(pGIF);
-            fclose(file);
-            param->failed = true;
-            return;
-        }
-        std::vector<unsigned char> bgra_buffer((size_t)param->w * 4 * param->h);
-        std::vector<unsigned char> rgb_buffer((size_t)ow * oh * 3);
-        int frameCount = 0;
-        // GIF 的帧延时只能按 10ms 量化，采集节拍必须跟最终写入的延时一致，
-        // 否则成片会比真实时间快/慢（原来按 1000/fps 睡、写入按 10ms 取整）。
-        CaptureTick tick;
-        while (!param->isFinish) {
-            if (param->isPaused) {
-                Sleep(50);
-                tick.reset();
-                continue;
-            }
-            if (!tick.waitNext(std::chrono::milliseconds(actualDelayMs), &param->isFinish)) break;
-            grabFrame(frame.screen, frame.mem, frame.bits, param, bgra_buffer, rgb_buffer, ow, oh);
-            fconfig.pImageData = rgb_buffer.data();
-            // 写盘失败（磁盘满/回调出错）直接收尾，别继续抓一堆编不进去的帧。
-            if (cgif_rgb_addframe(pGIF, &fconfig) < 0) {
-                param->failed = true;
-                break;
-            }
-            ++frameCount;
-        }
-        cgif_rgb_close(pGIF);
-        fclose(file);
-        if (frameCount == 0) param->failed = true;
+        const auto timing = animationTiming(param);
+        GifAnimationWriter writer(param->path, ow, oh, timing);
+        AsyncFrameEncoder pipeline(
+            [&](const unsigned char* rgb, double timestampMs) {
+                return writer.addFrame(rgb, timestampMs);
+            },
+            (size_t)ow * (size_t)oh * 3);
+        const bool captured = captureAnimationFrames(param, ow, oh, timing,
+            [&](const unsigned char* rgb, double timestampMs, bool important) {
+                return pipeline.push(rgb, timestampMs, important);
+            });
+        const bool drained = pipeline.finish();
+        if (!writer.finish() || !captured || !drained) param->failed = true;
     }
 
     // 入口：按「动图格式」分派
@@ -729,4 +1543,526 @@ namespace VideoGif {
         createGifCpp(param);
 #endif
     }
+
+#if defined(SNOWAIR_SELFTEST)
+    // 仅自检版：同一组「静态桌面 + 小块变化」帧，比较旧的全帧量化与新差分路径。
+    inline void RunVideoGifBenchmark(FILE* log)
+    {
+        if (!log) return;
+        const int w = 960, h = 540, frames = 60;
+        const size_t bytes = (size_t)w * h * 3;
+        std::vector<std::vector<unsigned char>> images(
+            frames, std::vector<unsigned char>(bytes));
+        auto fill = [&](std::vector<unsigned char>& img, int x0, int y0, int x1, int y1,
+            unsigned char r, unsigned char g, unsigned char b) {
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x) {
+                    const size_t at = ((size_t)y * w + x) * 3;
+                    img[at] = r; img[at + 1] = g; img[at + 2] = b;
+                }
+        };
+        fill(images[0], 0, 0, w, h, 224, 226, 230);
+        fill(images[0], 0, 0, 240, h, 42, 49, 58);
+        fill(images[0], 240, 0, 480, h, 238, 242, 247);
+        fill(images[0], 480, 0, 720, h, 94, 108, 126);
+        const unsigned char palette[4][3] = {
+            { 224, 226, 230 }, { 42, 49, 58 }, { 238, 242, 247 }, { 94, 108, 126 }
+        };
+        for (int i = 1; i < frames; ++i) {
+            images[i] = images[0];
+            const int x = (i * 37) % (w - 80);
+            const int y = (i * 23) % (h - 40);
+            const auto& c = palette[i % 4];
+            fill(images[i], x, y, x + 80, y + 40, c[0], c[1], c[2]);
+        }
+
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring base = std::wstring(tmp) + L"SnowAir-videogif-bench-"
+            + std::to_wstring(GetCurrentProcessId());
+        const std::wstring oldPath = base + L"-old.gif";
+        const std::wstring newPath = base + L"-new.gif";
+
+        auto started = std::chrono::steady_clock::now();
+        {
+            FILE* file = nullptr;
+            _wfopen_s(&file, oldPath.c_str(), L"wb");
+            if (!file) return;
+            CGIFrgb_Config config{};
+            config.pWriteFn = [](void* ctx, const uint8_t* data, const size_t size) -> int {
+                return fwrite(data, 1, size, static_cast<FILE*>(ctx)) == size ? 0 : -1;
+            };
+            config.pContext = file;
+            config.width = (uint16_t)w;
+            config.height = (uint16_t)h;
+            config.genFlags = CGIF_FRAME_GEN_USE_DIFF_WINDOW | CGIF_FRAME_GEN_USE_TRANSPARENCY;
+            CGIFrgb* gif = cgif_rgb_newgif(&config);
+            CGIFrgb_FrameConfig frame{};
+            frame.fmtChan = CGIF_CHAN_FMT_RGB;
+            frame.delay = 7;
+            frame.attrFlags = CGIF_RGB_FRAME_ATTR_NO_DITHERING;
+            for (const auto& image : images) {
+                frame.pImageData = const_cast<unsigned char*>(image.data());
+                if (!gif || cgif_rgb_addframe(gif, &frame) < 0) break;
+            }
+            if (gif) cgif_rgb_close(gif);
+            fflush(file);
+            fclose(file);
+        }
+        const auto oldMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+
+        started = std::chrono::steady_clock::now();
+        {
+            GifAnimationWriter writer(newPath, w, h, AnimationTiming{});
+            for (size_t i = 0; i < images.size(); ++i)
+                if (!writer.addFrame(images[i].data(), (double)(i + 1) * 70.0)) break;
+            writer.finish();
+        }
+        const auto newMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+
+        std::error_code ec;
+        const auto oldSize = std::filesystem::file_size(oldPath, ec);
+        const auto newSize = std::filesystem::file_size(newPath, ec);
+        fwprintf(log, L"[INFO] GIF 960x540×60帧小改动：旧全帧量化 %.1fms，新差分路径 %.1fms，"
+            L"约 %.2f 倍；文件 %llu / %llu 字节\n",
+            oldMs, newMs, newMs > 0 ? oldMs / newMs : 0.0,
+            (unsigned long long)oldSize, (unsigned long long)newSize);
+        std::filesystem::remove(oldPath, ec);
+        std::filesystem::remove(newPath, ec);
+    }
+
+    // 仅自检版：模拟采集线程逐帧生成画面，再比较“采集内同步编码”和
+    // “采集线程只生成、独立编码线程并行处理”的三格式耗时。
+    inline void RunVideoGifPipelineBenchmark(FILE* log)
+    {
+        if (!log) return;
+        const int w = 960, h = 540, frames = 48;
+        const size_t bytes = (size_t)w * h * 3;
+        std::vector<unsigned char> base(bytes), frame(bytes);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t at = ((size_t)y * w + x) * 3;
+                base[at + 0] = (unsigned char)(x * 255 / (w - 1));
+                base[at + 1] = (unsigned char)(y * 255 / (h - 1));
+                base[at + 2] = (unsigned char)((x + y) * 127 / (w + h - 2) + 64);
+            }
+        }
+        for (int y = 0; y < 42; ++y)
+            for (int x = 0; x < w; ++x) {
+                const size_t at = ((size_t)y * w + x) * 3;
+                base[at + 0] = 42; base[at + 1] = 49; base[at + 2] = 58;
+            }
+        auto makeFrame = [&](int index) {
+            std::memcpy(frame.data(), base.data(), bytes);
+            const int rx = (index * 29) % (w - 180);
+            const int ry = 60 + (index * 17) % (h - 140);
+            const unsigned char color[3] = {
+                (unsigned char)(220 - (index % 5) * 30),
+                (unsigned char)(70 + (index % 7) * 20),
+                (unsigned char)(45 + (index % 3) * 60)
+            };
+            for (int y = ry; y < ry + 80; ++y) {
+                for (int x = rx; x < rx + 180; ++x) {
+                    const size_t at = ((size_t)y * w + x) * 3;
+                    frame[at + 0] = color[0];
+                    frame[at + 1] = color[1];
+                    frame[at + 2] = color[2];
+                }
+            }
+        };
+        auto now = []() { return std::chrono::steady_clock::now(); };
+        auto msSince = [&](auto started) {
+            return std::chrono::duration<double, std::milli>(now() - started).count();
+        };
+
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring prefix = std::wstring(tmp) + L"SnowAir-videogif-pipe-"
+            + std::to_wstring(GetCurrentProcessId()) + L"-";
+
+        VideoGif::AnimationTiming gifTiming;
+        VideoGif::AnimationTiming webpTiming;
+        webpTiming.stepMs = 1;
+        webpTiming.minMs = 20;
+        webpTiming.maxMs = 0xFFFFFF;
+        webpTiming.intervalMs = 67;
+        auto apngTiming = webpTiming;
+        apngTiming.maxMs = 65535;
+
+        // GIF
+        {
+            double syncLoop = 0, syncTotal = 0, asyncLoop = 0, asyncTotal = 0;
+            bool syncOk = false, asyncOk = false;
+            size_t dropped = 0;
+            {
+                auto started = now();
+                VideoGif::GifAnimationWriter writer(prefix + L"sync.gif", w, h, gifTiming);
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!writer.addFrame(frame.data(), (i + 1) * 70.0)) break;
+                }
+                syncLoop = msSince(started);
+                syncOk = writer.finish();
+                syncTotal = msSince(started);
+            }
+            {
+                auto started = now();
+                VideoGif::GifAnimationWriter writer(prefix + L"async.gif", w, h, gifTiming);
+                VideoGif::AsyncFrameEncoder pipeline(
+                    [&](const unsigned char* rgb, double timestampMs) {
+                        return writer.addFrame(rgb, timestampMs);
+                    }, bytes);
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!pipeline.push(frame.data(), (i + 1) * 70.0, i + 1 == frames)) break;
+                }
+                asyncLoop = msSince(started);
+                const bool drained = pipeline.finish();
+                dropped = pipeline.droppedFrames();
+                asyncOk = drained && writer.finish();
+                asyncTotal = msSince(started);
+            }
+            fwprintf(log, L"[INFO] 自适应并行 GIF：同步总 %.1fms / 采集线程 %.1fms；"
+                L"并行总 %.1fms / 采集线程 %.1fms；总耗时 %.2f 倍；丢帧 %llu%s%s\n",
+                syncTotal, syncLoop, asyncTotal, asyncLoop,
+                asyncTotal > 0 ? syncTotal / asyncTotal : 0.0,
+                (unsigned long long)dropped,
+                syncOk ? L"" : L" [同步失败]", asyncOk ? L"" : L" [并行失败]");
+            std::error_code ec;
+            std::filesystem::remove(prefix + L"sync.gif", ec);
+            std::filesystem::remove(prefix + L"async.gif", ec);
+        }
+
+        // WebP
+        {
+            double syncLoop = 0, syncTotal = 0, asyncLoop = 0, asyncTotal = 0;
+            bool syncOk = false, asyncOk = false;
+            size_t dropped = 0;
+            {
+                auto started = now();
+                VideoGif::WebpAnimationWriter writer(prefix + L"sync.webp", w, h, webpTiming);
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!writer.addFrame(frame.data(), (i + 1) * 70.0)) break;
+                }
+                syncLoop = msSince(started);
+                syncOk = writer.finish();
+                syncTotal = msSince(started);
+            }
+            {
+                auto started = now();
+                VideoGif::WebpAnimationWriter writer(prefix + L"async.webp", w, h, webpTiming);
+                VideoGif::AsyncFrameEncoder pipeline(
+                    [&](const unsigned char* rgb, double timestampMs) {
+                        return writer.addFrame(rgb, timestampMs);
+                    }, bytes);
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!pipeline.push(frame.data(), (i + 1) * 70.0, i + 1 == frames)) break;
+                }
+                asyncLoop = msSince(started);
+                const bool drained = pipeline.finish();
+                dropped = pipeline.droppedFrames();
+                asyncOk = drained && writer.finish();
+                asyncTotal = msSince(started);
+            }
+            fwprintf(log, L"[INFO] 自适应并行 WebP：同步总 %.1fms / 采集线程 %.1fms；"
+                L"并行总 %.1fms / 采集线程 %.1fms；总耗时 %.2f 倍；丢帧 %llu%s%s\n",
+                syncTotal, syncLoop, asyncTotal, asyncLoop,
+                asyncTotal > 0 ? syncTotal / asyncTotal : 0.0,
+                (unsigned long long)dropped,
+                syncOk ? L"" : L" [同步失败]", asyncOk ? L"" : L" [并行失败]");
+            std::error_code ec;
+            std::filesystem::remove(prefix + L"sync.webp", ec);
+            std::filesystem::remove(prefix + L"async.webp", ec);
+        }
+
+        // APNG：当前线程给同步编码准备 WIC，流水线编码线程自己初始化 COM/WIC。
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool uninitCo = SUCCEEDED(co);
+        IWICImagingFactory* mainFactory = nullptr;
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), (void**)&mainFactory);
+        {
+            double syncLoop = 0, syncTotal = 0, asyncLoop = 0, asyncTotal = 0;
+            bool syncOk = false, asyncOk = false;
+            size_t dropped = 0;
+            {
+                auto started = now();
+                VideoGif::ApngAnimationWriter writer(prefix + L"sync.png", w, h, apngTiming);
+                writer.setFactory(mainFactory);
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!writer.addFrame(frame.data(), (i + 1) * 70.0)) break;
+                }
+                syncLoop = msSince(started);
+                syncOk = writer.finish();
+                syncTotal = msSince(started);
+            }
+            {
+                auto started = now();
+                VideoGif::ApngAnimationWriter writer(prefix + L"async.png", w, h, apngTiming);
+                IWICImagingFactory* workerFactory = nullptr;
+                bool workerCom = false;
+                VideoGif::AsyncFrameEncoder pipeline(
+                    [&](const unsigned char* rgb, double timestampMs) {
+                        return writer.addFrame(rgb, timestampMs);
+                    }, bytes,
+                    [&]() -> bool {
+                        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                        if (FAILED(hr)) return false;
+                        workerCom = true;
+                        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                            CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory),
+                            (void**)&workerFactory)) || !workerFactory)
+                            return false;
+                        writer.setFactory(workerFactory);
+                        return true;
+                    },
+                    [&]() {
+                        if (workerFactory) { workerFactory->Release(); workerFactory = nullptr; }
+                        if (workerCom) { CoUninitialize(); workerCom = false; }
+                    });
+                for (int i = 0; i < frames; ++i) {
+                    makeFrame(i);
+                    if (!pipeline.push(frame.data(), (i + 1) * 70.0, i + 1 == frames)) break;
+                }
+                asyncLoop = msSince(started);
+                const bool drained = pipeline.finish();
+                dropped = pipeline.droppedFrames();
+                asyncOk = drained && writer.finish();
+                asyncTotal = msSince(started);
+            }
+            fwprintf(log, L"[INFO] 自适应并行 APNG：同步总 %.1fms / 采集线程 %.1fms；"
+                L"并行总 %.1fms / 采集线程 %.1fms；总耗时 %.2f 倍；丢帧 %llu%s%s\n",
+                syncTotal, syncLoop, asyncTotal, asyncLoop,
+                asyncTotal > 0 ? syncTotal / asyncTotal : 0.0,
+                (unsigned long long)dropped,
+                syncOk ? L"" : L" [同步失败]", asyncOk ? L"" : L" [并行失败]");
+        }
+        if (mainFactory) mainFactory->Release();
+        if (uninitCo) CoUninitialize();
+        std::error_code ec;
+        std::filesystem::remove(prefix + L"sync.png", ec);
+        std::filesystem::remove(prefix + L"async.png", ec);
+    }
+#endif
 }
+
+#if defined(SNOWAIR_SELFTEST)
+// --selftest：用同一组合成帧分别生成 GIF / WebP / APNG，再由 WIC 实际解码，
+// 验证流式写盘、帧延时和多帧数量。GIF 另查小改动是否复用了调色板。
+inline int RunVideoGifSelfTest(FILE* log)
+{
+    int fail = 0;
+    auto check = [&](bool ok, const wchar_t* name) {
+        if (!ok) ++fail;
+        if (log) fwprintf(log, L"[%s] %s\n", ok ? L"PASS" : L"FAIL", name);
+    };
+
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dir = std::wstring(tmp) + L"SnowAir-videogif-selftest-"
+        + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitCo = SUCCEEDED(co);
+    IWICImagingFactory* factory = nullptr;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        __uuidof(IWICImagingFactory), (void**)&factory);
+
+    const int w = 96, h = 64;
+    const size_t bytes = (size_t)w * h * 3;
+    std::vector<unsigned char> a(bytes), b(bytes), c(bytes);
+    VideoGif::AnimationTiming gifTiming;
+    VideoGif::AnimationTiming webpTiming;
+    webpTiming.stepMs = 1;
+    webpTiming.minMs = 20;
+    webpTiming.maxMs = 0xFFFFFF;
+    webpTiming.intervalMs = 67;
+    auto apngTiming = webpTiming;
+    apngTiming.maxMs = 65535;
+    auto fillRect = [&](std::vector<unsigned char>& img, int x0, int y0, int x1, int y1,
+        unsigned char r, unsigned char g, unsigned char bl) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const size_t at = ((size_t)y * w + x) * 3;
+                img[at] = r; img[at + 1] = g; img[at + 2] = bl;
+            }
+    };
+    fillRect(a, 0, 0, w, h, 40, 44, 52);
+    fillRect(a, 0, 0, 32, h, 220, 40, 32);
+    fillRect(a, 32, 0, 64, h, 32, 86, 220);
+    fillRect(a, 64, 0, w, h, 48, 190, 80);
+    b = a;
+    fillRect(b, 0, 0, 32, h, 32, 86, 220); // 换成第一帧已有的颜色
+    c = b;
+    fillRect(c, 32, 0, 64, h, 48, 190, 80);
+
+    auto verify = [&](const std::wstring& path, const wchar_t* label) {
+        AnimatedImage::Animation anim;
+        const bool loaded = AnimatedImage::Load(path, anim);
+        check(loaded && anim.width == w && anim.height == h && anim.frames.size() == 3,
+            label);
+        if (loaded && anim.frames.size() == 3) {
+            bool delayOk = true;
+            for (const auto& frame : anim.frames)
+                delayOk = delayOk && frame.delayMs >= 60 && frame.delayMs <= 80;
+            check(delayOk, (std::wstring(label) + L"：三帧延时均约 70ms").c_str());
+            const unsigned char expected[3][3][3] = {
+                { { 220, 40, 32 }, { 32, 86, 220 }, { 48, 190, 80 } },
+                { { 32, 86, 220 }, { 32, 86, 220 }, { 48, 190, 80 } },
+                { { 32, 86, 220 }, { 48, 190, 80 }, { 48, 190, 80 } }
+            };
+            bool pixelsOk = true;
+            for (size_t f = 0; f < 3; ++f) {
+                for (int region = 0; region < 3; ++region) {
+                    const size_t at = ((size_t)(h / 2) * w + region * 32 + 16) * 4;
+                    const auto* p = anim.frames[f].bgra.data() + at;
+                    pixelsOk = pixelsOk
+                        && std::abs((int)p[2] - expected[f][region][0]) <= 12
+                        && std::abs((int)p[1] - expected[f][region][1]) <= 12
+                        && std::abs((int)p[0] - expected[f][region][2]) <= 12;
+                }
+            }
+            check(pixelsOk, (std::wstring(label) + L"：透明差分后的画面内容正确").c_str());
+        }
+    };
+
+    {
+        const std::wstring path = dir + L"test.gif";
+        VideoGif::GifAnimationWriter writer(path, w, h, gifTiming);
+        bool ok = writer.addFrame(a.data(), 70);
+        ok = writer.addFrame(b.data(), 140) && ok;
+        ok = writer.addFrame(c.data(), 210) && ok;
+        ok = writer.finish() && ok;
+        check(ok, L"GIF 流式编码成功");
+        check(writer.paletteRebuildCount() == 1, L"GIF 小改动复用调色板，不逐帧重建");
+        verify(path, L"GIF 可完整解码且为三帧");
+    }
+    {
+        const std::wstring path = dir + L"test.webp";
+        VideoGif::WebpAnimationWriter writer(path, w, h, webpTiming);
+        bool ok = writer.addFrame(a.data(), 70);
+        ok = writer.addFrame(b.data(), 140) && ok;
+        ok = writer.addFrame(c.data(), 210) && ok;
+        ok = writer.finish() && ok;
+        check(ok, L"WebP 边编边写成功");
+        verify(path, L"WebP 可完整解码且为三帧");
+    }
+    if (factory) {
+        const std::wstring path = dir + L"test.png";
+        VideoGif::ApngAnimationWriter writer(path, w, h, apngTiming);
+        writer.setFactory(factory);
+        bool ok = writer.addFrame(a.data(), 70);
+        ok = writer.addFrame(b.data(), 140) && ok;
+        ok = writer.addFrame(c.data(), 210) && ok;
+        ok = writer.finish() && ok;
+        check(ok, L"APNG 边编边写成功");
+        verify(path, L"APNG 可完整解码且为三帧");
+    }
+    else {
+        check(false, L"WIC 工厂创建成功（APNG 自检前置）");
+    }
+
+    // 同一 5 位颜色桶里的两个原始颜色：颜色总数不到 256 时不得被桶均值合并。
+    {
+        const int ew = 64, eh = 16;
+        std::vector<unsigned char> first((size_t)ew * eh * 3);
+        for (int y = 0; y < eh; ++y) {
+            for (int x = 0; x < ew; ++x) {
+                const size_t at = ((size_t)y * ew + x) * 3;
+                const bool left = x < ew / 2;
+                first[at + 0] = 100 + (left ? 0 : 3);
+                first[at + 1] = 50 + (left ? 0 : 2);
+                first[at + 2] = 20 + (left ? 0 : 2);
+            }
+        }
+        auto second = first;
+        second[0] = 104; second[1] = 51; second[2] = 21;
+        const std::wstring path = dir + L"exact-colors.gif";
+        VideoGif::GifAnimationWriter writer(path, ew, eh, gifTiming);
+        bool ok = writer.addFrame(first.data(), 70);
+        ok = writer.addFrame(second.data(), 140) && ok;
+        ok = writer.finish() && ok;
+        AnimatedImage::Animation anim;
+        const bool loaded = AnimatedImage::Load(path, anim);
+        bool exact = loaded && anim.frames.size() == 2;
+        if (exact) {
+            const auto* left = anim.frames[0].bgra.data() + ((size_t)(eh / 2) * ew + 8) * 4;
+            const auto* right = anim.frames[0].bgra.data() + ((size_t)(eh / 2) * ew + ew - 8) * 4;
+            exact = left[2] == 100 && left[1] == 50 && left[0] == 20
+                && right[2] == 103 && right[1] == 52 && right[0] == 22;
+        }
+        check(ok && exact, L"GIF 调色板：颜色不足 256 个时完整保留原始 RGB");
+    }
+
+    // 渐变背景超过调色板容量时，大面积纯色仍应以精确 RGB 占一个调色板槽位。
+    {
+        const int fw = 64, fh = 64;
+        std::vector<unsigned char> first((size_t)fw * fh * 3);
+        for (int y = 0; y < fh; ++y) {
+            for (int x = 0; x < fw; ++x) {
+                const size_t at = ((size_t)y * fw + x) * 3;
+                first[at + 0] = (unsigned char)(x * 4);
+                first[at + 1] = (unsigned char)(y * 4);
+                first[at + 2] = (unsigned char)((x + y) * 2);
+            }
+        }
+        for (int y = 16; y < 48; ++y) {
+            for (int x = 16; x < 48; ++x) {
+                const size_t at = ((size_t)y * fw + x) * 3;
+                first[at + 0] = 7; first[at + 1] = 250; first[at + 2] = 17;
+            }
+        }
+        auto second = first;
+        second[0] = 1; second[1] = 2; second[2] = 3;
+        const std::wstring path = dir + L"flat-colors.gif";
+        VideoGif::GifAnimationWriter writer(path, fw, fh, gifTiming);
+        bool ok = writer.addFrame(first.data(), 70);
+        ok = writer.addFrame(second.data(), 140) && ok;
+        ok = writer.finish() && ok;
+        AnimatedImage::Animation anim;
+        const bool loaded = AnimatedImage::Load(path, anim);
+        bool preserved = loaded && anim.frames.size() == 2;
+        if (preserved) {
+            const auto* p = anim.frames[0].bgra.data() + ((size_t)32 * fw + 32) * 4;
+            preserved = p[2] == 7 && p[1] == 250 && p[0] == 17;
+        }
+        check(ok && preserved, L"GIF 调色板：颜色过多时优先保留大面积纯色");
+    }
+
+    // 24/48/72ms 三次采样按累计时间取整后应写为 20/30/20ms，总长 70ms；
+    // 逐帧各自取整会得到 20/20/20ms，长录屏误差会不断累积。
+    {
+        const int tw = 8, th = 8;
+        std::vector<unsigned char> f0((size_t)tw * th * 3, 30);
+        auto f1 = f0;
+        auto f2 = f0;
+        f1[0] = 90; f1[1] = 90; f1[2] = 90;
+        f2[3] = 200; f2[4] = 180; f2[5] = 160;
+        const std::wstring path = dir + L"cumulative-timing.gif";
+        VideoGif::GifAnimationWriter writer(path, tw, th, gifTiming);
+        bool ok = writer.addFrame(f0.data(), 24);
+        ok = writer.addFrame(f1.data(), 48) && ok;
+        ok = writer.addFrame(f2.data(), 72) && ok;
+        ok = writer.finish() && ok;
+        AnimatedImage::Animation anim;
+        const bool loaded = AnimatedImage::Load(path, anim);
+        int totalDelay = 0;
+        if (loaded)
+            for (const auto& frame : anim.frames) totalDelay += frame.delayMs;
+        check(ok && loaded && anim.frames.size() == 3 && totalDelay == 70,
+            L"GIF 时序：按累计时间取整，三帧总延时 70ms");
+    }
+
+    if (factory) factory->Release();
+    if (uninitCo) CoUninitialize();
+    std::filesystem::remove_all(dir, ec);
+    return fail;
+}
+#endif

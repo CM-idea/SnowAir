@@ -1574,7 +1574,7 @@ WinSettingHistory::WinSettingHistory(Ling::WinBase* parent) : Ling::Node(parent)
 	gridScroll->setScrollBarColors(Ling::Color(SettingTheme::contentBorder),
 		Ling::Color(SettingTheme::contentBorderHover));
 	// 滚动区仍是中间网格，但滑块轨道与拖拽行程覆盖整张历史内容页，和全局热键的整页滑块同高。
-	gridScroll->setScrollBarSpansParent(true);
+	gridScroll->setScrollBarHost(this);
 	// ScrollerBox::setChild 会把子节点挂到它的 content 上（滚动内容），下面直接往 gridScroll 里加。
 	gridScroll->content->setFlexDirection(Ling::FlexDirection::Column);
 	gridScroll->content->setWidthPercent(100.f);

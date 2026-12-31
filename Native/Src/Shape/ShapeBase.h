@@ -155,6 +155,8 @@ public:
 	// 叉（线中点）的位置 / 命中
 	virtual bool linkButtonPos(D2D1_POINT_2F& out) const { return false; }
 	virtual bool hitLinkButton(const float x, const float y, const float dpi) const { return false; }
+	// 连线起点吸附的形状（只有箭头/线段这一侧有）；未连接返回 nullptr
+	virtual ShapeBase* linkStartShape() const { return nullptr; }
 	// 把绑定的端点重新贴回形状边缘（形状移动/缩放/旋转、或形状没了）
 	virtual void syncLinks() {}
 	void paintHandle(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect);

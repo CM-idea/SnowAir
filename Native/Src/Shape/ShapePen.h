@@ -4,6 +4,7 @@
 #include <functional>
 #include <vector>
 #include "ShapeBase.h"
+#include "FreehandStroke.h"
 #include "LaserStroke.h"
 
 // 自由画笔：落笔折线；选中态与矩形同一套控点（选框 + 四角 + 旋转柄）
@@ -49,6 +50,7 @@ private:
 	void rebuildPath();
 	void rebuildDashSpine();
 	void appendSample(float x, float y, bool force = false);
+	FreehandStroke::InkSample currentInkSample();
 	// 按住 Shift：从"按下 Shift 那一刻的落点"拉出一段 8 方向直线；松开即恢复手绘。
 	// 已经画好的手绘段不动 —— 表现是"一段手绘 + 一段标准直线"。
 	void applyShiftStraight(float x, float y);
@@ -63,6 +65,8 @@ private:
 private:
 	std::vector<D2D1_POINT_2F> pts; // 未旋转局部坐标（与 rect 同空间）
 	std::vector<int64_t> times; // 相对落笔起点 ms（软笔速度）
+	// 手写笔逐点压力/倾斜/旋转，与 pts 对齐；鼠标/触摸画出来的笔迹为空
+	std::vector<FreehandStroke::InkSample> inks;
 	std::vector<D2D1_RECT_F> draggers;
 	D2D1_RECT_F rect{ 0,0,0,0 };
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry> path; // 实线=填充轮廓；虚线=脊线
@@ -88,6 +92,14 @@ private:
 	size_t shiftBaseCount{ 0 };
 	bool pathFilled{ false }; // 实线走 FillGeometry
 	bool settled{ false }; // 落笔结束后才用矩形系控点
+	bool useInk{ false };     // 本笔迹来自手写笔（真实压力/倾斜/旋转）
+	bool hasTilt{ false };    // 设备上报倾斜
+	bool hasRotation{ false }; // 设备上报旋转
+	// 最近一次采样（抬笔末点沿用）
+	float lastPressure{ 0.5f };
+	float lastTiltX{ 0.f };
+	float lastTiltY{ 0.f };
+	float lastRotation{ 0.f };
 	// 渐隐画笔：逐点带时间戳的轨迹，每帧按当前时刻整条填充
 	LaserStroke::Trail laser;
 };

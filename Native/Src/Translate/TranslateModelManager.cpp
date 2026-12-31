@@ -124,6 +124,18 @@ namespace {
 		return code == 0;
 	}
 
+	// 拼进 PowerShell 单引号字符串：路径里的 ' 要写成 ''，否则用户名/目录带撇号时脚本会提前结束
+	std::wstring psSingleQuoted(const std::wstring& s)
+	{
+		std::wstring out;
+		out.reserve(s.size() + 4);
+		for (wchar_t c : s) {
+			out.push_back(c);
+			if (c == L'\'') out.push_back(L'\'');
+		}
+		return out;
+	}
+
 	// PowerShell GzipStream 解 gz
 	bool gunzip(const std::filesystem::path& gz, const std::filesystem::path& out)
 	{
@@ -131,7 +143,7 @@ namespace {
 		std::filesystem::create_directories(out.parent_path(), ec);
 		std::filesystem::remove(out, ec);
 		std::wstring cmd =
-			L"powershell -NoProfile -Command \"$i='" + gz.wstring() + L"';$o='" + out.wstring()
+			L"powershell -NoProfile -Command \"$i='" + psSingleQuoted(gz.wstring()) + L"';$o='" + psSingleQuoted(out.wstring())
 			+ L"';$fs=[IO.File]::OpenRead($i);"
 			L"$gz=New-Object IO.Compression.GzipStream($fs,[IO.Compression.CompressionMode]::Decompress);"
 			L"$os=[IO.File]::Create($o);$gz.CopyTo($os);$os.Close();$gz.Close();$fs.Close()\"";
@@ -192,10 +204,10 @@ alignment: soft
 		std::error_code ec;
 		std::filesystem::create_directories(dest, ec);
 		std::wstring cmd = L"powershell -NoProfile -Command \"Add-Type -AssemblyName System.IO.Compression.FileSystem;";
-		cmd += L"$z=[System.IO.Compression.ZipFile]::OpenRead('" + nupkg.wstring() + L"');";
+	cmd += L"$z=[System.IO.Compression.ZipFile]::OpenRead('" + psSingleQuoted(nupkg.wstring()) + L"');";
 		cmd += L"foreach($e in $z.Entries){ if($e.FullName -like 'runtimes/" + rid
 			+ L"/native/*'){ [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e,(Join-Path '"
-			+ dest.wstring() + L"' $e.Name),$true) } };$z.Dispose()\"";
+		+ psSingleQuoted(dest.wstring()) + L"' $e.Name),$true) } };$z.Dispose()\"";
 		return runHidden(cmd);
 	}
 

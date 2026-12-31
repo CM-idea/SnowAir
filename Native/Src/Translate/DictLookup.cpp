@@ -187,6 +187,45 @@ namespace {
 		if (!e.ok) e.error = Lang::get(L"setting.dictNotFound");
 		return e;
 	}
+
+	// 备用词典接口 /sug：主词典接口不可用时的备用源。
+	// 返回 {"errno":0,"data":[{"k":"hello","v":"int. 打招呼; ..."}, ...]}
+	DictEntry parseFallbackDict(const std::string& body, const std::wstring& word)
+	{
+		DictEntry e;
+		e.word = word;
+		JsonObject root{ nullptr };
+		try { root = JsonValue::Parse(winrt::to_hstring(body)).GetObjectW(); }
+		catch (...) {}
+		if (!root) { e.error = Lang::get(L"setting.dictEmpty"); return e; }
+		if (root.HasKey(L"errno")) {
+			int code = -1;
+			try { code = (int)root.GetNamedNumber(L"errno", -1); } catch (...) {}
+			if (code != 0) { e.error = Lang::get(L"setting.dictFailed"); return e; }
+		}
+		auto data = arrOf(root, L"data");
+		if (!data || data.Size() == 0) {
+			e.error = Lang::get(L"setting.dictNotFound");
+			return e;
+		}
+		for (auto&& dv : data) {
+			if (dv.ValueType() != JsonValueType::Object) continue;
+			auto item = dv.GetObjectW();
+			const std::wstring k = trim(strAt(item, L"k"));
+			const std::wstring v = trim(strAt(item, L"v"));
+			if (k.empty() || v.empty()) continue;
+			if (e.brief.empty()) {
+				e.word = k;
+				e.brief = v;
+			}
+			else if (e.phrases.size() < 8) {
+				e.phrases.push_back({ k, v });
+			}
+		}
+		e.ok = !e.brief.empty() || !e.phrases.empty();
+		if (!e.ok) e.error = Lang::get(L"setting.dictNotFound");
+		return e;
+	}
 }
 
 DictLookup& DictLookup::instance()
@@ -218,22 +257,31 @@ void DictLookup::lookup(const std::wstring& word, Callback cb)
 	}
 
 	std::thread([this, q, key, cb]() {
-		auto fetch = [](const std::wstring& url) -> std::string {
+		auto fetch = [](const std::wstring& url, const wchar_t* referer) -> std::string {
 			auto r = SnowHttp::get(url, {
 				{ L"User-Agent", L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 					L"(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" },
-				{ L"Referer", L"https://dict.youdao.com/" },
+				{ L"Referer", referer },
 				{ L"Accept", L"application/json,text/plain,*/*" },
 				});
 			return r.ok ? r.body : std::string{};
 		};
 		DictEntry e;
-		auto b1 = fetch(L"https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=" + pctEncode(q));
+		auto b1 = fetch(L"https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=" + pctEncode(q),
+			L"https://dict.youdao.com/");
 		if (!b1.empty()) e = parseYoudao(b1, q);
 		if (!e.ok) {
-			auto b2 = fetch(L"https://dict.youdao.com/jsonapi?q=" + pctEncode(q));
+			auto b2 = fetch(L"https://dict.youdao.com/jsonapi?q=" + pctEncode(q),
+				L"https://dict.youdao.com/");
 			auto e2 = b2.empty() ? DictEntry{} : parseYoudao(b2, q);
 			if (e2.ok) e = e2;
+		}
+		// 主词典整体不可用（接口失效 / 无结果）时，再试备用词典
+		if (!e.ok) {
+			auto b3 = fetch(L"https://fanyi.baidu.com/sug?kw=" + pctEncode(q),
+				L"https://fanyi.baidu.com/");
+			auto e3 = b3.empty() ? DictEntry{} : parseFallbackDict(b3, q);
+			if (e3.ok) e = e3;
 		}
 		if (!e.ok && e.error.empty()) e.error = Lang::get(L"setting.dictFailed");
 

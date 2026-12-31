@@ -17,6 +17,13 @@ public:
 	~Setting();
 	static void init();
 	static void dispose();
+	// 托盘就绪后的非关键维护（清理/迁移/备份）：由事件循环逐步执行，不占用启动关键路径。
+	// 与 init() 分开：init() 只做托盘/热键/剪贴板监听真正依赖的核心初始化。
+	static void startDeferredMaintenance();
+	static void stopDeferredMaintenance();
+	// MCP stdio 子进程用的轻量初始化：只读配置，不跑迁移/清理、不挂剪贴板监听/数据库
+	static void initMinimal();
+	static void disposeMinimal();
 	static Setting* get();
 	// 命令行 --reset：把当前 config.json 备份后移走，让本次启动读默认配置。
 	// 只动 config.json，不碰 local.json / 截图 / 剪贴板历史。返回 false 表示备份失败。
@@ -39,6 +46,9 @@ public:
 	const JsonObject getConfigObj();
 	void setShortcutKey(const std::wstring& type, const std::vector<std::wstring>& keys);
 	std::wstring getShortcutKey(const std::wstring& type);
+	// 当前真正配置的全部全局热键组合（含未注册的 feature_demo 行）。
+	// 供功能演示的按键提示收集“快捷键本身”的键位，不读取用户普通打字。
+	std::vector<std::wstring> getGlobalShortcutKeys();
 	// 「全局热键」页的「恢复默认」：清掉用户设过的键位（清空后 getShortcutKey 逐条回落内置默认表），
 	// 并按新键位整体重注册
 	void restoreShortcutKeyDefaults();
@@ -110,6 +120,9 @@ public:
 	// 关闭后这些动作只复制截图本身；结果面板右上角的复制按钮不受影响。
 	bool getOcrAutoCopyResult();
 	void setOcrAutoCopyResult(bool on);
+	// MCP stdio 服务开关（模型服务 → MCP 服务）。关闭后外部客户端调用工具会被拒绝
+	bool getMcpEnabled();
+	void setMcpEnabled(bool on);
 	// 贴图时同时复制 OCR/翻译面板里的文字（默认关闭）
 	bool getPinCopyOcrText();
 	void setPinCopyOcrText(bool on);
@@ -170,6 +183,9 @@ public:
 	// 静默截图：开启时全屏/重复/焦点窗口截图直接完成；关闭后跳过框选、显示工具栏，需手动完成
 	bool getSilentCapture();
 	void setSilentCapture(bool on);
+	// 功能演示：设置开关；仅由独立插件 DLL 的存在决定是否显示入口。
+	bool getFeatureDemoEnabled();
+	void setFeatureDemoEnabled(bool on);
 	// 全屏窗口时关闭全局热键：检测到其他程序全屏（游戏/视频/演示）时暂停热键，退出后恢复
 	bool getPauseHotkeysFullscreen();
 	void setPauseHotkeysFullscreen(bool on);
@@ -182,6 +198,16 @@ public:
 	void setPinAutoOcr(bool on);
 	bool getPinAutoFit();
 	void setPinAutoFit(bool on);
+	// 双击贴图时执行的动作。数值直接写入 config.json，必须保持稳定：
+	// 设置页「双击后执行」的展示顺序与这里不同（切换缩略图 / 关闭并复制贴图 / 关闭贴图 / 销毁贴图），
+	// 映射见 WinSettingFeatures.cpp。CopyAndClose 只新增值，不影响老配置里的 1 / 2。
+	enum class PinDoubleClickAction : int
+	{
+		ToggleThumbnail = 0,
+		Close = 1,
+		Destroy = 2,
+		CopyAndClose = 3,
+	};
 	int getPinDoubleClickAction();
 	void setPinDoubleClickAction(int v);
 	int getPinOpacity();
@@ -312,11 +338,12 @@ public:
 	bool getHideToolbarInRecord();
 	void setHideToolbarInRecord(bool on);
 	// 「记录操作按键」：录制中把按键/鼠标操作显示在录制画面里。
-	// 0 = 视窗左侧，1 = 视窗右侧，2 = 不显示（关闭，默认）
+	// 0 = 视窗左侧，1 = 视窗右侧，2 = 不显示（关闭，默认），3 = 视窗中心（底部中心）
 	// 老配置只有布尔 showKeystrokes：开过的按「视窗左侧」迁移，没开过就是关闭
 	static constexpr int kKeyOverlayLeft{ 0 };
 	static constexpr int kKeyOverlayRight{ 1 };
 	static constexpr int kKeyOverlayNone{ 2 };
+	static constexpr int kKeyOverlayCenter{ 3 };
 	int getKeyOverlayPos();
 	void setKeyOverlayPos(int pos);
 	// 「选框鼠标跟随」（视频录制）：录制中处于穿透态时，光标贴近选区边缘就让选区自动平移跟随
@@ -701,7 +728,9 @@ public:
 	std::vector<std::function<void()>> toolbarSizeListeners;
 	void addToolbarSizeListener(std::function<void()> listener);
 private:
-	Setting();
+	explicit Setting(bool headless = false);
+	static void runDeferredMaintenanceStep();
+	static void scheduleDeferredMaintenance(DWORD delayMs);
 	// 剪切板索引写回（含上限裁剪）：新条目在前
 	void writeClipboardItems(std::vector<ClipboardItem>& items);
 	// 本机数据（剪贴板历史、截图历史、上次选区）统一保存在 dataPath\local.json。
@@ -766,27 +795,32 @@ private:
 	std::vector<HistoryItem> historyUiCache_;
 	std::vector<std::wstring> favoriteCache_;
 	bool favoriteCacheLoaded_{ false };
+	unsigned long long favoriteCacheStamp_{ 0 };
 	// 首次访问收藏时从历史索引加载 favoriteCache_
 	void ensureFavoriteCache();
 	std::vector<std::wstring> pinnedCache_;
 	bool pinnedCacheLoaded_{ false };
+	unsigned long long pinnedCacheStamp_{ 0 };
 	void ensurePinnedCache();
 	unsigned long long historyUiCacheAt_{ 0 };
 	bool historyUiCacheDirty_{ true };
 	// —— 全局热键 ——
 	// 全局热键是否已让给同机的完整版（Lite 版专用）：为 true 时不注册任何全局热键
 	bool hotkeysYielded_{ false };
-	// 注册/重注册全部全局热键：先走系统 RegisterHotKey；注册失败则退到低级键盘钩子兜底
+	// 重装全部全局热键：所有生效项都交给低级键盘钩子接管（钩子会抢占链头并重装），
+	// 同时尽量保留 RegisterHotKey 作为钩子不可用时的备用通道
 	void applyHotkeys();
+	// 定时重试只补注册此前失败的热键，不注销已成功注册的热键；钩子绑定每次整体重建
+	void retryFailedHotkeys();
 	// 执行一条全局热键的动作（id 取自 Setting.cpp 的 kHotkeys）
 	void runHotkeyAction(const std::wstring& id);
-	// 注册失败时的低频重试（一旦 RegisterHotKey 成功就摘掉钩子），由消息泵上的定时器驱动
+	// 注册失败时的低频重试（一旦 RegisterHotKey 成功就移出失败集合），由消息泵上的定时器驱动
 	static void CALLBACK onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD);
 	void startHotkeyRetry();
 	void stopHotkeyRetry();
 	// 「延时截图」使用 UI 线程的无窗口一次性定时器，不依赖设置窗口存活
 	static void CALLBACK onCaptureDelay(HWND, UINT, UINT_PTR id, DWORD);
-	void startCaptureDelay();
+	void startCaptureDelay(bool simulated = false);
 	void cancelCaptureDelay();
 	JsonObject featuresObj();
 	// 清掉已记录的快捷翻译 / 剪切板浮窗尺寸；返回是否确实清理了旧记录。
@@ -827,11 +861,20 @@ private:
 	bool configSaveWarned{ false };
 	// config.json 这一次没读出来：本次会话只读不写，别拿默认值把用户的文件覆盖掉
 	bool configReadOnly{ false };
+	// MCP stdio 子进程的最小初始化：只读取配置，不提示、不备份、不写盘
+	bool headlessInit_{ false };
 	UINT_PTR hotkeyRetryTimer{ 0 };
-	int hotkeyRetryTick{ 0 };
+	// 尚未被 RegisterHotKey 接管的全局热键（msgId）。非空才需要定时重试注册；
+	// 钩子绑定本身始终包含全部生效的全局热键，与这个集合无关。
+	std::set<UINT> hotkeyFallbackIds_;
+	// 构建并安装当前生效的全部全局热键绑定；retryOnly=true 时只对上次注册失败的项
+	// 补一次 RegisterHotKey（已成功注册的保持不动），钩子绑定始终整体重建。
+	void reinstallHotkeys(bool retryOnly);
 	// 见 getLastCaptureTick()：只存在进程内，截图完成时刷新，不落盘。
 	unsigned long long lastCaptureTick_{ 0 };
 	UINT_PTR captureDelayTimer{ 0 };
+	// 本次延时截图是否由功能演示热键触发：定时到期后仍按模拟会话启动。
+	bool captureDelaySimulated_{ false };
 	// 全屏窗口检测把全局热键临时摘掉了（退出全屏后自动恢复）
 	bool hotkeysSuppressed_{ false };
 	// 在「全屏停用热键」生效期间，用「开关热键」临时打开热键（退出全屏后清掉）

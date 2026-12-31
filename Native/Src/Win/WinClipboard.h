@@ -42,6 +42,8 @@ public:
 
 	// 全局热键入口：已打开就关掉，否则以鼠标为中心展开
 	static void toggle();
+	// 启动后预热一次：提前把首次呼出要读的数据库 / 历史索引 / 首屏条目热进内存与系统缓存
+	static void warmupOnce();
 	static void closeIfOpenUnlessPinned();
 	static bool isOpen();
 	// 后台自动识别更新了某条的隐藏搜索标签：面板开着就刷新该条，关着只靠数据库。
@@ -92,8 +94,8 @@ private:
 	// 只有「文字条目附带一张图」才有分区，其余条目一律按整体处理。
 	bool CopyItemPart(const Entry& item, int part);
 	bool PinItem(const Entry& item);
-	bool CopyShown(int shownIndex);
-	bool CopyShownPart(int shownIndex, int part);
+	bool CopyShown(int shownIndex, bool flash = true);
+	bool CopyShownPart(int shownIndex, int part, bool flash = true);
 	// 单击卡片内容输出（复制/粘贴）后：先让绿描边提示完整显示，再收起面板。
 	// 固定面板（pinned_）不参与这个自动关闭。
 	void ScheduleOutputClose();
@@ -103,7 +105,7 @@ private:
 	// 随后后台再补粘另一部分（secondPart：1 = 文字，2 = 图片）。
 	// 有些接收端一次粘贴只认图片或只认文字，分开两次粘两边都能收到。
 	void BeginPaste(int secondShown = -1, std::vector<int> secondParts = {});
-	void PasteShown(int shownIndex);
+	void PasteShown(int shownIndex, bool flash = true);
 	void PasteShownPart(int shownIndex, int part);
 	void PasteText(const std::wstring& text, int shownIndex, int lineIndex);   // 色值卡：点 HEX/RGB 那一行，输出对应格式
 	// 卡片内容的点击入口：单击输出模式下直接输出；双击输出模式下判断双击输出还是单击切换临时预览。
@@ -224,9 +226,16 @@ private:
 
 	// —— 交互 ——
 	void SetQuery(const std::wstring& query);
+	// 搜索框与右侧清除按钮的显隐保持同步（分类弹窗/标签编辑/设置页会临时收起搜索框）。
+	void SetSearchVisible(bool visible);
+	void SyncSearchClearVisibility();
 	// 搜索防抖到点时真正执行查询；回车 / 点击卡片前也会先调一次，保证用的是最新关键词
 	void FlushPendingQuery();
 	void MoveSelection(int delta);
+	// 方向键 / Home / End 选中的条目：显示绿色描边并启动自动退出定时器。
+	void SetKeyboardSelection(int index);
+	// 退出键盘选中。restoreHover=true 时把选中项交还给鼠标当前悬停的卡片。
+	void ClearKeyboardSelection(bool restoreHover);
 	void EnsureSelectionVisible();
 	void ScrollBy(float delta);
 	void UpdateHover(POINT pos);
@@ -263,6 +272,9 @@ private:
 	unsigned long long uid_{ 0 };
 	Ling::Canvas* canvas_{ nullptr };
 	Ling::TextBox* search_{ nullptr };
+	Ling::Button* searchClear_{ nullptr };
+	bool searchShown_{ true };
+	float searchClearRightPad_{ -1.f };
 	Ling::Node* managerGhost_{ nullptr };
 	Ling::Label* managerGhostLabel_{ nullptr };
 	float managerGhostW_{ 0.f };
@@ -449,6 +461,7 @@ private:
 	float fadeValue_{ 1.f };         // 根 Visual 的不透明度 0..1
 	bool pendingRestoreFocus_{ false };   // 淡出结束后要不要把焦点还给原窗口
 	int copiedShown_{ -1 };           // 刚复制过的行（绿描边，1.2s 后清掉）
+	bool keyboardSelActive_{ false }; // 方向键选中（绿色实心描边；闲置后自动退出）
 	int hoverAction_{ 0 };            // 0 无 / 1 复制 / 2 收藏 / 3 置顶 / 4 删除
 	int hoverChip_{ -1 };
 	// 分类胶囊横向滚动（「全部」固定不动，其余可滚）
@@ -503,6 +516,9 @@ private:
 	// 极短的 onBlur 豁免，避免面板跟着被收掉。
 	ULONGLONG suppressBlurUntil_{ 0 };
 	HWND prevForeground_{ nullptr };
+	// 呼出前实际拥有键盘焦点的子窗口（浏览器输入框通常是 Chrome_RenderWidgetHostHWND）。
+	// 只记顶层窗口时，恢复焦点后 Ctrl+V 可能落到地址栏/菜单而不是原来的输入框。
+	HWND prevFocus_{ nullptr };
 	bool consumedKey_[256]{};
 	// 面板自己的低级键盘钩子里按事件流维护的修饰键状态（MOD_*）：
 	// 不能再用 GetAsyncKeyState——带 Win 的组合键会被全局热键钩子先吞掉 Win 按下，

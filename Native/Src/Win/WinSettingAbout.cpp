@@ -811,6 +811,20 @@ void WinSettingAbout::showCommunityTip(Ling::Button* btn)
 			ShellExecuteW(nullptr, L"open", kCommunityChannelUrl, nullptr, nullptr, SW_SHOWNORMAL);
 		});
 	});
+
+	// 后台自动检查已发现新版本：进入关于页直接展示，不用再手动检查一次
+	if (const auto pending = Update::pendingVersion(); !pending.empty()) {
+		const auto remote = parseVersionTag(pending);
+		const auto local = Util::getAppVersion();
+		if (remote > local) {
+			appChecked_ = true;
+			appOk_ = true;
+			appUpdate_ = true;
+			rackChecked_ = !Update::rackLatestVersion().empty();
+			rackUpdate_ = rackChecked_ && Update::rackUpdateAvailable();
+			renderCheckResult();
+		}
+	}
 }
 
 void WinSettingAbout::layout()

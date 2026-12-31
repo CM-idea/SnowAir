@@ -20,6 +20,7 @@
 #include "CursorImage.h"
 #include "MagLens.h"
 #include "ClipboardPlacement.h"
+#include "McpServer.h"
 #include <shobjidl.h>
 #include <commdlg.h>
 #include <cmath>
@@ -520,6 +521,14 @@ WinSettingFeatures::WinSettingFeatures(Ling::WinBase* parent) : Ling::Node(paren
 	});
 	timerTok_ = win->onTimer.add([this](UINT id) {
 		if (id == kPreviewTimerId) updatePreviewFrame();
+		else if (id == kMcpCopyTimerId) {
+			win->killTimer(kMcpCopyTimerId);
+			if (mcpCopyBtn_) {
+				mcpCopyBtn_->setText(Lang::get(L"setting.mcpCopyConfig"));
+				mcpCopyBtn_->setColor(SettingTheme::mutedForeground);
+				mcpCopyBtn_->setHoverColor(SettingTheme::foreground);
+			}
+		}
 	});
 }
 
@@ -527,13 +536,14 @@ WinSettingFeatures::~WinSettingFeatures()
 {
 	SettingUi::closePopup(win);
 	SettingUi::closeColorPicker(win);
-	MagLens::get().hide();
+	if (!FeatureDemo::isShowing()) MagLens::get().hide();
 	restorePreviewCursor();
 	if (!win) return;
 	win->onMouseMove.remove(mouseMoveTok);
 	win->onMouseDown.remove(mouseDownTok_);
 	win->onTimer.remove(timerTok_);
 	win->killTimer(kPreviewTimerId);
+	win->killTimer(kMcpCopyTimerId);
 	if (previewCanvas_) {
 		if (win->body) win->body->removeChild(previewCanvas_);
 		previewCanvas_ = nullptr;
@@ -604,6 +614,21 @@ void WinSettingFeatures::updatePreviewDot(const POINT& pos, bool on)
 //   线条跟随 → 记录最近一段光标位置，画一条会变短、渐隐的笔迹
 void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 {
+	// 功能演示的鼠标效果宿主是唯一的全屏效果绘制者：设置页的悬停预览不能再
+	// 抢占 MagLens / 系统光标的显示与置顶权，否则镜头会在「预览显示 → 演示宿主
+	// 收回 → 预览再显示」之间来回闪，且鼠标一到卡片上就会被预览逻辑藏掉。
+	if (FeatureDemo::isShowing()) {
+		restorePreviewCursor();
+		const bool wasActive = previewHoverOn_ || !previewTrail_.points.empty()
+			|| !previewClicks_.empty();
+		previewHoverOn_ = false;
+		previewTrail_ = {};
+		previewClicks_.clear();
+		updatePreviewDot(pos, false);
+		if (wasActive) paintPreview();
+		stopPreviewTimerIfIdle();
+		return;
+	}
 	// 鼠标离开窗口：如果正在「光标放大」预览，立刻把系统光标放回来，
 	// 否则用户移出窗口后会有最多 320ms 看不到光标。
 	if (pos.x == INT_MAX || pos.y == INT_MAX) {
@@ -692,6 +717,8 @@ void WinSettingFeatures::updatePreviewOnMouseMove(const POINT& pos)
 // 单击「鼠标单击效果」行左侧（标题/空白处）直接预览该效果；点右侧下拉只是选值。
 void WinSettingFeatures::updatePreviewOnMouseDown(const POINT& pos)
 {
+	// 功能演示期间单击效果由演示宿主统一处理，设置页不重复绘制/重复隐藏光标。
+	if (FeatureDemo::isShowing()) return;
 	auto* s = Setting::get();
 	if (!s || tabIndex != 1) return;
 	if (!clickPreviewArea_ || !clickPreviewArea_->isPosIn(pos)) return;
@@ -793,6 +820,16 @@ void WinSettingFeatures::stopPreviewTimerIfIdle()
 
 void WinSettingFeatures::updatePreviewFrame()
 {
+	if (FeatureDemo::isShowing()) {
+		restorePreviewCursor();
+		if (previewDotVisual_) previewDotVisual_.IsVisible(false);
+		previewHoverOn_ = false;
+		previewTrail_ = {};
+		previewClicks_.clear();
+		paintPreview();
+		stopPreviewTimerIfIdle();
+		return;
+	}
 	const ULONGLONG now = GetTickCount64();
 	const int64_t nowMs = (int64_t)now;
 	// 只在整条轨迹过期时清空：刚采到 1 个点时 visible 仍是 false，
@@ -976,7 +1013,7 @@ void WinSettingFeatures::showTab(int index)
 {
 	if (index < 0 || index >= (int)tabs.size()) return;
 	// 切页时收起上一个 Tab 的预览（尤其线条/波纹还没走完的动画）
-	MagLens::get().hide();
+	if (!FeatureDemo::isShowing()) MagLens::get().hide();
 	restorePreviewCursor();
 	if (previewDotVisual_) previewDotVisual_.IsVisible(false);
 	previewHoverOn_ = false;
@@ -1011,7 +1048,7 @@ void WinSettingFeatures::rebuildTab(int index)
 {
 	if (index < 0 || index >= (int)tabs.size() || !tabs[index]) return;
 	// 重建会销毁行节点：预览触发区/动画先全部收掉，避免旧指针和新状态残留
-	MagLens::get().hide();
+	if (!FeatureDemo::isShowing()) MagLens::get().hide();
 	restorePreviewCursor();
 	previewHoverOn_ = false;
 	previewHoverPt_ = POINT{ -1, -1 };
@@ -1207,10 +1244,32 @@ void WinSettingFeatures::buildBasic(Ling::Node* p)
 			Lang::get(L"setting.pinWheelActionTip"));
 		SettingUi::toggleRow(g, Lang::get(L"setting.pinAutoFit"), s->getPinAutoFit(),
 			[](bool on) { Setting::get()->setPinAutoFit(on); }, true);
+		// 展示顺序：切换缩略图 / 关闭并复制贴图 / 关闭贴图 / 销毁贴图。
+		// 向下拉传入的是展示下标，写回配置时换成稳定的动作值（老配置 1=关闭、2=销毁 不受影响）。
+		static constexpr Setting::PinDoubleClickAction kPinDoubleActions[] = {
+			Setting::PinDoubleClickAction::ToggleThumbnail,
+			Setting::PinDoubleClickAction::CopyAndClose,
+			Setting::PinDoubleClickAction::Close,
+			Setting::PinDoubleClickAction::Destroy,
+		};
+		constexpr int kPinDoubleActionCount =
+			(int)(sizeof(kPinDoubleActions) / sizeof(kPinDoubleActions[0]));
+		const int pinDoubleSaved = s->getPinDoubleClickAction();
+		int pinDoubleCurrent = 0;
+		for (int i = 0; i < kPinDoubleActionCount; i++) {
+			if ((int)kPinDoubleActions[i] == pinDoubleSaved) {
+				pinDoubleCurrent = i;
+				break;
+			}
+		}
 		SettingUi::selectRow(g, Lang::get(L"setting.pinDoubleClick"),
-			{ Lang::get(L"setting.pinDoubleThumb"), Lang::get(L"setting.pinDoubleClose"),
-			  Lang::get(L"setting.pinDoubleDestroy") }, s->getPinDoubleClickAction(),
-			[](int i, const std::wstring&) { Setting::get()->setPinDoubleClickAction(i); }, true);
+			{ Lang::get(L"setting.pinDoubleThumb"), Lang::get(L"setting.pinDoubleCopyClose"),
+			  Lang::get(L"setting.pinDoubleClose"), Lang::get(L"setting.pinDoubleDestroy") },
+			pinDoubleCurrent,
+			[](int i, const std::wstring&) {
+				if (i >= 0 && i < kPinDoubleActionCount)
+					Setting::get()->setPinDoubleClickAction((int)kPinDoubleActions[i]);
+			}, true);
 		SettingUi::grid2Cells(g);
 	}
 
@@ -1333,13 +1392,23 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 		[](int i, const std::wstring&) { Setting::get()->setEncodeSpeed(i); }, true);
 	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecHwAccel"), s->getHwAccel(),
 		[](bool on) { Setting::get()->setHwAccel(on); }, true);
-	// 「记录操作按键」：位置可选 视窗左侧 / 视窗右侧 / 无（无 = 关闭，默认）。
+	// 「记录操作按键」：位置可选 视窗左侧 / 视窗右侧 / 视窗中心（底部中心）/ 无（无 = 关闭，默认）。
+	// 配置值兼容旧版：0 左、1 右、2 无；新增的底部中心使用 3，下拉选项顺序单独映射。
 	// 显示与分体式绘制见 WinCap::paintKeyOverlay
+	const int overlayPos = s->getKeyOverlayPos();
+	const int overlayChoice = overlayPos == Setting::kKeyOverlayLeft ? 0
+		: overlayPos == Setting::kKeyOverlayRight ? 1
+		: overlayPos == Setting::kKeyOverlayCenter ? 2 : 3;
 	SettingUi::selectRow(g, Lang::get(L"setting.fnRecKeystrokes"), L"",
 		{ Lang::get(L"setting.fnRecKeyOverlayLeft"), Lang::get(L"setting.fnRecKeyOverlayRight"),
-		  Lang::get(L"setting.fnRecKeyOverlayNone") },
-		std::clamp(s->getKeyOverlayPos(), 0, 2),
-		[](int i, const std::wstring&) { Setting::get()->setKeyOverlayPos(i); }, true,
+		  Lang::get(L"setting.fnRecKeyOverlayCenter"), Lang::get(L"setting.fnRecKeyOverlayNone") },
+		overlayChoice,
+		[](int i, const std::wstring&) {
+			Setting::get()->setKeyOverlayPos(i == 0 ? Setting::kKeyOverlayLeft
+				: i == 1 ? Setting::kKeyOverlayRight
+				: i == 2 ? Setting::kKeyOverlayCenter
+				: Setting::kKeyOverlayNone);
+		}, true,
 		Lang::get(L"setting.fnRecKeystrokesTip"));
 	// 录屏默认开启鼠标穿透（开录即穿，录制中可临时开关）
 	SettingUi::toggleRow(g, Lang::get(L"setting.fnRecMousePierce"), L"", s->getRecordDefaultPierce(),
@@ -1373,8 +1442,11 @@ void WinSettingFeatures::buildRecord(Ling::Node* p)
 				Setting::get()->setMouseTrailEffect(trailEffectFromIndex(i));
 				// 录制中用快捷键临时叠加的镜头：下拉一改就作废，按新选择来
 				if (auto* cap = WinCap::get()) cap->onTrailEffectChanged();
+				// 功能演示的鼠标效果宿主也要立刻按新设置刷新（否则之前的临时
+				// 放大镜开关会压住新选择，出现“选了局部放大却不马上出现”）。
+				if (auto* fx = WinCap::effectsHost()) fx->onTrailEffectChanged();
 				updateSwatchVisibility();
-				MagLens::get().hide();
+				if (!FeatureDemo::isShowing()) MagLens::get().hide();
 			});
 		// 与其他设置统一宽度；色块在左侧，半栏仍放得下
 		ddl->setWidth(SettingTheme::dropdownWidth);
@@ -1537,6 +1609,8 @@ void WinSettingFeatures::buildOutput(Ling::Node* p)
 void WinSettingFeatures::buildRecognize(Ling::Node* p)
 {
 	auto* s = Setting::get();
+	mcpCopyBtn_ = nullptr;
+	win->killTimer(kMcpCopyTimerId);
 	// 只列已装好的离线档位。旧包仍可加载（isInstalled 口径和原识别模型下拉一致）。
 	std::vector<OcrPackVariant> installed;
 	for (int i = 0; i < OcrPack::kCount; ++i) {
@@ -1591,17 +1665,9 @@ void WinSettingFeatures::buildRecognize(Ling::Node* p)
 		[](int i, const std::wstring&) { Setting::get()->setOcrResultMode(i); }, true);
 
 	// 第二行：翻译服务 | 字典模式
-	struct ServiceItem { const wchar_t* id; const wchar_t* labKey; };
-	const ServiceItem services[] = {
-		{ L"youdao",    L"setting.fnTransYoudao" },
-		{ L"baidu",     L"setting.fnTransBaidu" },
-		{ L"index",     L"setting.fnTransIndex" },
-		{ L"microsoft", L"setting.fnTransMs" },
-		{ L"google",    L"setting.fnTransGoogle" },
-		{ L"offline",   L"setting.fnTransOffline" },
-	};
 	std::vector<std::wstring> svcLabs, svcIds;
-	for (auto& it : services) {
+	for (int i = 0; i < kTranslateProviderCount; i++) {
+		const auto& it = kTranslateProviders[i];
 		svcLabs.push_back(Lang::get(it.labKey));
 		svcIds.push_back(it.id);
 	}
@@ -1630,12 +1696,42 @@ void WinSettingFeatures::buildRecognize(Ling::Node* p)
 		s->getQuickTranslateNewSession(),
 		[](bool on) { Setting::get()->setQuickTranslateNewSession(on); }, true);
 
-	// 第四行：自动复制结果（默认开）—— 单列不拉满整行。
+	// 第四行：自动复制结果（左）| MCP 服务（右）
 	auto* row4 = halfRow(p);
 	SettingUi::toggleRow(halfCol(row4, false), Lang::get(L"setting.ocrAutoCopyResult"), L"",
 		s->getOcrAutoCopyResult(),
 		[](bool on) { Setting::get()->setOcrAutoCopyResult(on); }, true,
 		Lang::get(L"setting.ocrAutoCopyResultTip"));
+
+	// MCP 服务（本机 stdio，由 AI 客户端拉起；不监听网络）。
+	// 「复制 MCP 配置」按钮放在开关左侧，且只在 MCP 打开时显示。
+	bool mcpOn = s->getMcpEnabled();
+	auto mcpRow = SettingUi::optionRow(halfCol(row4, true), Lang::get(L"setting.mcpEnabled"), L"",
+		true, SettingUi::kToggleH, Lang::get(L"setting.mcpTip"));
+	auto* mcpCopyBtn = SettingUi::btnGhost(mcpRow.ctrlBox, Lang::get(L"setting.mcpCopyConfig"), [this]() {
+		if (!McpServer::CopyTextToClipboard(McpServer::ClientConfigJson()) || !mcpCopyBtn_) return;
+		if (auto* st = Setting::get()) st->markOwnClipboardWrite();
+		// 按钮自身反馈：文案改「复制成功」并短暂变绿（连同悬停色，点击后鼠标还停在按钮上）
+		mcpCopyBtn_->setText(Lang::get(L"setting.mcpCopied"));
+		mcpCopyBtn_->setColor(SettingTheme::accentGreen);
+		mcpCopyBtn_->setHoverColor(SettingTheme::accentGreen);
+		win->killTimer(kMcpCopyTimerId);
+		win->setTimer(kMcpCopyFlashMs, kMcpCopyTimerId);
+	});
+	mcpCopyBtn_ = mcpCopyBtn;
+	// 无边框次要操作：默认灰字，悬停才变亮（白）
+	mcpCopyBtn->setColor(SettingTheme::mutedForeground);
+	mcpCopyBtn->setHoverColor(SettingTheme::foreground);
+	mcpCopyBtn->setMarginRight(SettingTheme::sp2);
+	mcpCopyBtn->setVisible(mcpOn);
+	auto* mcpSwitch = mcpRow.ctrlBox->makeChild<Ling::Button>();
+	SettingUi::styleToggle(mcpSwitch, mcpOn);
+	mcpSwitch->onClick.add([mcpSwitch, mcpCopyBtn, mcpOn](Ling::Button*) mutable {
+		mcpOn = !mcpOn;
+		SettingUi::styleToggle(mcpSwitch, mcpOn);
+		if (auto* st = Setting::get()) st->setMcpEnabled(mcpOn);
+		mcpCopyBtn->setVisible(mcpOn);
+	});
 }
 
 
@@ -2052,7 +2148,7 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		if (!keyCol->children.empty()) keyCol->children.front()->setMarginBottom(0.f);
 	}
 
-	// 最后一行只放左半栏：截图回溯（与鼠标状态模拟互换位置，不拉成整行）
+	// 最后一行两栏：截图回溯在左；安装了功能演示插件时，右栏同一行并排【功能演示】。
 	{
 		auto* rowTrail = halfRow(p);
 		rowTrail->setMarginTop(SettingTheme::optionGap);
@@ -2137,5 +2233,19 @@ void WinSettingFeatures::buildOther(Ling::Node* p)
 		*ddlHolder = ddl;
 		ddl->setWidth(SettingTheme::dropdownWidth);
 		ddl->setFlexShrink(0.f);
+		// 截图回溯占左栏；有功能演示插件时，右栏直接放【功能演示】开关，构成同一行两栏。
+		if (FeatureDemo::pluginAvailable()) {
+			auto rDemo = SettingUi::optionRow(halfCol(rowTrail, true), L"功能演示", L"", true,
+				SettingUi::kToggleH, L"打开后在全局热键中设置“功能演示”；演示期间用热键启动的截图（含长截图）、录屏与演示画布只模拟界面，不产生实际输出；贴图、快捷浮窗、图片编辑器等独立功能照常真实执行。");
+			rDemo.row->setMarginBottom(0.f);
+			auto* sw = rDemo.ctrlBox->makeChild<Ling::Button>();
+			SettingUi::styleToggle(sw, Setting::get()->getFeatureDemoEnabled());
+			sw->onClick.add([this, sw](Ling::Button*) {
+				const bool next = !Setting::get()->getFeatureDemoEnabled();
+				FeatureDemo::setEnabled(next);
+				SettingUi::styleToggle(sw, next);
+				this->syncRestoreState();
+			});
+		}
 	}
 }

@@ -84,7 +84,9 @@ namespace ShapeLink
 	void bindAtEndpoint(AnnotHost* win, ArrowPolyState& poly, bool start, float x, float y)
 	{
 		ArrowLink& link = start ? poly.linkStart : poly.linkEnd;
-		bindTo(link, pickTarget(win, x, y), x, y);
+		// 连线不再由"箭头落点压在矩形里"自动产生；只有从矩形二次选中后的控点拖出箭头时，
+		// 宿主才通过 pendingLinkSource 显式指定起点要绑定的矩形。
+		bindTo(link, start ? win->pendingLinkSource : nullptr, x, y);
 		place(link, start, poly);
 	}
 

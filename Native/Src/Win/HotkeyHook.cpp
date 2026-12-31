@@ -7,6 +7,12 @@ namespace
 	constexpr const wchar_t* kHookClass{ L"SnowAirHotkeyHook" };
 	constexpr UINT kMsgFire{ WM_APP + 0x422 };
 	constexpr UINT kMsgCapture{ WM_APP + 0x423 };
+	constexpr UINT kModifierMask{ MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN };
+	// 低级钩子重装的节奏。Windows 按「最后安装的先调用」排序，所以前台切换后的一小段时间
+	// 要高频重装（和抢占型工具在焦点落定后补装钩子的窗口对齐），其余时间低频兜底即可。
+	constexpr UINT kRearmPeriodMs{ 100 };
+	constexpr UINT kRearmSettleMs{ 25 };
+	constexpr ULONGLONG kRearmSettleWindowMs{ 800 };
 
 	// 钩子线程独占的可变状态（mods/key/按键边沿）。回调不放这里 —— 回调由 UI 线程持有，
 	// 避免钩子线程与 UI 线程同时碰同一个对象。
@@ -18,6 +24,9 @@ namespace
 		bool scoped{ false };
 		// 「会话临时绑定」（Scope::Global 的系统按键）：命中后问一次 g_sessionAllow
 		bool sessionScoped{ false };
+		// 全局热键与 RegisterHotKey 口径一致：修饰键必须完全一致（多按一个不算命中）。
+		// 会话 / 窗口绑定沿用「修饰键齐备即可」的旧语义。
+		bool exactMods{ false };
 		bool keyDown{ false };    // 主键已按下：长按只触发一次
 		bool swallowUp{ false };  // 这一次抬起也需要消费
 		// 纯修饰键绑定：连续按两次才触发（不吞键，避免破坏 Ctrl+C 等组合）
@@ -50,15 +59,13 @@ namespace
 	bool g_winUsed{ false };      // 只在 Deferred 下有意义：这次 Win 期间命中了我们的组合
 	HHOOK g_hook{ nullptr };
 	bool g_hookOk{ false };
+	// 钩子线程独占：重装定时器与「高频落定窗口」的截止时刻（GetTickCount64）。
+	UINT_PTR g_rearmTimer{ 0 };
+	ULONGLONG g_settleUntil{ 0 };
 	UINT g_liveMods{ 0 };             // 当前物理按下的修饰键
 	std::vector<HookBinding> g_bindings;
 	// 回调表：只在 UI 线程读（hookWndProc），setBindings 里一次性整体替换
 	std::vector<std::function<void()>> g_callbacks;
-	// 只补掩码、不吞键的绑定：RegisterHotKey 注册成功的组合，主键在系统热键分发阶段
-	// 就被消费，钩子的「吞键」分支走不到；这里在物理按下时补一个掩码键，
-	// 让全局热键（注册型 / 兜底型 / 系统按键）走同一套输入法切换防护。
-	std::vector<std::wstring> g_maskChords;
-	std::vector<HookBinding> g_masks;
 	// 「窗口内按键」：会话窗口的无修饰键命令键（`、1~9、W/Q/F…）。中文输入法直接吃掉这些键，
 	// 窗口拿不到 WM_KEYDOWN，只能回到钩子上按物理键位判定；g_windowAllow 决定这一刻让不让吞。
 	std::vector<HotkeyHook::Binding> g_window;
@@ -263,22 +270,6 @@ namespace
 		if (!up) {
 			for (auto& b : g_bindings) if (b.doubleTap) b.tapArmed = false;
 		}
-		// 注册型热键的掩码：主键由系统热键消费，这里只补掩码、不吞键。
-		// 按下补一次（长按不重复），抬起复位。
-		if (!up) {
-			for (auto& m : g_masks) {
-				if (m.key != kb->vkCode) continue;
-				if ((g_liveMods & m.mods) != m.mods) continue;
-				if (m.keyDown) break;
-				m.keyDown = true;
-				if ((g_liveMods & MOD_SHIFT) && (g_liveMods & (MOD_CONTROL | MOD_ALT)))
-					injectMaskKey();
-				break;
-			}
-		}
-		else {
-			for (auto& m : g_masks) if (m.key == kb->vkCode) m.keyDown = false;
-		}
 		// 扣着 Win 时来了别的键：先看它是不是我们的 Win 组合。
 		// 命中 → 交给下面的绑定匹配（它会吞主键），并标记"这次 Win 已用掉"；
 		// 没命中 → 立刻把 Win 补发回去再放行，Win+E 这类系统组合不受影响。
@@ -310,8 +301,10 @@ namespace
 			// 窗口内按键：会话窗口不在前台、或正在输入文字时当作没有这条绑定 —— 按键原样放行
 			if (b.scoped && !(g_windowAllow && g_windowAllow())) continue;
 			if (!up) {
-				// 按下：要求修饰键齐备
-				if ((g_liveMods & b.mods) != b.mods) continue;
+				// 按下：全局热键要求修饰键与注册口径完全一致（F1 不能把 Shift+F1 也吞掉），
+				// 会话 / 窗口绑定沿用「mods 齐备即可」。
+				const UINT mods = g_liveMods & kModifierMask;
+				if (b.exactMods ? mods != b.mods : (mods & b.mods) != b.mods) continue;
 				// 按住不放：这一次只吞掉重复，不再触发（长按一次只算一次）
 				if (b.keyDown) { swallowed = true; break; }
 				// 没人接这一枪（消息窗已销毁 / 投递失败）：**别吞键**。
@@ -344,28 +337,82 @@ namespace
 		return swallowed ? 1 : CallNextHookEx(nullptr, code, wp, lp);
 	}
 
+	// 装一个新钩子、再卸掉旧的：新钩子成功后才动旧的，安装失败时原钩子仍在。
+	// 两次调用都在钩子线程内，期间线程不在消息泵里，不会有按键回调插进来。
+	bool renewHook()
+	{
+		HHOOK next = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
+		if (!next) return false;
+		HHOOK old = g_hook;
+		g_hook = next;
+		g_hookOk = true;
+		if (old) UnhookWindowsHookEx(old);
+		return true;
+	}
+
+	void setRearmTimer(UINT ms)
+	{
+		if (g_rearmTimer) {
+			KillTimer(nullptr, g_rearmTimer);
+			g_rearmTimer = 0;
+		}
+		g_rearmTimer = SetTimer(nullptr, 0, ms, nullptr);
+	}
+
+	// 前台切换事件由钩子线程自己的消息泵分发过来：立刻重装一次，并把节奏切到高频。
+	// 抢占型工具通常会在焦点落定后补装钩子，这段时间我们跟着重装才能排回链头。
+	void CALLBACK onForegroundRearm(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
+	{
+		g_settleUntil = GetTickCount64() + kRearmSettleWindowMs;
+		renewHook();
+		setRearmTimer(kRearmSettleMs);
+	}
+
 	DWORD WINAPI hookThread(LPVOID)
 	{
 		// 先把消息队列建出来，PostThreadMessage(WM_QUIT) 才不会失败
 		MSG msg{};
 		PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-		HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
-		g_hook = hook;
-		g_hookOk = hook != nullptr;
 		// 本线程装的是哪一代：之后它 Post 的每一条 kMsgFire 都带这个代号
 		t_gen = g_generation.load(std::memory_order_relaxed);
+		g_hook = nullptr;
+		g_hookOk = false;
+		if (!renewHook()) {
+			if (g_ready) SetEvent(g_ready);
+			return 0;
+		}
+		// 前台切换通知：用来在别人重装钩子之后及时把我们的钩子再排到链头。
+		// 自己进程的窗口激活也要算（会话窗口前置时别的工具同样会重装钩子来抢链头）。
+		const HWINEVENTHOOK fgEvent = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+			nullptr, onForegroundRearm, 0, 0, WINEVENT_OUTOFCONTEXT);
+		// 启动后也先高频落定一小会儿：同机另一个工具可能恰好在这时后启动
+		g_settleUntil = GetTickCount64() + kRearmSettleWindowMs;
+		setRearmTimer(kRearmSettleMs);
 		if (g_ready) SetEvent(g_ready);
-		if (!hook) return 0;
 		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+			if (msg.message == WM_TIMER && msg.hwnd == nullptr && (UINT_PTR)msg.wParam == g_rearmTimer) {
+				renewHook();
+				const bool settling = GetTickCount64() < g_settleUntil;
+				setRearmTimer(settling ? kRearmSettleMs : kRearmPeriodMs);
+				continue;
+			}
 			TranslateMessage(&msg);
 			DispatchMessageW(&msg);
 		}
+		if (g_rearmTimer) {
+			KillTimer(nullptr, g_rearmTimer);
+			g_rearmTimer = 0;
+		}
+		if (fgEvent) UnhookWinEvent(fgEvent);
 		// 只卸载**自身安装的钩子**。此前这里写的是 UnhookWindowsHookEx(g_hook)：
 		// 万一本线程退出慢了（WaitForSingleObject 超时后 UI 线程已经重建了新钩子），
 		// 它会把新一轮的钩子一并拆除 —— 表现为热键突然全部失效，且 g_thread 仍然存在，
 		// 再也不会重装。现在只卸载自身安装的钩子，不会影响其他钩子。
-		UnhookWindowsHookEx(hook);
-		if (g_hook == hook) g_hook = nullptr;
+		if (g_hook) {
+			UnhookWindowsHookEx(g_hook);
+			g_hook = nullptr;
+		}
+		g_hookOk = false;
 		return 0;
 	}
 
@@ -453,10 +500,11 @@ namespace
 		std::vector<HookBinding> parsed;
 		std::vector<std::function<void()>> callbacks;
 		auto add = [&](const std::vector<HotkeyHook::Binding>& src, bool scoped,
-			bool sessionScoped = false) {
+			bool sessionScoped = false, bool exactMods = false) {
 			for (const auto& b : src) {
 				HookBinding hb;
 				if (!parseChord(b.chord, hb.mods, hb.key)) continue;
+				hb.exactMods = exactMods;
 				hb.doubleTap = hb.key == 0
 					&& (hb.mods == MOD_CONTROL || hb.mods == MOD_ALT || hb.mods == MOD_SHIFT);
 				hb.scoped = scoped;
@@ -469,16 +517,8 @@ namespace
 		add(g_window, true);
 		// 会话绑定在前：录屏时的 F1 必须先归"开始/暂停录制"，不能被全局热键的"区域截图"截走
 		add(g_session, false, true);
-		add(g_main, false);
-		// 掩码绑定只参与"补掩码"，不参与派发/吞键；先解析，供 hookProc 用
-		g_masks.clear();
-		for (const auto& chord : g_maskChords) {
-			HookBinding hb;
-			if (!parseChord(chord, hb.mods, hb.key) || hb.key == 0) continue;
-			g_masks.push_back(hb);
-		}
-		// 没有动作绑定、但有掩码绑定：钩子仍要装（只补掩码、不吞键）
-		if (parsed.empty() && g_masks.empty()) return;
+		add(g_main, false, false, true);
+		if (parsed.empty()) return;
 
 		g_liveMods = 0;
 		// 先换代、再换表：这时若上一轮的钩子线程还活着，它下一次按键就会看到代号不符、
@@ -519,14 +559,8 @@ namespace HotkeyHook
 		g_winDeferredOn.store(on, std::memory_order_relaxed);
 	}
 
-	void setMaskBindings(std::vector<std::wstring> chords)
-	{
-		// 只保存；下一次 installMerged（setBindings / setSessionBindings）统一解析
-		g_maskChords = std::move(chords);
-	}
-
-	// RegisterHotKey 路径：主键在系统热键分发阶段就被消费，低级钩子那份掩码逻辑走不到。
-	// 收到 WM_HOTKEY 时修饰键通常还按着，这里补一个掩码键，避免松手切输入法。
+	// 备用路径：钩子不可用时由系统 RegisterHotKey 直接分发 WM_HOTKEY，主键在钩子看到之前
+	// 就被系统消费了。收到 WM_HOTKEY 时修饰键通常还按着，这里补一个掩码键，避免松手切输入法。
 	// 可在任意线程调用；只有 Shift + Ctrl/Alt 同时按着才发。
 	void maskLangToggle()
 	{
@@ -574,11 +608,6 @@ namespace HotkeyHook
 		}
 	}
 
-	bool installed()
-	{
-		return g_thread != nullptr;
-	}
-
 	bool consumeInjectedKey(UINT vk)
 	{
 		if (vk >= 256) return false;
@@ -610,8 +639,4 @@ namespace HotkeyHook
 		if (g_thread && g_bindings.empty()) uninstall();
 	}
 
-	bool capturing()
-	{
-		return g_capturing.load(std::memory_order_relaxed);
-	}
 }

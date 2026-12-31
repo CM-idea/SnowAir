@@ -51,8 +51,14 @@ public:
 	void startScanPending();
 	// 收掉等待期的扫描线与循环扫框（识别失败、不再等待时用）
 	void stopScanWait();
-	void showBanner(const std::wstring& msg, bool error);
+	// autoHideMs > 0：提示条在指定毫秒后自动收起；0 = 一直显示到结果更新/面板重建。
+	// 定时器由 showBanner / clearBanner 自己管理，调用方不用再单独 setTimer。
+	void showBanner(const std::wstring& msg, bool error, UINT autoHideMs = 0);
 	void clearBanner();
+	// 短提示（复制成功、贴图文本层）的统一停留时长
+	static constexpr UINT kBannerHintMs{ 2600 };
+	// 部分行翻译失败提示：更快收起，避免遮挡译文内容
+	static constexpr UINT kPartialBannerHintMs{ 1000 };
 	bool translateMode() const { return translateMode_; }
 	const OcrResult& result() const { return result_; }
 	// 选区原图（BGRA）。翻译模式先建面板、后识别，识别直接复用这份像素，省掉再留一份。
@@ -181,7 +187,6 @@ private:
 	static constexpr float kScanSweepMs{ 300.f };
 	// 贴图叠加的透明文本层：识别完成后给一条短提示，过几秒自动收起
 	static constexpr UINT kHintTimerId{ 0x5400 };
-	static constexpr UINT kHintMs{ 2600 };
 	// 结果栏长按看原图
 	static constexpr UINT kLongPressTimerId{ 0x5500 };
 	static constexpr UINT kLongPressMs{ 250 };

@@ -22,6 +22,7 @@ struct RecordFinishResult
 {
 	std::wstring path;      // 有效成片的临时文件路径；失败 / 取消时为空
 	bool failed{ false };
+	bool simulated{ false }; // 功能演示的假录屏：没有写出任何文件
 };
 using RecordFinishCallback = std::function<void(const RecordFinishResult&)>;
 // 屏幕录制。区域已经由 WinCap 定好了，所以它不是窗口，只管工具条和编码线程。
@@ -52,8 +53,10 @@ public:
 	void setLocalMagnifierZoom(float zoom);
 	// 单击层独立排除捕获后，把同一批动画状态同步给采集线程，在放大镜之后合成
 	void syncClickOverlay();
-	void startMp4(bool useSpeaker, bool useMic);
-	void startGif();
+	// 同一时间只允许一套录屏运行（含后台收尾）：已有录制未完全结束时返回 false。
+	static bool hasActiveRecording();
+	bool startMp4(bool useSpeaker, bool useMic);
+	bool startGif();
 	// 先给采集线程发收工信号（幂等）：UI 收框/收工具栏的同时它就结束等拍，不再多抓一帧。
 	void requestStop();
 	// 录制中选区被挪动：把「相对开录时的平移量」交给采集线程，让录出来的画面跟着选区走
@@ -102,4 +105,5 @@ private:
 	std::shared_ptr<LensScene::Tap> lensTap_;
 	std::shared_ptr<std::jthread> captureThread;
 	bool paused{ false };
+	bool simulated_{ false };
 };

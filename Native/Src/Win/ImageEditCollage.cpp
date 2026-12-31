@@ -3470,6 +3470,11 @@ void ImageEditCollage::onMouseDown(POINT pos, bool right)
         return;
     }
     if (!isPosIn(pos)) return;
+    // 手写笔笔尾橡皮：不要求当前已选标注工具，直接交给标注宿主临时擦除
+    if (annot_ && annot_->penEraserDown()) {
+        annot_->forwardDown(pos, false);
+        return;
+    }
 
     // 快捷变换按钮优先（左键、任何工具状态下都生效）
     if (!right && !spaceHeld_) {
@@ -3899,6 +3904,10 @@ void ImageEditCollage::onMouseMove(POINT pos)
         }
         return;
     }
+    if (annot_ && annot_->penEraseActive()) {
+        annot_->forwardMove(pos);
+        return;
+    }
     if (!isPosIn(pos)) {
         if (emptyPickHover_ != -1) { emptyPickHover_ = -1; if (win) win->refresh(); }
         return;
@@ -4326,6 +4335,10 @@ void ImageEditCollage::onMouseUp(POINT pos, bool right)
 {
     clearSnapGuides();
     if (onLiveSize) onLiveSize(0, 0, false);   // 结束拖拽布局预览：尺寸行回到选中/画板尺寸
+    if (annot_ && annot_->penEraseActive()) {
+        annot_->forwardUp(pos, right);
+        return;
+    }
     if (panning_) {
         panning_ = false;
         ReleaseCapture();

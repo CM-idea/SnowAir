@@ -15,12 +15,15 @@ public:
 	// off=true：已停用热键（关闭图标）；false：已开启热键（完成图标）。
 	// 非全屏只显示窗口提示；全屏只播放系统默认提示音，二选一。
 	static void notify(bool off);
+	// 通用文字提示，复用同一套 Toast 外观/位置；success=false 用关闭图标和强调色。
+	static void notifyText(const std::wstring& text, bool success = true);
 	static void dispose();
 
 private:
 	void onCreated() override;
 	void layout() override;
 	void showState(bool off);
+	void showMessage(const std::wstring& text, bool success);
 	void hideNow();
 	void paintToast();
 

@@ -189,6 +189,16 @@ void ClipPin::showAll()
 	}
 }
 
+void ClipPin::closeAll()
+{
+	std::vector<ClipPin*> pins;
+	pins.reserve(g_clipPins.size());
+	for (auto& p : g_clipPins) if (p) pins.push_back(p.get());
+	for (auto* p : pins) {
+		if (p && p->hwnd) p->close();
+	}
+}
+
 void ClipPin::pulseDuplicate()
 {
 	if (!hwnd) return;

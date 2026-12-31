@@ -22,21 +22,32 @@ public:
 	~WinCap();
 	// 进入截图会话时的起始形态（决定建窗后要不要接着切到录屏/演示画布）
 	enum class StartMode { Normal, Record, Demo };
-	static void init(StartMode mode = StartMode::Normal);
+	// simulatedSession：功能演示模式下由热键启动的“模拟会话”：
+	// 本会话里的截图/长截图/录屏/演示画布输出只模拟反馈，不落盘、不写剪贴板/历史。
+	static void init(StartMode mode = StartMode::Normal, bool simulatedSession = false);
+	// 功能演示的可视辅助宿主：独立于主截图会话的全屏点击穿透层，复用本类的按键/鼠标效果组件。
+	static void beginFeatureDemoEffects();
+	static void endFeatureDemoEffects();
+	static WinCap* effectsHost();
+	static WinCap* effectsKeyHost();
+	bool isEffectsHost() const { return effectsHostMode_ || effectsKeyHostMode_; }
+	// 本次会话是否功能演示的模拟会话（会话级标记，随会话对象生命周期）。
+	bool isSimulatedSession() const { return simulatedSession_; }
 	// init 的第二段：抓屏在工作线程做完后回 UI 线程建窗（见 init 的实现注释）。
 	// enterArg：命令行 --enter=... 的一次性入口，只对本次会话生效（见 init）。
 	static void initNow(StartMode mode, std::shared_ptr<std::vector<BYTE>> grab,
-		const std::wstring& enterArg);
+		const std::wstring& enterArg, bool simulatedSession = false);
 	static WinCap* get();
 	static void dispose();
 	static void stopIfRecording();
 	// 托盘「屏幕录制」：照常进截图态（悬停找元素 → 拖框选），框完直接换成录屏工具栏
-	static void beginRecordPick();
+	static void beginRecordPick(bool simulatedSession = false);
 	// 托盘「演示画布」：整屏实时画布 + 顶部居中工具栏（全屏画布/演示模式）
-	static void beginDemoCanvas();
+	static void beginDemoCanvas(bool simulatedSession = false);
 	// 静默截图关闭时：跳过框选，按给定屏幕矩形直接进入标注并显示截图工具栏，由用户手动完成。
 	// focusWindow=true 表示这次是「截取焦点窗口」热键带进来的：开着「保存窗口名」时用固定文件名。
-	static void beginWithRect(const RECT& screenRect, bool focusWindow = false);
+	static void beginWithRect(const RECT& screenRect, bool focusWindow = false,
+		bool simulatedSession = false);
 	// 启动后的一次性预热：建一个隐藏小窗 + Tip，把 comctl32/tooltip 首次初始化提前付掉。
 	// tip（默认）只热 tooltip；tipd2d 还把 D3D/D2D 设备热掉；off 关闭。
 	// requestedMode 为空时读 SNOWAIR_WARMUP；再为空则默认 "tip"。
@@ -132,8 +143,9 @@ public:
 	bool mouseTransparent() const { return isMouseTransparent; }
 	// 会话开始那一刻前台窗口的应用名（不含扩展名）；供 {{FOCUS_WINDOW_APP_NAME}} 用
 	const std::wstring& focusAppName() const { return focusAppName_; }
-	// 「录制中显示按键」：全局键盘钩子把按键组合写进来（钩子回调在 UI 线程，可直接调用）
-	void onGlobalKeyCombo(const std::wstring& text);
+	// 「录制中显示按键」：全局键盘钩子把按键组合写进来（钩子回调在 UI 线程，可直接调用）。
+	// plainKey = 未形成组合键的普通单键，极短间隔内可与上一个普通键并排到同一行（各占独立气泡）。
+	void onGlobalKeyCombo(const std::wstring& text, bool plainKey = false);
 	// 「鼠标单击效果」：全局鼠标钩子把左/右/中键按下写进来（同样在 UI 线程）
 	void onGlobalMouseDown(WPARAM msg, POINT screenPt);
 	// 「显示光标」工具按钮：截图/导出时把会话开始那一刻的系统光标一起拍进去
@@ -153,6 +165,8 @@ public:
 	// 不捕获 this（免得会话销毁后回调撞到悬空指针）。
 	// includeLongScroll：长截图会话期间额外把「开始/暂停滚动」挂到全局钩子
 	static void syncGlobalCommandKeys(unsigned surface, bool includeLongScroll = false);
+	// 按最近一次会话界面重新挂系统按键（功能演示开始/结束时调用，保留已开会话的绑定）。
+	static void refreshGlobalCommandKeys();
 	bool showCursorEnabled() const { return showCursor; }
 	void hollowWin();
 	void restoreWin();
@@ -216,9 +230,11 @@ public:
 	bool useFocusedWindowSaveName() const;
 	// 用户主动退出截图（Esc / 关闭按钮）：开启「截图自动保存」时先把当前选区落盘再关
 	void closeByUser();
+	// 功能演示主录制结束时，把仍在窗口里的模拟截图/录屏会话一并收掉（不输出任何文件）。
+	void abortForFeatureDemo();
 	bool isAnnotating() const { return annotLive; }
-	void startMp4(bool useSpeaker, bool useMic);
-	void startGif();
+	bool startMp4(bool useSpeaker, bool useMic);
+	bool startGif();
 	// 录屏 ✓ 收尾的提前信号：让采集线程在收选框/工具栏之前就开始结束，缩短到剪贴板就绪的等待。
 	void requestStopRecord();
 	// 异步收尾：UI 线程不等待录制线程，结果在回调里回到 UI 线程
@@ -441,6 +457,10 @@ private:
 	float pixClipRadius_{ 0.f };
 	float pixClipDpi_{ 0.f };
 	bool isPress{ false }, isClosed{ false }, isMouseTransparent{ false };
+	bool effectsHostMode_{ false };
+	bool effectsKeyHostMode_{ false };
+	// 功能演示的模拟会话：本会话的截图/长截图/录屏/演示画布输出只模拟，不产生实际输出。
+	bool simulatedSession_{ false };
 	// 本次 WinCap 对象的唯一身份；关闭时清零。异步录制回调必须同时核对
 	// WinCap::get() 与此值，避免旧会话/旧录制的回调命中新对象或新录制。
 	uint64_t sessionToken_{ 0 };
@@ -559,10 +579,17 @@ private:
 	// 本次会话由「截取焦点窗口」热键带进来：配合「保存窗口名」开关决定是否用固定文件名
 	bool focusWindowCapture_{ false };
 	// 「录制中显示按键」浮层：文本 + 过期时刻；约 1.5s 后自动清掉
-	// 录制中按键提示：最多保留最近 3 条（新的追加，同一组合补全时替换最后一条）
-	std::vector<std::wstring> keyOverlayLines_;
-	// 每条对应的重复次数：同一动作连续出现时在卡片上显示「×N」，换动作重新计数
-	std::vector<int> keyOverlayCounts_;
+	// 最多保留最近 3 行。一行里可以并排放多个独立气泡：普通单键极短间隔连打时
+	// 追加到同一行，避免打字时每个键各占一行、瞬间把前面的内容挤出可见范围。
+	struct KeyOverlayToken {
+		std::wstring text;
+		int count{ 1 };     // 同一动作连续出现的次数，仅组合键/鼠标等非普通单键使用
+	};
+	struct KeyOverlayRow {
+		std::vector<KeyOverlayToken> tokens;
+		bool plainKeys{ false };   // 普通单键行：极短间隔内可在行尾继续追加独立气泡
+	};
+	std::vector<KeyOverlayRow> keyOverlayRows_;
 	ULONGLONG keyOverlayTick_{ 0 };          // 上一次计入的时刻（判断是否属于同一串连续操作）
 	bool keyOverlayComboRestart_{ false };   // 组键已退回前缀形态：补全时数量要 +1
 	ULONGLONG keyOverlayUntil_{ 0 };
@@ -613,9 +640,17 @@ private:
 	bool updateTrailFx(POINT screenCur, bool haveCursor, int trailMode, bool lineAllowed, int64_t nowMs);
 	void paintMouseHighlight(ID2D1DeviceContext* ctx);
 	void updateDemoMagnifier();
+	// 功能演示宿主：把本拍轨迹/单击/镜头/鼠标状态发布给主录制线程。
+	void publishDemoOverlaySnapshot();
+	// 按键提示宿主：显示「双击修饰键」手势（如 Ctrl ×2）。
+	void showDoubleModifierGesture(const std::wstring& label);
 	void updateDemoClickFx();
 	bool magnifierModifierDown() const;
 	void paintMouseTrail(ID2D1DeviceContext* ctx);
+	// 点击放大动画期间隐藏系统光标。点击穿透窗口（功能演示效果层 / 鼠标穿透录屏）下
+	// 本线程的 ShowCursor 对下层其他程序的窗口无效，需要临时替换系统标准光标。
+	void hideZoomCursor();
+	void restoreZoomCursor();
 	void paintClickRipple(ID2D1DeviceContext* ctx);
 	void paintZoomCursor(ID2D1DeviceContext* ctx);   // 放大动画期间由覆盖层画实时光标
 	// 「全屏参考线」：在十字光标后面显示贯穿全屏的 1px 十字参考线
@@ -628,6 +663,8 @@ private:
 	// 鼠标按键沿检测（左/右/中）：16ms 轮询，不依赖全局鼠标钩子是否安装成功
 	bool mouseBtnDown_[3]{ false, false, false };
 	bool zoomCursorHidden_{ false };
+	// 本次隐藏是否是靠“临时替换系统标准光标”实现的（用于退出/切换时按引用恢复）
+	bool zoomCursorSystemBlank_{ false };
 	// 演示画布里用快捷键临时开关局部放大（不改设置；录制时设置开了也会自动显示）
 	bool demoMagnifierTemp_{ false };
 	// 录屏中按「局部放大」快捷键：-1 跟随设置、0 本次会话强制关、1 临时叠加（线条/高亮照常画）

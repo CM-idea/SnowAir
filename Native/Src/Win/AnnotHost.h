@@ -9,6 +9,7 @@ class ToolSub;
 class ShapeBase;
 class ShapeText;
 class ShapeLine;
+class ShapeRect;
 class History;
 
 // 截图窗 / 桌面钉图共用的标注宿主（全屏纸或钉图纸）。Shape/History 只认这个，不再分两套。
@@ -16,7 +17,12 @@ class AnnotHost : public Ling::WinBase
 {
 public:
 	~AnnotHost();
+	// MCP/贴图无界面宿主：之后 ensureHistory 创建的 ToolSub 不创建工具栏窗口
+	static void setHeadlessToolSub(bool on);
 	std::wstring getCurToolId() const;
+	// 手写笔笔尾橡皮：当前消息是否来自橡皮端；是否正处于临时擦除中
+	bool penEraserDown() const;
+	bool penEraseActive() const { return penErasing_; }
 	// 水印是否输入过自定义文字（工具退出后水印仍留在画面上）。
 	bool watermarkHasText() const;
 	// 水印槽位是否算「在用」：当前工具是水印且属性栏真显示着，或已经输入过自定义文字。
@@ -218,11 +224,17 @@ protected:
 	// 「线段中间打字」：文本工具悬停在线段/箭头中间时，显示一块空白（底图抠回来）示意可以打字
 	void updateTextMidHint(const POINT& imgPos, const std::wstring& tool);
 	void paintTextMidHint(ID2D1DeviceContext* ctx);
-	// 连线：线中点上的叉（悬停出现，点它**删掉这条箭头/线段**）+ 悬停形状时的落点提示点
+	// 连线控点：矩形二次选中后，鼠标靠近边缘时出现控点，拖拽控点拉出箭头
 	void updateLinkHints(const POINT& imgPos, const std::wstring& tool);
 	void paintLinkHints(ID2D1DeviceContext* ctx);
-	// 起点旁边那句"拖动可连线"
-	void paintLinkHintText(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& anchor);
+public:
+	// 新连线流程：从选中矩形的控点拖出箭头时，临时指定新箭头的起点绑定目标
+	ShapeBase* pendingLinkSource{ nullptr };
+protected:
+	// 只在单个可连形状（矩形/椭圆/多边形/星形/菱形/自定义形状）被二次选中时返回
+	ShapeBase* selectedLinkTarget() const;
+	// 从形状的控点起笔拖出一条新的绑定箭头
+	bool beginLinkArrowFromShape(ShapeBase* target, const D2D1_POINT_2F& dot);
 	void paintSizePreview(ID2D1DeviceContext* ctx);
 	// 尺寸预览中心：截图选区中心 / 钉图画面中心
 	virtual bool sizePreviewOrigin(float& cx, float& cy, float& halfSpan) const { return false; }
@@ -349,6 +361,7 @@ protected:
 	static std::atomic<bool> s_textEditing;
 	ShapeText* pendingEditText{ nullptr };   // 等 213 定时器到点再进编辑
 	bool annotMouseDown{ false };
+	bool penErasing_{ false };               // 笔尾橡皮临时擦除中（不改当前工具与样式）
 	bool prevPressCreatedShape{ false };
 	bool sizePreviewHold{ false };
 	ULONGLONG sizePreviewPulseUntil{ 0 };
@@ -379,13 +392,12 @@ protected:
 	ShapeBase* linkHoverTarget{ nullptr };
 	D2D1_POINT_2F linkAnchorDot{ 0.f, 0.f };
 	bool linkShowDot{ false };
+	// 当前悬停的控点若是已有连线的起点，这里记下对应箭头：点击即选中它，随后 Delete 删除
+	ShapeBase* linkSelectArrow{ nullptr };
 	// 叉与提示点的画刷（懒建，和控点同一套配色）
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLinkBtnFill;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLinkBtnBorder;
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLinkBtnShadow;
-	// "拖动可连线"那句话的胶囊底 + 字色
-	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLinkHintBg;
-	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLinkHintFg;
 	ULONGLONG annotLastDownTime{ 0 };
 	POINT annotLastDownPos{ 0, 0 };
 	// —— 多选状态 ——

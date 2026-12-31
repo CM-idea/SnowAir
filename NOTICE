@@ -40,8 +40,36 @@ This product is licensed under the Apache License, Version 2.0 — see the LICEN
    https://creativecommons.org/licenses/by-sa/3.0/
    模型说明：https://fasttext.cc/docs/en/language-identification.html
 
-其余第三方组件（如 Yoga、zxing-cpp、quirc、cgif 等）分别遵循各自的开源许可协议，
-其版权归各自作者所有。
+6) libwebp
+   https://chromium.googlesource.com/webm/libwebp
+   Copyright (c) 2010, Google Inc. All rights reserved.
+   Licensed under the BSD 3-Clause License（全文见下方）。
+
+7) cgif
+   https://github.com/dloebl/cgif
+   Copyright (c) 2021 Daniel Löbl
+   Licensed under the MIT License（全文见下方）。
+
+8) Yoga
+   https://github.com/facebook/yoga
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+   Licensed under the MIT License（全文见下方）。
+
+9) zxing-cpp
+   https://github.com/zxing-cpp/zxing-cpp
+   Copyright (c) ZXing Authors
+   Licensed under the Apache License, Version 2.0（全文见本仓库 LICENSE 文件）。
+
+10) fpng
+   https://github.com/richgel999/fpng
+   Copyright (c) Rich Geldreich
+   Released under the Unlicense / public domain（声明见 Native/Src/ThirdParty/fpng/fpng.cpp）。
+
+11) BergamotTranslatorSharp / Bergamot
+   https://github.com/Freeesia/BergamotTranslatorSharp
+   Licensed under the Mozilla Public License 2.0（MPL-2.0）；离线翻译引擎由用户按需下载，不随安装包分发。
+
+其余第三方组件分别遵循各自的开源许可协议，其版权归各自作者所有。
 
 ================================================================================
 MIT License
@@ -64,3 +92,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+BSD 3-Clause License (libwebp)
+================================================================================
+
+Copyright (c) 2010, Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+  * Neither the name of Google nor the names of its contributors may be used
+    to endorse or promote products derived from this software without specific
+    prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

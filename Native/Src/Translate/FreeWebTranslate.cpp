@@ -10,6 +10,7 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <chrono>
 #include <wincrypt.h>
 
 namespace FreeWebTranslate {
@@ -49,75 +50,6 @@ std::wstring urlEncode(const std::wstring& s)
 	return utf8ToW(urlEncodeUtf8(s));
 }
 
-// ---- 从网页里取凭证 ------------------------------------------------------
-// 原来用 4 条 std::regex，但都是"找到某个标记，跳过空白，遇到分隔符和引号，
-// 读一段值"这一种形状。手写等价扫描：同一个标记在页面里可能出现多次（IG、
-// IID 这类短词尤其容易），所以一次匹配失败要继续往后找，而不是直接放弃。
-bool findQuotedAfter(const std::string& web, const char* marker, char sep, std::string& out)
-{
-	const size_t mLen = std::strlen(marker);
-	for (size_t from = 0;;) {
-		size_t p = web.find(marker, from);
-		if (p == std::string::npos) return false;
-		p += mLen;
-		auto skipWs = [&web, &p]() {
-			while (p < web.size() && (web[p] == ' ' || web[p] == '\t' || web[p] == '\r' || web[p] == '\n')) ++p;
-		};
-		skipWs();
-		if (p < web.size() && web[p] == sep) {
-			++p;
-			skipWs();
-			if (p < web.size() && web[p] == '"') {
-				const size_t end = web.find('"', p + 1);
-				if (end != std::string::npos && end > p + 1) {
-					out.assign(web, p + 1, end - p - 1);
-					return true;
-				}
-			}
-		}
-		from = p + 1;
-	}
-}
-
-// params_AbusePreventionHelper = [ <毫秒时间戳> , "<token>" ]
-bool readAbuseHelper(const std::string& web, std::string& key, std::string& token)
-{
-	static const char* kMarker = "params_AbusePreventionHelper";
-	const size_t mLen = std::strlen(kMarker);
-	for (size_t from = 0;;) {
-		size_t p = web.find(kMarker, from);
-		if (p == std::string::npos) return false;
-		p += mLen;
-		auto skipWs = [&web, &p]() {
-			while (p < web.size() && (web[p] == ' ' || web[p] == '\t' || web[p] == '\r' || web[p] == '\n')) ++p;
-		};
-		skipWs();
-		if (p < web.size() && web[p] == '=') { ++p; skipWs(); }
-		if (p < web.size() && web[p] == '[') {
-			++p;
-			skipWs();
-			const size_t digitStart = p;
-			while (p < web.size() && web[p] >= '0' && web[p] <= '9') ++p;
-			if (p > digitStart) {
-				key.assign(web, digitStart, p - digitStart);
-				skipWs();
-				if (p < web.size() && web[p] == ',') {
-					++p;
-					skipWs();
-					if (p < web.size() && web[p] == '"') {
-						const size_t end = web.find('"', p + 1);
-						if (end != std::string::npos && end > p + 1) {
-							token.assign(web, p + 1, end - p - 1);
-							return true;
-						}
-					}
-				}
-			}
-		}
-		from = p + 1;
-	}
-}
-
 std::wstring normalizeLang(std::wstring lang)
 {
 	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return L"auto";
@@ -134,7 +66,7 @@ std::wstring normalizeLang(std::wstring lang)
 	return lang;
 }
 
-// MD5 十六进制小写（百度签名要求）
+// MD5 十六进制小写（有道 webtranslate 签名要求）
 std::string md5Hex(const std::string& s)
 {
 	HCRYPTPROV prov = 0;
@@ -194,290 +126,493 @@ TranslateResult googleTranslate(const TranslateRequest& req)
 	return r;
 }
 
-// ============ 微软：Bing 翻译网页接口（免费，无需密钥） ============
-// 先取 /translator 页面里的 params_AbusePreventionHelper(key/token)、IG、data-iid，
-// 再 POST /ttranslatev3?IG=..&IID=..。
-// 注意：凭证与站点绑定 —— 页面被重定向到 cn.bing.com 时，POST 也必须发到 cn.bing.com，
-// 否则接口会回 200 + 空体。host 由响应里的最终地址决定。
+// ============ 微软：免密钥文本翻译接口 ============
+// POST https://edge.microsoft.com/translate/translatetext
+// 查询串带 to / from（源为 auto 时不带 from）与 isEnterpriseClient=false；
+// 请求体是 JSON 字符串数组，响应是一一对应的 [{translations:[{text}]}]。
+std::string jsonEscape(const std::wstring& s);   // 定义见下方
 
-std::wstring bingLang(const std::wstring& lang)
+std::wstring edgeMicrosoftLang(std::wstring lang)
 {
-	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return L"auto-detect";
-	const std::wstring k = normalizeLang(lang);
-	if (_wcsicmp(k.c_str(), L"zh-CN") == 0) return L"zh-Hans";
-	if (_wcsicmp(k.c_str(), L"zh-TW") == 0) return L"zh-Hant";
-	return k;
-}
-
-struct BingCreds {
-	std::wstring host;    // 如 https://cn.bing.com
-	std::wstring key;     // params_AbusePreventionHelper 的毫秒时间戳
-	std::wstring token;
-	std::wstring ig;
-	std::wstring iid;
-};
-
-std::mutex g_bingMtx;
-BingCreds g_bing;
-bool g_bingValid{ false };
-
-std::wstring originOf(const std::wstring& url, const std::wstring& fallback)
-{
-	auto p = url.find(L"://");
-	if (p == std::wstring::npos) return fallback;
-	auto slash = url.find(L'/', p + 3);
-	return slash == std::wstring::npos ? url : url.substr(0, slash);
-}
-
-bool fetchBingCreds(const std::wstring& base, BingCreds& out, std::wstring& err)
-{
-	std::map<std::wstring, std::wstring> headers;
-	headers[L"Accept"] = L"application/json,text/plain,*/*;q=0.8";
-	headers[L"Accept-Language"] = L"zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7";
-	const std::wstring pageUrl = base + L"/translator";
-	auto resp = SnowHttp::get(pageUrl, headers);
-	if (!resp.ok) {
-		err = resp.error.empty() ? L"Bing 页面请求失败" : resp.error;
-		return false;
-	}
-	const std::string& web = resp.body;
-	BingCreds c;
-	std::string key, token;
-	if (!readAbuseHelper(web, key, token)) {
-		err = L"无法解析 Bing 页面凭证（页面结构可能已变更）";
-		return false;
-	}
-	c.key = utf8ToW(key);
-	c.token = utf8ToW(token);
-	std::string ig;
-	if (!findQuotedAfter(web, "IG", ':', ig)) {
-		err = L"无法解析 Bing 页面 IG";
-		return false;
-	}
-	c.ig = utf8ToW(ig);
-	std::string iid;
-	if (!findQuotedAfter(web, "data-iid", '=', iid) && !findQuotedAfter(web, "IID", ':', iid)) {
-		err = L"无法解析 Bing 页面 IID";
-		return false;
-	}
-	c.iid = utf8ToW(iid);
-	c.host = originOf(resp.finalUrl, base);   // 跟随重定向：凭证属于真正的站点
-	out = c;
-	return true;
-}
-
-void invalidateBingCreds()
-{
-	std::lock_guard<std::mutex> lock(g_bingMtx);
-	g_bingValid = false;
-}
-
-// 用一份凭证发一次 /ttranslatev3。返回 ok=false 时调用方会作废凭证并换站点重试。
-TranslateResult bingTranslateOnce(const TranslateRequest& req, const BingCreds& c)
-{
-	TranslateResult r;
-	r.providerUsed = TranslateProvider::Microsoft;
-
-	std::map<std::wstring, std::wstring> headers;
-	headers[L"Accept"] = L"application/json,text/plain,*/*;q=0.8";
-	headers[L"Referer"] = c.host + L"/translator";
-	headers[L"Origin"] = c.host;
-
-	std::string body = "text=" + urlEncodeUtf8(req.text)
-		+ "&fromLang=" + wToUtf8(bingLang(req.sourceLang))
-		+ "&to=" + wToUtf8(bingLang(req.targetLang))
-		+ "&token=" + wToUtf8(c.token)
-		+ "&key=" + wToUtf8(c.key);
-	// 语气（仅微软）：standard 不传，informal / formal 作为 tone 参数
-	if (!req.tone.empty() && req.tone != L"standard")
-		body += "&tone=" + wToUtf8(req.tone);
-	const std::wstring url = c.host + L"/ttranslatev3?IG=" + c.ig + L"&IID=" + c.iid;
-	auto resp = SnowHttp::post(url, body, L"application/x-www-form-urlencoded", headers);
-	if (!resp.ok) {
-		r.error = resp.error.empty() ? L"Bing 翻译请求失败" : resp.error;
-		return r;
-	}
-	if (resp.body.empty()) {
-		// 站点与凭证不匹配（或凭证过期）时 Bing 会回 200 + 空体
-		r.error = L"Bing 返回空响应";
-		return r;
-	}
-	try {
-		auto arr = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(resp.body));
-		if (arr.Size() == 0) {
-			r.error = L"Bing 返回空结果";
-			return r;
-		}
-		auto obj = arr.GetObjectAt(0);
-		if (obj.HasKey(L"statusCode")) {
-			const int code = (int)obj.GetNamedNumber(L"statusCode", 0);
-			r.error = obj.GetNamedString(L"errorMessage", L"").c_str();
-			if (r.error.empty())
-				r.error = L"Bing 翻译失败（" + std::to_wstring(code) + L"）";
-			return r;
-		}
-		if (obj.HasKey(L"detectedLanguage")) {
-			auto det = obj.GetNamedObject(L"detectedLanguage");
-			if (det.HasKey(L"language"))
-				r.detectedSourceLang = det.GetNamedString(L"language").c_str();
-		}
-		auto translations = obj.GetNamedArray(L"translations");
-		if (translations.Size() > 0)
-			r.text = translations.GetObjectAt(0).GetNamedString(L"text").c_str();
-		r.ok = !r.text.empty();
-		if (!r.ok) r.error = L"Bing 返回空结果";
-	}
-	catch (...) {
-		r.error = L"Bing 返回格式异常";
-	}
-	return r;
+	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return {};
+	lang = normalizeLang(std::move(lang));
+	if (_wcsicmp(lang.c_str(), L"zh-CN") == 0) return L"zh-Hans";
+	if (_wcsicmp(lang.c_str(), L"zh-TW") == 0) return L"zh-Hant";
+	if (_wcsicmp(lang.c_str(), L"pt") == 0) return L"pt-PT";
+	if (_wcsicmp(lang.c_str(), L"pt-BR") == 0) return L"pt";
+	for (auto& c : lang) c = (wchar_t)towlower(c);
+	return lang;
 }
 
 TranslateResult microsoftTranslate(const TranslateRequest& req)
 {
-	// 凭证与站点绑定：页面在哪，POST 就得发到哪。这里按 cn → www 依次试；
-	// 空响应/异常直接作废凭证，换下一个站点重新取页面。
-	const wchar_t* bases[] = { L"https://cn.bing.com", L"https://www.bing.com" };
-	TranslateResult last;
-	last.providerUsed = TranslateProvider::Microsoft;
-	for (const wchar_t* base : bases) {
-		BingCreds c;
-		{
-			std::lock_guard<std::mutex> lock(g_bingMtx);
-			if (g_bingValid) c = g_bing;
-		}
-		if (c.host.empty()) {
-			std::wstring err;
-			if (!fetchBingCreds(base, c, err)) {
-				last.error = err.empty() ? L"Bing 翻译凭证获取失败" : err;
-				continue;
-			}
-			std::lock_guard<std::mutex> lock(g_bingMtx);
-			g_bing = c;
-			g_bingValid = true;
-		}
-		auto tr = bingTranslateOnce(req, c);
-		last = tr;              // 失败时把最后一次的错误留给调用方
-		if (tr.ok) return tr;
-		invalidateBingCreds();   // 失败：凭证/站点作废，接下来重新取
-	}
-	return last;
-}
-
-TranslateResult youdaoTranslate(const TranslateRequest& req)
-{
 	TranslateResult r;
-	r.providerUsed = TranslateProvider::Youdao;
-	// 以前这里写死 to=Auto，用户明确选了目标语也会被服务端按源语自动猜（选英文可能仍回中文）。
-	// Youdao 的语种码和 app 的不同：简体中文是 zh-CHS，繁体是 zh-CHT。
-	std::wstring youdaoTo = normalizeLang(req.targetLang);
-	if (youdaoTo == L"auto") youdaoTo = L"Auto";
-	else if (_wcsicmp(youdaoTo.c_str(), L"zh-CN") == 0) youdaoTo = L"zh-CHS";
-	else if (_wcsicmp(youdaoTo.c_str(), L"zh-TW") == 0) youdaoTo = L"zh-CHT";
-	auto resp = SnowHttp::post(L"https://aidemo.youdao.com/trans",
-		"q=" + wToUtf8(req.text) + "&from=Auto&to=" + wToUtf8(youdaoTo),
-		L"application/x-www-form-urlencoded");
+	r.providerUsed = TranslateProvider::Microsoft;
+	if (req.text.empty()) { r.ok = true; return r; }
+
+	// 按行拆成数组发送，保持一行对应一条译文
+	std::vector<std::wstring> parts;
+	{
+		size_t start = 0;
+		for (size_t pos = 0; pos <= req.text.size(); ++pos) {
+			if (pos != req.text.size() && req.text[pos] != L'\n') continue;
+			std::wstring line = req.text.substr(start, pos - start);
+			if (!line.empty() && line.back() == L'\r') line.pop_back();
+			parts.push_back(std::move(line));
+			start = pos + 1;
+		}
+	}
+	if (parts.empty()) parts.push_back(std::wstring{});
+	std::string body = "[";
+	for (size_t i = 0; i < parts.size(); ++i) {
+		if (i) body += ',';
+		body += '"';
+		body += jsonEscape(parts[i]);
+		body += '"';
+	}
+	body += "]";
+
+	const std::wstring from = edgeMicrosoftLang(req.sourceLang);
+	std::wstring to = edgeMicrosoftLang(req.targetLang);
+	if (to.empty()) to = L"zh-Hans";
+	std::wstring url = L"https://edge.microsoft.com/translate/translatetext?to=" + urlEncode(to);
+	if (!from.empty()) url += L"&from=" + urlEncode(from);
+	url += L"&isEnterpriseClient=false";
+	std::map<std::wstring, std::wstring> headers;
+	headers[L"Accept"] = L"*/*";
+	auto resp = SnowHttp::post(url, body, L"application/json", headers);
 	if (!resp.ok) {
-		r.error = resp.error;
+		r.error = L"微软翻译请求失败";
+		if (!resp.error.empty()) r.error += L"：" + resp.error;
 		return r;
 	}
 	try {
-		auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(resp.body));
-		if (obj.HasKey(L"translation")) {
-			auto arr = obj.GetNamedArray(L"translation");
-			if (arr.Size() > 0) {
-				r.text = arr.GetAt(0).GetString().c_str();
-				r.ok = !r.text.empty();
-			}
+		auto arr = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(resp.body));
+		if (arr.Size() != parts.size()) {
+			r.error = L"微软翻译返回结果数量不符";
+			return r;
 		}
-		if (!r.ok) r.error = L"Youdao empty result";
+		std::wstring out;
+		for (uint32_t i = 0; i < arr.Size(); ++i) {
+			auto item = arr.GetObjectAt(i);
+			if (i == 0 && item.HasKey(L"detectedLanguage")) {
+				auto det = item.GetNamedObject(L"detectedLanguage", nullptr);
+				if (det && det.HasKey(L"language"))
+					r.detectedSourceLang = det.GetNamedString(L"language", L"").c_str();
+			}
+			auto trans = item.GetNamedArray(L"translations", nullptr);
+			if (!trans || trans.Size() == 0) {
+				r.error = L"微软翻译返回格式异常";
+				return r;
+			}
+			std::wstring text = trans.GetObjectAt(0).GetNamedString(L"text", L"").c_str();
+			if (i) out += L'\n';
+			out += text;
+		}
+		r.text = std::move(out);
+		r.ok = !r.text.empty();
+		if (!r.ok) r.error = L"微软返回空结果";
 	}
 	catch (...) {
-		r.error = L"Youdao parse failed";
+		r.error = L"微软翻译返回格式异常";
 	}
 	return r;
 }
 
-// ============ 百度：官方通用翻译 API（AppId + MD5 Sign） ============
-std::wstring baiduLang(const std::wstring& lang)
+// ============ Yandex Translate：免密钥文本翻译接口 ============
+// POST https://translate.yandex.net/api/v1/tr.json/translate
+//   ?lang=<from>-<to>&srv=android&format=text&ucid=<32 位会话 id>
+// 请求体：text=<urlencoded 文本>；返回 {"code":200,"text":["译文"]}。
+// 语种码：中文统一用 zh；源语为 auto 时该接口不支持，直接返回错误交给下一个引擎。
+std::wstring yandexLangCode(std::wstring lang)
 {
-	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return L"auto";
-	const std::wstring k = normalizeLang(lang);
-	if (_wcsicmp(k.c_str(), L"zh-CN") == 0) return L"zh";
-	if (_wcsicmp(k.c_str(), L"zh-TW") == 0) return L"cht";
-	if (_wcsicmp(k.c_str(), L"ja") == 0) return L"jp";
-	if (_wcsicmp(k.c_str(), L"ko") == 0) return L"kor";
-	if (_wcsicmp(k.c_str(), L"fr") == 0) return L"fra";
-	if (_wcsicmp(k.c_str(), L"es") == 0) return L"spa";
-	return k;
+	if (lang.empty() || _wcsicmp(lang.c_str(), L"auto") == 0) return {};
+	lang = normalizeLang(std::move(lang));
+	if (_wcsicmp(lang.c_str(), L"zh-CN") == 0 || _wcsicmp(lang.c_str(), L"zh-TW") == 0) return L"zh";
+	for (auto& c : lang) c = (wchar_t)towlower(c);
+	return lang;
 }
 
-std::wstring newSalt()
+const std::wstring& yandexUcid()
 {
-	GUID g{};
-	CoCreateGuid(&g);
-	wchar_t buf[40]{};
-	swprintf_s(buf, L"%08lX%04X%04X%02X%02X%02X%02X%02X%02X%02X%02X",
-		g.Data1, g.Data2, g.Data3,
-		g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
-		g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
-	return buf;
+	static const std::wstring id = [] {
+		GUID g{};
+		CoCreateGuid(&g);
+		wchar_t buf[40]{};
+		swprintf_s(buf, L"%08lx%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
+			g.Data1, g.Data2, g.Data3,
+			g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+			g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+		return std::wstring(buf);
+	}();
+	return id;
 }
 
-TranslateResult baiduTranslate(const TranslateRequest& req)
+TranslateResult yandexTranslate(const TranslateRequest& req)
 {
 	TranslateResult r;
-	r.providerUsed = TranslateProvider::Baidu;
+	r.providerUsed = TranslateProvider::Yandex;
+	if (req.text.empty()) { r.ok = true; return r; }
 
-	// 百度通用翻译 API 的 AppId / 密钥（旧的内置凭证已失效，会返回 54001 Invalid Sign）
-	static const std::wstring appId = L"20240601002067575";
-	static const std::wstring secret = L"FR7xu9EngQpmqAcvcC27";
-
-	if (req.text.size() > 5000) {
-		r.error = L"百度翻译单次文本超过 5000 字符";
+	const std::wstring from = yandexLangCode(req.sourceLang);
+	std::wstring to = yandexLangCode(req.targetLang);
+	if (from.empty()) {
+		r.error = L"Yandex 翻译需要明确的源语言";
 		return r;
 	}
-	const std::wstring& q = req.text;
-	const std::wstring salt = newSalt();
-	const std::string sign = md5Hex(wToUtf8(appId + q + salt + secret));
-	if (sign.empty()) {
-		r.error = L"百度签名计算失败";
-		return r;
-	}
-
-	const std::string body = "q=" + urlEncodeUtf8(q)
-		+ "&from=" + wToUtf8(baiduLang(req.sourceLang))
-		+ "&to=" + wToUtf8(baiduLang(req.targetLang))
-		+ "&appid=" + wToUtf8(appId)
-		+ "&salt=" + wToUtf8(salt)
-		+ "&sign=" + sign;
-	auto resp = SnowHttp::post(L"https://fanyi-api.baidu.com/api/trans/vip/translate",
-		body, L"application/x-www-form-urlencoded");
+	if (to.empty()) to = L"en";
+	const std::wstring url = L"https://translate.yandex.net/api/v1/tr.json/translate?lang="
+		+ urlEncode(from) + L"-" + urlEncode(to)
+		+ L"&srv=android&format=text&ucid=" + yandexUcid();
+	const std::string body = "text=" + urlEncodeUtf8(req.text);
+	std::map<std::wstring, std::wstring> headers;
+	headers[L"Accept"] = L"application/json";
+	auto resp = SnowHttp::post(url, body, L"application/x-www-form-urlencoded", headers);
 	if (!resp.ok) {
-		r.error = resp.error.empty() ? L"百度翻译请求失败" : resp.error;
+		r.error = L"Yandex 翻译请求失败";
+		if (!resp.error.empty()) r.error += L"：" + resp.error;
 		return r;
 	}
 	try {
 		auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(resp.body));
-		if (obj.HasKey(L"error_code")) {
-			r.error = obj.GetNamedString(L"error_msg", L"百度翻译失败").c_str();
+		const int code = (int)obj.GetNamedNumber(L"code", 0);
+		if (code != 200) {
+			std::wstring msg;
+			try { msg = obj.GetNamedString(L"message", L"").c_str(); } catch (...) {}
+			r.error = L"Yandex 翻译失败（" + std::to_wstring(code) + L"）";
+			if (!msg.empty()) r.error += L"：" + msg;
 			return r;
 		}
-		auto arr = obj.GetNamedArray(L"trans_result");
-		std::wstring text;
-		for (uint32_t i = 0; i < arr.Size(); i++) {
-			auto item = arr.GetObjectAt(i);
-			if (i) text += L'\n';
-			text += item.GetNamedString(L"dst", L"").c_str();
+		auto arr = obj.GetNamedArray(L"text", nullptr);
+		if (!arr || arr.Size() == 0) { r.error = L"Yandex 返回空结果"; return r; }
+		std::wstring out;
+		for (uint32_t i = 0; i < arr.Size(); ++i) {
+			std::wstring line = arr.GetAt(i).GetString().c_str();
+			if (i) out += L'\n';
+			out += line;
 		}
-		r.text = text;
-		if (obj.HasKey(L"from")) r.detectedSourceLang = obj.GetNamedString(L"from").c_str();
+		r.text = std::move(out);
 		r.ok = !r.text.empty();
-		if (!r.ok) r.error = L"百度返回空结果";
+		if (!r.ok) r.error = L"Yandex 返回空结果";
 	}
 	catch (...) {
-		r.error = L"百度返回格式异常";
+		r.error = L"Yandex 返回格式异常";
 	}
+	return r;
+}
+
+// ============ 有道：fanyi.youdao.com 网页新接口（动态密钥 + SSE） ============
+// 旧 aidemo.youdao.com/trans 已返回 401 not login；新网页端改为：
+//   1) POST https://dict-trans.youdao.com/translate/key?...  取动态 secretKey + token
+//   2) POST https://dict-trans.youdao.com/webtranslate/sse    用 secretKey 签名，SSE 返回 transIncre 分片
+// 签名规则：去掉空值参数，按 key 字典序拼 k=v&...&key=<secret>，取 MD5 小写；
+// pointParam 为参与签名的 key 列表（含末尾 key），用逗号连接。
+
+std::string youdaoNowMillis()
+{
+	using namespace std::chrono;
+	return std::to_string(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+std::string trimAscii(std::string s)
+{
+	size_t b = 0, e = s.size();
+	while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+	while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+	return s.substr(b, e - b);
+}
+
+bool jsUnreserved(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		|| c == '-' || c == '_' || c == '.' || c == '~'
+		|| c == '!' || c == '*' || c == '\'' || c == '(' || c == ')';
+}
+
+// JS encodeURIComponent：签名里的 i 参数必须先按这个规则编码
+std::string jsEncodeComponent(const std::wstring& s)
+{
+	const std::string u = wToUtf8(s);
+	static const char* hex = "0123456789ABCDEF";
+	std::string out;
+	out.reserve(u.size() * 3);
+	for (unsigned char c : u) {
+		if (jsUnreserved(c)) out += (char)c;
+		else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+	}
+	return out;
+}
+
+// 表单/查询串编码：空格等非保留字符一律 %XX
+std::string formEncode(const std::string& s)
+{
+	static const char* hex = "0123456789ABCDEF";
+	std::string out;
+	out.reserve(s.size() * 3);
+	for (unsigned char c : s) {
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+			|| c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+		else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+	}
+	return out;
+}
+
+std::string youdaoQuery(const std::map<std::string, std::string>& p)
+{
+	std::string out;
+	for (auto& [k, v] : p) {
+		if (v.empty()) continue;
+		if (!out.empty()) out += '&';
+		out += k;
+		out += '=';
+		out += formEncode(v);
+	}
+	return out;
+}
+
+// 用 secret 签名字典序参数；写入 sign / pointParam
+void youdaoSignParams(std::map<std::string, std::string>& p, const std::string& secret)
+{
+	std::string src, point;
+	for (auto& [k, v] : p) {
+		if (v.empty()) continue;
+		if (!src.empty()) { src += '&'; point += ','; }
+		src += k;
+		src += '=';
+		src += v;
+		point += k;
+	}
+	if (!src.empty()) src += '&';
+	src += "key=";
+	src += secret;
+	if (!point.empty()) point += ',';
+	point += "key";
+	p["sign"] = md5Hex(src);
+	p["pointParam"] = point;
+}
+
+std::wstring youdaoLang(std::wstring lang)
+{
+	lang = normalizeLang(std::move(lang));
+	if (_wcsicmp(lang.c_str(), L"zh-CN") == 0) return L"zh-CHS";
+	if (_wcsicmp(lang.c_str(), L"zh-TW") == 0) return L"zh-CHT";
+	return lang;
+}
+
+struct YoudaoCreds {
+	std::wstring secretKey;
+	std::wstring token;
+	ULONGLONG fetchedAt{ 0 };
+};
+
+std::mutex g_ydMtx;
+YoudaoCreds g_ydCreds;
+constexpr ULONGLONG kYoudaoKeyTtlMs = 10u * 60u * 1000u;   // 10 分钟刷新一次动态密钥
+
+void youdaoInvalidateCreds()
+{
+	std::lock_guard<std::mutex> lock(g_ydMtx);
+	g_ydCreds = {};
+}
+
+bool youdaoGetCreds(std::wstring& secretKey, std::wstring& token, std::wstring& error)
+{
+	const ULONGLONG now = GetTickCount64();
+	{
+		std::lock_guard<std::mutex> lock(g_ydMtx);
+		if (!g_ydCreds.secretKey.empty() && !g_ydCreds.token.empty()
+			&& now - g_ydCreds.fetchedAt < kYoudaoKeyTtlMs) {
+			secretKey = g_ydCreds.secretKey;
+			token = g_ydCreds.token;
+			return true;
+		}
+	}
+
+	// 前端 app.js 里公开的常量密钥（取密钥用）
+	static const char* kKeyGetterSecret = "kSy5gtKA4yRUxAVPJPrdYKZ0jBKyd3t1";
+	std::map<std::string, std::string> p{
+		{ "appVersion", "12.0.0" },
+		{ "client", "webmain" },
+		{ "product", "webfanyi" },
+		{ "keyfrom", "webfanyi.webmain" },
+		{ "keyid", "translate-webmain-key-getter" },
+		{ "mid", "1" },
+		{ "vendor", "web" },
+		{ "screen", "1" },
+		{ "model", "1" },
+		{ "imei", "1" },
+		{ "network", "wifi" },
+		{ "mysticTime", youdaoNowMillis() },
+		{ "yduuid", "abcdefg" },
+		{ "targetKeyid", "translate-webfanyi-webmain" },
+	};
+	youdaoSignParams(p, kKeyGetterSecret);
+	const std::wstring url = L"https://dict-trans.youdao.com/translate/key?" + utf8ToW(youdaoQuery(p));
+	std::map<std::wstring, std::wstring> headers;
+	headers[L"Accept"] = L"application/json, text/plain, */*";
+	auto resp = SnowHttp::post(url, std::string{}, L"application/x-www-form-urlencoded; charset=UTF-8", headers);
+	if (!resp.ok) {
+		error = L"有道取密钥请求失败";
+		if (!resp.error.empty()) error += L"：" + resp.error;
+		return false;
+	}
+	try {
+		auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(resp.body));
+		const int code = (int)obj.GetNamedNumber(L"code", -1);
+		if (code != 0) {
+			std::wstring msg;
+			try { msg = obj.GetNamedString(L"msg", L"").c_str(); } catch (...) {}
+			error = L"有道取密钥失败（" + std::to_wstring(code) + L"）";
+			if (!msg.empty()) error += L"：" + msg;
+			return false;
+		}
+		auto data = obj.GetNamedObject(L"data", nullptr);
+		if (!data) { error = L"有道取密钥失败：返回缺少 data"; return false; }
+		std::wstring sk = data.GetNamedString(L"secretKey", L"").c_str();
+		std::wstring tk = data.GetNamedString(L"token", L"").c_str();
+		if (sk.empty() || tk.empty()) { error = L"有道取密钥失败：密钥为空"; return false; }
+		{
+			std::lock_guard<std::mutex> lock(g_ydMtx);
+			g_ydCreds = { sk, tk, now };
+		}
+		secretKey = std::move(sk);
+		token = std::move(tk);
+		return true;
+	}
+	catch (...) {
+		error = L"有道取密钥返回格式异常";
+		return false;
+	}
+}
+
+std::string youdaoFormBody(const std::map<std::string, std::string>& p)
+{
+	std::string body;
+	for (auto& [k, v] : p) {
+		if (v.empty()) continue;
+		if (!body.empty()) body += '&';
+		body += k;
+		body += '=';
+		body += formEncode(v);
+	}
+	return body;
+}
+
+// SSE：累加所有 data 事件里的 transIncre
+std::wstring parseYoudaoSse(const std::string& raw)
+{
+	std::wstring text;
+	size_t pos = 0;
+	while (pos < raw.size()) {
+		size_t nl = raw.find('\n', pos);
+		if (nl == std::string::npos) nl = raw.size();
+		std::string line = raw.substr(pos, nl - pos);
+		pos = (nl == raw.size()) ? raw.size() : nl + 1;
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		line = trimAscii(std::move(line));
+		if (line.rfind("data:", 0) != 0) continue;   // 只看 data 行（event / id / retry 忽略）
+		std::string payload = trimAscii(line.substr(5));
+		if (payload.empty()) continue;
+		try {
+			auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(payload));
+			if (obj.HasKey(L"transIncre")) {
+				std::wstring piece = obj.GetNamedString(L"transIncre", L"").c_str();
+				text += piece;
+			}
+		}
+		catch (...) {}
+	}
+	return text;
+}
+
+TranslateResult youdaoTranslateOnce(const TranslateRequest& req,
+	const std::wstring& secretKey, const std::wstring& token, bool& authError)
+{
+	TranslateResult r;
+	r.providerUsed = TranslateProvider::Youdao;
+	// 新网页接口的语种码：简体 zh-CHS、繁体 zh-CHT（其余沿用通用码）
+	const std::string from = wToUtf8(youdaoLang(req.sourceLang));
+	const std::string to = wToUtf8(youdaoLang(req.targetLang));
+	const std::string secret = wToUtf8(secretKey);
+	std::map<std::string, std::string> p{
+		{ "product", "webfanyi" },
+		{ "appVersion", "1" },
+		{ "client", "webmain" },
+		{ "mid", "1" },
+		{ "vendor", "web" },
+		{ "screen", "1" },
+		{ "model", "1" },
+		{ "imei", "1" },
+		{ "network", "wifi" },
+		{ "keyfrom", "webfanyi.webmain" },
+		{ "keyid", "translate-webfanyi-webmain" },
+		{ "mysticTime", youdaoNowMillis() },
+		{ "yduuid", "abcdefg" },
+		{ "modelName", "llmLite" },
+		{ "useTerm", "false" },
+		// i 必须先做 encodeURIComponent 再参与签名；请求体里会再按表单编码一次
+		{ "i", jsEncodeComponent(req.text) },
+		{ "from", from },
+		{ "to", to },
+		{ "signSecretKey", secret },
+		{ "keyId", "translate-webfanyi-webmain" },
+		{ "token", wToUtf8(token) },
+		{ "source", "webmain" },
+	};
+	youdaoSignParams(p, secret);
+	std::map<std::wstring, std::wstring> headers;
+	headers[L"Accept"] = L"text/event-stream";
+	auto resp = SnowHttp::post(L"https://dict-trans.youdao.com/webtranslate/sse",
+		youdaoFormBody(p), L"application/x-www-form-urlencoded; charset=UTF-8", headers);
+	if (!resp.ok) {
+		r.error = L"有道翻译请求失败";
+		if (!resp.error.empty()) r.error += L"：" + resp.error;
+		return r;
+	}
+	// 服务端可能直接回 JSON 错误（签名/令牌失效等），不是 SSE
+	const std::string trimmed = trimAscii(resp.body);
+	if (!trimmed.empty() && trimmed.front() == '{') {
+		try {
+			auto obj = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(trimmed));
+			if (obj.HasKey(L"code")) {
+				const int code = (int)obj.GetNamedNumber(L"code", -1);
+				if (code != 0) {
+					std::wstring msg;
+					try { msg = obj.GetNamedString(L"msg", L"").c_str(); } catch (...) {}
+					r.error = L"有道翻译失败（" + std::to_wstring(code) + L"）";
+					if (!msg.empty()) r.error += L"：" + msg;
+					authError = true;
+					return r;
+				}
+			}
+		}
+		catch (...) {}
+	}
+	r.text = parseYoudaoSse(resp.body);
+	r.ok = !r.text.empty();
+	if (!r.ok) r.error = L"有道翻译未返回译文";
+	return r;
+}
+
+TranslateResult youdaoTranslate(const TranslateRequest& req)
+{
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		std::wstring secretKey, token, err;
+		if (!youdaoGetCreds(secretKey, token, err)) {
+			TranslateResult r;
+			r.providerUsed = TranslateProvider::Youdao;
+			r.error = std::move(err);
+			return r;
+		}
+		bool authError = false;
+		TranslateResult r = youdaoTranslateOnce(req, secretKey, token, authError);
+		if (r.ok) return r;
+		if (!authError || attempt > 0) return r;
+		youdaoInvalidateCreds();   // 令牌/签名失效：清缓存后再换一次密钥重试
+	}
+	TranslateResult r;
+	r.providerUsed = TranslateProvider::Youdao;
+	r.error = L"有道翻译失败";
 	return r;
 }
 
@@ -579,9 +714,11 @@ std::wstring indexPrompt(const TranslateRequest& req, const std::wstring& text)
 	}
 	// 多行（截图翻译按行批量送）必须锁行数，否则回来行数对不上，调用方只能逐行重翻
 	if (text.find(L'\n') != std::wstring::npos)
-		head += L"。逐行翻译，严格保持原来的行数与顺序，一行对一行，只输出译文，不要合并或拆分。";
+		head += L"。逐行翻译，严格保持原来的行数与顺序，一行对一行，只输出译文，不要合并或拆分，不要输出空行或编号；"
+			L"代码、命令、路径和包名保持原样，其余自然语言必须译成目标语言，不能整行保留原文。";
 	else
-		head += L"，直接输出翻译结果，不要进行任何解释。";
+		head += L"，直接输出翻译结果，不要进行任何解释；"
+			L"代码、命令、路径和包名保持原样，其余自然语言必须译成目标语言，不能整行保留原文。";
 	return head + L"\n\n" + text;
 }
 
@@ -755,11 +892,12 @@ void translate(const TranslateRequest& req, TranslateCallback cb)
 	std::thread([req, cb]() {
 		TranslateResult r;
 		std::wstring p = req.provider;
-		if (p.empty()) p = TranslateProvider::Microsoft;
-		if (p == TranslateProvider::Google) r = googleTranslate(req);
-		else if (p == TranslateProvider::Youdao) r = youdaoTranslate(req);
-		else if (p == TranslateProvider::Baidu) r = baiduTranslate(req);
-		else if (p == TranslateProvider::Index) r = indexTranslate(req);
+		if (p.empty()) p = TranslateProvider::Youdao;
+		if (_wcsicmp(p.c_str(), TranslateProvider::Google) == 0) r = googleTranslate(req);
+		else if (_wcsicmp(p.c_str(), TranslateProvider::Youdao) == 0) r = youdaoTranslate(req);
+		else if (_wcsicmp(p.c_str(), TranslateProvider::Index) == 0) r = indexTranslate(req);
+		else if (_wcsicmp(p.c_str(), TranslateProvider::Yandex) == 0) r = yandexTranslate(req);
+		else if (_wcsicmp(p.c_str(), TranslateProvider::Microsoft) == 0) r = microsoftTranslate(req);
 		else r = microsoftTranslate(req);
 		if (cb) cb(r);
 	}).detach();

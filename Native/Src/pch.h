@@ -5,6 +5,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include "TextFmt.h"
+#include "FeatureDemoBridge.h"
 #include <cstdint>
 
 // 类型分派：本工程以 /GR- 编译（无 RTTI），dynamic_cast 不可用。

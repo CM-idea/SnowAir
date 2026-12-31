@@ -962,6 +962,7 @@ void ToolCap::onDragDown(POINT pos, bool isRight)
 
 void ToolCap::onDragMove(POINT pos)
 {
+	if (winCap && winCap->isSimulatedSession() && demoCollapsed) demoExpandFromEdge();
 	// 贴边自动隐藏：复用录屏工具栏那套 —— 缩进后只露一条边，鼠标移上去就滑出，
 	// 离开工具栏（及属性栏）150ms 后再缩回。
 	if (demoAutoHide && !draggingBar) {
@@ -1009,7 +1010,9 @@ void ToolCap::onDragUp(POINT, bool)
 void ToolCap::applyDemoEdgeBehavior()
 {
 	if (!demoLayout || !winCap) return;
-	const int behavior = Setting::get()->getDemoEdgeBehavior();
+	// 模拟会话进行中：工具栏保持展开，不吸附、不自动缩回。
+	const int behavior = (winCap && winCap->isSimulatedSession())
+		? 2 : Setting::get()->getDemoEdgeBehavior();
 	if (behavior == 2) {
 		// 无：位置保持拖放结果，仅让属性栏按当前落点重排（箭头方向跟着变）
 		demoAutoHide = false;
@@ -1087,6 +1090,10 @@ void ToolCap::demoExpandFromEdge()
 
 void ToolCap::scheduleDemoCollapse()
 {
+	if (winCap && winCap->isSimulatedSession()) {
+		if (demoCollapsed) demoExpandFromEdge();
+		return;
+	}
 	if (!demoAutoHide || demoCollapsed || draggingBar) return;
 	setTimer(demoPeekHideDelayMs, demoEdgeTimerId);
 }
@@ -1095,6 +1102,10 @@ void ToolCap::scheduleDemoCollapse()
 void ToolCap::onDemoEdgeTimer()
 {
 	killTimer(demoEdgeTimerId);
+	if (winCap && winCap->isSimulatedSession()) {
+		if (demoCollapsed) demoExpandFromEdge();
+		return;
+	}
 	if (!demoAutoHide || demoCollapsed || draggingBar) return;
 	POINT pt{};
 	if (!GetCursorPos(&pt)) return;

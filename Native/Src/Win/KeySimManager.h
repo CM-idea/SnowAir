@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <memory>
+#include <vector>
 
 class KeySimBadge;
 
@@ -9,7 +10,6 @@ class KeySimBadge;
 //   · 全局开启：不需要 WinCap 会话也一直显示；
 //   · 场景开启：由 WinCap 在进入演示画布 / 录屏模式时通过 setSceneActive(true) 打开；
 //   · 关闭：停表、摘钩并销毁图标窗口。
-// 全局模式同时查询 WinCap 当前的截图放大镜矩形，让图标换到不会挡镜头的角落。
 class KeySimManager
 {
 public:
@@ -21,13 +21,10 @@ public:
 	// 当前是否只剩光标旁的鼠标状态小窗（没有设置/截图等其它界面）：
 	// 供关闭窗口后的空闲回收判断：此时 D2D 设备还要留给图标用，但工作集闲页仍可回收。
 	bool isOnlyBadgeWindow() const;
-	// 录屏采集线程真正在取帧时为 true：图标窗口切回普通可捕获，由系统合成自然录进成片。
-	// 暂停、录完、关闭后为 false，恢复“截图完全不可见”。
-	void setRecordingCapture(bool active);
-	// 截图取像素期间强制排除图标（包括正在录屏时触发的截图）。只改显示亲和性，不隐藏窗口，
-	// UI 线程调用；可嵌套，全部结束后恢复为录屏所要求的状态。
-	void beginCaptureExclusion();
-	void endCaptureExclusion();
+	// 把当前鼠标状态图标预渲染成 BGRA（top-down，直通 alpha）快照及屏幕位置，
+	// 供 CapVideo 填进与鼠标单击效果共用的 ClickOverlayFrame，在镜头之后按 1:1 补画。
+	// 图标窗口本身始终排除在桌面抓屏之外，所以不会被放大镜取景放大。
+	bool currentBadgeOverlay(POINT& pos, int& w, int& h, std::vector<BYTE>& pixels);
 
 private:
 	KeySimManager() = default;
@@ -39,7 +36,6 @@ private:
 	bool ensureHost();
 	void refreshRunning();
 	void tick(const POINT* hookCursor = nullptr);
-	void applyCaptureAffinity();
 	void refreshAvoidRect();
 	void onMouseMove(POINT pt);
 	void onWheel(int delta);
@@ -56,8 +52,6 @@ private:
 	HWINEVENTHOOK foregroundHook_{ nullptr };
 	bool timerRunning_{ false };
 	bool sceneActive_{ false };
-	bool recordingCapture_{ false };
-	int captureRefs_{ 0 };
 	std::unique_ptr<KeySimBadge> badge_;
 	bool btnDown_[3]{ false, false, false };
 	ULONGLONG btnDownAt_[3]{ 0, 0, 0 };
@@ -68,15 +62,4 @@ private:
 	bool hasAvoid_{ false };
 	ULONGLONG lastBadgePaintMs_{ 0 };
 	bool idleTrimDone_{ false };
-};
-
-// 截图抓屏（全屏 / 焦点窗口 / 重复截图 / 长截图 / 截图底图）用的 RAII 守卫：
-// 只改变图标的捕获亲和性，不改变其可见性；作用域结束恢复为录屏所需状态或排除状态。
-class KeySimCaptureGuard
-{
-public:
-	KeySimCaptureGuard() { KeySimManager::get().beginCaptureExclusion(); }
-	~KeySimCaptureGuard() { KeySimManager::get().endCaptureExclusion(); }
-	KeySimCaptureGuard(const KeySimCaptureGuard&) = delete;
-	KeySimCaptureGuard& operator=(const KeySimCaptureGuard&) = delete;
 };

@@ -42,6 +42,7 @@ ToolFontPanel::ToolFontPanel(ToolSub* owner) : Ling::WinBase(), owner(owner)
 
 ToolFontPanel::~ToolFontPanel()
 {
+	noteSearchFocus(false);
 	// WinBase 析构不销毁 HWND：不 close 会留下"幽灵窗"，DPICHANGED 时重入已释放对象
 	if (hwnd) { close(); hwnd = nullptr; }
 }
@@ -100,7 +101,10 @@ void ToolFontPanel::onCreated()
 		scrollY = 0.f;
 		paintList();
 	});
-	searchBox->onFocusChanged.add([this](Ling::TextBox*, bool) { updateSearchHint(); });
+	searchBox->onFocusChanged.add([this](Ling::TextBox*, bool focused) {
+		noteSearchFocus(focused);
+		updateSearchHint();
+	});
 
 	searchHint = contentNode->makeChild<Ling::Label>();
 	searchHint->setText(Lang::get(L"tool.fontSearch"));
@@ -594,6 +598,13 @@ void ToolFontPanel::updateSearchHint()
 	else searchHint->hide();
 }
 
+void ToolFontPanel::noteSearchFocus(bool focused)
+{
+	if (searchFocusHeld_ == focused) return;
+	searchFocusHeld_ = focused;
+	ToolSub::setAuxTextInputActive(focused);
+}
+
 void ToolFontPanel::applySearchText()
 {
 	const std::wstring tip = Lang::get(languageMode_ ? L"setting.langSearch" : L"tool.fontSearch");
@@ -714,6 +725,7 @@ void ToolFontPanel::closePanel()
 	hover = -1;
 	if (GetCapture() == hwnd) ReleaseCapture();
 	if (searchBox) searchBox->blur();
+	noteSearchFocus(false);
 	hide();
 }
 

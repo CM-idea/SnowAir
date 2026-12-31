@@ -15,8 +15,9 @@
 namespace ScreenCapture
 {
 	// 抓取虚拟桌面矩形（物理像素、屏幕坐标）。返回 top-down BGRA，alpha = 255。
-	// 只做 DXGI 这一路，失败返回空 vector。
-	std::vector<BYTE> capture(int x, int y, int w, int h);
+	// 只做 DXGI 这一路，失败返回空 vector。forceDxgi=true 时即使纯 SDR 主屏也强制走桌面复制
+	// （录制用：DXGI 直接拿合成后的桌面，比 GDI BitBlt + CAPTUREBLT 轻得多）。
+	std::vector<BYTE> capture(int x, int y, int w, int h, bool forceDxgi = false);
 
 	// 截图入口用：先尝试 DXGI（HDR 友好），失败再退回原来的 GDI 抓屏。
 	std::vector<BYTE> captureOrGdi(int x, int y, int w, int h);

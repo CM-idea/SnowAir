@@ -42,6 +42,7 @@ From region capture and screen recording to the demo canvas, pinning, clipboard 
 - 📝 **Demo Canvas**: A fullscreen whiteboard to sketch on, with solid, image or PPT backgrounds, recording and snapshot export — great for lessons and courseware.
 - 📌 **Pin / Pin to Screen**: Pin a capture on screen for easy cross-monitor reference; Quick Pin also puts any file on the screen for instant use.
 - 🔍 **OCR/Translation**: Recognize and translate text, including tilted and vertical text and QR codes, plus the `Alt+C` overlay and offline components.
+- 🤖 **MCP Server**: Capture, recording, demo, OCR, annotation and other capabilities can be called by AI clients; local-only, with no network port opened.
 - 📋 **Clipboard**: Automatically records text, images, files and colors, with categories and OCR search; press `Alt+V` to bring it up anytime.
 - 🖼️ **Image Editing**: Collage and document merge with custom split layouts; merge into PDF / PPT or batch-export with adjustable quality.
 - ⚡ **Super Action***: A modifier key plus a mouse action runs an action directly — capture, OCR, translation, volume / brightness, opening an app and more.
@@ -68,7 +69,7 @@ Light and dark themes, switchable automatically with the system or set manually;
 - **Small**: a single exe at 5 MB, no service or registry entries — runs straight from a USB drive
 - **Fast**: native C++, instant startup and millisecond-level hotkey response
 - **Light**: 0% CPU when idle, only 5 MB of resident memory, about 10 MB with the Rack
-- **Works offline**: system OCR by default, with optional offline OCR components and translation packs — works without a connection
+- **Works offline**: OCR falls back to the system engine automatically, with optional offline OCR components and translation packs — works without a connection
 - **Clean**: no ads, no bundles, open-source and auditable
 - **Simple**: a modern UI and intuitive menu logic, with every setting easy to find
 - **Customizable**: toolbar style, features and default parameters, tuned to your own habits
@@ -94,7 +95,7 @@ The following covers how to obtain, run and extend the software; see [`Native/RE
 
 Go to [SnowAir Releases](https://github.com/CM-idea/SnowAir/releases), expand **Assets**, download `SnowAir-Lite.exe`, and double-click to run — no installation required.
 
-Configuration, language and plugins live in `%AppData%\SnowAir\` by default; drop an empty `config.json` next to `SnowAir-Lite.exe` to keep the whole folder portable, and delete it to restore defaults. Clipboard history, capture history and the last selection are machine-local: they stay in `%AppData%\SnowAir\local.json` and are not carried along; clipboard history can be encrypted into `local.fow` in the same folder (Feature Settings → Other → Encrypt clipboard history; DPAPI-bound to this account and PC).
+Configuration, language and plugins live in `%AppData%\SnowAir\` by default; drop an empty `config.json` next to `SnowAir-Lite.exe` to keep the whole folder portable, and delete it to restore defaults. Capture history and the last selection are machine-local state kept in `%AppData%\SnowAir\local.json` and are not carried along. Clipboard history is stored in plain text in `clipboard.db` in the same folder; it can be encrypted into `local.fow` instead (Feature Settings → Quick Float → Clipboard → Encrypt contents; DPAPI-bound to this account and PC). Thumbnails, recording covers and clipboard images are cached under `%LocalAppData%\SnowAir\Cache\` by default and the location can be customized in Settings.
 
 Run logs live in `%LocalAppData%\SnowAir\Logs\` (one file per day, the last 2 days kept); open them from Settings → About → Run logs and attach them when reporting an issue.
 

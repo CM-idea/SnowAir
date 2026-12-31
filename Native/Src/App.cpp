@@ -33,6 +33,12 @@
 
 std::unique_ptr<App> app;
 
+namespace {
+    // 诊断用环境快照（显示器/DXGI 显卡枚举）在冷机上要 1 秒以上：
+    // 放到受管后台线程，App::dispose 里 join，不再阻塞托盘出现。
+    std::thread g_environmentThread;
+}
+
 // —— 崩溃现场落盘 ——
 // 之前整个程序没有任何崩溃捕获：用户只看到 WER 的「已停止工作」，报告里拿不到版本、异常码、
 // 调用栈，贴图闪退（议题 #189）这类问题因此一直无法定位。这里在异常发生时写一份 minidump +
@@ -295,6 +301,7 @@ namespace {
 
 App::~App()
 {
+    FeatureDemo::shutdown();
     PluginHost::instance().shutdown();
 }
 
@@ -323,6 +330,14 @@ void App::init()
         if (lapp && lapp->windows.empty())
             WinCap::warmupOnce();
     });
+    // 剪贴板首次呼出要打开数据库、扫描历史目录并组装首屏；启动后空闲时先做一遍，
+    // 把冷磁盘读取提前消化掉，避免开机后第一次按热键时卡顿。
+    SetTimer(nullptr, 0x5A1C, 2500, +[](HWND, UINT, UINT_PTR id, DWORD) {
+        KillTimer(nullptr, id);
+        auto* lapp = Ling::App::get();
+        if (lapp && lapp->windows.empty())
+            WinClipboard::warmupOnce();
+    });
     // 全屏窗口监听：设置里开了「全屏窗口时关闭全局热键」后，其他程序全屏时暂停全部热键，
     // 退出全屏自动恢复。1 秒轮询足够（切全屏/退出全屏本来就有过渡帧）。
     // 注意 hWnd 传 NULL 的线程定时器：系统会**忽略 nIDEvent，另发一个 id**（回调里的 id 不是 0x5A1B），
@@ -335,8 +350,24 @@ void App::init()
     });
 }
 
+void App::startDeferredStartup()
+{
+    // 在 App 构造（托盘/热键/ready）结束后调用：环境快照异步输出，
+    // Setting 的清理/迁移/备份交给事件循环分步执行，都不占启动关键路径。
+    if (!g_environmentThread.joinable()) {
+        const auto ver = Util::getAppVersion();
+        g_environmentThread = std::thread([ver]() {
+            RunLog::environment(ver[0], ver[1], ver[2]);
+        });
+    }
+    Setting::startDeferredMaintenance();
+}
+
 void App::dispose()
 {
+    // 先停掉启动后维护与后台环境快照，避免它们继续访问 Setting/RunLog 直到退出流程拆掉。
+    Setting::stopDeferredMaintenance();
+    if (g_environmentThread.joinable()) g_environmentThread.join();
     KeySimManager::get().shutdown();
     // 托盘单例的析构还会访问 Ling 的事件表、菜单窗口和图标缓存，必须在其之前完成销毁；
     // 若留到静态析构阶段，图标缓存（TrayIcon 中的 g_cache）可能已被提前销毁，导致退出时崩溃。
@@ -418,7 +449,6 @@ void App::createBitmapFromBGRA(int w, int h, const std::vector<BYTE>& data, ID2D
 
 void App::takeScreenShot(int x, int y, int w, int h, ID2D1Bitmap1** img)
 {
-    KeySimCaptureGuard captureGuard;
     // GDI 抓屏（BitBlt+GetDIBits）与建位图分开：前者可放工作线程（见 WinCap::init），
     // 这里保留同步实现作为备用路径。截图走 ScreenCapture（HDR 屏优先生效），失败时回退到 GDI。
     auto data = ScreenCapture::captureOrGdi(x, y, w, h);
@@ -461,19 +491,24 @@ void App::clearCaptureExclusion(HWND hwnd)
 }
 
 // 托盘「截取全屏」：静默模式下直接抓图；关闭「静默截图」时带整屏选区进入工具栏，由用户手动完成。
-void App::captureFullScreenSilent()
+void App::captureFullScreenSilent(bool simulated)
 {
-	KeySimCaptureGuard captureGuard;
 	auto [sx, sy, sw, sh] = getScreenArea();
 	if (sw <= 0 || sh <= 0) return;
 	// 「静默截图」关闭：跳过框选直接带选区进标注，显示工具栏，由用户手动完成
 	if (!Setting::get()->getSilentCapture()) {
-		WinCap::beginWithRect(RECT{ sx, sy, sx + sw, sy + sh });
+		WinCap::beginWithRect(RECT{ sx, sy, sx + sw, sy + sh }, false, simulated);
 		return;
 	}
 	auto pixels = ScreenCapture::captureOrGdi(sx, sy, sw, sh);
 	if (pixels.empty()) return;
 	playShutterSound();
+	if (simulated) {
+		// 功能演示：静默截图也只模拟成功反馈，不落盘、不写剪贴板、不记历史。
+		if (auto* st = Setting::get()) st->setLastCaptureRect(sx, sy, sw, sh);
+		TrayIcon::flashSuccess();
+		return;
+	}
 
 	// 文件名与「功能设置 → 文件输出 → 手动保存文件名格式」同一套模板（默认 SnowAir_{{YYYY-MM-DD_HH-mm-ss}}），
 	// 落到 图片\SnowAir 下；扩展名与编码取「保存格式」（PNG/JPEG/WebP/BMP）。
@@ -497,9 +532,8 @@ void App::captureFullScreenSilent()
 // 全局热键「截取焦点窗口」：静默模式直接抓当前前台窗口；关闭「静默截图」时改为带窗口选区进入工具栏。
 // 与 captureFullScreenSilent 的差别只在"抓哪块"；打开「其他功能 → 保存窗口名」后文件名固定为
 // 「焦点窗口_<时间>」，关闭时仍跟「手动保存文件名格式」走。
-void App::captureFocusedWindowSilent()
+void App::captureFocusedWindowSilent(bool simulated)
 {
-	KeySimCaptureGuard captureGuard;
 	HWND fg = GetForegroundWindow();
 	if (!fg) return;
 	DWORD pid = 0;
@@ -531,7 +565,7 @@ void App::captureFocusedWindowSilent()
 	if (w <= 0 || h <= 0) return;
 	// 「静默截图」关闭：跳过框选，直接把前台窗口区域带进标注工具栏
 	if (!Setting::get()->getSilentCapture()) {
-		WinCap::beginWithRect(rc, true);
+		WinCap::beginWithRect(rc, true, simulated);
 		return;
 	}
 
@@ -544,6 +578,12 @@ void App::captureFocusedWindowSilent()
 	auto pixels = ScreenCapture::captureOrGdi(rc.left, rc.top, w, h);
 	if (pixels.empty()) return;
 	playShutterSound();
+	if (simulated) {
+		// 功能演示：静默截图只模拟成功反馈，不落盘、不写剪贴板、不记历史。
+		if (auto* st = Setting::get()) st->setLastCaptureRect(rc.left, rc.top, w, h);
+		TrayIcon::flashSuccess();
+		return;
+	}
 
 	// 「保存窗口名」打开：文件名固定「焦点窗口_<时间>」，不读任何文件名设置；
 	// 关闭：沿用「手动保存文件名格式」（默认 SnowAir_<时间>）。
@@ -566,9 +606,8 @@ void App::captureFocusedWindowSilent()
 }
 
 // 全局热键「重复截图」：静默模式按上次选区直接再抓一次；关闭「静默截图」时带该选区进入工具栏。
-void App::captureLastRegionSilent()
+void App::captureLastRegionSilent(bool simulated)
 {
-	KeySimCaptureGuard captureGuard;
 	int rx = 0, ry = 0, rw = 0, rh = 0;
 	if (!Setting::get()->getLastCaptureRect(rx, ry, rw, rh)) return;
 
@@ -583,13 +622,19 @@ void App::captureLastRegionSilent()
 
 	// 「静默截图」关闭：跳过框选，按上次选区直接进入标注工具栏
 	if (!Setting::get()->getSilentCapture()) {
-		WinCap::beginWithRect(RECT{ rx, ry, rx + rw, ry + rh });
+		WinCap::beginWithRect(RECT{ rx, ry, rx + rw, ry + rh }, false, simulated);
 		return;
 	}
 
 	auto pixels = ScreenCapture::captureOrGdi(rx, ry, rw, rh);
 	if (pixels.empty()) return;
 	playShutterSound();
+	if (simulated) {
+		// 功能演示：静默截图只模拟成功反馈，不落盘、不写剪贴板、不记历史。
+		if (auto* st = Setting::get()) st->setLastCaptureRect(rx, ry, rw, rh);
+		TrayIcon::flashSuccess();
+		return;
+	}
 
 	// 与区域截图收工一致：按「截图完成执行」三档决定存不存文件、剪贴板放位图还是文件
 	const int action = Setting::get()->getCaptureFinishAction();
@@ -614,6 +659,8 @@ App::App()
     stage(L"begin");
 
     Ling::init();
+    // 点击放大的「点击穿透临时空白系统光标」若因异常退出没来得及恢复，启动时兜底还原用户光标方案。
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
     auto app = Ling::App::get();
     app->initArgs();
     {
@@ -692,8 +739,7 @@ App::App()
         const auto ver = Util::getAppVersion();
         RunLog::info(wfmt(L"startup: version %d.%d.%d data=%s",
             ver[0], ver[1], ver[2], s->getDataPath().wstring().c_str()));
-        // 一次性运行环境快照：系统/显示器/显卡/会话，方便定位「某些机器上才出现」的问题
-        RunLog::environment(ver[0], ver[1], ver[2]);
+        // 运行环境快照（含 DXGI 显卡枚举）改由 App::startDeferredStartup() 在后台线程输出。
     }
     Lang::init();
     PluginHost::instance().init();

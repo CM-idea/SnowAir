@@ -106,6 +106,7 @@ WinPin::WinPin(int x, int y, int w, int h, const std::vector<BYTE>* data, const 
 		screenImg = WinCap::get()->getCutImg();
 	}
 	ensureHistory();
+	headless_ = toolSub && toolSub->isHeadless();
 	if (cap) {
 		toolCap = std::move(cap);
 		toolCap->attachToPin(this, initialTool);
@@ -273,10 +274,10 @@ void WinPin::dispose()
 // 恢复历史贴图：以「历史记录 > 贴图」为准，按列表顺序（新的在前）每次贴下一条。
 // 只记索引、不缓存像素：恢复时重新读历史文件贴出来；记录被删 / 文件不在了 /
 // 这张图现在还贴在桌面上，都跳过。贴完当前历史为止，重复按不会回到已恢复过的条目。
-void WinPin::restoreLastClosed()
+bool WinPin::restoreLastClosed()
 {
 	auto* setting = Setting::get();
-	if (!setting) return;
+	if (!setting) return false;
 	for (const auto& it : setting->getHistoryItems()) {
 		if (it.source != L"pin") continue;
 		// 用 id + createdAt 做键：同一张图重新贴时会沿用 id 但刷新 createdAt，仍可再次恢复
@@ -295,8 +296,9 @@ void WinPin::restoreLastClosed()
 		if (alreadyOpen) continue;
 		if (!Util::pinHistoryFile(it.id)) continue;   // 文件丢失 / 解码失败：跳过
 		restoredPinKeys.insert(key);
-		return;
+		return true;
 	}
+	return false;
 }
 
 // 全局热键「隐藏/显示贴图」：一次把所有贴图藏起来，再按一次全部放回来。
@@ -675,6 +677,7 @@ void WinPin::setEditing(bool on)
 {
 	if (on == editing) return;
 	if (on && locked) return;
+	if (on && headless_) return;
 	if (on && thumbnail) exitThumbnail();
 	if (on) pausePinAnimation();
 	// 编辑按 1:1 坐标落笔；裁剪放大是取景视图，进编辑前回到「直接放大」避免标注错位。
@@ -853,7 +856,7 @@ WinPin* WinPin::initFromData(int x, int y, int w, int h, std::vector<BYTE>& data
 		ptr->bindToolChrome();
 		ptr->raiseToolChrome();
 	}
-	// 贴图历史：有源文件就引用；没有源文件（截图直接贴图）在 PinHistory 里按内容去重存一份
+	// 贴图历史：有源文件就引用；没有源文件（截图直接贴图 / MCP 贴图）在 PinHistory 里按内容去重存一份
 	if (Setting::get())
 		ptr->pinHistoryId = Setting::get()->addPinHistory(sourcePath, w, h, data);
 	ptr->persistPinPosition();
@@ -1171,7 +1174,7 @@ void WinPin::updateHoverEsc()
 	bool hover = cursorOverPin();
 	// 贴图必须是前台窗口且鼠标停在贴图上，才临时接管 Esc。
 	// 截图 / 录屏会话期间 Esc 归会话；属性栏输入框编辑中 Esc 归输入框，贴图都不抢。
-	if (hover && GetForegroundWindow() != hwnd) hover = false;
+	if (hover && !isPinForeground()) hover = false;
 	if (hover && (WinCap::get() || ToolSub::textInputActive())) hover = false;
 	if (hover) {
 		if (!CaptureEsc::isOwner(hwnd)) CaptureEsc::claim(hwnd);
@@ -1190,7 +1193,22 @@ bool WinPin::cursorOverPin() const
 	if (pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom) return false;
 	// 贴图被别的窗口盖住时不算“在贴图上”；鼠标下的根窗口必须就是这张贴图。
 	HWND under = WindowFromPoint(pt);
-	return under && GetAncestor(under, GA_ROOT) == hwnd;
+	if (!under) return false;
+	const HWND root = GetAncestor(under, GA_ROOT);
+	// 识别文字层是盖在贴图上的独立顶层窗口，不是子窗口；它铺在贴图上时，
+	// 鼠标下的根窗口是它而不是贴图。对用户来说这块仍是贴图，不能因此判成"移出贴图"
+	// （否则 Esc 热键被释放、前台判断也不认它，整张被文字铺满的小贴图就关不掉）。
+	return isPinWindow(root);
+}
+
+bool WinPin::isPinWindow(HWND window) const
+{
+	return window && (window == hwnd || (toolOcr && toolOcr->hwnd && window == toolOcr->hwnd));
+}
+
+bool WinPin::isPinForeground() const
+{
+	return isPinWindow(GetForegroundWindow());
 }
 
 WinPin::HoverBtn WinPin::hitHoverBtn(POINT pos) const
@@ -1230,7 +1248,7 @@ WinPin::HoverBtn WinPin::hitHoverBtnAt(POINT pos) const
 	if (hidesHoverChrome()) return HoverBtn::None;
 	if (ptInRect(lockBtnRect(), pos)) return HoverBtn::Lock;
 	if (!locked && !hidesEditClose()) {
-		if (ptInRect(editBtnRect(), pos)) return HoverBtn::Edit;
+		if (!headless_ && ptInRect(editBtnRect(), pos)) return HoverBtn::Edit;
 		if (ptInRect(closeBtnRect(), pos)) return HoverBtn::Close;
 	}
 	return HoverBtn::None;
@@ -1309,7 +1327,7 @@ void WinPin::paintHoverChrome(ID2D1DeviceContext* ctx)
 	paintHoverBtn(ctx, lockBtnRect(), locked ? iconLock.Get() : iconUnlock.Get(),
 		locked ? Icon::ColorActive : 0xFFFFFFFFu, hoverBtn == HoverBtn::Lock, through);
 	if (!locked && !hidesEditClose()) {
-		paintHoverBtn(ctx, editBtnRect(), iconEdit.Get(), 0xFFFFFFFFu, hoverBtn == HoverBtn::Edit);
+		if (!headless_) paintHoverBtn(ctx, editBtnRect(), iconEdit.Get(), 0xFFFFFFFFu, hoverBtn == HoverBtn::Edit);
 		paintHoverBtn(ctx, closeBtnRect(), iconClose.Get(), Icon::ColorCancel, hoverBtn == HoverBtn::Close);
 	}
 	// 穿透态下"长按解锁"的绿色进度环：画在按钮**内圈**，不往外扩
@@ -1593,6 +1611,10 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 		return;
 	}
 	if (locked) return;
+	// 手写笔笔尾橡皮：在贴图上直接进入编辑并擦除；抬笔后留在编辑态
+	if (!editing && penEraserDown()) {
+		setEditing(true);
+	}
 	if (!editing) {
 		// 非编辑：右键弹菜单（菜单已开时收起）
 		if (isRight) {
@@ -1614,11 +1636,26 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 		annotLastDownTime = now;
 		annotLastDownPos = screenPos;
 		if (dbl) {
-			const int action = Setting::get()->getPinDoubleClickAction();
-			if (action == 1) close();
-			else if (action == 2) destroyPin();
-			else if (thumbnail) exitThumbnail();
-			else enterThumbnail(pos);
+			const auto action = static_cast<Setting::PinDoubleClickAction>(
+				Setting::get()->getPinDoubleClickAction());
+			switch (action) {
+			case Setting::PinDoubleClickAction::Close:
+				close();
+				break;
+			case Setting::PinDoubleClickAction::Destroy:
+				destroyPin();
+				break;
+			case Setting::PinDoubleClickAction::CopyAndClose:
+				// 先复制（整张贴图，含标注）再关闭；与回车「复制并关闭」一致
+				copyToClipboard();
+				close();
+				break;
+			case Setting::PinDoubleClickAction::ToggleThumbnail:
+			default:
+				if (thumbnail) exitThumbnail();
+				else enterThumbnail(pos);
+				break;
+			}
 			return;
 		}
 		// 拖边缩放（缩略图态禁用）优先于点选拖窗
@@ -1889,7 +1926,7 @@ void WinPin::onKey(UINT key)
 	}
 	else if (key == VK_ESCAPE) {
 		if (editing) finishEditing(false);
-		else if (cursorOverPin() && GetForegroundWindow() == hwnd) close();
+		else if (cursorOverPin() && isPinForeground()) close();
 	}
 }
 

@@ -1,11 +1,12 @@
 #include "pch.h"
 #include <include/Ling.h>
 #include "CapVideo.h"
-#include "WinCap.h"
 #include "KeySimManager.h"
+#include "WinCap.h"
 #include "MagLens.h"
 #include "LensSceneTap.h"
 #include "CutMask.h"
+#include "CaptureTargets.h"
 #include "../Tool/ToolVideo.h"
 #include "../App.h"
 #include "../Setting.h"
@@ -18,11 +19,17 @@ using namespace Microsoft::WRL;
 #include "VideoMp4.hpp"
 #include "VideoGif.hpp"
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <vector>
 #include <mftransform.h>   // MFTEnumEx：探测本机有没有 H.265 / 硬件编码器
 
 namespace {
+    // 全局录制闸：跨 WinCap 会话也只有一个采集/编码在工作。
+    // 快速关闭旧画布再开新画布时，旧录制的采集线程可能还在收尾；若放行新录制，
+    // 会同时存在多个全屏抓屏与编码线程，最终把整个界面拖死。
+    std::atomic<bool> g_recordSessionActive{ false };
+
     // 录制临时文件名直接用「视频文件名格式」的末段。
     // 录完点 ✓ 是把**这个临时文件**放进剪贴板，聊天软件会原样带上文件名 ——
     // 以前固定叫 temp.mp4 / temp.gif，粘贴出去就是 "temp"；现在和设置里看到的名字一致。
@@ -59,53 +66,6 @@ namespace {
         MessageBoxW(nullptr, text.data(), title.data(), MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     }
 
-    // 可能管着录制区域那块屏的 (适配器, 输出) 组合
-    struct DupTarget
-    {
-        CComPtr<IDXGIAdapter1> ad;
-        UINT output{ 0 };
-        RECT mon{}; //这块屏在虚拟桌面里的位置
-    };
-
-    // 按 DXGI 枚举顺序收集所有报告了 rect 所在那块屏的 (适配器, 输出)。
-    // 原来 dp.ad / dp.nOutput 全是 0，意思是"默认适配器的第 0 个输出"：双显卡笔记本上
-    // 默认适配器可能是独显而内屏挂在核显上，独显的 EnumOutputs(0) 直接失败；
-    // 多显示器时也永远只录得到枚举出来的第一块屏。
-    // 收成一个列表而不是直接挑一个，是因为混合显卡笔记本上独显和核显会同时报告同一块屏，
-    // 而 DuplicateOutput 只在真正拥有这块屏的那个适配器上成立，另一个返回
-    // DXGI_ERROR_UNSUPPORTED(0x887A0004) —— 光看 desc 分不出来，只能一个个试
-    void collectDupTargets(const RECT& rect, std::vector<DupTarget>& targets)
-    {
-        HMONITOR hMon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        if (!hMon) return;
-        CComPtr<IDXGIFactory1> factory;
-        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) return;
-        for (UINT i = 0;; ++i) {
-            CComPtr<IDXGIAdapter1> ad;
-            if (FAILED(factory->EnumAdapters1(i, &ad)) || !ad) break;
-            for (UINT j = 0;; ++j) {
-                CComPtr<IDXGIOutput> output;
-                if (FAILED(ad->EnumOutputs(j, &output)) || !output) break;
-                DXGI_OUTPUT_DESC desc{};
-                if (FAILED(output->GetDesc(&desc)) || desc.Monitor != hMon) continue;
-                targets.push_back({ ad, j, desc.DesktopCoordinates });
-            }
-        }
-    }
-
-    // 把桌面坐标的录制区域换算成某块屏的局部坐标 —— DesktopCapture 的裁剪是相对复制出来
-    // 那张纹理算的，纹理原点是这块屏的左上角，不是虚拟桌面的原点。
-    // 宽高的对齐要求见 startMp4 里的注释，平移之后得重新对一遍
-    RECT toLocalRect(const RECT& rect, const RECT& mon)
-    {
-        long l = std::max(rect.left, mon.left) - mon.left;
-        long t = std::max(rect.top, mon.top) - mon.top;
-        long r = std::min(rect.right, mon.right) - mon.left;
-        long b = std::min(rect.bottom, mon.bottom) - mon.top;
-        l = (l + 3) & ~3l;
-        t = (t + 1) & ~1l;
-        return { l, t, l + std::max(4l, (r - l) & ~3l), t + std::max(2l, (b - t) & ~1l) };
-    }
 }
 
 CapVideo::CapVideo(WinCap* win) : win(win)
@@ -115,8 +75,16 @@ CapVideo::CapVideo(WinCap* win) : win(win)
 
 CapVideo::~CapVideo()
 {
-	// 兜底：未走正常 stopAsync 收尾时也不能让图标停在“可被录屏捕获”状态。
-	KeySimManager::get().setRecordingCapture(false);
+	// 兜底：若还有采集线程未被 stopAsync 接管，先发停止请求并交给后台收尾，
+	// 不能让线程留在原地继续抓屏，也不能把录制闸永久占住。
+	if (mp4Param || gifParam || captureThread)
+		stopAsync([](const RecordFinishResult& r) {
+			if (!r.path.empty()) DeleteFileW(r.path.c_str());
+		}, false, true);
+	if (simulated_) {
+		simulated_ = false;
+		g_recordSessionActive.store(false, std::memory_order_release);
+	}
 }
 
 void CapVideo::makeTool()
@@ -217,7 +185,12 @@ struct RecordFinisher
         {
             auto fn = std::move(cb);
             if (auto* app = Ling::App::get();
-                app && app->dq.TryEnqueue([fn, res]() { fn(res); }))
+                app && app->dq.TryEnqueue([fn, res]() {
+                    // 旧录制的保存/复制/删除全部做完才放行下一次录制，
+                    // 避免新录制在同一秒生成同名临时文件，覆盖还没处理完的成片。
+                    try { fn(res); } catch (...) {}
+                    g_recordSessionActive.store(false, std::memory_order_release);
+                }))
             {
             }
             else
@@ -226,7 +199,12 @@ struct RecordFinisher
                 // 只负责删掉本次临时文件，避免留下半成品。
                 RunLog::warn(L"record: ui queue unavailable, discard finished temp file");
                 if (!res.path.empty()) DeleteFileW(res.path.c_str());
+                g_recordSessionActive.store(false, std::memory_order_release);
             }
+        }
+        else
+        {
+            g_recordSessionActive.store(false, std::memory_order_release);
         }
     }
 };
@@ -255,16 +233,15 @@ void CapVideo::discard()
 
 bool CapVideo::isRecording() const
 {
-    return mp4Param || gifParam;
+    return mp4Param || gifParam || simulated_;
 }
 
 bool CapVideo::shouldShowSaveProgress(int durationSeconds) const
 {
     const int sec = std::max(0, durationSeconds);
     if (gifParam) {
-        // GIF 在录制时已边抓边用 cgif 压缩写盘，停止只剩极短的 flush；
-        // 只有 WebP / APNG 会把逐帧压缩结果全留在内存，收尾再整体写入文件。
-        return gifParam->format != 0 && sec >= 3 * 60;
+        // 三种动图都在录制时逐帧编码并写盘，停止只结算最后一帧、回填容器尾部和关文件。
+        return false;
     }
     if (!mp4Param)
         return false;
@@ -279,8 +256,6 @@ void CapVideo::setPaused(bool on)
 	paused = on;
 	if (mp4Param) mp4Param->Pause = on;
 	if (gifParam) gifParam->isPaused = on;
-	if (mp4Param || gifParam)
-		KeySimManager::get().setRecordingCapture(!on);
 	// 暂停时不采帧，预览镜头不能继续拿着暂停前那一刻的旧画面：
 	// 先摘掉取景源，镜头回落到抓屏兜底；恢复后下一帧采集再自动接回来。
 	if (lensTap_) lensTap_->setLive(!on);
@@ -338,6 +313,18 @@ void CapVideo::syncClickOverlay()
 		frame.cursorW = win->cursorW;
 		frame.cursorH = win->cursorH;
 		frame.cursorPix = win->cursorPix;
+	}
+	// 鼠标状态模拟图标：和单击波纹共用同一条 overlay 帧，UI 侧预渲染；
+	// 采集侧在镜头、光标和单击特效之后按 1:1 补画。
+	POINT badgePos{};
+	int badgeW = 0, badgeH = 0;
+	std::vector<BYTE> badgePix;
+	if (KeySimManager::get().currentBadgeOverlay(badgePos, badgeW, badgeH, badgePix)) {
+		frame.badgeValid = true;
+		frame.badgePos = badgePos;
+		frame.badgeW = badgeW;
+		frame.badgeH = badgeH;
+		frame.badgePix = std::move(badgePix);
 	}
 	if (mp4Param) {
 		std::lock_guard<std::mutex> lock(mp4Param->clickOverlayMutex);
@@ -507,11 +494,32 @@ bool CapVideo::canSwitchToMonitor(const RECT& mon) const
     return false;
 }
 
-void CapVideo::startMp4(bool useSpeaker, bool useMic)
+bool CapVideo::hasActiveRecording()
 {
-	// 真正开始录屏取帧：图标窗口恢复为系统捕获普通窗口，录屏自然包含它；
-	// 不再在采集线程里按光标位置重画。
-	KeySimManager::get().setRecordingCapture(true);
+    return g_recordSessionActive.load(std::memory_order_acquire);
+}
+
+bool CapVideo::startMp4(bool useSpeaker, bool useMic)
+{
+	// 同一实例已有一路录制在跑：绝不覆盖成员里的参数和线程，
+	// 否则旧采集线程会失去唯一的停止入口，变成停不下来的后台录制。
+	if (mp4Param || gifParam || captureThread) {
+		RunLog::warn(L"record: ignored (recording already active)");
+		return false;
+	}
+	bool expected = false;
+	if (!g_recordSessionActive.compare_exchange_strong(expected, true,
+			std::memory_order_acq_rel)) {
+		RunLog::info(L"record: ignored (another recording is finishing)");
+		return false;
+	}
+	if (win && win->isSimulatedSession()) {
+		// 功能演示里 F2 只演出录屏界面：不建采集线程、不开编码器、不写临时文件。
+		simulated_ = true;
+		paused = false;
+		RunLog::info(L"feature demo: simulated screen recording started");
+		return true;
+	}
     auto& cutMask = win->cutMask;
     auto* st = Setting::get();
     mp4Param = std::make_shared<VideoMp4::DESKTOPCAPTUREPARAMS>();
@@ -621,8 +629,9 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
     // 采集线程只捕获参数本身的 shared_ptr，不捕获 CapVideo*：
     // 停止后 CapVideo 可以立刻释放引用，线程仍安全地把这一帧录制收完。
     auto param = mp4Param;
-    captureThread = std::make_shared<std::jthread>([param, errTitle, hevcText, hevcOnly, codec,
-        capText, fileText, encText, otherText](std::stop_token st2) {
+    try {
+        captureThread = std::make_shared<std::jthread>([param, errTitle, hevcText, hevcOnly, codec,
+            capText, fileText, encText, otherText](std::stop_token st2) {
         // COM 与 Media Foundation 的初始化/清理顺序必须相反：
         // 初始化先 CoInitializeEx 后 MFStartup，退出先 MFShutdown 后 CoUninitialize。
         // 否则 MF 的清理线程可能在 COM 已反初始化后访问 COM 状态。
@@ -644,8 +653,8 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
         // 逐个候选试到桌面复制能成立为止。Prepare 挂得很早（缓存文件都还没建），
         // 所以换个候选整个重来最省事，也不用为了预探测多建一次复制对象。
         // targets 得活到 DesktopCapture 返回：dp.ad 是裸指针，生命周期归我们管
-        std::vector<DupTarget> targets;
-        collectDupTargets(param->rx, targets);
+    	std::vector<CaptureTargets::DupTarget> targets;
+    	CaptureTargets::CollectDupTargets(param->rx, targets);
         const RECT deskRx = param->rx; //每个候选都从桌面坐标重新换算
         param->rxDesk = deskRx;
         int code = 0;
@@ -670,7 +679,7 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
                     if (code != -1 && code != -2) break; //失败跟适配器/显示器无关，换候选也没用
                     param->ad = t.ad;
                     param->nOutput = t.output;
-                    param->rx = toLocalRect(deskRx, t.mon);
+            param->rx = CaptureTargets::ToLocalRect(deskRx, t.mon);
                     code = VideoMp4::DesktopCapture(*param);
                 }
                 if (param->MustEnd) break;
@@ -712,14 +721,37 @@ void CapVideo::startMp4(bool useSpeaker, bool useMic)
         }
         MFShutdown();
         if (coHr == S_OK) CoUninitialize();
-    });
+        });
+    } catch (...) {
+        captureThread.reset();
+        mp4Param.reset();
+        g_recordSessionActive.store(false, std::memory_order_release);
+        RunLog::warn(L"record: failed to create capture thread");
+        return false;
+    }
 
 
+    return true;
 }
 
-void CapVideo::startGif()
+bool CapVideo::startGif()
 {
-	KeySimManager::get().setRecordingCapture(true);
+	if (mp4Param || gifParam || captureThread) {
+		RunLog::warn(L"record: ignored (recording already active)");
+		return false;
+	}
+	bool expected = false;
+	if (!g_recordSessionActive.compare_exchange_strong(expected, true,
+			std::memory_order_acq_rel)) {
+		RunLog::info(L"record: ignored (another recording is finishing)");
+		return false;
+	}
+	if (win && win->isSimulatedSession()) {
+		simulated_ = true;
+		paused = false;
+		RunLog::info(L"feature demo: simulated GIF recording started");
+		return true;
+	}
     auto& cutMask = win->cutMask;
     gifParam = std::make_shared<VideoGif::GifParam>();
     // 同 MP4：由 UI 侧统一判定（设置里的「局部放大」或录制中快捷键临时叠加）
@@ -767,9 +799,18 @@ void CapVideo::startGif()
         if (gifParam->outH > gifParam->h) gifParam->outH = gifParam->h;
     }
     auto param = gifParam;
-    captureThread = std::make_shared<std::jthread>([param](std::stop_token st) {
-        VideoGif::createGif(param.get());
-    });
+    try {
+        captureThread = std::make_shared<std::jthread>([param](std::stop_token st) {
+            VideoGif::createGif(param.get());
+        });
+    } catch (...) {
+        captureThread.reset();
+        gifParam.reset();
+        g_recordSessionActive.store(false, std::memory_order_release);
+        RunLog::warn(L"record: failed to create capture thread");
+        return false;
+    }
+    return true;
 }
 
 void CapVideo::requestStop()
@@ -812,6 +853,16 @@ bool CapVideo::onSaveKey(bool toClipboard)
 
 void CapVideo::stopAsync(RecordFinishCallback cb, bool hideHost, bool userAbort)
 {
+    if (simulated_)
+    {
+        simulated_ = false;
+        g_recordSessionActive.store(false, std::memory_order_release);
+        RecordFinishResult r{};
+        r.simulated = !userAbort;
+        RunLog::info(L"feature demo: simulated screen recording stopped");
+        postResult(std::move(cb), r);
+        return;
+    }
     if (!mp4Param && !gifParam)
     {
         RecordFinishResult empty{};
@@ -837,11 +888,8 @@ void CapVideo::stopAsync(RecordFinishCallback cb, bool hideHost, bool userAbort)
     finisher->mp4Param = std::move(mp4Param);
     finisher->gifParam = std::move(gifParam);
     finisher->captureThread = std::move(captureThread);
-    // 采集线程还在输出最后几帧时图标仍应能被自然录进去；等收尾结束、回到 UI 再恢复
-    // 截图排除。即使调用方没给 cb，也要保留这个状态回收。
     auto done = std::move(cb);
     finisher->cb = [done = std::move(done)](const RecordFinishResult& r) {
-        KeySimManager::get().setRecordingCapture(false);
         if (done) done(r);
     };
     finisher->userAbort = userAbort;

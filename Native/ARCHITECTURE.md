@@ -158,7 +158,7 @@ const RECT wa = ToolbarChrome::workAreaNear(tb);
 
 ## 6. 快捷翻译对话框（源：Src\Win\WinSettingQuickTranslate.cpp）
 
-翻译引擎：微软 / 谷歌 / 有道 / 百度 / Index-Translate（B站官方免费公网 API）/ 离线（Bergamot）。
+翻译引擎：微软 / 谷歌 / Yandex / 有道 / 哔哩哔哩 Index-Translate（B站官方免费公网 API）/ 离线（Bergamot）。
 
 - `WinSettingQuickTranslate` 构造 → `host`（flexGrow=1, flexShrink=1, `YGNodeStyleSetMinHeight(0.f)` + `YGNodeSetMinContentHeight(0.f)`）→ `buildTranslateTab(host)`
 - `buildTranslateTab` 主面板布局：`panel`（flexGrow=1, flexShrink=1, Column）→ `topBar`(ctrlH=32) + `msgWrap`（flexGrow=1, flexShrink=1, 解除 min 下限）+ `inputArea`
@@ -195,7 +195,7 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
 |---|---|---|
 | 直接运行 exe（无参数） | 仅托盘待命，同时 `Update::checkLater()` | `App::App()` |
 | `--auto-start`（开机自启）/ 升级后重启 / `--enter=tray` | 同上，仅托盘待命 | `App::App()` |
-| `--enter=pin\|long\|video\|ocr\|qr` | 直接进入对应模式（`WinCap::init()` → `enterByArg()`）；该参数**一次性**，只作用于进程内第一个会话，取走后 F1 / 托盘截图恢复普通截图 | `App::App()` / `WinCap::init()` / `WinCap::enterByArg()` |
+| `--enter=pin\|long\|video\|ocr` | 直接进入对应模式（`WinCap::init()` → `enterByArg()`）；该参数**一次性**，只作用于进程内第一个会话，取走后 F1 / 托盘截图恢复普通截图 | `App::App()` / `WinCap::init()` / `WinCap::enterByArg()` |
 | `--enter=demo`（别名 `canvas`） | 直接进入演示画布：`WinCap::init()` 识别到该值后改按 `StartMode::Demo` 建会话（实时桌面、无框选、不抓静帧），值不透传给 `enterByArg()`；同样一次性 | `App::App()` / `WinCap::init()` |
 | `--enter=edit`（别名 `image`） | 直接打开图片编辑窗口（`WinImageEdit::init()`），与托盘「图片编辑」同一入口；不进入截图会话，参数取走后清掉 | `App::App()` |
 | `--auto-quit=true` | 立即进入截图、截完即退（脚本 / 命令行用） | `App::App()` / `WinCap`、`WinPin` |
@@ -260,6 +260,7 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
 - 与截图工具栏的差别：没有椭圆，也没有贴图 / OCR / 翻译 / 长截图 / 保存 / 完成；多出渐隐画笔、重置画布、穿透
 - 演示模式不弹出二级子工具气泡（马赛克与水印在布局中是独立槽位，`ToolCap::demoLayout` 直接返回）
 - 默认工具由「功能设置 → 演示 → 默认工具」决定：0 渐隐画笔（默认）/ 1 画笔 / 2 无；`laser` 不是独立标注工具，实现为画笔 + `toolSub->isPenFade`，按钮选中态由 `ToolCap::applyDemoSelected()` 单独维护
+- 手写笔（Windows Ink）：`Ling::WinBase` 的窗口过程旁路读取 `WM_POINTER*` 的 `POINTER_PEN_INFO`（pressure / tiltX / tiltY / rotation / PEN_FLAG_INVERTED），但仍把指针消息交给 `DefWindowProc`，保留系统把笔接触提升为鼠标消息的既有输入链路；画笔 / 软笔 / 渐隐画笔只在当前鼠标消息由笔产生（`GetMessageExtraInfo` 签名）且设备支持压力时按真实笔尖数据改变笔迹宽度：压力缩放基准半径，倾斜给扁笔尖并决定椭圆方向，有旋转传感器时由 rotation 决定椭圆长轴方向（`Shape/InkNib.h`），鼠标与触摸路径不变（硬笔等宽、软笔速度模拟）。笔尾橡皮（`PEN_FLAG_INVERTED`）按下即临时进入擦除，不改变当前工具与样式，抬笔自动恢复；截图/演示主画布、贴图（自动进入编辑）与图片编辑器都接入这条路径
 - 「穿透」= `WinCap::toggleDemoThrough()` → `setMouseTransparent()`（`WS_EX_TRANSPARENT`，鼠标交给桌面，标注保留在屏幕上；工具条是独立顶层窗口，穿透时仍可点击）
 - 「重置画布」= 清空 `history->shapes`；「取消」= 清空并关闭窗口
 
@@ -519,4 +520,3 @@ inputArea->setPadding(0.f, 8.f, 0.f, 0.f);
   显示细滚动条（设置页保持无条）。
 - 呼出时**一律不激活**（有没有选区都一样）：输入框占位文字与空态提示保持可见，前台程序不动；
   第一次点内容区才摘掉 `WS_EX_NOACTIVATE`（与剪切板搜索框同一套），点输入框才真正进入编辑态。
-

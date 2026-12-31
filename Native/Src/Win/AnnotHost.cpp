@@ -16,6 +16,11 @@
 
 // 「正在编辑文字」的跨线程镜像（见头文件注释）：默认 false，由 setEditingText 维护
 std::atomic<bool> AnnotHost::s_textEditing{ false };
+namespace { thread_local bool g_headlessToolSub = false; }
+void AnnotHost::setHeadlessToolSub(bool on)
+{
+	g_headlessToolSub = on;
+}
 #include "../Shape/ShapeNumber.h"
 #include "../Shape/ArrowPoly.h"
 #include "../Shape/FreehandStroke.h"
@@ -176,7 +181,7 @@ AnnotHost::~AnnotHost()
 void AnnotHost::ensureHistory()
 {
 	if (!history) history = std::make_unique<History>(this);
-	if (!toolSub) toolSub = std::make_unique<ToolSub>(this);
+	if (!toolSub) toolSub = std::make_unique<ToolSub>(this, g_headlessToolSub);
 }
 
 void AnnotHost::onHistoryUndoRedo()
@@ -285,6 +290,13 @@ std::wstring AnnotHost::getCurToolId() const
 	if (!forcedToolId.empty()) return forcedToolId == L"dimension" ? L"line" : forcedToolId;
 	if (!toolCap || toolCap->curId.empty()) return L"";
 	return toolCap->resolveToolId(toolCap->curId);
+}
+
+bool AnnotHost::penEraserDown() const
+{
+	if (!Ling::PenInput::fromPenMessage()) return false;
+	const auto sample = Ling::PenInput::latest();
+	return sample.valid && sample.inverted;
 }
 
 bool AnnotHost::watermarkHasText() const
@@ -1061,6 +1073,7 @@ void AnnotHost::resetInteractionForClear()
 {
 	if (editingText) editingText->finishEdit(); // 内部会置空 editingText / shapeHover
 	annotMouseDown = false;
+	penErasing_ = false;
 	annotDragIndex = -1;
 	hasDragged = false;
 	newShape = nullptr;
@@ -1080,9 +1093,11 @@ void AnnotHost::resetInteractionForClear()
 	if (toolSub) toolSub->endMultiStyle();
 	lastCreatedShape_ = nullptr;
 	styleLoadCandidate = nullptr;
-	linkBtn = nullptr;        // 连线叉指向的 shape 也要先归零，别留悬垂指针
+	linkBtn = nullptr;
 	linkHoverTarget = nullptr;
+	linkSelectArrow = nullptr;
 	linkPressTarget = nullptr;
+	pendingLinkSource = nullptr;
 }
 
 void AnnotHost::clearAllShapes(bool keepBackground)
@@ -1572,71 +1587,110 @@ void AnnotHost::paintTextMidHint(ID2D1DeviceContext* ctx)
 	ctx->PopAxisAlignedClip();
 }
 
-// 连线的提示（只在箭头工具下出现）：
-//   · 悬停形状时：在"朝鼠标方向"的边缘点画一个和控点同款的小圆点 + 一句"拖动可连线"
-//     —— 这就是**起点**提示：必须从这个圆点上起笔才会联动，从形状内部别处起笔是普通操作；
-//   · 拖动连线中：点**一直待在起点**上（起点贴着边缘随鼠标方向滑，点跟着滑）。
-//     拖进目标形状时终点会吸附，但点不会跟到目标上去 —— 用户要的：目标不需要点提示；
-//   · 线中点上的**叉**：点它直接删掉这条箭头/线段，只在没拖动时出现。
-// 文本工具停在线中间是"这儿能打字"（updateTextMidHint），两个热区都在中点，
-// 不能让它们抢同一处，所以这些提示都不在文本工具下出现
+ShapeBase* AnnotHost::selectedLinkTarget() const
+{
+	if (!shapeHover || hasMultiSelection() || shapeHover->isUndo || shapeHover->isEphemeral()
+		|| shapeHover->isViewportFilter())
+		return nullptr;
+	if (!shapeHover->isSelected()) return nullptr;
+	if (shapeHover->backgroundLayer && !boardBackgroundEditing()) return nullptr;
+	// 所有可连形状工具（矩形/椭圆/多边形/星形/菱形/自定义形状）都支持；
+	// 叉号/对勾这类标记工具 isLinkTarget() 为 false，不参与
+	return shapeHover->isLinkTarget() ? shapeHover : nullptr;
+}
+
+bool AnnotHost::beginLinkArrowFromShape(ShapeBase* target, const D2D1_POINT_2F& dot)
+{
+	if (!history || !target) return false;
+	history->purgeUndone();
+	auto arrow = std::make_unique<ShapeArrow>(this);
+	auto* a = arrow.get();
+	a->isDraft = true;
+	history->shapes.push_back(std::move(arrow));
+	// 只有这次从形状控点起笔的新箭头才绑定起点；普通画箭头不再自动吸附形状
+	pendingLinkSource = target;
+	a->mouseDown(dot.x, dot.y);
+	pendingLinkSource = nullptr;
+	newShape = a;
+	shapeHover = a;
+	linkPressTarget = target;   // 单击不放（不是拖拽）时：删掉空箭头并保持该形状选中
+	hasDragged = false;
+	lockAnnotDragFromHover();
+	onHistoryChanged();
+	refresh();
+	applyAnnotCursor();
+	return true;
+}
+
+// 连线控点：
+//   · 单个可连形状被二次选中后，鼠标位于形状内或靠近其边缘时，在"朝鼠标方向"的边缘点
+//     出现一个控点；按住控点拖拽即可拉出一条绑定到该形状的箭头（控点就是新箭头的起点）；
+//   · 已经连出的箭头起点控点在鼠标靠近时同样显示；点击它（而不是拖）会选中那条箭头，
+//     随后按 Delete 即可删除；
+//   · 拖动连线中：控点一直待在起点（贴着矩形边缘随另一端方向滑动）。
 void AnnotHost::updateLinkHints(const POINT& imgPos, const std::wstring& tool)
 {
-	// 叉的显示范围：箭头/标注工具 + 空工具（选择态也能点掉一条连线）
-	const bool toolOk = (annotLineTool() || tool.empty());
-	// 起点"＋"提示只属于箭头/标注工具：空工具（选择态）里按住矩形是把它拖走，拖不出连线，
-	// 再显示"拖动可连线"就是误导
-	const bool dotOk = annotLineTool();
+	(void)tool;
 	const D2D1_POINT_2F cursor{ (float)imgPos.x, (float)imgPos.y };
-
-	// ① 点：悬停时=该形状朝鼠标方向的边缘点（起点提示）；拖动中=这条线的起点
 	ShapeBase* target = nullptr;
 	D2D1_POINT_2F dot{ 0.f, 0.f };
 	bool showDot = false;
+	ShapeBase* selectArrow = nullptr;
+
 	if (annotMouseDown) {
+		// 拖动新建的连线时：控点一直待在箭头起点（吸附在矩形边缘上）
 		if (newShape && newShape->linkStartPoint(dot)) {
 			target = newShape;
 			showDot = true;
 		}
 	}
-	else if (dotOk) {
-		if (ShapeBase* t = ShapeLink::pickTarget(this, cursor.x, cursor.y)) {
-			if (ShapeLink::edgePointToward(t, cursor.x, cursor.y, dot)) {
-				target = t;
-				showDot = true;
+	else if (history) {
+		if (ShapeBase* selTarget = selectedLinkTarget()) {
+			// 先更新形状自身的缩放/旋转控点命中；鼠标压在那些控点上时不抢这一下
+			selTarget->mouseMove(cursor.x, cursor.y);
+			const int hdi = selTarget->hoverDraggerIndex;
+			if (!(hdi >= 0 && hdi != 8)) {
+				// ① 已连接到该形状的箭头起点控点：鼠标靠近时显示（用于选中箭头后 Delete）
+				float best = 12.f * dpi;
+				for (auto& s : history->shapes) {
+					if (!s || s->isUndo || s->isEphemeral()) continue;
+					if (s->linkStartShape() != selTarget) continue;
+					D2D1_POINT_2F p{};
+					if (!s->linkStartPoint(p)) continue;
+					const float d = std::hypot(cursor.x - p.x, cursor.y - p.y);
+					if (d <= best) {
+						best = d;
+						target = selTarget;
+						dot = p;
+						showDot = true;
+						selectArrow = s.get();
+					}
+				}
+				// ② 新连线控点：只在鼠标靠近描边时出现，控点本身落在形状轮廓上
+				if (!showDot) {
+					const D2D1_RECT_F b = selTarget->bounds();
+					const float slop = 40.f * dpi;
+					const bool nearBounds = cursor.x >= b.left - slop && cursor.x <= b.right + slop
+						&& cursor.y >= b.top - slop && cursor.y <= b.bottom + slop;
+					if (nearBounds && ShapeLink::edgePointToward(selTarget, cursor.x, cursor.y, dot)
+						&& std::hypot(cursor.x - dot.x, cursor.y - dot.y) <= 33.f * dpi) {
+						target = selTarget;
+						showDot = true;
+					}
+				}
 			}
 		}
 	}
 
-	// ② 叉：找离光标最近、且在热区内的连线中点（拖动中不找）
-	ShapeBase* btn = nullptr;
-	D2D1_POINT_2F btnPos{ 0.f, 0.f };
-	if (!annotMouseDown && toolOk && history) {
-		float bestDist = 1e9f;
-		for (auto& s : history->shapes) {
-			if (!s || s->isUndo || s->isEphemeral()) continue;
-			s->syncLinks();                 // 位置按最新的形状几何计算（形状消失时自动解除关联）
-			if (!s->hasLink()) continue;
-			D2D1_POINT_2F pos{};
-			if (!s->linkButtonPos(pos)) continue;
-			const float d = std::hypot(cursor.x - pos.x, cursor.y - pos.y);
-			if (d <= 11.f * dpi && d < bestDist) {
-				bestDist = d;
-				btn = s.get();
-				btnPos = pos;
-			}
-		}
-	}
-
-	const bool same = (btn == linkBtn) && (target == linkHoverTarget) && (showDot == linkShowDot)
-		&& (!btn || (std::abs(linkBtnPos.x - btnPos.x) < 0.5f && std::abs(linkBtnPos.y - btnPos.y) < 0.5f))
+	const bool same = (target == linkHoverTarget) && (showDot == linkShowDot)
+		&& (selectArrow == linkSelectArrow) && !linkBtn
 		&& (!showDot || (std::abs(linkAnchorDot.x - dot.x) < 0.5f && std::abs(linkAnchorDot.y - dot.y) < 0.5f));
 	if (same) return;
-	linkBtn = btn;
-	linkBtnPos = btnPos;
+	linkBtn = nullptr;
 	linkHoverTarget = target;
 	linkShowDot = showDot;
 	linkAnchorDot = dot;
+	linkSelectArrow = selectArrow;
 	refresh();
 }
 
@@ -1650,15 +1704,7 @@ void AnnotHost::paintLinkHints(ID2D1DeviceContext* ctx)
 		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 64.f / 255.f), brushLinkBtnShadow.GetAddressOf());
 	}
 
-	// 起点小圆点：**和四周控点一模一样**（同一套半径/配色，中间不加任何符号）。
-	// 悬停时 = 该形状上"朝鼠标方向"的边缘点（起点提示）；拖动中 = 这条线的起点（一直跟着它）。
-	// 目标形状上不会画 —— 拖进目标时 linkShowDot 跟的是起点那头
-	// 再按"当前工具"校验一次：右键层级退出、切到别的工具都只 refresh、不重算提示，
-	// 状态会一直挂着（表现为工具都取消了，"＋"和"拖动可连线"还留在画面上）
-	if (linkShowDot && !annotLineTool()) {
-		linkShowDot = false;
-		linkHoverTarget = nullptr;
-	}
+	// 起点小圆点：和四周控点同款（同一套半径/配色）。
 	if (linkShowDot && history) {
 		bool targetAlive = false;
 		for (auto& s : history->shapes) {
@@ -1667,65 +1713,12 @@ void AnnotHost::paintLinkHints(ID2D1DeviceContext* ctx)
 		if (!targetAlive) linkHoverTarget = nullptr;
 	}
 	if (linkShowDot && linkHoverTarget) {
-		// 半径/描边和 ShapeBase::paintHandle 一致（阴影 5 / 绿底 4 / 白圈 1.5）
 		const float rOuter = 5.f * dpi;
 		const float rInner = 4.f * dpi;
 		ctx->FillEllipse(D2D1::Ellipse(linkAnchorDot, rOuter, rOuter), brushLinkBtnShadow.Get());
 		ctx->FillEllipse(D2D1::Ellipse(linkAnchorDot, rInner, rInner), brushLinkBtnBorder.Get());
 		ctx->DrawEllipse(D2D1::Ellipse(linkAnchorDot, rInner, rInner), brushLinkBtnFill.Get(), 1.5f * dpi);
-		// 文字提示挂在起点旁边（"拖动可连线"）；拖动中收掉 —— 线本身已经把结果画出来了
-		if (!annotMouseDown) paintLinkHintText(ctx, linkAnchorDot);
 	}
-
-	// 叉：先说清它还在不在（删除/撤销之后指针可能已经失效）
-	if (!linkBtn || !history) return;
-	bool alive = false;
-	for (auto& s : history->shapes) {
-		if (s.get() == linkBtn && !s->isUndo) { alive = true; break; }
-	}
-	if (!alive) { linkBtn = nullptr; return; }
-	D2D1_POINT_2F pos{};
-	if (!linkBtn->linkButtonPos(pos)) { linkBtn = nullptr; return; }
-	const float r = 9.f * dpi;
-	const float arm = r * 0.45f;
-	ctx->FillEllipse(D2D1::Ellipse(pos, r, r), brushLinkBtnFill.Get());
-	ctx->DrawEllipse(D2D1::Ellipse(pos, r, r), brushLinkBtnBorder.Get(), 1.5f * dpi);
-	ctx->DrawLine(D2D1::Point2F(pos.x - arm, pos.y - arm), D2D1::Point2F(pos.x + arm, pos.y + arm),
-		brushLinkBtnBorder.Get(), 1.6f * dpi);
-	ctx->DrawLine(D2D1::Point2F(pos.x + arm, pos.y - arm), D2D1::Point2F(pos.x - arm, pos.y + arm),
-		brushLinkBtnBorder.Get(), 1.6f * dpi);
-}
-
-// 起点旁边那句提示（深色小胶囊 + 白字），贴着"＋"柄往右下摆、夹在窗口里。
-// 文案走 Lang（cap.dragToLink），和别处的提示一致
-void AnnotHost::paintLinkHintText(ID2D1DeviceContext* ctx, const D2D1_POINT_2F& anchor)
-{
-	if (!ctx) return;
-	auto d2d = Ling::D2D::get();
-	auto layout = d2d->makeTextLayout(Lang::get(L"cap.dragToLink"), 12.f * dpi);
-	if (!layout) return;
-	layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-	DWRITE_TEXT_METRICS tm{};
-	layout->GetMetrics(&tm);
-	const float padX = 8.f * dpi, padY = 5.f * dpi;
-	float left = anchor.x + 10.f * dpi;
-	float top = anchor.y + 10.f * dpi;
-	const float boxW = tm.width + padX * 2.f;
-	const float boxH = tm.height + padY * 2.f;
-	if (left + boxW > w) left = anchor.x - 10.f * dpi - boxW;
-	if (top + boxH > h) top = anchor.y - 10.f * dpi - boxH;
-	left = std::clamp(left, 0.f, std::max(0.f, w - boxW));
-	top = std::clamp(top, 0.f, std::max(0.f, h - boxH));
-
-	if (!brushLinkHintBg) {
-		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, 0.72f), brushLinkHintBg.GetAddressOf());
-		d2d->deviceContext->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), brushLinkHintFg.GetAddressOf());
-	}
-	const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
-		D2D1::RectF(left, top, left + boxW, top + boxH), 6.f * dpi, 6.f * dpi);
-	ctx->FillRoundedRectangle(pill, brushLinkHintBg.Get());
-	ctx->DrawTextLayout({ left + padX, top + padY }, layout.Get(), brushLinkHintFg.Get(),
-		D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
 
 void AnnotHost::paintSerialCursor(ID2D1DeviceContext* ctx)
@@ -2069,17 +2062,9 @@ void AnnotHost::applyAnnotCursor()
 	// WM_MOUSEMOVE 两条设置路径，两处给的不一致时就会轮流 SetCursor，光标来回闪 ——
 	// 箭头工具在**空心矩形内部**移动时闪，就是这个原因。
 	if (!annotMouseDown) {
-		// 停在连线的"断开叉"上：手型，提示可点（那个是真能点掉的）
-		if (linkBtn) {
-			SetCursor(LoadCursor(nullptr, IDC_HAND));
-			return;
-		}
-		// 停在可连形状的"＋"柄范围内：给**工具光标**（箭头工具=十字），不是手型 ——
-		// 按住那里＝起笔画连线，连线也是"画标注"，跟别的工具一样是十字（用户定的）。
-		// 只对箭头工具生效：空工具（选择态）停在标注上仍给手型，那是"能点它"的提示。
-		// 排在下面"未选中标注手型"之前，形状边缘那圈才不会被手型抢走
-		if (linkHoverTarget && annotLineTool()) {
-			applyToolDrawCursor();
+		// 矩形连线控点：已有连线的起点控点 → 手型（点击选中那条箭头）；新建控点 → 十字（按住拖出箭头）
+		if (linkShowDot && linkHoverTarget) {
+			SetCursor(LoadCursor(nullptr, linkSelectArrow ? IDC_HAND : IDC_CROSS));
 			return;
 		}
 	}
@@ -2656,6 +2641,29 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	dropStaleEditingText();
 	// 画布落笔即收颜色面板：截图/贴图/图片编辑器的画布点击都走这里。
 	if (toolSub) toolSub->closeColorPanelForDrawing();
+	// 手写笔笔尾橡皮：按下即临时擦除，不改变当前工具与样式；抬笔自动回到原画笔。
+	// 放在文字编辑 / 双击 / 钢笔点按之前，橡皮端不会被当成普通点击或触发右键退出。
+	if (penEraserDown()) {
+		if (editingText) editingText->finishEdit(false);
+		if (pendingPen) finalizePendingPen();
+		editStepTarget = nullptr;
+		editStepBefore.clear();
+		clearAnnotSelection();
+		newShape = nullptr;
+		shapeHover = nullptr;
+		lastCreatedShape_ = nullptr;
+		penErasing_ = true;
+		annotPressPos = pos;
+		hasDragged = false;
+		annotMouseDown = true;
+		annotDragIndex = -1;
+		SetCapture(annotInputHwnd());
+		const auto imgPos = toImgPos(pos);
+		history->eraseAt((float)imgPos.x, (float)imgPos.y);
+		refresh();
+		applyAnnotCursor();
+		return true;
+	}
 	// 序号 / 水印输入框的常态编辑：点画布就退出。左键不吞（照常落笔/选中），右键只收编辑
 	if (toolSub && (toolSub->numberEditActive() || toolSub->watermarkEditActive())) {
 		toolSub->endNumberEdit();
@@ -2748,19 +2756,6 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 			return true;
 		}
 		finalizePendingPen();
-	}
-
-	// 连线：点中线上的叉 —— 直接删掉这条箭头/线段。
-	// 优先于其它命中，否则这一下会被当成拖动这条线
-	if (linkBtn) {
-		const auto ipBtn = toImgPos(pos);
-		if (linkBtn->hitLinkButton((float)ipBtn.x, (float)ipBtn.y, dpi)) {
-			ShapeBase* doomed = linkBtn;
-			linkBtn = nullptr;
-			// 整体删除：线中点上挂着"线上文字"的话，文字跟着一起走
-			history->removeShapeGroup(doomed);
-			return true;
-		}
 	}
 
 	// 双击落在线段"中间热区"（提示挖空那块）时，语义是"在这条线上打字"，不能走下面的
@@ -3009,25 +3004,35 @@ bool AnnotHost::annotDown(POINT pos, BOOL isRight)
 	// 录屏工具启用时跳过点选，直接落笔，避免标注过程中拖到旧图形
 	// 文本工具落在线段中间时要例外：那儿就是要打字，不能被"命中已有箭头"抢走
 	const bool textOnShaft = (shaftHost != nullptr);
-	// 连线：箭头/线段工具必须从形状**边缘的锚点圆点**起笔才联动（见 updateLinkHints）。
-	// 形状内部其它位置不再触发连线 —— 那些位置仍是普通的点选/移动，避免误连。
-	// 没拖就抬手（就是单击）见 annotUp：空线删掉、改成选中那个形状。
-	bool linkFromShape = false;
-	linkPressTarget = nullptr;
-	if (annotLineTool() && !annotSkipHitSelect() && !textOnShaft) {
-		if (ShapeBase* t = ShapeLink::pickTarget(this, (float)imgPos.x, (float)imgPos.y);
-			t && !(dimensionToolActive() && castAs<ShapeRect>(t))) {
+	// 可连形状二次选中后的连线控点：已有连线的起点控点被点中 → 选中那条箭头（Delete 删除）；
+	// 否则鼠标压在形状边缘的新建控点上 → 按住拖出一条绑定箭头。
+	ShapeBase* linkHitArrow = nullptr;
+	if (ShapeBase* selTarget = selectedLinkTarget(); selTarget && !annotSkipHitSelect() && !altForceDraw()) {
+		selTarget->mouseMove((float)imgPos.x, (float)imgPos.y);
+		const int hdi = selTarget->hoverDraggerIndex;
+		if (!(hdi >= 0 && hdi != 8)) {
 			D2D1_POINT_2F dot{};
-			// 锚点热区与画出来的小圆点同口径（略放大一点便于命中）
-			if (ShapeLink::edgePointToward(t, (float)imgPos.x, (float)imgPos.y, dot)
-				&& std::hypot((float)imgPos.x - dot.x, (float)imgPos.y - dot.y) <= 9.f * dpi) {
-				linkFromShape = true;
-				linkPressTarget = t;
+			float best = 12.f * dpi;
+			for (auto& s : history->shapes) {
+				if (!s || s->isUndo || s->isEphemeral()) continue;
+				if (s->linkStartShape() != selTarget) continue;
+				if (!s->linkStartPoint(dot)) continue;
+				const float d = std::hypot((float)imgPos.x - dot.x, (float)imgPos.y - dot.y);
+				if (d <= best) {
+					best = d;
+					linkHitArrow = s.get();
+				}
+			}
+			if (!linkHitArrow && ShapeLink::edgePointToward(selTarget, (float)imgPos.x, (float)imgPos.y, dot)
+				&& std::hypot((float)imgPos.x - dot.x, (float)imgPos.y - dot.y) <= 33.f * dpi) {
+				beginLinkArrowFromShape(selTarget, dot);
+				return true;
 			}
 		}
 	}
-	if (!annotSkipHitSelect() && !textOnShaft && !linkFromShape && !altForceDraw()) {
-		if (auto* hit = hitShapeAt((float)imgPos.x, (float)imgPos.y)) {
+	linkPressTarget = nullptr;
+	if (!annotSkipHitSelect() && !textOnShaft && !altForceDraw()) {
+		if (auto* hit = linkHitArrow ? linkHitArrow : hitShapeAt((float)imgPos.x, (float)imgPos.y)) {
 			// 文本工具：马赛克这类"整块铺满的背景"不抢这一下，直接往下走"落笔造文字"，
 			// 于是"先马赛克、后文字"能正常叠起来（文字压在马赛克上）。
 			// 尺寸工具：矩形仅作为底图，不抢占此次操作，直接落笔画尺寸线。
@@ -3150,6 +3155,24 @@ void AnnotHost::annotMove(POINT pos)
 	// Ling 的 mouseLeave 用 INT_MAX 哨兵表示“光标已离开窗口”。不能把它当真实坐标：
 	// 钢笔点按/箭头预览会把最后一段拉到无穷远（贴图编辑时尤其明显）。
 	if (pos.x == INT_MAX || pos.y == INT_MAX) return;
+	if (penErasing_) {
+		// 接触已结束（或后续变成鼠标/触摸消息）：必须先退出擦除，不能把悬停移动也当成擦除。
+		// 正常情况下 mouse-up 会走 annotUp 收尾；这里兜底捕获丢失 / 抬笔消息缺失。
+		const auto penSample = Ling::PenInput::latest();
+		if (!Ling::PenInput::fromPenMessage() || (penSample.valid && !penSample.inContact)) {
+			penErasing_ = false;
+			annotMouseDown = false;
+			annotDragIndex = -1;
+			hasDragged = false;
+			ReleaseCapture();
+			applyAnnotCursor();
+			return;
+		}
+		if (pos.x != annotPressPos.x || pos.y != annotPressPos.y) hasDragged = true;
+		const auto img = toImgPos(pos);
+		history->eraseAt((float)img.x, (float)img.y);
+		return;
+	}
 	if (toolSub) toolSub->blurInputs();
 	if (editingText && textBox && textBox->isPosIn(pos)) return;
 	auto imgPos = toImgPos(pos);
@@ -3242,6 +3265,16 @@ void AnnotHost::annotMove(POINT pos)
 
 void AnnotHost::annotUp(POINT pos, BOOL isRight)
 {
+	if (penErasing_) {
+		penErasing_ = false;
+		annotMouseDown = false;
+		annotDragIndex = -1;
+		hasDragged = false;
+		ReleaseCapture();
+		applyAnnotCursor();
+		refresh();
+		return;
+	}
 	// 拖拽时被包浆跳过的标注，松手后要按最终几何重新烘进去。放到函数退出时统一做：
 	// 本函数有不少早退分支，手工在每个 return 前重烘既易漏又会和
 	// refreshFiltersAbove 重复。refreshFiltersAbove 这里只处理马赛克，包浆交给 guard。

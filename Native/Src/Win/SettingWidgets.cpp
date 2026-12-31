@@ -42,8 +42,8 @@ std::unordered_map<Ling::Button*, std::shared_ptr<int>> gDdlCurrent;
 std::wstring optLowerTrim(std::wstring s);
 bool optHit(const std::wstring& label, const std::wstring& extra, const std::wstring& q);
 
-// 搜索行右侧的「×」：bindPopup / popupOptionList 共用同一套尺寸、配色与位置。
-Ling::Button* makeSearchClearButton(Ling::Node* parent, float rowH)
+// 搜索行右侧的「×」：bindPopup / popupOptionList / 剪贴板搜索框共用同一套尺寸、配色与位置。
+Ling::Button* createSearchClearButton(Ling::Node* parent, float rowH, float rightPad = 34.f)
 {
     auto* clear = parent->makeChild<Ling::Button>();
     clear->setText(Icon::Cancel);
@@ -58,7 +58,7 @@ Ling::Button* makeSearchClearButton(Ling::Node* parent, float rowH)
     clear->setColor(SettingTheme::textMuted);
     clear->setHoverColor(SettingTheme::popupFg);
     clear->setPositionType(Ling::Position::Absolute);
-    clear->setPosition(Ling::Edge::Right, 34.f);
+    clear->setPosition(Ling::Edge::Right, rightPad);
     clear->setPosition(Ling::Edge::Top, (rowH - 18.f) * 0.5f);
     clear->setVisible(false);
     return clear;
@@ -477,7 +477,7 @@ void bindPopup(Ling::Button* btn, const std::vector<std::wstring>& options, int 
             searchBox = searchRow.box;
 
             // 有输入时右侧出现「×」：单击清空（清空会经 onTextChanged 刷新列表）
-            searchClear = makeSearchClearButton(searchRow.wrap, headerH);
+            searchClear = createSearchClearButton(searchRow.wrap, headerH);
         }
 
         // ── 选项区 ─────────────────────────────────────────────────────
@@ -1329,7 +1329,7 @@ PopupOptionList buildPopupOptionList(PopupT* popup, float extraH,
         const float rowH = (searchRowH > 0.f ? searchRowH : itemH);
         searchRow = makeSearchRow(host, rowH, 0.f, 10.f, searchTip, onCancel, searchArrowSize);
         searchBox = searchRow.box;
-        searchClear = makeSearchClearButton(searchRow.wrap, rowH);
+        searchClear = createSearchClearButton(searchRow.wrap, rowH);
     }
 
     // 选项多时：列表装进固定高度的内层滚动区，搜索框不跟着滚。
@@ -1891,7 +1891,7 @@ namespace {
             { L"字典模式", L"点击译文中的英文单词，即可查看详细释义" },
             { L"快捷键提示", L"显示当前工具快捷键" },
             { L"排除工具栏", L"避免录屏工具栏被录入画面" },
-            { L"记录操作按键", L"鼠标穿透模式下：在录制画面左侧或右侧显示当前使用的按键" },
+            { L"记录操作按键", L"录制时在画面左侧、右侧或底部中心显示当前使用的按键" },
             { L"选框鼠标跟随", L"鼠标穿透模式下：光标靠近选区边缘时，选区整体跟着移动" },
             { L"鼠标高亮提醒", L"录制时在光标下显示半透明色块，便于在画面中定位光标；点击色块或输入色号可自定义颜色" },
             { L"标注默认值", L"设置线迹标注类工具默认宽度，默认是4" },
@@ -3506,5 +3506,9 @@ void ConfirmDialog::ask(Ling::WinBase* host, const std::wstring& message,
 bool ConfirmDialog::isOpen()
 {
     return Modal::isConfirmDialogOpen();
+}
+Ling::Button* makeSearchClearButton(Ling::Node* parent, float rowH, float rightPad)
+{
+    return createSearchClearButton(parent, rowH, rightPad);
 }
 } // namespace SettingUi

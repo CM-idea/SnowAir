@@ -1,54 +1,35 @@
 # SnowAir
 
-轻雪 — Windows 原生截图工具（C++20 / Ling / D2D）。
+轻雪 — Windows 原生截图与效率工具（C++20 / Ling / D2D）。
 
 ## 特性
 
-- 区域截图、标注、长截图、录屏（GIF / MP4）、OCR、二维码识别
-- 剪贴板历史与 Alt+V 浮层（不抢焦点；点卡片直接把内容贴进前台输入框、不关面板；点面板外空白 / × / Esc 才关闭）
-- 托盘常驻、全局热键（默认 `F1`）
-- 单 exe、静态链接 CRT，无额外运行库依赖（OCR 插件除外）
+- **截图**：区域 / 全屏 / 长截图、标注、贴图与贴屏、OCR（PP-OCRv6 离线组件 / Windows 系统 OCR 自动回退）、二维码与一维码识别
+- **录屏**：MP4 / GIF / WEBP / PNG 动图，支持边录边标注
+- **演示**：演示画布（全屏白板，可设纯色 / 图片 / PPT 背景，支持快照导出与录制）
+- **快捷浮层**：剪贴板（默认 `Alt+V`）与快捷翻译（默认 `Alt+C`）；剪贴板支持富文本 / 图片 / 文件 / 色值，支持加密存储，不抢焦点，点卡片直接贴进前台输入框且不关面板，点面板外空白 / × / Esc / 再按一次 Alt+V 关闭，支持窗口固定
+- **图片编辑**：图片编辑、拼图与合并文档
+- 托盘常驻、全局热键（默认 `F1` 截图、`F2` 录屏、`F3` 演示画布、`Alt+V` 剪贴板、`Alt+C` 快捷翻译）
+- 单 exe、静态链接 CRT，无额外运行库依赖（离线 OCR、离线翻译等按需下载的可选组件除外）
 
 ## 目录
 
 | 路径 | 说明 |
 |------|------|
 | [`Src/`](Src/) | 主程序源码 |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | **架构速查**（Ling 框架 / SettingUi 浮层 / WinSetting 布局 / 待修 BUG），改代码前先读 |
-| [`Lang/`](Lang/) | 多语言 JSON |
-| `deps/Ling/` | 定制版 Ling GUI 框架（未随仓库发布） |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构速查 |
+| [`Src/Res/`](Src/Res/) | 内置中英文语言包 |
+| [`Lang/`](Lang/) | 额外语言包 |
 
-## 开发环境
-
-如需阅读或修改源码，建议安装：
-
-- Windows 10 1803+
-- Visual Studio 2026（v145 工具集，含「使用 C++ 的桌面开发」）
-- Windows 10 SDK
-
-## 构建说明
+## 开源与下载
 
 SnowAir Lite 本体以 **Apache License 2.0** 开源；运行依赖定制版 Ling（含未公开实现），该分支不随仓库发布，因此不提供从源码直接构建。
 
 需要运行请使用 [Releases](https://github.com/CM-idea/SnowAir/releases) 中的 `SnowAir-Lite.exe`。
 
-### 本地自检构建
-
-正式 Release 不再内嵌 `SelfTest.cpp`，也不再响应 `--selftest`。本地需要跑自检时，
-用同一个工程加 `SnowAirSelfTest=true` 另出一份测试 exe（输出到 `x64\ReleaseSelfTest\`，不会覆盖发布版）：
-
-```text
-MSBuild.exe Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SnowAirSelfTest=true /m
-Native\x64\ReleaseSelfTest\SnowAir-selftest.exe --selftest
-```
-
-自检日志写在测试 exe 同目录的 `SnowAir-selftest.log`；正常启动的用户运行日志仍在 `%LocalAppData%\SnowAir\Logs\`，两者互不影响。
-
 ### 语言包
 
-`Src/Res/lang.zh-CN.json`、`lang.en-US.json` 明文是唯一可编辑源文件，始终保留在本地。
-编译资源前 `tools/pack-lang.ps1` 会无损压成同目录的 `*.json.xpress`（SLZ1 头 + Windows XPRESS），
-只有压缩版嵌进 exe；运行时由 `Lang::loadBuiltinJson` 解压回原始字节再解析。修改明文后直接重新构建即可，脚本会自动重打包并触发资源重编。
+内置中英文语言包源文件为 `Src/Res/lang.zh-CN.json` 与 `lang.en-US.json`；其他语言包见 [`Lang/`](Lang/)。
 
 ## 命令行
 
@@ -57,13 +38,15 @@ Native\x64\ReleaseSelfTest\SnowAir-selftest.exe --selftest
 ```text
 SnowAir.exe                     # 托盘待命（默认）
 SnowAir.exe --reset                   # 重置配置 config.json 后启动
+SnowAir.exe --reset-config            # 同 --reset
 SnowAir.exe --auto-quit=true          # 截完即退出
+SnowAir.exe --auto-start              # 开机自启入口：仅托盘待命
 SnowAir.exe --enter=pin               # 贴图
 SnowAir.exe --enter=long              # 长截图
 SnowAir.exe --enter=video             # 录屏
 SnowAir.exe --enter=ocr               # 文字识别
-SnowAir.exe --enter=demo              # 演示画布
-SnowAir.exe --enter=edit              # 图片编辑
+SnowAir.exe --enter=demo              # 演示画布（别名 canvas）
+SnowAir.exe --enter=edit              # 图片编辑（别名 image）
 SnowAir.exe --enter=tray              # 仅托盘（等同于默认行为）
 ```
 
@@ -74,14 +57,21 @@ SnowAir.exe --enter=tray              # 仅托盘（等同于默认行为）
 
 ## 数据目录
 
-默认：`%AppData%\SnowAir\`（配置、语言、插件、本机数据）
+默认数据目录：`%AppData%\SnowAir\`（配置、语言、插件、本机状态）
 
-用户设置在 `config.json`；本机数据（剪贴板历史、截图/录屏历史、上次选区）在 `local.json`，图片缓存在 `Clipboard\`。本机数据即使配置放在便携目录 / 同步盘，也不会跟着同步。
+- 用户设置在 `config.json`
+- 截图 / 录屏历史、上次选区等本机状态在 `local.json`，不随配置同步
+- 剪贴板历史明文存于 `clipboard.db`（SQLite）；开启「内容加密」后改存 `local.fow`（DPAPI，绑定本机账户）
+- 缩略图、录屏封面与剪贴板图片缓存默认在 `%LocalAppData%\SnowAir\Cache\`（`Images` / `Misc`），可在设置中自定义
+
+即使配置放在便携目录 / 同步盘，本机数据也不会跟着同步。
 
 运行日志在 `%LocalAppData%\SnowAir\Logs\`（按天一个文件，自动保留 2 天）；设置 → 关于 → 运行日志可直接打开。
 
-## OCR 插件
+## 离线 OCR（可选组件）
 
-将 [ImageReader.exe](https://github.com/xland/ImageReader/releases) 放到 `%AppData%\SnowAir\plugin` 或 exe 同目录。
+截图与剪贴板 OCR 在进程内完成：默认偏好 PP-OCRv6，未安装或不可用时自动回退到 Windows 系统 OCR。
+在设置 →「插件集成」中下载 PP-OCRv6 运行时与模型包（轻量 / 标准档）后即可离线识别；组件装在插件目录下的 `ocr-runtime\ppocr-v6` 与 `ocr-models`。
+插件目录优先级：设置中的自定义目录 → exe 同目录 `plugin\` → `%AppData%\SnowAir\plugin\`。
 
-由 [CM-idea](https://github.com/CM-idea) 维护。
+由 [Liuyiran](https://github.com/CM-idea) 维护。

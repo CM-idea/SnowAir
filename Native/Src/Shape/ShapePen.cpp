@@ -156,8 +156,29 @@ void ShapePen::rebuildPath()
 	}
 	// 实线硬笔/软笔：填充轮廓（收头形态跟随「圆头」）
 	auto d2d = Ling::D2D::get();
-	path = FreehandStroke::outline(d2d->d2dFactory.Get(), pts, strokeWidth, isSoft, times, isRound);
+	path = FreehandStroke::outline(d2d->d2dFactory.Get(), pts, strokeWidth, isSoft, times, isRound,
+		useInk ? &inks : nullptr, hasTilt, hasRotation);
 	pathFilled = (path != nullptr);
+}
+
+FreehandStroke::InkSample ShapePen::currentInkSample()
+{
+	const auto sample = Ling::PenInput::latest();
+	if (Ling::PenInput::fromPenMessage() && sample.valid && sample.pressureValid) {
+		lastPressure = std::clamp(sample.pressure, 0.02f, 1.f);
+		if (hasTilt && sample.hasTilt) {
+			lastTiltX = sample.tiltX;
+			lastTiltY = sample.tiltY;
+		}
+		if (hasRotation && sample.hasRotation)
+			lastRotation = sample.rotation;
+	}
+	FreehandStroke::InkSample out;
+	out.pressure = lastPressure;
+	out.tiltX = hasTilt ? lastTiltX : 0.f;
+	out.tiltY = hasTilt ? lastTiltY : 0.f;
+	out.rotation = hasRotation ? lastRotation : 0.f;
+	return out;
 }
 
 void ShapePen::appendSample(float x, float y, bool force)
@@ -165,7 +186,13 @@ void ShapePen::appendSample(float x, float y, bool force)
 	// 渐隐画笔：点带时间戳按寿命收细，平滑在 LaserStroke 内做
 	if (isFade) {
 		if (force) return; // 抬笔不再补点
-		LaserStroke::addPoint(laser, x, y, nowMs());
+		if (useInk) {
+			const auto ink = currentInkSample();
+			LaserStroke::addPoint(laser, x, y, nowMs(), ink.pressure, ink.tiltX, ink.tiltY, ink.rotation);
+		}
+		else {
+			LaserStroke::addPoint(laser, x, y, nowMs());
+		}
 		return;
 	}
 
@@ -173,6 +200,7 @@ void ShapePen::appendSample(float x, float y, bool force)
 		clock0 = nowMs();
 		pts.push_back({ x, y });
 		times.push_back(0);
+		if (useInk) inks.push_back(currentInkSample());
 		smoothX = x;
 		smoothY = y;
 		rebuildPath();
@@ -198,6 +226,7 @@ void ShapePen::appendSample(float x, float y, bool force)
 
 	pts.push_back(sample);
 	times.push_back(nowMs() - clock0);
+	if (useInk) inks.push_back(currentInkSample());
 	rebuildPath();
 }
 
@@ -227,6 +256,7 @@ void ShapePen::applyShiftStraight(float x, float y)
 			clock0 = nowMs();
 			pts.push_back({ x, y });
 			times.push_back(0);
+			if (useInk) inks.push_back(currentInkSample());
 		}
 		shiftAnchor = pts.back();
 		shiftBaseCount = pts.size();
@@ -237,9 +267,11 @@ void ShapePen::applyShiftStraight(float x, float y)
 	if (pts.size() != shiftBaseCount) {
 		pts.resize(shiftBaseCount);
 		if (times.size() > shiftBaseCount) times.resize(shiftBaseCount);
+		if (useInk && inks.size() > shiftBaseCount) inks.resize(shiftBaseCount);
 	}
 	pts.push_back({ ox, oy });
 	times.push_back(nowMs() - clock0);
+	if (useInk) inks.push_back(currentInkSample());
 	smoothX = ox;   // 与后续自由手绘的 EMA 接上，松开 Shift 时不会跳
 	smoothY = oy;
 	rebuildPath();
@@ -338,11 +370,33 @@ void ShapePen::mouseDown(const float x, const float y)
 {
 	if (!settled) {
 		resetShiftStraight();
+		useInk = false;
+		hasTilt = false;
+		hasRotation = false;
+		inks.clear();
+		lastTiltX = lastTiltY = lastRotation = 0.f;
+		const auto penSample = Ling::PenInput::latest();
+		if (Ling::PenInput::fromPenMessage() && penSample.valid && penSample.pressureValid) {
+			useInk = true;
+			hasTilt = penSample.hasTilt;
+			hasRotation = penSample.hasRotation;
+			lastPressure = std::clamp(penSample.pressure, 0.02f, 1.f);
+			if (hasTilt) {
+				lastTiltX = penSample.tiltX;
+				lastTiltY = penSample.tiltY;
+			}
+			if (hasRotation) lastRotation = penSample.rotation;
+		}
 		if (isFade) {
 			// 渐隐画笔：开一条新轨迹，并让宿主定时器开始按寿命刷新
 			laser = {};
 			laser.width = std::max(1.f, strokeWidth);
-			LaserStroke::addPoint(laser, x, y, nowMs());
+			laser.hasTilt = hasTilt;
+			laser.hasRotation = hasRotation;
+			if (useInk)
+				LaserStroke::addPoint(laser, x, y, nowMs(), lastPressure, lastTiltX, lastTiltY, lastRotation);
+			else
+				LaserStroke::addPoint(laser, x, y, nowMs());
 			win->requestFadeTick();
 			hoverDraggerIndex = 0;
 			return;
@@ -354,6 +408,14 @@ void ShapePen::mouseDown(const float x, const float y)
 		smoothY = y;
 		pts.push_back({ x, y });
 		times.push_back(0);
+		if (useInk) {
+			FreehandStroke::InkSample ink;
+			ink.pressure = lastPressure;
+			ink.tiltX = hasTilt ? lastTiltX : 0.f;
+			ink.tiltY = hasTilt ? lastTiltY : 0.f;
+			ink.rotation = hasRotation ? lastRotation : 0.f;
+			inks.push_back(ink);
+		}
 		rebuildPath();
 		hoverDraggerIndex = 0;
 		return;
@@ -381,30 +443,62 @@ std::vector<float> ShapePen::editSnapshot() const
 {
 	if (isFade) return {};   // 渐隐画笔不参与撤销
 	std::vector<float> s{ strokeWidth, boxAngle, rect.left, rect.top, rect.right, rect.bottom,
-		(float)pts.size() };
-	s.reserve(7 + pts.size() * 3);
+		(float)pts.size(), useInk ? 1.f : 0.f, hasTilt ? 1.f : 0.f, hasRotation ? 1.f : 0.f };
+	s.reserve(10 + pts.size() * 7);
 	for (size_t i = 0; i < pts.size(); ++i) {
 		s.push_back(pts[i].x);
 		s.push_back(pts[i].y);
 		s.push_back((float)(i < times.size() ? times[i] : 0));
+		if (i < inks.size()) {
+			s.push_back(inks[i].pressure);
+			s.push_back(inks[i].tiltX);
+			s.push_back(inks[i].tiltY);
+			s.push_back(inks[i].rotation);
+		}
+		else {
+			s.push_back(0.5f);
+			s.push_back(0.f);
+			s.push_back(0.f);
+			s.push_back(0.f);
+		}
 	}
 	return s;
 }
 
 void ShapePen::applyEditSnapshot(const std::vector<float>& s)
 {
-	if (s.size() < 7) return;
+	if (s.size() < 10) return;
 	strokeWidth = s[0];
 	boxAngle = s[1];
 	rect = D2D1::RectF(s[2], s[3], s[4], s[5]);
 	const int n = std::max(0, (int)s[6]);
+	useInk = s[7] > 0.5f;
+	hasTilt = s[8] > 0.5f;
+	hasRotation = s[9] > 0.5f;
 	pts.clear();
 	times.clear();
+	inks.clear();
 	for (int i = 0; i < n; ++i) {
-		const size_t base = 7 + (size_t)i * 3;
-		if (base + 2 >= s.size()) break;
+		const size_t base = 10 + (size_t)i * 7;
+		if (base + 6 >= s.size()) break;
 		pts.push_back({ s[base], s[base + 1] });
 		times.push_back((int64_t)s[base + 2]);
+		if (useInk) {
+			FreehandStroke::InkSample ink;
+			ink.pressure = s[base + 3];
+			ink.tiltX = s[base + 4];
+			ink.tiltY = s[base + 5];
+			ink.rotation = s[base + 6];
+			inks.push_back(ink);
+		}
+	}
+	if (!inks.empty()) {
+		lastPressure = inks.back().pressure;
+		if (hasTilt) {
+			lastTiltX = inks.back().tiltX;
+			lastTiltY = inks.back().tiltY;
+		}
+		if (hasRotation) lastRotation = inks.back().rotation;
 	}
 	rebuildPath();
 	updateDraggers();

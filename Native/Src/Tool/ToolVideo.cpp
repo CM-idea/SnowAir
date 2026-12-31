@@ -16,8 +16,20 @@
 #include "../RunLog.h"
 #include "../TrayIcon.h"
 #include "../Win/HotkeyToast.h"
+#include <chrono>
+#include <thread>
 
 namespace {
+	void hideSimulatedRecordToastLater()
+	{
+		std::thread([]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+			if (auto* app = Ling::App::get()) {
+				app->dq.TryEnqueue([]() { RecordSaveToast::hideSaving(); });
+			}
+		}).detach();
+	}
+
 	// 录屏栏运行时 id ↔ 设置页（ToolbarStore kind=1）id：设置页里穿透/录制/音频/麦克风/
 	// 动图叫 mouse-through / video-play / video-audio / video-mic / video-gif，运行时是简写。
 	std::wstring videoRuntimeId(const std::wstring& sid)
@@ -389,8 +401,14 @@ void ToolVideo::onDragDown(POINT pos, bool isRight)
 
 void ToolVideo::onDragMove(POINT pos)
 {
+	if (win && win->isSimulatedSession()) {
+		if (peekEdge_ != PeekEdge::None) {
+			killTimer(peekTimerId);
+			if (peekHidden_) peekReveal();
+		}
+	}
 	// 贴边隐藏的进出：离开已滑出的工具栏 → 延时缩回；移到缩进后露出的边上 → 滑出
-	if (peekEdge_ != PeekEdge::None && !draggingBar) {
+	if (!(win && win->isSimulatedSession()) && peekEdge_ != PeekEdge::None && !draggingBar) {
 		if (pos.x == INT_MAX && pos.y == INT_MAX) {
 			if (!peekHidden_) schedulePeekCollapse();
 		}
@@ -438,7 +456,8 @@ void ToolVideo::onDragUp(POINT, bool)
 	// 松手时工具栏边缘贴住当前屏幕的上/下沿（8px 内）才触发，自动布局不会误收。
 	// 吸附边缘按演示模式的规则落在工作区内并留出气泡间距；自动隐藏沿用 peek 状态。
 	const int edgeBehavior = Setting::get()->getDemoEdgeBehavior();
-	if (!snappedDefault && edgeBehavior != 2 && dragMoved_) {
+	if (!snappedDefault && edgeBehavior != 2 && dragMoved_
+		&& !(win && win->isSimulatedSession())) {
 		MONITORINFO mi{ sizeof(MONITORINFO) };
 		if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
 			const int th = (int)(8.f * dpi + 0.5f);
@@ -508,6 +527,10 @@ void ToolVideo::peekReveal()
 
 void ToolVideo::schedulePeekCollapse()
 {
+	if (win && win->isSimulatedSession()) {
+		if (peekHidden_) peekReveal();
+		return;
+	}
 	if (peekEdge_ == PeekEdge::None || peekHidden_ || draggingBar) return;
 	// 设置里中途切到「吸附边缘 / 无」：不再自动缩回（下次手动拖动时才清掉 peekEdge_）
 	if (Setting::get()->getDemoEdgeBehavior() != 1) return;
@@ -597,6 +620,13 @@ bool ToolVideo::slotPresent(const std::wstring& slot) const
 
 void ToolVideo::startRecord()
 {
+	// 先真正启动采集，成功后再切 UI 状态；已有录制收尾中时保持未录制状态，
+	// 用户再点一次即可重试，不会出现按钮显示在录、实际没有采集线程的情况。
+	if (!win) return;
+	const bool started = (selectIndex == 0)
+		? win->startMp4(selectSpeaker, selectMic)
+		: win->startGif();
+	if (!started) return;
 	isRecording = true;
 	isPaused = false;
 	totalSeconds = 0;
@@ -609,8 +639,6 @@ void ToolVideo::startRecord()
 	setTimer(1000, tickTimerId);
 	updateTimerText();
 	cancelAnnotSelect();
-	if (selectIndex == 0) win->startMp4(selectSpeaker, selectMic);
-	else win->startGif();
 }
 
 void ToolVideo::setPaused(bool on)
@@ -716,7 +744,8 @@ void ToolVideo::onTimerCB(UINT id)
 	if (id == peekTimerId) {
 		killTimer(peekTimerId);
 		if (peekEdge_ != PeekEdge::None && !peekHidden_ && !draggingBar
-			&& Setting::get()->getDemoEdgeBehavior() == 1) peekCollapse();
+			&& Setting::get()->getDemoEdgeBehavior() == 1
+			&& !(win && win->isSimulatedSession())) peekCollapse();
 		return;
 	}
 	if (id != tickTimerId) return;
@@ -754,7 +783,8 @@ void ToolVideo::saveFile()
 	const int dur = totalSeconds;
 	const bool isGif = selectIndex == 1;
 	WinCap* w = win;
-	const bool showSaveProgress = w->shouldShowRecordSaveProgress(dur);
+	const bool demoSim = w && w->isSimulatedSession();
+	const bool showSaveProgress = demoSim || w->shouldShowRecordSaveProgress(dur);
 	beginRecordFinish();
 	RecordSaveToast::showSaving(showSaveProgress);
 	const ULONGLONG perfStart = GetTickCount64();
@@ -763,6 +793,25 @@ void ToolVideo::saveFile()
 	w->stopRecordAsync([w, dur, isGif, perfStart](const RecordFinishResult& r) {
 		const ULONGLONG afterStop = GetTickCount64();
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+		if (r.simulated) {
+			// 只播等待动画：没有编码器、没有临时文件。保存按钮仍把目录/保存框完整演一遍，
+			// 但不复制文件、不记目录、不写历史。
+			if (auto* st = Setting::get()) {
+				std::wstring ext = L"mp4";
+				if (isGif) {
+					static const wchar_t* kGifExt[]{ L"gif", L"webp", L"png" };
+					ext = kGifExt[std::clamp(st->getGifFormat(), 0, 2)];
+				}
+				std::wstring defName = Util::previewFileName(
+					st->getVideoRecordFormat(), Setting::defaultVideoRecordFormat(), L"");
+				if (auto slash = defName.find_last_of(L'/'); slash != std::wstring::npos)
+					defName = defName.substr(slash + 1);
+				Util::getSaveFilePath(nullptr, ext, defName, Util::lastSaveDir(true));
+			}
+			hideSimulatedRecordToastLater();
+			w->close();
+			return;
+		}
 		if (r.path.empty()) {
 			RecordSaveToast::hideSaving();
 			w->close();
@@ -839,13 +888,20 @@ void ToolVideo::finishRecord(bool toClipboard)
 	if (!isRecording) return;
 	const int dur = totalSeconds;
 	WinCap* w = win;
-	const bool showSaveProgress = w->shouldShowRecordSaveProgress(dur);
+	const bool demoSim = w && w->isSimulatedSession();
+	const bool showSaveProgress = demoSim || w->shouldShowRecordSaveProgress(dur);
 	beginRecordFinish();
 	if (toClipboard) RecordSaveToast::showSaving(showSaveProgress);
 	const ULONGLONG perfStart = GetTickCount64();
 	// 取消（✕）= 放弃这次录制（userAbort）：收尾阶段的失败不再弹「录屏失败」
 	w->stopRecordAsync([w, toClipboard, dur, perfStart](const RecordFinishResult& r) {
 		const ULONGLONG afterStop = GetTickCount64();
+		if (r.simulated) {
+			if (toClipboard) hideSimulatedRecordToastLater();
+			SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+			w->close();
+			return;
+		}
 		if (toClipboard) {
 			if (!r.path.empty()) {
 				// 剪贴板里要贴的是落在「录屏文件路径」里的成片，不是临时目录里的半成品

@@ -16,14 +16,34 @@ bool offlineCanServe(const std::wstring& sourceLang, const std::wstring& targetL
 	return TranslateModelManager::instance().canServeOffline(sourceLang, targetLang);
 }
 
-// 目标语是中文、原文含字母，但译文一个汉字都没有：显然是引擎/模型把原文原样吐回来了
-// （Index-Translate-2B 在源语种 auto 时会这样，表现为「英译英」）。不能当成功结果收下，
-// 要交给服务链里的下一个引擎；批量里有一行这样也要退回逐行重试。
+// 没有可翻译自然语言的行：纯数字/标点/空白、过短的字母串（tmg / php / OK 等）、
+// 单个路径/URL/标识符样式的词、全大写缩写（HTTP / JSON 等）。
+// 这类行保留原文即可，不计入翻译失败。
+bool lineHasNoTranslatableText(const std::wstring& s, const std::wstring& targetLang)
+{
+	const auto scripts = TranslateLangs::countScripts(s);
+	if (scripts.letters() == 0) return true;
+	if (!isChineseLang(targetLang)) return false;
+	if (scripts.letters() < 4) return true;
+	bool hasSpace = false, hasLower = false, hasUpper = false;
+	for (wchar_t c : s) {
+		if (iswspace(c)) hasSpace = true;
+		else if (c >= L'a' && c <= L'z') hasLower = true;
+		else if (c >= L'A' && c <= L'Z') hasUpper = true;
+	}
+	if (hasSpace) return false;
+	static const std::wstring kCodeChars = L"/\\._:@#?&=%<>{}[]()~`-+";
+	if (s.find_first_of(kCodeChars) != std::wstring::npos) return true;
+	return hasUpper && !hasLower;
+}
+
+// 目标语是中文、原文含可翻译的自然语言，但译文一个汉字都没有：判定为翻译失败，
+// 交给服务链里的下一个引擎；批量里有一行这样也要退回逐行重试。
 bool translationMissingChinese(const std::wstring& source, const std::wstring& translated,
 	const std::wstring& targetLang)
 {
 	if (!isChineseLang(targetLang)) return false;
-	if (TranslateLangs::countScripts(source).letters() == 0) return false;
+	if (lineHasNoTranslatableText(source, targetLang)) return false;
 	return TranslateLangs::countScripts(translated).han == 0;
 }
 
@@ -59,36 +79,42 @@ std::wstring TranslateService::resolveProvider(const std::wstring& preferred)
 	if (p.empty()) p = TranslateProvider::Youdao;
 	std::wstring lower = p;
 	for (auto& c : lower) c = (wchar_t)towlower(c);
-	// 老配置里可能残留已移除的 AI/第三方引擎名，统一回落到默认在线引擎
-	if (lower == L"ai" || lower == L"custom" || lower == L"qwen-flash" || lower == L"qwen-plus"
-		|| lower == L"deepseek-v4-flash" || lower == L"yandex" || lower == L"bing" || lower == L"deepl") {
-		return TranslateProvider::Youdao;
-	}
-	return p;
+	// 老配置里可能残留已移除的服务名，统一回落到默认在线引擎
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Youdao) == 0) return TranslateProvider::Youdao;
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Index) == 0) return TranslateProvider::Index;
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Microsoft) == 0) return TranslateProvider::Microsoft;
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Yandex) == 0) return TranslateProvider::Yandex;
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Google) == 0) return TranslateProvider::Google;
+	if (_wcsicmp(lower.c_str(), TranslateProvider::Offline) == 0) return TranslateProvider::Offline;
+	return TranslateProvider::Youdao;
 }
 
-// 服务链：用户选的服务优先；其后按「有道 > 百度 > Index > 微软 > 谷歌 > 离线」回退。
+// 服务链：用户选的服务优先；其后按「有道 > Index > 微软 > Yandex > 谷歌 > 离线」回退。
+// 各引擎失败后依次尝试链上的下一个；离线只在当前方向的语言包可用时加入。
 std::vector<std::wstring> TranslateService::providerChain(const std::wstring& preferred,
 	const std::wstring& sourceLang, const std::wstring& targetLang)
 {
 	std::vector<std::wstring> chain;
-	const std::wstring first = resolveProvider(preferred);
+	std::wstring first = resolveProvider(preferred);
 	const bool offlineFirst = _wcsicmp(first.c_str(), TranslateProvider::Offline) == 0;
+	const bool offlineUsable = offlineCanServe(sourceLang, targetLang);
 	// 用户明确选了离线：方向装齐了就只走离线（隐私/断网，也不用为每行等在线超时）。
 	// 这个方向的语言包没装时不把离线放在链首 —— 它必然失败，直接改走在线。
-	if (offlineFirst && offlineCanServe(sourceLang, targetLang))
-		return { first };
+	if (offlineFirst) {
+		if (offlineUsable) return { first };
+		first = TranslateProvider::Youdao;
+	}
 	auto push = [&chain](const std::wstring& p) {
 		for (auto& c : chain) if (_wcsicmp(c.c_str(), p.c_str()) == 0) return;
 		chain.push_back(p);
 	};
 	push(first);
 	push(TranslateProvider::Youdao);
-	push(TranslateProvider::Baidu);
 	push(TranslateProvider::Index);
 	push(TranslateProvider::Microsoft);
+	push(TranslateProvider::Yandex);
 	push(TranslateProvider::Google);
-	if (BergamotEngine::isAvailable()) push(TranslateProvider::Offline);
+	if (offlineUsable) push(TranslateProvider::Offline);
 	return chain;
 }
 
@@ -230,6 +256,13 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 		// 简繁对不走"已是目标语就保留"：目标繁体、原文简体时，isSameLang 会把两者
 		// 当成同族直接保留原文（表现就是"简→繁出来的还是简体"）。
 		for (size_t i = 0; i < segments.size(); i++) {
+			// 没有可翻译的自然语言（纯数字/标点、过短字母串、路径/URL/缩写等），直接保留原文。
+			// 这类行有些模型会返回空串，之前会被误判成「翻译失败」并弹部分行失败提示。
+			if (lineHasNoTranslatableText(segments[i], req.targetLang)) {
+				plans[i].action = LineAction::Keep;
+				okCount++;
+				continue;
+			}
 			const bool hasHan = TranslateLangs::countScripts(segments[i]).han > 0;
 			// 源语种自动时本来就按行检测；用户锁定目标时，源语种即使是显式设置的，
 			// 也要检测一下该行是否已经是目标语，避免把同语种行交给会"换向"的旧逻辑。
@@ -297,7 +330,9 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 				end++;
 			}
 
-			bool batched = false;
+			// 这一批里已经拿到可用译文的行。批量结果里个别行没带目标文字时，
+			// 只逐行重试那几行，不再把整批有效译文一起丢掉（否则会莫名其妙退回原文）。
+			std::vector<bool> done(end - i, false);
 			if (end - i > 1) {
 				std::wstring text;
 				for (size_t k = i; k < end; k++) {
@@ -310,46 +345,47 @@ void TranslateService::translateSegments(const std::vector<std::wstring>& segmen
 				auto tr = runChain(one, chain);
 				if (tr.ok) {
 					std::vector<std::wstring> lines;
+					// 只认非空行：模型偶尔在开头/结尾或行间多吐空行，
+					// 不能因为空行就把整批判成「行数对不上」。
+					auto pushLine = [&lines](std::wstring line) {
+						if (!line.empty() && line.back() == L'\r') line.pop_back();
+						for (wchar_t c : line) {
+							if (!iswspace(c)) { lines.push_back(std::move(line)); break; }
+						}
+					};
 					size_t start = 0;
 					for (size_t pos = 0; pos <= tr.text.size(); pos++) {
 						if (pos != tr.text.size() && tr.text[pos] != L'\n') continue;
-						std::wstring line = tr.text.substr(start, pos - start);
-						if (!line.empty() && line.back() == L'\r') line.pop_back();
-						lines.push_back(std::move(line));
+						pushLine(tr.text.substr(start, pos - start));
 						start = pos + 1;
 					}
-					bool linesOk = (lines.size() == end - i);
-					if (linesOk) {
+					if (lines.size() == end - i) {
 						for (size_t k = i; k < end; k++) {
-							if (translationMissingChinese(segments[k], lines[k - i], req.targetLang)) {
-								linesOk = false;
-								break;
-							}
+							const std::wstring& line = lines[k - i];
+							if (translationMissingChinese(segments[k], line, req.targetLang)) continue;
+							translated[k] = line;
+							done[k - i] = true;
+							okCount++;
 						}
-					}
-					if (linesOk) {
-						for (size_t k = i; k < end; k++) translated[k] = std::move(lines[k - i]);
-						okCount += end - i;
 						r.providerUsed = tr.providerUsed;
-						batched = true;
 					}
 				}
 			}
-			if (!batched) {
-				for (size_t k = i; k < end; k++) {
-					TranslateRequest one = req;
-					one.sourceLang = plans[k].sourceLang;
-					one.text = segments[k];
-					auto tr = runChain(one, chain);
-					if (tr.ok) {
-						translated[k] = tr.text;
-						r.providerUsed = tr.providerUsed;
-						okCount++;
-					}
-					else {
-						translated[k] = segments[k];
-						if (lastErr.empty()) lastErr = tr.error.empty() ? L"未知错误" : tr.error;
-					}
+			// 批量没覆盖到的行（整批失败 / 行数对不上 / 个别行没带目标文字）逐行重试
+			for (size_t k = i; k < end; k++) {
+				if (done[k - i]) continue;
+				TranslateRequest one = req;
+				one.sourceLang = plans[k].sourceLang;
+				one.text = segments[k];
+				auto tr = runChain(one, chain);
+				if (tr.ok) {
+					translated[k] = tr.text;
+					r.providerUsed = tr.providerUsed;
+					okCount++;
+				}
+				else {
+					translated[k] = segments[k];
+					if (lastErr.empty()) lastErr = tr.error.empty() ? L"未知错误" : tr.error;
 				}
 			}
 			i = end;

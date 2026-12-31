@@ -1,10 +1,10 @@
-# Native C++ deps (clone separately, see Native/README.md)
+# Native C++ dependencies
 Native/deps/
 Native/x64/
 Native/x86/
 Native/Release/
 
-# Logs
+# Log files
 logs
 *.log
 npm-debug.log*
@@ -14,7 +14,7 @@ pnpm-debug.log*
 lerna-debug.log*
 hotkey_test*.log
 
-# Editor directories and files
+# Editor configuration
 .vscode/
 .idea
 .DS_Store
@@ -24,47 +24,56 @@ hotkey_test*.log
 *.sln
 *.sw?
 
-# Tauri 2 / Node
+# Tauri 2 与 Node
 Tauri2/node_modules
 Tauri2/dist
 Tauri2/dist-ssr
 Tauri2/*.local
 
-# Tauri / Rust
+# Tauri 与 Rust
 Tauri2/src-tauri/target/
 
-# Local-only notes
+# Project notes
 Tauri2/DEV.md
 /BUGFIXES.md
 /RELEASE.md
 
-# 本地存档点（改参数前的快照，不入库）
+# 备份目录
 /_backup/
 
-# 构建/启动脚本（不入开源仓库）
+# 构建与启动脚本
 *.bat
 *.cmd
 
-# 本地临时内容：探针、素材包
+# 探测与素材文件
 /_probe/
 /_laser_probe/
 /_layout_probe/
 /font_*/
 /call
 
-# 本地发布的构建产物（发行包不入库）
+# 发布目录
 /release/
 
-# 编辑器/IDE 私有数据
+# 编辑器数据
 /.trae/
 
 # VS 资源缓存
 *.aps
 
-# 关于页配图：构建时由 images/About.png 拷到 Res/ 打包资源，产物不入库
+# 关于页配图，构建时由 images/About.png 生成
 Native/Src/Res/About.png
 
-# 排查工作区：复现脚本 / 截图 / 证据 / 报告，按日期归档，不入库
+# 调查与复现记录
 /_investigations/
-# 根目录下按日期命名的旧排查目录
+# 按日期命名的调查目录
 /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+
+# 软件演示模块
+/FeatureDemo/
+
+# 设计、需求与规划文档
+/Native/docs/
+
+# 构建辅助脚本
+/Native/tools/

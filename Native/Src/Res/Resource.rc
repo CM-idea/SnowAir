@@ -30,8 +30,8 @@ qrcode_black RCDATA "QRCodeBlack.png"
 qrcode_white RCDATA "QRCodeWhite.png"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,36,0
- PRODUCTVERSION 0,1,36,0
+ FILEVERSION 0,1,37,0
+ PRODUCTVERSION 0,1,37,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -49,12 +49,12 @@ BEGIN
             VALUE "CompanyName", "城迷工坊"
             VALUE "Comments", "城迷出品的效率工具，提供截图、录屏、演示、剪切板、图片编辑等功能。"
             VALUE "FileDescription", "SnowAir 轻雪"
-            VALUE "FileVersion", "0.1.36.0"
+            VALUE "FileVersion", "0.1.37.0"
             VALUE "InternalName", "SnowAir-Lite.exe"
             VALUE "LegalCopyright", "Copyright (C) 城迷工坊"
             VALUE "OriginalFilename", "SnowAir-Lite.exe"
             VALUE "ProductName", "SnowAir 轻雪"
-            VALUE "ProductVersion", "0.1.36.0 Lite"
+            VALUE "ProductVersion", "0.1.37.0 Lite"
         END
     END
     BLOCK "VarFileInfo"

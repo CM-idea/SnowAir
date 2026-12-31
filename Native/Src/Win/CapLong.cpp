@@ -3424,6 +3424,11 @@ bool CapLong::copyToClipboard()
 	auto* st = Setting::get();
 	if (!st) return false;
 	const int action = st->getCaptureFinishAction();
+	if (win && win->isSimulatedSession()) {
+		// 功能演示：截图（含长截图）只模拟完成动作，不写剪贴板、文件与历史。
+		TrayIcon::flashSuccess();
+		return true;
+	}
 	RunLog::info(wfmt(L"long: copy action=%d size=%dx%d prepare=%llums",
 		action, outW, outH, (unsigned long long)(GetTickCount64() - actionStart)));
 	// 各档位统一先将位图放入剪贴板，确保点击「完成」后立即可以 Ctrl+V 粘贴。
@@ -3484,6 +3489,10 @@ bool CapLong::saveToFile()
 	auto path = Util::getImageSaveFilePath(win->hwnd,
 		Util::extensionFromSaveFormat(st->getSaveFormat()), defName, Util::desktopDir().wstring());
 	if (path.empty()) return false;
+	if (win && win->isSimulatedSession()) {
+		// 保存对话框照常弹出并取到路径，但演示中不落盘、不记历史。
+		return true;
+	}
 	if (!Util::saveToFile(path, outW, outH, pixels.data())) return false;
 	const ULONGLONG savedAt = GetTickCount64();
 	st->addHistoryFile(path, outW, outH, L"long", &pixels);

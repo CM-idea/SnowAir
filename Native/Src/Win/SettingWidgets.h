@@ -215,6 +215,10 @@ SearchRow makeSearchRow(Ling::Node* parent, float rowH, float sidePad, float tex
     const std::wstring& placeholder, std::function<void()> onArrow = {},
     float arrowFontSize = 0.f);
 
+// 搜索框右侧的「×」清除按钮：只输入内容时由调用方显示，点击后由调用方清空输入框。
+// rightPad 是距父容器右边的逻辑像素（下拉搜索行默认 34）；其它输入框可覆盖。
+Ling::Button* makeSearchClearButton(Ling::Node* parent, float rowH, float rightPad = 34.f);
+
 // ─── HoverTip：悬停气泡（复用工具栏停悬气泡外壳：圆角矩形 + 底部小三角）───
 //   独立 WS_POPUP 顶层窗口承载，不走系统 tooltip（没有等待延迟/淡入淡出）：
 //   鼠标进入控件立刻显示、离开立刻消失；文本过长时自动折行，气泡随内容自适应。

@@ -299,18 +299,6 @@ namespace {
 		return name;
 	}
 
-	// 插件的查找顺序：先本 exe 同目录（绿色包一起解压的情况），
-	// 再 %appdata%\SnowAir\plugin（后来单独下载的情况）
-	std::filesystem::path findImageReader()
-	{
-		wchar_t buffer[MAX_PATH]{};
-		GetModuleFileName(nullptr, buffer, MAX_PATH);
-		auto path = std::filesystem::path{ buffer }.parent_path().append(L"ImageReader.exe");
-		if (std::filesystem::exists(path)) return path;
-		path = Setting::get()->getDataPath().append(L"plugin").append(L"ImageReader.exe");
-		if (std::filesystem::exists(path)) return path;
-		return {};
-	}
 }
 
 bool Util::openClipboardWithRetry(HWND owner, int attempts, DWORD delayMs)
@@ -861,7 +849,8 @@ bool Util::isLargeImage(const int w, const int h)
 }
 
 bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* data, int qualityPercent)
-{	if (path.empty() || w <= 0 || h <= 0 || !data) return false;
+{
+	if (path.empty() || w <= 0 || h <= 0 || !data) return false;
 	std::wstring ext = std::filesystem::path(path).extension().wstring();
 	for (auto& c : ext) c = (wchar_t)towlower(c);
 	// WebP 走内置编码器（libwebp）：系统 WIC 不一定带 WebP 编码器，不能再依赖它。
@@ -912,13 +901,28 @@ bool Util::saveToFile(const std::wstring& path, const int w, const int h, BYTE* 
 		quality = std::clamp((float)qualityPercent / 100.f, 0.01f, 1.f);
 	ComPtr<IWICImagingFactory> factory;
 	auto hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()));
-	if (FAILED(hr)) return false;
+	auto pngFallback = [&]() {
+		if (ext != L".png") return false;
+		std::vector<uint8_t> encoded;
+		const bool memOk = encodePngFpngToMemory(w, h, data, encoded);
+		bool fileOk = false;
+		if (memOk) {
+			std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+			if (out) {
+				out.write(reinterpret_cast<const char*>(encoded.data()), (std::streamsize)encoded.size());
+				fileOk = out.good();
+			}
+		}
+		return fileOk;
+	};
+	if (FAILED(hr)) return pngFallback();
 	ComPtr<IWICStream> stream;
 	hr = factory->CreateStream(stream.GetAddressOf());
-	if (FAILED(hr)) return false;
+	if (FAILED(hr)) return pngFallback();
 	hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
-	if (FAILED(hr)) return false;
-	return encodeImage(stream.Get(), w, h, data, container, quality);
+	if (FAILED(hr)) return pngFallback();
+	const bool encOk = encodeImage(stream.Get(), w, h, data, container, quality);
+	return encOk || pngFallback();
 }
 
 // 图标（.ico）：WIC 没有 ico 编码器，这里自己拼容器 —— Vista 起允许条目里直接放 PNG，
@@ -1299,39 +1303,6 @@ bool Util::addFilesToClipboard(const std::vector<std::wstring>& paths, bool cut)
 	// 录屏收尾需要先把成片放进剪贴板；此前缺少此标记时，面板会多出一张「文件名」卡
 	// （历史中已有录屏卡，预览图与文件名重复成两条）。
 	if (auto* s = Setting::get()) s->markOwnClipboardWrite();
-	return true;
-}
-
-bool Util::openWithImageReader(const int w, const int h, BYTE* data)
-{
-	// Legacy optional path: OCR/translate now use in-process OcrService + ToolOcr.
-	// Kept for manual/plugin fallback only; WinCap no longer calls this.
-	auto exePath = findImageReader();
-	if (exePath.empty()) {
-		// 插件没装，直接把用户带到下载页，不再多弹一层提示
-		ShellExecute(nullptr, L"open", L"https://github.com/xland/ImageReader/releases", nullptr, nullptr, SW_SHOWNORMAL);
-		return false;
-	}
-	// 数据目录「用到才建」（见 Setting::initDataPath）；这个缓存图也往那儿落，先补建一级
-	{
-		std::error_code ec;
-		std::filesystem::create_directories(Setting::get()->getDataPath(), ec);
-	}
-	auto imgPath = Setting::get()->getDataPath().append(L"ocr_" + createFileName(L"png")).wstring();
-	if (!saveToFile(imgPath, w, h, data)) return false;
-	// --del-image=true：插件读完自己把缓存图删掉，免得在数据目录里越攒越多
-	auto cmd = wfmt(L"\"%s\" --image-path=\"%s\" --del-image=true", exePath.wstring().c_str(), imgPath.c_str());
-	// 工作目录设成插件所在目录，它才找得到自己身边的依赖
-	auto workDir = exePath.parent_path().wstring();
-	STARTUPINFO si{ .cb = sizeof(STARTUPINFO) };
-	PROCESS_INFORMATION pi{};
-	if (!CreateProcess(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, workDir.data(), &si, &pi)) {
-		std::error_code ec;
-		std::filesystem::remove(imgPath, ec); //插件没起来，别留下垃圾文件
-		return false;
-	}
-	CloseHandle(pi.hThread);
-	CloseHandle(pi.hProcess);
 	return true;
 }
 
@@ -2128,11 +2099,12 @@ std::wstring Util::svgPreviewPath(const std::wstring& id, const std::wstring& te
 	return path.wstring();
 }
 
-void Util::copyHistoryFileToClipboard(const std::wstring& historyId)
+bool Util::copyHistoryFileToClipboard(const std::wstring& historyId)
 {
 	auto path = findHistoryFilePath(historyId);
-	if (path.empty()) return;
+	if (path.empty()) return false;
 	addFileToClipboard(path);
+	return true;
 }
 
 bool Util::pinHistoryFile(const std::wstring& historyId)

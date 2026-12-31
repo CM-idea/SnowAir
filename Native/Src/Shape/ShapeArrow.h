@@ -62,6 +62,7 @@ public:
 	bool linkStartPoint(D2D1_POINT_2F& out) const override;
 	bool linkButtonPos(D2D1_POINT_2F& out) const override;
 	bool hitLinkButton(const float x, const float y, const float dpi) const override;
+	ShapeBase* linkStartShape() const override;
 	void syncLinks() override;
 	// 「线段中间打字」：大箭头不参与；折线长度中点（图像坐标）
 	// 这条箭头不参与「线上文字」联动：大箭头（头部占满）和趣味箭头（杆身打弯，中点不代表走向）

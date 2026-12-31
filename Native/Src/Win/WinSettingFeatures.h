@@ -84,6 +84,10 @@ private:
 	bool previewCursorHidden_{ false };
 	static constexpr UINT kPreviewTimerId{ 0x5A2A };
 	static constexpr UINT kPreviewTickMs{ 16 };
+	// MCP「复制配置」：点击后按钮文字短暂变绿显示「复制成功」，定时恢复
+	Ling::Button* mcpCopyBtn_{ nullptr };
+	static constexpr UINT kMcpCopyTimerId{ 0x5A2B };
+	static constexpr UINT kMcpCopyFlashMs{ 1500 };
 	// 光标放大预览：按下时才抓一次当前系统光标（和录屏里用的是同一种位图）
 	bool previewCursorTried_{ false };
 	int previewCursorW_{ 0 }, previewCursorH_{ 0 };

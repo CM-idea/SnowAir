@@ -1,4 +1,5 @@
 #pragma once
+#include <windows.h>
 #include <string>
 
 // 跨版本单实例 + 全局热键归属。
@@ -20,3 +21,14 @@ struct InstanceDecision
 };
 
 InstanceDecision enforceSingleInstance();
+
+// 跨进程触发已有实例的交互界面（MCP 子进程等）：PostMessage 到实例窗口。
+constexpr UINT kRunUiCommandMsg = WM_APP + 15;
+enum class UiCommand : WPARAM
+{
+	History = 1,          // 打开历史记录页（WinSetting::init(5)）
+	ClipboardPanel = 2,   // 切换剪切板历史浮层
+	QuickTranslate = 3,   // 切换快捷翻译浮层
+	ImageEditor = 4,      // 打开图片编辑器
+	DemoCanvas = 5,       // 打开全屏演示画布
+};

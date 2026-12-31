@@ -190,6 +190,7 @@ bool ShapeLine::linkStartPoint(D2D1_POINT_2F& out) const
 	out = poly.pts.front();
 	return true;
 }
+ShapeBase* ShapeLine::linkStartShape() const { return poly.linkStart.shape; }
 bool ShapeLine::linkButtonPos(D2D1_POINT_2F& out) const { return ShapeLink::linkButtonPos(poly, out); }
 bool ShapeLine::hitLinkButton(const float x, const float y, const float dpi) const
 {

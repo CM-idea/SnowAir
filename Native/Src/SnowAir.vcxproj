@@ -103,7 +103,7 @@
       <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)..\FeatureDemo;$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -134,7 +134,7 @@
       <PreprocessorDefinitions>_DEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)..\FeatureDemo;$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -166,7 +166,7 @@
       <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)..\FeatureDemo;$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -202,7 +202,7 @@
       <PreprocessorDefinitions>NDEBUG;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;SNOWAIR_LITE;$(SnowAirSelfTestDefine);_HAS_STATIC_RTTI=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(RepoRoot);$(RepoRoot)..\FeatureDemo;$(RepoRoot)deps\Ling;$(RepoRoot)deps\libwebp\src;$(RepoRoot)deps\zxing-cpp-311\core\src;$(RepoRoot)deps\zxing-cpp-311\build\core;$(RepoRoot)Src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -252,6 +252,7 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="Setting.cpp" />
+    <ClCompile Include="..\..\FeatureDemo\FeatureDemoBridge.cpp" />
     <ClCompile Include="Security\FowStore.cpp" />
     <ClCompile Include="Shape\AnnotCursor.cpp" />
     <ClCompile Include="Shape\ArrowPoly.cpp" />
@@ -339,6 +340,10 @@
     <ClCompile Include="Win\HotkeyHook.cpp" />
     <ClCompile Include="Win\KeyCapture.cpp" />
     <ClCompile Include="Win\KeySimManager.cpp" />
+    <ClCompile Include="Win\McpServer.cpp" />
+    <ClCompile Include="Win\McpRecord.cpp" />
+    <ClCompile Include="Win\McpAnnotate.cpp" />
+    <ClCompile Include="Win\McpLong.cpp" />
     <ClCompile Include="Win\HotkeyToast.cpp" />
     <ClCompile Include="Win\ScreenCapture.cpp" />
     <ClCompile Include="Win\SettingWidgets.cpp" />
@@ -374,7 +379,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <DisableSpecificWarnings>4244</DisableSpecificWarnings>
     </ClCompile>
-    <ClCompile Include="Win\cgif\cgif_rgb.c">
+    <ClCompile Include="Win\cgif\cgif_rgb.c" Condition="'$(SnowAirSelfTest)' == 'true'">
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <!-- cgif（GIF 编码器，第三方）：颜色量化里 double 累加后写入 float/uint8_t，
@@ -413,10 +418,14 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="ClipboardCategory.h" />
     <ClInclude Include="Setting.h" />
+    <ClInclude Include="..\..\FeatureDemo\FeatureDemoBridge.h" />
+    <ClInclude Include="..\..\FeatureDemo\FeatureDemoHostApi.h" />
+    <ClInclude Include="..\..\FeatureDemo\FeatureDemoOverlayState.h" />
     <ClInclude Include="Security\FowStore.h" />
     <ClInclude Include="Shape\AnnotCursor.h" />
     <ClInclude Include="Shape\ArrowPoly.h" />
     <ClInclude Include="Shape\FreehandStroke.h" />
+    <ClInclude Include="Shape\InkNib.h" />
     <ClInclude Include="Shape\LaserStroke.h" />
     <ClInclude Include="Shape\LinkGeom.h" />
     <ClInclude Include="Shape\ShapeLink.h" />
@@ -475,6 +484,7 @@
     <ClInclude Include="Util.h" />
     <ClInclude Include="Win\AnnotHost.h" />
     <ClInclude Include="Win\CapLong.h" />
+    <ClInclude Include="Win\CaptureTargets.h" />
     <ClInclude Include="Win\LongMatch.h" />
     <ClInclude Include="Win\CaptureEsc.h" />
     <ClInclude Include="Win\CaptureShield.h" />
@@ -489,6 +499,11 @@
     <ClInclude Include="Win\HotkeyToast.h" />
     <ClInclude Include="Win\KeySimBadge.h" />
     <ClInclude Include="Win\KeySimManager.h" />
+    <ClInclude Include="Win\McpServer.h" />
+    <ClInclude Include="Win\McpRecord.h" />
+    <ClInclude Include="Win\McpAnnotate.h" />
+    <ClInclude Include="Win\McpPin.h" />
+    <ClInclude Include="Win\McpLong.h" />
     <ClInclude Include="Win\ScreenCapture.h" />
     <ClInclude Include="Win\SettingTheme.h" />
     <ClInclude Include="Win\ImageEditTheme.h" />
@@ -580,6 +595,14 @@
       <_StaleExeOld2 Include="$(OutDir)$(TargetName)$(TargetExt).old-*" />
     </ItemGroup>
     <Delete Files="@(_StaleExeOld2)" ContinueOnError="true" />
+  </Target>
+  <!-- 任何构建入口（dev.bat 或直接 MSBuild）都要给 exe 盖章：
+       Medium 桌面构建保持 Medium，High 桌面构建提升到 High，避免托盘图标被 UIPI 拒绝。
+       目录固定保持 Medium，后续普通权限构建仍能覆盖；盖章失败会直接让构建失败。 -->
+  <Target Name="StampExecutableIntegrity" AfterTargets="Build"
+          Condition="Exists('$(TargetPath)')">
+    <Exec Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\tools\set-integrity.ps1&quot; -Path &quot;$(OutDir).&quot; -Level M" />
+    <Exec Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\tools\set-integrity.ps1&quot; -Path &quot;$(TargetPath)&quot; -Level Auto" />
   </Target>
   <!-- 语言包：明文 JSON 保留在 Res；ResourceCompile 之前无损压成 XPRESS 再嵌入，生成物变化时脚本会 touch .rc 触发重编。 -->
   <Target Name="PackLanguageResources" BeforeTargets="ResourceCompile">

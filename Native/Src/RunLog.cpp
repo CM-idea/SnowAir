@@ -348,6 +348,7 @@ namespace RunLog
 
 	void environment(int verMajor, int verMinor, int verPatch)
 	{
+		const ULONGLONG envTick = GetTickCount64();
 		info(L"==== environment ====");
 		info(wfmt(L"app: %d.%d.%d", verMajor, verMinor, verPatch));
 
@@ -380,9 +381,13 @@ namespace RunLog
 		for (const auto& line : monitors.lines) info(line);
 
 		GpuSummary gpus;
+		const ULONGLONG gpuTick = GetTickCount64();
 		collectGpuSummary(gpus);
+		const ULONGLONG gpuMs = GetTickCount64() - gpuTick;
 		info(wfmt(L"gpus: %d", gpus.count));
 		for (const auto& line : gpus.lines) info(line);
+		info(wfmt(L"environment: done (+%llu ms, gpus +%llu ms)",
+			(unsigned long long)(GetTickCount64() - envTick), (unsigned long long)gpuMs));
 	}
 
 	void info(const std::wstring& message) { logImpl(L"I", message); }

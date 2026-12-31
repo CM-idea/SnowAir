@@ -121,12 +121,8 @@ public:
 	// 历史页和插件共用这一份结果；渲染失败返回空串。
 	static std::wstring svgPreviewPath(const std::wstring& id, const std::wstring& text);
 	// —— History 操作 —— 根据条目 id 找到 Setting 的历史条目，然后执行对应动作
-	static void copyHistoryFileToClipboard(const std::wstring& historyId);
+	static bool copyHistoryFileToClipboard(const std::wstring& historyId);
 	static bool pinHistoryFile(const std::wstring& historyId);
-	// 把图存成缓存文件，再交给外部插件 ImageReader.exe 做文字识别。插件先在本 exe
-	// 同目录找，再找 %appdata%\SnowAir\plugin，都找不到就用默认浏览器打开它的
-	// release 页面让用户自己下。缓存图由插件读完后自己删。
-	static bool openWithImageReader(const int w, const int h, BYTE* data);
 	// 只认二维码 + 常见零售/书本条码（EAN-13/8、UPC-A/E、Code128、Code39、ITF），
 	// 每个码单独返回文本与包围盒。thorough=true 时开 tryHarder / tryRotate（手动入口用），
 	// false 时只要"屏幕上看得很清楚"的那一遍（框选定格后的自动预扫用，快一个量级）。

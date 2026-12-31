@@ -20,6 +20,12 @@ namespace LaserStroke
 		float y{ 0.f };
 		int64_t t{ 0 };          // 绝对时间戳 ms
 		bool connected{ false }; // 是否与上一点相连
+		// 手写笔压力 0..1（1 = 不使用压感，鼠标轨迹与鼠标画的渐隐笔画保持原样）
+		float pressure{ 1.f };
+		// 手写笔倾斜 / 旋转（仅笔输入填充；鼠标轨迹保持默认 0）
+		float tiltX{ 0.f };
+		float tiltY{ 0.f };
+		float rotation{ 0.f };
 	};
 
 	struct Trail
@@ -32,12 +38,16 @@ namespace LaserStroke
 		bool hasLast{ false };
 		float lastX{ 0.f };
 		float lastY{ 0.f };
+		// 设备是否上报倾斜 / 旋转（全 0 时不能靠数值判断）
+		bool hasTilt{ false };
+		bool hasRotation{ false };
 
 		int pointCount() const { return (int)points.size(); }
 	};
 
 	// 落点：淘汰过期点、过滤重复采样、平滑后入队
-	void addPoint(Trail& trail, float x, float y, int64_t now);
+	void addPoint(Trail& trail, float x, float y, int64_t now, float pressure = 1.f,
+		float tiltX = 0.f, float tiltY = 0.f, float rotation = 0.f);
 	// 是否仍有可见像素（点数不足或最新点已过期即为不可见）
 	bool visible(const Trail& trail, int64_t now);
 	// 按当前时刻一次填充整条轨迹（相邻段取并集）。

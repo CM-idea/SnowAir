@@ -1,13 +1,29 @@
-1. 打开文件夹窗口，定位到如下路径：`%appdata%\ScreenCapture\Lang`。
-2. 下载语言文件，并把文件拷贝到上述路径。
-3. 重启应用。
+# 语言包
 
-> ScreenCapture.exe 同目录下创建一个 Lang 子目录，然后把语言文件放置到此目录下，ScreenCapture 即会读取此目录下的语言文件。
+1. 从 [`Native/Lang`](https://github.com/CM-idea/SnowAir/tree/main/Native/Lang) 下载需要的语言文件（文件名格式为 `显示名.语言代码.json`，例如 `简体中文.zh-CN.json`、`Русский.ru-RU.json`）。
+2. 将语言文件放到以下任一目录：
+   - `SnowAir.exe` 同目录下的 `Lang\` 文件夹（优先；该目录存在时不再读取下面那个目录）
+   - `%AppData%\SnowAir\Lang\`
+3. 重启 SnowAir，在「设置 → 外观 → 软件语言」中选择对应语言。
+
+注意：
+
+- 同一种语言只放一个文件，不要修改文件名中的语言代码。
+- 缺少的文案会自动回退到内置英文。
+- 简体中文与英文已内置，无需额外下载。
 
 ------
 
-1. Open the folder window and navigate to the following path: `%appdata%\ScreenCapture\Lang`.
-2. Download the language file and copy it to the aforementioned path.
-3. Restart the application.
+# Language Packs
 
-> Create a Lang subdirectory in the same folder as ScreenCapture.exe and put the language files there. The application will read the language files from this directory.
+1. Download the language file you need from [`Native/Lang`](https://github.com/CM-idea/SnowAir/tree/main/Native/Lang). File names follow the format `DisplayName.LanguageCode.json`, for example `简体中文.zh-CN.json` or `Русский.ru-RU.json`.
+2. Place the file in either directory:
+   - `Lang\` next to `SnowAir.exe` (preferred; when this folder exists, the AppData folder below is not read)
+   - `%AppData%\SnowAir\Lang\`
+3. Restart SnowAir and select the language in **Settings → Appearance → Software Language**.
+
+Notes:
+
+- Keep only one file per language, and do not change the language code in the file name.
+- Missing strings fall back to the built-in English text.
+- Simplified Chinese and English are built in and need no extra download.

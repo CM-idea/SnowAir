@@ -436,11 +436,41 @@ D2D1_POINT_2F ShapeRect::linkCenter() const
 // 局部方向角 → 矩形边缘交点（四角圆角要贴着圆弧收），再转回世界坐标
 bool ShapeRect::linkEdgePoint(const float localAngle, D2D1_POINT_2F& out) const
 {
+	if (isMarkKind(kind_)) return false;
 	const float hw = (rect.right - rect.left) * 0.5f;
 	const float hh = (rect.bottom - rect.top) * 0.5f;
-	D2D1_POINT_2F local{};
-	if (!LinkGeom::edgeOnRect(hw, hh, radius, localAngle, local)) return false;
-	out = LinkGeom::rotateAbout(center(), local, angle);
+	if (hw < 0.5f || hh < 0.5f) return false;
+	if (kind_ == Rect) {
+		D2D1_POINT_2F local{};
+		if (!LinkGeom::edgeOnRect(hw, hh, radius, localAngle, local)) return false;
+		out = LinkGeom::rotateAbout(center(), local, angle);
+		return true;
+	}
+	// 多边形 / 星形 / 菱形 / 花形：连线控点必须落在实际画出来的轮廓上，
+	// 不能落在外接矩形边上（那会跑到形状外面的空白里）。
+	// 在局部坐标系里从中心沿射线二分，找 FillContainsPoint 的边界点。
+	const float ux = std::cos(localAngle), uy = std::sin(localAngle);
+	float maxT = FLT_MAX;
+	if (std::fabs(ux) > 1e-6f) maxT = (std::min)(maxT, hw / std::fabs(ux));
+	if (std::fabs(uy) > 1e-6f) maxT = (std::min)(maxT, hh / std::fabs(uy));
+	if (maxT == FLT_MAX || maxT <= 0.f) return false;
+	const D2D1_POINT_2F c = center();
+	float lo = 0.f, hi = maxT;
+	// 用 FillContainsPoint（纯轮廓内部）判断，不能用 hitShapeLocal —— 后者把描边命中容差
+	// 也算进去，会把边界往外推半个线宽 + 4px，控点和箭头就悬在描边外侧了。
+	auto geo = shapeGeo();
+	if (!geo) return false;
+	for (int i = 0; i < 18; ++i) {
+		const float mid = (lo + hi) * 0.5f;
+		BOOL inside = FALSE;
+		if (SUCCEEDED(geo->FillContainsPoint(D2D1::Point2F(c.x + ux * mid, c.y + uy * mid), nullptr, &inside))
+			&& inside)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	if (lo <= 0.5f) return false;
+	out = LinkGeom::rotateAbout(c, D2D1_POINT_2F{ ux * lo, uy * lo }, angle);
 	return true;
 }
 

@@ -1,18 +1,23 @@
 #pragma once
 // 鼠标状态图标：黑色半透明圆角底上的鼠标图标。
 // 独立的小窗始终是 TOPMOST，但不在每拍里重复抢 z-order——输入法候选等 TOPMOST 弹层
-// 出现时窗口不会来回闪。窗口默认 WDA_EXCLUDEFROMCAPTURE：截图像素里没有它；
-// 真正录屏时由管理器临时切为可捕获，让系统合成自然录进去，不走采集侧重绘。
+// 出现时窗口不会来回闪。窗口始终 WDA_EXCLUDEFROMCAPTURE：截图像素和桌面抓屏里都没有它；
+// 录制侧按本类 renderSnapshot 给出的同一份画面，在局部放大镜之后按 1:1 叠回成片。
 
 #include <include/Ling.h>
 #include <d2d1_1.h>
 #include <dwrite_3.h>
 #include <wrl/client.h>
+#include <wincodec.h>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include "../App.h"
 #include "../Tool/IconCodes.h"
 #include "TopMostGuard.h"
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 class KeySimBadge : public Ling::WinBase
 {
@@ -37,8 +42,6 @@ public:
 		disableWinAnimation();
 		disableBorderRadius();
 		App::excludeFromCapture(hwnd);
-		captureAffinitySet_ = true;
-		captureExcluded_ = true;
 		// 复用项目现有的置顶守护：窗口被第三方/壳层移出 TOPMOST 带时当场纠正，
 		// 但不参与 TOPMOST 带内部的相互盖压——不会和输入法候选等置顶弹层抢 z-order。
 		TopMostGuard::State guard;
@@ -54,17 +57,11 @@ public:
 		if (hwnd) { close(); hwnd = nullptr; }
 	}
 
-	// 截图/录屏对这个小窗的可见性。只切 Win32 的窗口显示亲和性，不改窗口自身可见性与 z-order，
-	// 因此屏幕上/录屏中不会出现隐藏再显示的闪动。录屏实际采帧时传 false，自然被录进去；
-	// 其余时间传 true，任何截屏/抓屏都拿不到它。
-	void setCaptureExcluded(bool excluded)
-	{
-		if (!hwnd || (captureAffinitySet_ && captureExcluded_ == excluded)) return;
-		if (excluded) App::excludeFromCapture(hwnd);
-		else App::clearCaptureExclusion(hwnd);
-		captureAffinitySet_ = true;
-		captureExcluded_ = excluded;
-	}
+	bool isShown() const { return visible_; }
+
+	// 把当前图标渲染成一份 BGRA（top-down、直通 alpha）快照，供单击效果层在镜头之后补画。
+	// 只读状态与布局，不改窗口；2× 超采样后平均回物理像素，和屏幕上的图标观感一致。
+	bool renderSnapshot(std::vector<BYTE>& out, int& outW, int& outH);
 
 	// cursor：系统光标热点（屏幕坐标）。scale：光标所在显示器的 DPI 倍数。
 	// avoid：当前不可重叠的屏幕矩形（截图取景放大镜的外壳）；nullptr 表示本次无需避让。
@@ -288,7 +285,7 @@ private:
 		return true;
 	}
 
-	bool drawContent(ID2D1DeviceContext* g, const D2D1_MATRIX_3X2_F& base, float cw, float ch)
+	bool drawContent(ID2D1RenderTarget* g, const D2D1_MATRIX_3X2_F& base, float cw, float ch)
 	{
 		if (!g) return false;
 		using Microsoft::WRL::ComPtr;
@@ -390,6 +387,38 @@ private:
 		}
 	}
 
+	// 录屏快照用：独立于窗口的 WIC 软件渲染目标；只在本类（UI 线程）调用。
+	struct SnapshotFactories
+	{
+		Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+		Microsoft::WRL::ComPtr<ID2D1Factory> d2d;
+		bool tried{ false };
+		bool ok{ false };
+	};
+
+	static SnapshotFactories& snapshotFactories()
+	{
+		static SnapshotFactories f;
+		return f;
+	}
+
+	static bool ensureSnapshotFactories()
+	{
+		auto& f = snapshotFactories();
+		if (f.ok) return true;
+		if (f.tried) return false;
+		f.tried = true;
+		const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+		if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+			IID_PPV_ARGS(&f.wic))) || !f.wic) return false;
+		if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+			__uuidof(ID2D1Factory), nullptr,
+			reinterpret_cast<void**>(f.d2d.GetAddressOf()))) || !f.d2d) return false;
+		f.ok = true;
+		return true;
+	}
+
 private:
 	Ling::Canvas* canvas_{ nullptr };
 	Microsoft::WRL::ComPtr<IDWriteTextLayout> layouts_[6];
@@ -400,11 +429,93 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1> ssBitmap_;
 	UINT ssW_{ 0 };
 	UINT ssH_{ 0 };
+	std::vector<BYTE> snapshotPixels_;
+	int snapshotW_{ 0 }, snapshotH_{ 0 };
+	int snapshotState_{ -1 };
 	bool visible_{ false };
 	State state_{ State::Idle };
 	POINT lastCursor_{ INT_MIN, INT_MIN };
 	RECT lastAvoid_{ 0, 0, 0, 0 };
 	bool lastAvoidValid_{ false };
-	bool captureAffinitySet_{ false };
-	bool captureExcluded_{ false };
 };
+
+inline bool KeySimBadge::renderSnapshot(std::vector<BYTE>& out, int& outW, int& outH)
+{
+	const int pw = (int)w;
+	const int ph = (int)h;
+	if (pw <= 0 || ph <= 0) return false;
+	if (!snapshotPixels_.empty() && snapshotW_ == pw && snapshotH_ == ph
+		&& snapshotState_ == (int)state_) {
+		out = snapshotPixels_;
+		outW = pw;
+		outH = ph;
+		return true;
+	}
+	if (!ensureLayouts() || !ensureSnapshotFactories()) return false;
+	const int ss = (int)kSuperSample;
+	const int sw = pw * ss;
+	const int sh = ph * ss;
+	auto& f = snapshotFactories();
+	Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+	if (FAILED(f.wic->CreateBitmap((UINT)sw, (UINT)sh,
+		GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)) || !bitmap)
+		return false;
+	const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+		D2D1_RENDER_TARGET_TYPE_DEFAULT,
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+		96.f, 96.f);
+	Microsoft::WRL::ComPtr<ID2D1RenderTarget> rt;
+	if (FAILED(f.d2d->CreateWicBitmapRenderTarget(bitmap.Get(), props, &rt)) || !rt)
+		return false;
+	rt->BeginDraw();
+	rt->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
+	const auto base = D2D1::Matrix3x2F::Scale((float)ss, (float)ss);
+	const bool drew = drawContent(rt.Get(), base, (float)pw, (float)ph);
+	const HRESULT hr = rt->EndDraw();
+	if (!drew || FAILED(hr)) return false;
+
+	WICRect rc{ 0, 0, sw, sh };
+	Microsoft::WRL::ComPtr<IWICBitmapLock> lock;
+	if (FAILED(bitmap->Lock(&rc, WICBitmapLockRead, &lock)) || !lock) return false;
+	UINT stride = 0, bytes = 0;
+	BYTE* bits = nullptr;
+	if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&bytes, &bits)) || !bits)
+		return false;
+	// 2× 超采样平均回物理像素。WIC 给的是预乘 BGRA；单击层用直通 alpha 混色，
+	// 这里在平均后反预乘，和 ClickOverlayFrame 里光标位图的格式保持一致。
+	out.resize((size_t)pw * (size_t)ph * 4);
+	const unsigned denom = (unsigned)(ss * ss);
+	for (int y = 0; y < ph; ++y) {
+		for (int x = 0; x < pw; ++x) {
+			unsigned sum[4]{ 0, 0, 0, 0 };
+			for (int yy = 0; yy < ss; ++yy) {
+				const BYTE* s = bits + (size_t)(y * ss + yy) * stride + (size_t)(x * ss) * 4;
+				for (int xx = 0; xx < ss; ++xx) {
+					const BYTE* p = s + (size_t)xx * 4;
+					sum[0] += p[0];
+					sum[1] += p[1];
+					sum[2] += p[2];
+					sum[3] += p[3];
+				}
+			}
+			BYTE* d = out.data() + ((size_t)y * (size_t)pw + (size_t)x) * 4;
+			const unsigned alpha = sum[3] / denom;
+			d[3] = (BYTE)alpha;
+			if (alpha) {
+				d[0] = (BYTE)(std::min)(255u, (sum[0] * 255u + sum[3] / 2u) / sum[3]);
+				d[1] = (BYTE)(std::min)(255u, (sum[1] * 255u + sum[3] / 2u) / sum[3]);
+				d[2] = (BYTE)(std::min)(255u, (sum[2] * 255u + sum[3] / 2u) / sum[3]);
+			}
+			else {
+				d[0] = d[1] = d[2] = 0;
+			}
+		}
+	}
+	outW = pw;
+	outH = ph;
+	snapshotPixels_ = out;
+	snapshotW_ = pw;
+	snapshotH_ = ph;
+	snapshotState_ = (int)state_;
+	return true;
+}

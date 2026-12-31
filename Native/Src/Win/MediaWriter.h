@@ -8,6 +8,7 @@
 #include <mftransform.h>
 #include <mfreadwrite.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -128,7 +129,7 @@ public:
     MediaWriter& operator=(const MediaWriter&) = delete;
 
     bool Start(IMFSinkWriter* sink, const DWORD videoStream, const DWORD audioStream,
-        VideoFramePool* videoPool)
+        VideoFramePool* videoPool, const std::atomic<bool>* stopFlag = nullptr)
     {
         if (!sink) return false;
         // 采集线程和 writer 线程都在 MTA；MTA 内的接口指针可直接跨线程使用。
@@ -138,6 +139,7 @@ public:
         videoStream_ = videoStream;
         audioStream_ = audioStream;
         videoPool_ = videoPool;
+        stopFlag_ = stopFlag;
         closing_ = false;
         discardQueued_ = false;
         aborted_ = false;
@@ -235,11 +237,18 @@ private:
             }
         }
 
-        cv_.wait(lock, [this, bytes]() {
-            return closing_ || failed_ ||
-                (queue_.size() < kMaxPackets && queuedBytes_ + bytes <= kMaxBytes);
-        });
-        if (closing_ || failed_) return false;
+        // 等队列腾位置时也盯着「录制已停止」标志：无论保存/完成还是取消，都不能被
+        // 慢编码器拖住，否则采集线程卡在 Enqueue 里，MustEnd 根本没有机会在循环
+        // 顶部被检查到，收尾线程又会一直等它 join（issue #314）。
+        // 用带超时的等待而不是依赖别人 notify：停止标志是原子量，由 UI 线程写入。
+        auto stopRequested = [this]() {
+            return stopFlag_ && stopFlag_->load(std::memory_order_relaxed);
+        };
+        while (!closing_ && !failed_ && !stopRequested() &&
+            (queue_.size() >= kMaxPackets || queuedBytes_ + bytes > kMaxBytes)) {
+            cv_.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (closing_ || failed_ || stopRequested()) return false;
 
         Packet packet;
         packet.video = video;
@@ -356,6 +365,7 @@ private:
     VideoFramePool* videoPool_ = nullptr;
     DWORD videoStream_ = 0;
     DWORD audioStream_ = 0;
+    const std::atomic<bool>* stopFlag_ = nullptr;
     std::deque<Packet> queue_;
     size_t queuedBytes_ = 0;
     uint64_t droppedVideo_ = 0;
